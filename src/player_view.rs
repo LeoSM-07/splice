@@ -9,7 +9,8 @@ use crate::player_icons as ic;
 use crate::playback::{self as pb, Playing, SKIPS, SPEEDS, clock};
 use rune::tok::TextStyle;
 use crate::popover;
-use rune::{Align, Color, Cursor, Cycle, DotCycle, DotCycleDot, Drag, El, Icon, Phase, ScrollSpec, Side, Spring, SpringPair, SurfaceFit, Transition, Tx, col, el, icon, row, text};
+use rune::{Align, Color, Cursor, Cycle, DotCycle, DotCycleDot, Drag, El, GrowthSpec, Icon, Phase, ScrollSpec, Side, Spring, SpringPair, SurfaceFit, Transition, Tx, col, el, icon, row, text};
+use std::rc::Rc;
 
 const LABEL: TextStyle = TextStyle::new(13.0, 600.0);
 const SMALL: TextStyle = TextStyle::new(12.5, 500.0);
@@ -97,7 +98,7 @@ pub fn player(s: &State, p: &Playing, lead: f32) -> El {
     // (the video and the control bar give way beside it).
     let mut root = row().key("player").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(black(1.0))
         .motion(Spring::new(0.3, 0.0)).child(stage);
-    if !p.queue.is_empty() { root = root.child(queue_panel(s, p)); }
+    if !p.queue.is_empty() { root = root.child(queue_panel(p)); }
     root
 }
 
@@ -175,7 +176,7 @@ fn bottom_bar(s: &State, p: &Playing) -> El {
     if !p.queue.is_empty() {
         right = right.child(round("player/queue", &ic::QUEUE, if p.queue_open { "Hide Queue" } else { "Queue" }, 22.0)
             .fill(if p.queue_open { white(0.16) } else { black(0.0) })
-            .on_press(|s: &mut State| pb::toggle_queue(s)));
+            .on_press(|s: &mut State, tx: &mut Tx| pb::toggle_queue(s, tx)));
     }
     right = right
         .child(round("player/settings", &ic::SETTINGS, "Settings", 22.0).on_press(settings_menu))
@@ -251,17 +252,84 @@ fn trickplay_thumb(s: &State, p: &Playing, secs: f64) -> Option<El> {
 
 // ── Queue ────────────────────────────────────────────────────────────────────────────
 
-fn queue_panel(s: &State, p: &Playing) -> El {
-    let from = p.queue_index().unwrap_or(0);
-    let mut list = col().w_full().gap(2.0).px(8.0).pb(16.0);
-    for e in &p.queue[from..] { list = list.child(queue_row(s, p, e)); }
+/// One row of the queue panel: a small season header, or an episode by its index in the queue.
+#[derive(Clone, Copy)]
+enum QueueItem { Season(u64), Ep(usize) }
+
+/// The queue panel's rows: the episodes before the current one (oldest first, each season's
+/// first episode preceded by a compact "Season N" header), then the current episode and those
+/// after it. The list opens scrolled to the current episode, so the earlier rows sit above the
+/// viewport until the reader scrolls up to them.
+fn queue_items(p: &Playing) -> Vec<QueueItem> {
+    let current = p.queue_index().unwrap_or(0);
+    let mut items = Vec::with_capacity(p.queue.len() + 8);
+    for i in 0..p.queue.len() {
+        // Headers belong to the part above the current row only: one where the list crosses into
+        // an earlier season, including the current episode's own season when it starts it. The
+        // first episode of the series has nothing above it, header included.
+        if current > 0 && i <= current && (i == 0 || p.queue[i].season != p.queue[i - 1].season)
+            && let Some(season) = p.queue[i].season
+        {
+            items.push(QueueItem::Season(season));
+        }
+        items.push(QueueItem::Ep(i));
+    }
+    items
+}
+
+/// The queue panel's rows, built lazily: a series can hold hundreds of episodes, so only the
+/// window around the viewport is laid out and the rows in it are built. Rows are 84 points plus
+/// the list's 2-point gap; season headers measure themselves.
+fn queue_panel(p: &Playing) -> El {
+    let items = Rc::new(queue_items(p));
+    let count = items.len();
+    let row_h = 86.0;
+    let current = p.queue_index().map(|i| format!("player/queue/{}", p.queue[i].id));
+    let key_items = items.clone();
+    let build_items = items.clone();
+    let list = col().key("player/queue-rows").w_full().gap(2.0).px(8.0).pb(16.0)
+        .growth(GrowthSpec::default())
+        .virtual_rows(count, row_h,
+            move |s: &State, i| {
+                let key = match key_items[i] {
+                    QueueItem::Season(season) => format!("player/queue/season/{season}"),
+                    QueueItem::Ep(j) => match s.playing.as_ref().and_then(|p| p.queue.get(j)) {
+                        Some(e) => format!("player/queue/{}", e.id),
+                        None => format!("player/queue/episode/{j}"),
+                    },
+                };
+                key.into()
+            },
+            move |s: &State, i| {
+                let Some(p) = s.playing.as_ref() else { return el() };
+                match build_items[i] {
+                    QueueItem::Season(season) => queue_season(season),
+                    QueueItem::Ep(j) => p.queue.get(j).map_or_else(el, |e| queue_row(s, p, e)),
+                }
+            });
+    // The list is remounted when the item changes so `on_mount` lands it on the new current
+    // episode. Only while the panel is open: the first open (and every reopen) asks for the same
+    // from `pb::toggle_queue`, which also keeps a closed panel from measuring an unread list.
+    let mut scroll = col().key(format!("player/queue-scroll/{}", p.item_id))
+        .w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(list);
+    if p.queue_open && let Some(key) = current {
+        scroll = scroll.on_mount(move |_: &mut State, tx: &mut Tx| tx.scroll_key_to(key.clone(), 0.0));
+    }
     let content = col().w(QUEUE_W).h_full().fill(Color::srgb(0x141414)).border_sides([0.0, 0.0, 0.0, 1.0], white(0.08))
         .child(row().h(56.0).pl(18.0).pr(8.0).items_center().window_drag()
             .child(text("Up Next").font(TITLE).color(white(1.0)).grow(1.0))
-            .child(round("player/queue-close", &ic::CLOSE, "Close Queue", 20.0).on_press(|s: &mut State| pb::toggle_queue(s))))
-        .child(col().key("player/queue-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(list));
+            .child(round("player/queue-close", &ic::CLOSE, "Close Queue", 20.0).on_press(|s: &mut State, tx: &mut Tx| pb::toggle_queue(s, tx))))
+        .child(scroll);
     let panel = el().key("player/queue").h_full().w(if p.queue_open { QUEUE_W } else { 0.0 }).clip_x().child(content);
     if p.queue_open { panel } else { panel.inert() }
+}
+
+/// A compact season label, aligned with the episodes' rows: small, secondary ink, not a heading.
+/// Its height is whole points so the rows above the current episode add up to a whole-point
+/// scroll offset and the default view lands on the same pixel as before the earlier rows existed.
+fn queue_season(season: u64) -> El {
+    row().h(28.0).w_full().pl(8.0).pr(8.0).items_center()
+        .child(text(format!("Season {season}")).font(TINY).color(white(0.6)))
 }
 
 fn queue_row(s: &State, p: &Playing, e: &crate::player_api::QueueEp) -> El {

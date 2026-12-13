@@ -378,7 +378,15 @@ pub fn play_next(s: &mut State) {
     if let Some(id) = s.playing.as_ref().and_then(|p| p.next()).map(|e| e.id.clone()) { jump(s, &id); }
 }
 
-pub fn toggle_queue(s: &mut State) { with(s, |p| p.queue_open = !p.queue_open) }
+pub fn toggle_queue(s: &mut State, tx: &mut Tx) {
+    with(s, |p| p.queue_open = !p.queue_open);
+    // Opening lands on the current episode, with the earlier ones above the viewport.
+    if let Some(p) = s.playing.as_ref().filter(|p| p.queue_open)
+        && let Some(i) = p.queue_index()
+    {
+        tx.scroll_key_to(format!("player/queue/{}", p.queue[i].id), 0.0);
+    }
+}
 
 /// Flips the favourite flag at once and on the server; a failure puts it back.
 pub fn toggle_favorite(s: &mut State) {
@@ -611,7 +619,7 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Right => seek_by(s, prefs().skip_forward as f64),
         Key::Up => set_volume(s, volume + 5.0),
         Key::Down => set_volume(s, volume - 5.0),
-        Key::Escape if s.playing.as_ref().is_some_and(|p| p.queue_open) => toggle_queue(s),
+        Key::Escape if s.playing.as_ref().is_some_and(|p| p.queue_open) => toggle_queue(s, tx),
         Key::Escape => {
             if s.playing.as_ref().is_some_and(|p| p.full_screen) { toggle_full_screen(s, tx); } else { stop(s, Some(tx)); }
         }
@@ -621,7 +629,7 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             "s" => set_speed(s, speed - 0.5),
             "d" => set_speed(s, speed + 0.5),
             "r" => set_speed(s, 1.0),
-            "q" => toggle_queue(s),
+            "q" => toggle_queue(s, tx),
             "n" if ev.mods.shift => play_next(s),
             "p" if ev.mods.shift => play_prev(s),
             _ => return false,
