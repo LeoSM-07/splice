@@ -12,7 +12,7 @@ use crate::popover::{self, Nav};
 use crate::view::Ui;
 use crate::{Load, Screen, State, open_tab};
 use rune::tok::TextStyle;
-use rune::{Align, Color, El, Icon, KeyEvent, Side, SurfaceFit, TextEdit, Transition, Tx, col, el, row, text};
+use rune::{Align, Color, El, Icon, KeyEvent, Side, Spring, SpringPair, SurfaceFit, TextEdit, Transition, Tx, col, el, row, text};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -188,8 +188,9 @@ pub fn sign_out(s: &mut State, user_id: &str, tx: Option<&mut Tx>) {
     crate::playback::stop(s, tx);
     crate::clear(s);
     s.session = None;
+    // Nobody is signed in now, so "Who's watching?" must switch profiles, not offer Sign out.
+    s.who_manage = false;
     if s.profiles.list.is_empty() {
-        s.who_manage = false;
         s.user_in = TextEdit::new(&name);
         s.screen = Screen::Login;
     } else {
@@ -197,19 +198,23 @@ pub fn sign_out(s: &mut State, user_id: &str, tx: Option<&mut Tx>) {
     }
 }
 
-/// "Who's watching?", from the popover (or after signing out the active profile).
-pub fn show_who(s: &mut State, tx: Option<&mut Tx>) {
+/// "Manage profiles", from the account popover: straight into "Who's watching?" in its manage
+/// mode (each profile offers Sign out). There is no edit toggle on that screen; leaving it is
+/// done with Back, or by picking/adding a profile.
+pub fn manage(s: &mut State, tx: Option<&mut Tx>) {
     s.account = None;
     crate::playback::stop(s, tx);
-    s.who_manage = false;
+    s.who_manage = true;
     s.screen = Screen::Profiles;
     want_avatars(s);
 }
 
-/// "Add profile": sign-in for another user on this server; Cancel comes back.
+/// "Add profile": sign-in for another user on this server; Cancel comes back. Only reachable
+/// from the "Who's watching?" screen, never from the account menu.
 pub fn add(s: &mut State, tx: Option<&mut Tx>) {
     s.account = None;
     crate::playback::stop(s, tx);
+    s.who_manage = false;
     s.adding = true;
     s.error = None;
     s.user_in = TextEdit::new("");
@@ -217,10 +222,13 @@ pub fn add(s: &mut State, tx: Option<&mut Tx>) {
     s.screen = Screen::Login;
 }
 
+/// Cancel on the add-profile sign-in goes back to "Who's watching?" (the only place Add is
+/// offered), in manage mode when somebody is signed in, so it returns where it came from.
 pub fn cancel_add(s: &mut State) {
     s.adding = false;
     s.error = None;
-    s.screen = if s.session.is_some() { Screen::Main } else { Screen::Profiles };
+    s.who_manage = s.session.is_some();
+    s.screen = Screen::Profiles;
 }
 
 // ── The account popover ──────────────────────────────────────────────────────────────
@@ -229,12 +237,15 @@ pub fn cancel_add(s: &mut State) {
 pub struct Menu { pub lit: Option<usize> }
 
 #[derive(Clone)]
-enum Entry { Switch(String), Add, Who, Refresh, SignOut(String) }
+enum Entry { Switch(String), Who }
 
+/// The menu is just the other profiles and "Manage profiles". Adding, signing out and
+/// refreshing all live elsewhere: adding on the "Who's watching?" screen, signing out in its
+/// manage mode, and Refresh in the ⌘K palette.
 fn entries(s: &State) -> Vec<Entry> {
     let me = s.session.as_ref().map(|x| x.user_id.clone()).unwrap_or_default();
     let mut out: Vec<Entry> = s.profiles.list.iter().filter(|p| p.user_id != me).map(|p| Entry::Switch(p.user_id.clone())).collect();
-    out.extend([Entry::Add, Entry::Who, Entry::Refresh, Entry::SignOut(me)]);
+    out.push(Entry::Who);
     out
 }
 
@@ -243,10 +254,7 @@ fn pick(s: &mut State, e: Entry, tx: &mut Tx) {
     s.account = None;
     match e {
         Entry::Switch(id) => switch(s, &id, Some(tx)),
-        Entry::Add => add(s, Some(tx)),
-        Entry::Who => show_who(s, Some(tx)),
-        Entry::Refresh => { crate::refresh(s); refresh_me(s); tx.return_focus(TRIGGER, false); }
-        Entry::SignOut(id) => sign_out(s, &id, Some(tx)),
+        Entry::Who => manage(s, Some(tx)),
     }
 }
 
@@ -323,22 +331,17 @@ pub fn menu(s: &State, ui: &Ui) -> Vec<El> {
         body = body.child(text("Switch to").font(TextStyle::new(11.5, 500.0)).color(muted).px(8.0).pt(4.0).pb(4.0));
     }
     for (i, e) in list.iter().enumerate() {
-        if i == others { if others > 0 { body = body.child(popover::divider(t)); } }
-        if matches!(e, Entry::Refresh | Entry::SignOut(_)) && matches!(list.get(i.wrapping_sub(1)), Some(Entry::Who)) {
-            body = body.child(popover::divider(t));
-        }
-        let (label, lead, danger): (String, El, Option<Color>) = match e {
+        // One group of profiles, then a divider and "Manage profiles" on its own.
+        if i == others && others > 0 { body = body.child(popover::divider(t)); }
+        let (label, lead): (String, El) = match e {
             Entry::Switch(id) => {
                 let p = s.profiles.get(id).cloned().unwrap();
-                (p.name.clone(), avatar(s, ui, &p, 22.0), None)
+                (p.name.clone(), avatar(s, ui, &p, 22.0))
             }
-            Entry::Add => ("Add profile".into(), popover::glyph(&PLUS, muted), None),
-            Entry::Who => ("Who's watching?".into(), popover::glyph(&PEOPLE, muted), None),
-            Entry::Refresh => ("Refresh".into(), popover::glyph(&crate::icons::REFRESH, muted), None),
-            Entry::SignOut(_) => (format!("Sign out {}", session.user_name), popover::glyph(&SIGN_OUT, ui.danger()), Some(ui.danger())),
+            Entry::Who => ("Manage profiles".into(), popover::glyph(&PEOPLE, muted)),
         };
         let e = e.clone();
-        body = body.child(popover::option(t, format!("account/row/{i}"), &label, Some(lead), m.lit == Some(i), danger,
+        body = body.child(popover::option(t, format!("account/row/{i}"), &label, Some(lead), m.lit == Some(i), None,
             move |s: &mut State, inside| if let Some(m) = s.account.as_mut() {
                 if inside { m.lit = Some(i) } else if m.lit == Some(i) { m.lit = None }
             },
@@ -357,9 +360,17 @@ pub fn menu(s: &State, ui: &Ui) -> Vec<El> {
 
 // ── Who's watching? ──────────────────────────────────────────────────────────────────
 
+/// The screen and its tiles fade and lift in. No scale: a scale needs a pivot, and a tile added
+/// to the grid — or a screen swapped while a tile is still arriving — can pick up the previous
+/// element's corner as that pivot and appear to grow out of the bottom right.
+fn springs() -> SpringPair { SpringPair::new(Spring::new(0.22, 0.0), Spring::new(0.17, 0.0)) }
+fn who_transition() -> Transition { Transition::opacity().combined(Transition::offset(0.0, 6.0)).springs(springs()) }
+
 pub fn who(s: &State, ui: &Ui) -> El {
     let t = &ui.t;
-    let manage = s.who_manage;
+    // Manage mode only makes sense while somebody is signed in: after signing out the active
+    // profile the tiles must switch, not offer "Sign out" for every other profile.
+    let manage = s.who_manage && s.session.is_some();
     let tile = |key: String, label: String, face: El| col().key(key).role("button").label(label.clone()).focusable(true)
         .w(132.0).gap(12.0).items_center().padding(10.0).radius(16.0)
         .hover_fill(t.control_off).cursor(rune::Cursor::Pointer)
@@ -368,15 +379,16 @@ pub fn who(s: &State, ui: &Ui) -> El {
     let mut grid = row().gap(12.0).flex_wrap().justify_center().max_w(720.0);
     for p in &s.profiles.list {
         let id = p.user_id.clone();
-        let mut t2 = tile(format!("who/{}", p.user_id), p.name.clone(), avatar(s, ui, p, 96.0));
-        t2 = if manage {
-            let out = id.clone();
-            t2.child(text("Sign out").key(format!("who/{}/sign-out", p.user_id)).role("button").font(TextStyle::new(12.5, 500.0)).color(ui.danger())
-                .on_press(move |s: &mut State, tx: &mut Tx| sign_out(s, &out, Some(tx))))
-        } else {
-            t2.on_press(move |s: &mut State, tx: &mut Tx| switch(s, &id, Some(tx)))
-        };
-        grid = grid.child(t2.transition(Transition::opacity().combined(Transition::scale(0.96))));
+        let mut t2 = tile(format!("who/{}", p.user_id), p.name.clone(), avatar(s, ui, p, 96.0))
+            .on_press(move |s: &mut State, tx: &mut Tx| switch(s, &id, Some(tx)));
+        // Manage mode adds each profile's Sign out under its tile; the tile itself still
+        // switches, so the screen is never a dead end.
+        if manage {
+            let out = p.user_id.clone();
+            t2 = t2.child(text("Sign out").key(format!("who/{}/sign-out", p.user_id)).role("button").font(TextStyle::new(12.5, 500.0)).color(ui.danger())
+                .on_press(move |s: &mut State, tx: &mut Tx| sign_out(s, &out, Some(tx))));
+        }
+        grid = grid.child(t2.transition(who_transition()));
     }
     let plus = el().size(96.0, 96.0).radius(48.0).border(1.5, t.card_border).center()
         .child(rune::icon(&PLUS, 30.0).color(t.text_secondary));
@@ -386,17 +398,17 @@ pub fn who(s: &State, ui: &Ui) -> El {
         .child(text("Who's watching?").font(TextStyle::new(28.0, 700.0)).color(t.text))
         .child(text(s.profiles.server_name.as_str()).font(TextStyle::new(13.0, 400.0)).color(t.text_secondary))
         .child(grid);
-    let toggle_label = if manage { "Done" } else { "Manage profiles" };
-    c = c.child(el().key("who/manage").role("button").label(toggle_label).focusable(true).h(34.0).px(16.0).center().radius(8.0)
-        .fill(t.control_off).hover_fill(t.control_track).cursor(rune::Cursor::Pointer)
-        .child(text(toggle_label).font(TextStyle::new(13.5, 550.0)).color(t.text))
-        .on_press(|s: &mut State| s.who_manage = !s.who_manage));
-    if s.session.is_some() && !manage {
+    // No edit toggle here: "Manage profiles" in the account menu is the only way in. Back
+    // leaves the screen (and manage mode) entirely, so the page is never a trap.
+    if s.session.is_some() {
         c = c.child(text("Back").key("who/back").role("link").font(TextStyle::new(12.5, 400.0)).color(t.text_secondary)
-            .on_press(|s: &mut State| s.screen = Screen::Main));
+            .on_press(|s: &mut State| { s.who_manage = false; s.screen = Screen::Main; }));
     }
+    // "Manage profiles" opens this screen from the account popover, whose close runs an instant
+    // commit; the screen keeps its own entrance there so it fades and lifts in rather than
+    // popping over the page it replaces.
     col().key("screen/who").w_full().h_full().center().window_drag()
-        .transition(Transition::opacity().combined(Transition::scale(0.98)).springs(rune::SpringPair::new(rune::Spring::new(0.22, 0.0), rune::Spring::new(0.17, 0.0))))
+        .transition(who_transition()).enter_in_instant()
         .child(c)
 }
 
@@ -415,4 +427,3 @@ pub fn describe(s: &State) -> String {
 
 pub static PLUS: Icon = Icon { name: "playa-plus", view: 16.0, body: r#"<path d="M8 3V13M3 8H13" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/>"# };
 pub static PEOPLE: Icon = Icon { name: "playa-people", view: 16.0, body: r#"<circle cx="6" cy="5.75" r="2.25" stroke="currentColor" stroke-width="1.25" fill="none"/><path d="M1.75 13.25C2.25 11.25 3.75 10.1 6 10.1C8.25 10.1 9.75 11.25 10.25 13.25" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/><path d="M10.5 3.75A2.25 2.25 0 0 1 10.5 8.25M11.75 10.25C13 10.6 13.9 11.6 14.25 13.25" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/>"# };
-pub static SIGN_OUT: Icon = Icon { name: "playa-sign-out", view: 16.0, body: r#"<path d="M6.5 2.5H4A1.5 1.5 0 0 0 2.5 4V12A1.5 1.5 0 0 0 4 13.5H6.5" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/><path d="M7 8H13.5M11 5.5L13.5 8L11 10.5" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"# };

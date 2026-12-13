@@ -18,12 +18,22 @@ pub const ROW_R: f32 = 6.0;
 pub const ROW_H: f32 = 32.0;
 const LABEL: TextStyle = TextStyle::new(13.5, 450.0);
 
-/// The surface: raised fill, a hairline ring, floating elevation, corners of the inset plus a
-/// row's so the highlight sits concentric in it. Presses on its own empty space stop here, so
-/// they don't reach the scrim under it.
+/// A fill a step away from the panel it floats over, in the theme's own neutral grey. The panel
+/// is filled with `card`, so a menu filled with plain `card` has no edge against it; lifting it
+/// (dark) or dropping it a shade (light) is what makes the surface read as raised.
+fn raised_fill(t: &Theme, dark: bool) -> Color {
+    let [l, _, _, a] = t.card.to_oklab();
+    let step = if dark { 0.07 } else { -0.035 };
+    Color::from_oklab([(l + step).clamp(0.0, 1.0), 0.0, 0.0, a])
+}
+
+/// The surface: raised fill, a definite hairline, floating elevation plus a deeper shadow, and
+/// corners of the inset plus a row's so the highlight sits concentric in it. Presses on its own
+/// empty space stop here, so they don't reach the scrim under it.
 pub fn surface<S: 'static>(k: &Kit, t: &Theme, key: &str, label: &str, w: f32) -> El {
     let e = col().key(key.to_owned()).role("menu").label(label.to_owned()).w(w).padding(INSET)
-        .radius(INSET + ROW_R).fill(k.c.surface_raised).border(0.5, t.card_border).clip_rounded(INSET + ROW_R)
+        .radius(INSET + ROW_R).fill(raised_fill(t, k.dark)).border(1.0, t.text.alpha(0.12))
+        .shadow(8.0, 24.0, t.shadow).clip_rounded(INSET + ROW_R)
         .on_press(|_: &mut S| {});
     k.elevate(e, &k.elevation.floating)
 }
