@@ -30,6 +30,9 @@ const GAP: f32 = 20.0;
 
 /// Fast, no bounce: enters in 0.22 s, leaves a little quicker.
 pub(crate) fn springs() -> SpringPair { SpringPair::new(Spring::new(0.22, 0.0), Spring::new(0.17, 0.0)) }
+/// A page enters by lifting a few points and fading. Deliberately scale-free: a scale needs an
+/// anchor, and when a keyed page is replaced that anchor can belong to the element that just
+/// left — it then appears to grow out of that element's corner instead of its own centre.
 fn page_transition() -> Transition { Transition::opacity().combined(Transition::offset(0.0, 6.0)).springs(springs()) }
 fn sheet_transition() -> Transition { Transition::opacity().combined(Transition::offset(28.0, 0.0)).springs(springs()) }
 /// The entrance for in-app popups: a crossfade and a small scale, on the shared spring.
@@ -329,7 +332,13 @@ fn main(s: &State, ui: &Ui, lead: f32) -> El {
         _ => library(s, ui),
     };
     if s.detail.is_some() { browse = browse.inert(); }
-    let page = el().key(format!("page/{:?}", s.tab)).w_full().h_full().transition(page_transition()).child(browse);
+    // Key the page by the signed-in user too. Switching profiles keeps the tab, so with only the
+    // tab in the key Rune treats it as the same page and just swaps its contents: no entrance.
+    // A new key makes the old page leave and the new Home play its transition again. That switch
+    // runs in an instant commit (the popover closes in the same frame), which would land the new
+    // page with no entrance, so the page keeps its entrance in instant commits as well.
+    let page = el().key(format!("page/{:?}/{}", s.tab, s.session.as_ref().map(|x| x.user_id.as_str()).unwrap_or_default()))
+        .w_full().h_full().transition(page_transition()).enter_in_instant().child(browse);
     let mut panel = el().key("panel").grow(1.0).min_h(0.0).mx(INSET).mb(INSET).radius(PANEL_R).clip_rounded(PANEL_R)
         .fill(t.card).border(1.0, t.card_border)
         .child(page);
