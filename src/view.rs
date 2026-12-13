@@ -10,7 +10,7 @@ use crate::icons;
 use crate::{Detail, Grid, Load, Screen, State, Tab};
 use rune::tok::{self, TextStyle, Theme};
 use rune::{Color, Cx, El, Icon, ScrollSpec, Spring, SpringPair, SurfaceFit, Transition, Tx, col, el, icon, row, text, text_input};
-use rune_kit_core::{IconButton, Kit, Palette, SegmentedControl, SegmentedMetrics};
+use rune_kit_core::{IconButton, Kit, Palette, ScrollBar, ScrollBarStyle, SegmentedControl, SegmentedMetrics};
 use std::collections::HashMap;
 
 pub(crate) const BODY: TextStyle = TextStyle::new(14.0, 400.0);
@@ -328,10 +328,10 @@ fn main(s: &State, ui: &Ui, lead: f32) -> El {
     // The browse view stays mounted under an open detail page so its scroll position survives;
     // each page is keyed, so switching crossfades one into the other.
     let mut browse = match s.tab {
-        Tab::Home => col().key("scroll/home").w_full().h_full().scroll(ScrollSpec::default())
-            .child(home(s, ui).w_full().padding(PAD)),
-        Tab::Downloads => col().key("scroll/downloads").w_full().h_full().scroll(ScrollSpec::default())
-            .child(crate::downloads_view::page(s, ui).w_full().padding(PAD)),
+        Tab::Home => page_scroll(ui, col().key("scroll/home").w_full().h_full().scroll(ScrollSpec::default())
+            .child(home(s, ui).w_full().padding(PAD))),
+        Tab::Downloads => page_scroll(ui, col().key("scroll/downloads").w_full().h_full().scroll(ScrollSpec::default())
+            .child(crate::downloads_view::page(s, ui).w_full().padding(PAD))),
         _ => library(s, ui),
     };
     if s.detail.is_some() { browse = browse.inert(); }
@@ -502,6 +502,17 @@ fn home(s: &State, ui: &Ui) -> El {
     c
 }
 
+/// The page viewport, with the thin overlay scroll bar the pages share on its right edge, as
+/// `@opencode/ui`'s ScrollView draws one: a 4 pt pill inset from the panel's edge, up while the
+/// page scrolls or the pointer is over it, wider and brighter under the pointer, faded out when
+/// idle. Only the thumb takes presses, so a card under the bar still opens.
+fn page_scroll(ui: &Ui, viewport: El) -> El {
+    let bar = ScrollBarStyle::scroll_view(&ui.k)
+        .thumb(ui.t.separator)
+        .thumb_hover(ui.t.text_secondary.alpha(0.6));
+    viewport.scroll_bar_styled(bar)
+}
+
 fn library(s: &State, ui: &Ui) -> El {
     let shell = |key: String, body: El| col().key(key).w_full().h_full().scroll(ScrollSpec::default()).child(body.w_full().padding(PAD));
     let kind = crate::kind(s.tab);
@@ -531,8 +542,8 @@ fn library(s: &State, ui: &Ui) -> El {
     // One viewport per library, so each reports its own distance from the end. Within ~1.5
     // screens of it, the next page loads.
     let id = current.id.clone();
-    shell(format!("scroll/{}", current.id), body)
-        .on_scroll_tail_gap(ui.h * 1.5, move |s: &mut State, far| crate::near_end(s, id.clone(), !far))
+    page_scroll(ui, shell(format!("scroll/{}", current.id), body)
+        .on_scroll_tail_gap(ui.h * 1.5, move |s: &mut State, far| crate::near_end(s, id.clone(), !far)))
 }
 
 fn grid(s: &State, ui: &Ui, lib: &crate::api::Library, g: &Grid) -> El {
