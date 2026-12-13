@@ -40,6 +40,9 @@ pub(crate) fn springs() -> SpringPair { SpringPair::new(Spring::new(0.22, 0.0), 
 /// The spring cards and rows take when they change place (a card moving between Home rows, a row
 /// reflowing as cards come and go, a progress bar filling a little further): fast, no bounce.
 const MOVE: Spring = Spring::new(0.22, 0.0);
+/// The poster's flight into (and out of) a detail page: a little slower than the sheet's own
+/// crossfade, so the picture is seen to travel rather than snap into place.
+const FLY: Spring = Spring::new(0.3, 0.0);
 /// A page enters by lifting a few points and fading. Deliberately scale-free: a scale needs an
 /// anchor, and when a keyed page is replaced that anchor can belong to the element that just
 /// left — it then appears to grow out of that element's corner instead of its own centre.
@@ -660,9 +663,12 @@ fn home(s: &State, ui: &Ui) -> El {
     // page streaming in from wherever those cards sat — often the bottom right).
     let who = s.session.as_ref().map(|x| x.user_id.as_str()).unwrap_or_default();
     let mut c = col().gap(32.0).motion(MOVE);
+    // Each row is its own page scope for the poster↔detail handover (`poster`), so an item in two
+    // rows is two ids and the one pressed is the one that flies.
     for (title, items) in rows.iter().filter(|r| !r.1.is_empty()) {
+        let page = format!("row/{title}");
         let strip = items.iter().fold(row().gap(16.0), |r, it| r.child(
-            poster(s, ui, title, it, POSTER_W).matched(format!("item/{who}/{}", it.id))));
+            poster(s, ui, title, it, POSTER_W, Some(&page)).matched(format!("item/{who}/{}", it.id))));
         c = c.child(col().key(format!("rowcol/{title}")).w_full().gap(12.0).motion(MOVE)
             .child(text(title.as_str()).font(H2).color(ui.t.text))
             .child(el().key(format!("row/{title}")).w_full().scroll_x().child(strip)));
@@ -719,7 +725,12 @@ fn grid(s: &State, ui: &Ui, lib: &crate::api::Library, g: &Grid) -> El {
     let avail = ui.w - 2.0 * (PAD + INSET);
     let cols = ((avail + GAP) / (POSTER_W + GAP)).floor().max(2.0);
     let card_w = ((avail - (cols - 1.0) * GAP) / cols).floor();
-    let posters = g.items.iter().fold(row().w_full().gap(GAP).flex_wrap(), |r, it| r.child(poster(s, ui, &lib.id, it, card_w)));
+    // The page is this grid's page scope for the poster↔detail handover (`poster`); a library
+    // switch changes it, so the new grid's cards never match the old page's poster.
+    let page = format!("grid/{}", lib.id);
+    let posters = g.items.iter().fold(row().w_full().gap(GAP).flex_wrap(), |r, it| {
+        r.child(poster(s, ui, &lib.id, it, card_w, Some(&page)))
+    });
     // The same page header as the Downloads page: a large title over a small count. Only the
     // count is keyed, so loading another page never re-creates (or moves) the title.
     let count = format!("{} {}", g.total, if g.total == 1 { "title" } else { "titles" });
@@ -743,22 +754,52 @@ fn grid(s: &State, ui: &Ui, lib: &crate::api::Library, g: &Grid) -> El {
     c
 }
 
-fn poster(s: &State, ui: &Ui, scope: &str, it: &Item, w: f32) -> El {
+/// The shared-element id a card's picture and its detail page's poster both carry:
+/// `plaque/{user}/{page}/{item}`, where `page` is the row or library the card sits on. Scoped by
+/// user like Home's card ids, so switching profiles never hands a poster across, and by page, so
+/// a tab or library switch is never a handover either.
+fn plaque_id(who: &str, page: &str, id: &str) -> String { format!("plaque/{who}/{page}/{id}") }
+
+/// A card. `page` is the page the card sits on (a Home row's title, or `grid/{library}`) and
+/// names the shared-element id its picture shares with the item's detail poster; `None` for a
+/// card that must not own one (the rows on a detail page share the tree with its own poster).
+fn poster(s: &State, ui: &Ui, scope: &str, it: &Item, w: f32, page: Option<&str>) -> El {
     let url = s.poster_url(it.image.as_ref());
     let (card, hover, target) = (it.clone(), it.clone(), crate::card_menu::Target::item(it));
     let place = crate::card_menu::Place::Card(scope == crate::card_menu::CONTINUE_WATCHING);
+    let who = s.session.as_ref().map(|x| x.user_id.as_str()).unwrap_or_default();
+    // The id exists only while no detail page is open: then its poster is the one element with
+    // it, so opening a page from search or a related card (the browse page is inert then) hands
+    // nothing back to a card hidden behind the sheet.
+    let plaque = if s.detail.is_none() { page.map(|page| plaque_id(who, page, &it.id)) } else { None };
+    // The picture is what a detail page's poster is matched to. While that page is open, this
+    // card keeps its exact size but draws the grey fill its picture starts on: the picture then
+    // leaves the tree in the same commit the page's poster mounts (and mounts again in the
+    // commit the page closes), which is the handover `matched` needs. `plaque-pic` and
+    // `plaque-gap` are different keys, so Rune sees them as different nodes rather than one
+    // element that never left.
+    let flying = page.is_some() && s.detail.as_ref().is_some_and(|d| d.id == it.id && d.from.as_deref() == page);
+    let art = if flying {
+        el().key(format!("plaque-gap/{}", it.id)).size(w, w * 1.5).radius(8.0).clip_rounded(8.0)
+            .fill(ui.t.control_track)
+    } else {
+        let pic = picture(s, ui, url, it.image_hash.as_ref(), &it.title)
+            .key(format!("plaque-pic/{}", it.id)).size(w, w * 1.5).radius(8.0).clip_rounded(8.0);
+        match plaque { Some(id) => pic.matched(id), None => pic }
+    };
+    let source = page.map(str::to_string);
     // Keyed by item id (never by row), so the same episode keeps one identity when it moves from
     // Next Up to Continue Watching. `home` adds the matching id that flies it between rows.
     col().key(format!("poster/{}", it.id)).motion(MOVE)
         .role("button").label(it.title.as_str()).focusable(true)
         .w(w).gap(6.0)
-        .child(marks(ui, picture(s, ui, url, it.image_hash.as_ref(), &it.title).size(w, w * 1.5).radius(8.0).clip_rounded(8.0), w, it.played, it.progress))
+        .child(marks(ui, art, w, it.played, it.progress))
         .child(text(it.title.as_str()).font(BODY).color(ui.t.text).truncate())
         .child(text(it.sub.as_str()).font(SMALL).color(ui.t.text_secondary).truncate())
         .cursor(rune::Cursor::Pointer)
         // The detail page's backdrop starts loading while the pointer rests on the card.
         .on_hover(move |s: &mut State| crate::prefetch(s, &hover))
-        .on_press(move |s: &mut State| crate::open_item(s, &card))
+        .on_press(move |s: &mut State| crate::open_from(s, &card, source.clone()))
         .on_secondary_press(move |s: &mut State, press: rune::PointerPress, tx: &mut Tx| crate::card_menu::open(s, target.clone(), place, press, tx))
 }
 
@@ -861,7 +902,7 @@ fn recommendations(s: &State, ui: &Ui, d: &Detail) -> El {
         Load::Ready(list) if list.is_empty() => return el(),
         Load::Ready(list) => (
             format!("list-{}-{}", list.len(), list.first().map(|i| i.id.as_str()).unwrap_or_default()),
-            list.iter().fold(row().gap(16.0), |r, it| r.child(poster(s, ui, "similar", it, REC_W))),
+            list.iter().fold(row().gap(16.0), |r, it| r.child(poster(s, ui, "similar", it, REC_W, None))),
         ),
     };
     shelf(ui, "similar", "More Like This", REC_H, swap(format!("similar/{key}"), strip))
@@ -974,8 +1015,14 @@ fn hero(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
         })
     };
 
+    // The card picture with the same id has just left the page behind this one (`poster` draws
+    // its grey fill there while this page is open), so Rune starts this poster exactly where that
+    // picture was and springs it here — and, closing, hands it back to the card the same way.
+    // Both are 2:3 and radius 8, so there is no corner or crop pop at either end.
+    let who = s.session.as_ref().map(|x| x.user_id.as_str()).unwrap_or_default();
     let poster = picture(s, ui, s.poster_url(info.poster.as_ref()), info.poster_hash.as_ref(), &info.title)
-        .key("detail/poster").size(140.0, 210.0).radius(8.0).clip_rounded(8.0);
+        .key("detail/poster").matched(plaque_id(who, d.from.as_deref().unwrap_or("-"), &d.id)).matched_motion(FLY)
+        .size(140.0, 210.0).radius(8.0).clip_rounded(8.0);
     let block = col().gap(10.0).shrink().grow(1.0).min_w(0.0).child(title_box).child(meta_line).child(genre_line);
     let over = row().key("hero/over").pin(Some(32.0), None, Some(32.0), Some(24.0)).gap(24.0).items_end().child(poster).child(block);
 

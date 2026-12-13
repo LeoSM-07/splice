@@ -145,9 +145,11 @@ pub fn open(s: &mut State, t: Target, place: Place, press: PointerPress, tx: &mu
 /// that: Rune matches keyed cards to their new rows and springs layouts only in an animated
 /// commit, and the optimistic edit below is usually the only commit the change ever gets (the
 /// server's answer normally equals it, so `load_home` leaves the rows alone). The menu's own
-/// surface carries no exit transition, so it still disappears in this frame.
+/// surface carries no exit transition, so it still disappears in this frame. The "Go to" rows
+/// open a detail page for that same reason: an instant commit would mount it without its
+/// entrance and without the card's poster flying into its poster.
 pub fn pick(s: &mut State, t: &Target, id: &str, tx: &mut Tx) {
-    if matches!(id, "watched" | "unwatched" | "favorite" | "unfavorite" | "remove-resume") { tx.animated(); }
+    if matches!(id, "show" | "season" | "details" | "watched" | "unwatched" | "favorite" | "unfavorite" | "remove-resume") { tx.animated(); }
     match id {
         "play" => crate::playback::play(s, t.id.clone(), t.title.clone(), t.sub.clone(), if t.played { 0.0 } else { t.position }),
         "restart" => crate::playback::play(s, t.id.clone(), t.title.clone(), t.sub.clone(), 0.0),
