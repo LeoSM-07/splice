@@ -1119,10 +1119,15 @@ fn seasons(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
             _ => el(),
         }
     };
+    // Offline the list is only what's downloaded, so the header says so: the titlebar's badge
+    // without its Refresh (that stays in the titlebar and on the Downloads page).
+    let offline = s.offline.then(|| crate::downloads_view::offline_badge_only(ui).key("detail/offline")
+        .label("Offline: only downloaded episodes").help("Only downloaded episodes are listed offline"));
     col().w_full().px(32.0).pt(28.0).gap(18.0)
-        .child(row().w_full().items_center().gap(12.0)
+        .child(row().w_full().min_h(32.0).items_center().gap(12.0)
             .child(text("Episodes").font(H2).color(t.text).grow(1.0))
-            .child(season_button))
+            .child(season_button)
+            .children(offline))
         .child(picker)
         .child(season_slide(ui, d, eps))
 }
