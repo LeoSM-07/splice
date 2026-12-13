@@ -10,7 +10,7 @@ use crate::icons;
 use crate::{Detail, Grid, Load, Screen, State, Tab};
 use rune::tok::{self, TextStyle, Theme};
 use rune::{Color, Cx, El, Icon, ScrollSpec, Spring, SpringPair, SurfaceFit, Transition, Tx, col, el, icon, row, text, text_input};
-use rune_kit_core::{IconButton, Kit, Palette, SegmentedControl};
+use rune_kit_core::{IconButton, Kit, Palette, SegmentedControl, SegmentedMetrics};
 use std::collections::HashMap;
 
 pub(crate) const BODY: TextStyle = TextStyle::new(14.0, 400.0);
@@ -603,7 +603,10 @@ const OVERVIEW_LH: f32 = 21.0;
 const OVERVIEW_LINES: usize = 4;
 const PLAY_W: f32 = 300.0;
 const PLAY_H: f32 = 40.0;
-const CHIP_ROW_H: f32 = 28.0;
+/// The season picker sits in a recessed track of the window's deep background (`Theme::bg`,
+/// what the titlebar band uses): 4 pt of it around the kit's control, with corners that follow
+/// the selected pill's (its radius plus the padding) so the roundings stay concentric.
+const SEASON_TRACK_PAD: f32 = 4.0;
 const STILL_W: f32 = 240.0;
 const STILL_H: f32 = 135.0;
 const EP_ROW_H: f32 = STILL_H + 12.0;
@@ -833,23 +836,49 @@ fn shown_episodes(d: &Detail) -> (Option<&Vec<Episode>>, bool) {
     }
 }
 
+/// The kit's segmented metrics, with the built-in box when the kit doesn't override them.
+fn season_segmented_metrics(k: &Kit) -> SegmentedMetrics {
+    k.metrics.segmented.unwrap_or_else(|| SegmentedMetrics::kit(k))
+}
+
+/// The recessed track's corner radius: the kit pill's own radius (`radius - inset`, the pill
+/// sits inside the control's groove) plus the track padding, so the roundings are concentric.
+fn season_track_radius(k: &Kit) -> f32 {
+    let m = season_segmented_metrics(k);
+    (m.radius - m.inset).max(0.0) + SEASON_TRACK_PAD
+}
+
+/// The picker's reserved height: the control plus the track's padding, whatever the kit's
+/// segment height is, so the episodes below never move when seasons arrive or the track is added.
+fn season_track_height(k: &Kit) -> f32 { season_segmented_metrics(k).height + 2.0 * SEASON_TRACK_PAD }
+
 fn seasons(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
     let _ = s;
     let t = &ui.t;
-    let picker = el().key("detail/seasons").w_full().min_h(CHIP_ROW_H).child(match &d.seasons {
-        None | Some(Load::Loading) => swap("seasons/wait".into(), row().gap(8.0).child(bar(ui, 92.0, CHIP_ROW_H))),
-        Some(Load::Failed(e)) => swap("seasons/failed".into(), row().h(CHIP_ROW_H).gap(10.0).items_center()
+    let track_h = season_track_height(&ui.k);
+    let picker = el().key("detail/seasons").w_full().min_h(track_h).child(match &d.seasons {
+        // A bar of the control's own height, centred in the track's reserved row.
+        None | Some(Load::Loading) => swap("seasons/wait".into(), row().h(track_h).items_center()
+            .child(bar(ui, 92.0, track_h - 2.0 * SEASON_TRACK_PAD))),
+        Some(Load::Failed(e)) => swap("seasons/failed".into(), row().h(track_h).gap(10.0).items_center()
             .child(text(e.as_str()).font(SMALL).color(ui.danger()))
             .child(button(ui, "seasons-retry", "Retry", false).h(26.0).on_press(|s: &mut State| crate::retry_detail(s)))),
-        // The kit's segmented control: its raised pill slides to the picked season, and the row
-        // scrolls sideways to keep it in sight when there are many.
+        // The kit's segmented control on a recessed track of the window's deep background (the
+        // titlebar's colour): its raised pill slides to the picked season, and the row scrolls
+        // sideways to keep it in sight when there are many. The track's corners are the pill's
+        // radius plus the padding, so the two roundings stay concentric.
         Some(Load::Ready(list)) => {
             let names: Vec<&str> = list.iter().map(|x| x.name.as_str()).collect();
             let ids: Vec<String> = list.iter().map(|x| x.id.clone()).collect();
             let at = d.season.as_ref().and_then(|id| ids.iter().position(|x| x == id));
-            swap("seasons/list".into(), el().max_w_full().child(SegmentedControl::new(&names, at).label("Seasons").fit().scrolls(true)
+            let control = SegmentedControl::new(&names, at).label("Seasons").fit().scrolls(true)
                 .on_pick(move |s: &mut State, i: usize, _: &mut Tx| if let Some(id) = ids.get(i) { crate::pick_season(s, id.clone()) })
-                .build(&ui.k)))
+                .build(&ui.k);
+            let radius = season_track_radius(&ui.k);
+            let track = row().key("seasons/track").max_w_full().padding(SEASON_TRACK_PAD)
+                .radius(radius).clip_rounded(radius).fill(t.bg)
+                .child(control);
+            swap("seasons/list".into(), track)
         }
     });
     let (shown, stale) = shown_episodes(d);
