@@ -2,8 +2,9 @@
 //! the window's context on the left, a centred segmented control for the pages and the
 //! account menu on the right; the page sits in an inset panel; a floating "Search or jump to"
 //! bar at the foot opens the ⌘K palette. Colours come from Rune's light/dark `tok::theme` and
-//! rune-kit's `Kit`, following the system appearance. Pages, the detail page, the palette and
-//! the player come and go on short critically damped springs (no bounce).
+//! rune-kit's `Kit`, de-tinted and stepped to OpenCode's neutral greys (see `theme`). Pages, the
+//! detail page, the palette and the player come and go on short critically damped springs (no
+//! bounce).
 
 use crate::api::{Episode, Info, Item, Person};
 use crate::icons;
@@ -60,8 +61,16 @@ fn neutral(c: Color) -> Color {
 
 fn theme(dark: bool) -> Theme {
     let t = tok::theme(dark);
+    // OpenCode's two-step greys: an almost-black root (window, titlebar band and, through
+    // `layer_01`/`bg_deep`, the season control's recessed track) under a lifted content surface
+    // (the inset panel and cards). Light mode is the same pair flipped in lightness.
+    let (bg, card) = if dark {
+        (Color::srgb(0x080808), Color::srgb(0x161616))
+    } else {
+        (Color::srgb(0xebebeb), Color::srgb(0xf5f5f5))
+    };
     Theme {
-        bg: neutral(t.bg), card: neutral(t.card), card_border: neutral(t.card_border),
+        bg, card, card_border: neutral(t.card_border),
         text: neutral(t.text), text_secondary: neutral(t.text_secondary),
         separator: neutral(t.separator), control_track: neutral(t.control_track),
         control_off: neutral(t.control_off), indicator: neutral(t.indicator),
@@ -591,10 +600,16 @@ fn home(s: &State, ui: &Ui) -> El {
     if rows.iter().all(|r| r.1.is_empty()) {
         return status(ui, "Nothing here yet.", false, crate::retry);
     }
+    // Shared-element ids carry the signed-in user. Within one user's Home a revalidated row can
+    // then still fly a card to its new place, but a *profile switch* replaces the whole page: the
+    // outgoing user's `item/u1/…` cards cannot match the incoming `item/u2/…` ones, so the new
+    // Home does not assemble itself out of the old profile's card positions (which read as the
+    // page streaming in from wherever those cards sat — often the bottom right).
+    let who = s.session.as_ref().map(|x| x.user_id.as_str()).unwrap_or_default();
     let mut c = col().gap(32.0).motion(MOVE);
     for (title, items) in rows.iter().filter(|r| !r.1.is_empty()) {
         let strip = items.iter().fold(row().gap(16.0), |r, it| r.child(
-            poster(s, ui, title, it, POSTER_W).matched(format!("item/{}", it.id))));
+            poster(s, ui, title, it, POSTER_W).matched(format!("item/{who}/{}", it.id))));
         c = c.child(col().key(format!("rowcol/{title}")).w_full().gap(12.0).motion(MOVE)
             .child(text(title.as_str()).font(H2).color(ui.t.text))
             .child(el().key(format!("row/{title}")).w_full().scroll_x().child(strip)));
