@@ -97,17 +97,6 @@ fn chip(ui: &Ui, key: String, label: &str, on: bool) -> El {
 
 /// The season picker's chip: a tab button, not a segmented control. The picked one is a solid
 /// accent pill; the others are outlined, so the row reads clearly against the panel behind it.
-fn season_chip(ui: &Ui, key: String, label: &str, on: bool) -> El {
-    let t = &ui.t;
-    el().key(key).role("tab").label(label).checked(on).focusable(true)
-        .h(30.0).px(14.0).center().radius(15.0)
-        .fill(if on { ui.accent() } else { t.card })
-        .border(if on { 0.0 } else { 1.0 }, if on { Color::TRANSPARENT } else { t.text.alpha(0.45) })
-        .hover_fill(if on { ui.accent() } else { t.control_track })
-        .cursor(rune::Cursor::Pointer)
-        .child(text(label).font(STRONG).color(if on { Color::WHITE } else { t.text }))
-}
-
 fn input(ui: &Ui, key: &str, edit: &rune::TextEdit, placeholder: &str) -> El {
     text_input(edit, BODY).key(key).label(placeholder).placeholder(placeholder, ui.t.text_secondary).color(ui.t.text)
         .single_line().w_full().h(40.0).px(12.0).align_y(rune::Align::Center).radius(8.0).fill(ui.t.control_off)
@@ -754,18 +743,15 @@ fn seasons(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
         Some(Load::Failed(e)) => swap("seasons/failed".into(), row().h(CHIP_ROW_H).gap(10.0).items_center()
             .child(text(e.as_str()).font(SMALL).color(ui.danger()))
             .child(button(ui, "seasons-retry", "Retry", false).h(26.0).on_press(|s: &mut State| crate::retry_detail(s)))),
-        // A row of chip tabs: the picked season is a solid accent pill. The episodes below still
-        // slide the way the season switch did — that transition lives in `season_slide`.
+        // The kit's segmented control: its raised pill slides to the picked season, and the row
+        // scrolls sideways to keep it in sight when there are many.
         Some(Load::Ready(list)) => {
-            // One fixed-height row, scrolling sideways when there are many seasons, so the rows
-            // below never move as it loads (as with the old control).
-            let chips = list.iter().fold(row().gap(8.0), |r, x| {
-                let id = x.id.clone();
-                let on = d.season.as_deref() == Some(x.id.as_str());
-                r.child(season_chip(ui, format!("seasons/{}", x.id), &x.name, on)
-                    .on_press(move |s: &mut State| crate::pick_season(s, id.clone())))
-            });
-            swap("seasons/list".into(), el().w_full().h(CHIP_ROW_H).scroll_x().child(chips))
+            let names: Vec<&str> = list.iter().map(|x| x.name.as_str()).collect();
+            let ids: Vec<String> = list.iter().map(|x| x.id.clone()).collect();
+            let at = d.season.as_ref().and_then(|id| ids.iter().position(|x| x == id));
+            swap("seasons/list".into(), el().max_w_full().child(SegmentedControl::new(&names, at).label("Seasons").fit().scrolls(true)
+                .on_pick(move |s: &mut State, i: usize, _: &mut Tx| if let Some(id) = ids.get(i) { crate::pick_season(s, id.clone()) })
+                .build(&ui.k)))
         }
     });
     let (shown, stale) = shown_episodes(d);
