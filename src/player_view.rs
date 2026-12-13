@@ -6,6 +6,7 @@
 
 use crate::State;
 use crate::player_icons as ic;
+use crate::view::Ui;
 use crate::playback::{self as pb, Playing, SKIPS, SPEEDS, clock};
 use rune::tok::TextStyle;
 use crate::popover;
@@ -74,7 +75,7 @@ fn round_ink(key: &str, glyph: &'static Icon, label: &str, size: f32, ink: Color
 
 fn dimmed(e: El) -> El { e.disabled(true).opacity(0.35).cursor(Cursor::Default).hover_fill(black(0.0)).press_fill(black(0.0)) }
 
-pub fn player(s: &State, p: &Playing, lead: f32) -> El {
+pub fn player(s: &State, p: &Playing, lead: f32, ui: &Ui) -> El {
     // A menu holding the subtitle or settings buttons keeps the bar up: its anchor must stay.
     let visible = p.controls_visible() || s.menu.is_some();
     let mut stage = el().key("player/stage").h_full().grow(1.0).min_w(0.0)
@@ -98,7 +99,7 @@ pub fn player(s: &State, p: &Playing, lead: f32) -> El {
     // (the video and the control bar give way beside it).
     let mut root = row().key("player").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(black(1.0))
         .motion(Spring::new(0.3, 0.0)).child(stage);
-    if !p.queue.is_empty() { root = root.child(queue_panel(p)); }
+    if !p.queue.is_empty() { root = root.child(queue_panel(p, ui.accent())); }
     root
 }
 
@@ -280,7 +281,7 @@ fn queue_items(p: &Playing) -> Vec<QueueItem> {
 /// The queue panel's rows, built lazily: a series can hold hundreds of episodes, so only the
 /// window around the viewport is laid out and the rows in it are built. Rows are 84 points plus
 /// the list's 2-point gap; season headers measure themselves.
-fn queue_panel(p: &Playing) -> El {
+fn queue_panel(p: &Playing, accent: Color) -> El {
     let items = Rc::new(queue_items(p));
     let count = items.len();
     let row_h = 86.0;
@@ -304,7 +305,7 @@ fn queue_panel(p: &Playing) -> El {
                 let Some(p) = s.playing.as_ref() else { return el() };
                 match build_items[i] {
                     QueueItem::Season(season) => queue_season(season),
-                    QueueItem::Ep(j) => p.queue.get(j).map_or_else(el, |e| queue_row(s, p, e)),
+                    QueueItem::Ep(j) => p.queue.get(j).map_or_else(el, |e| queue_row(s, p, e, accent)),
                 }
             });
     // The list is remounted when the item changes so `on_mount` lands it on the new current
@@ -332,7 +333,7 @@ fn queue_season(season: u64) -> El {
         .child(text(format!("Season {season}")).font(TINY).color(white(0.6)))
 }
 
-fn queue_row(s: &State, p: &Playing, e: &crate::player_api::QueueEp) -> El {
+fn queue_row(s: &State, p: &Playing, e: &crate::player_api::QueueEp, accent: Color) -> El {
     let current = e.id == p.item_id;
     let still = el().w(120.0).h(68.0).radius(6.0).clip_rounded(6.0).fill(white(0.08));
     let mut still = match s.still_url(e.still.as_ref()).and_then(|u| s.images.get(&u)) {
@@ -341,7 +342,7 @@ fn queue_row(s: &State, p: &Playing, e: &crate::player_api::QueueEp) -> El {
     };
     if let Some(pr) = e.progress.filter(|_| !e.played && !current) {
         still = still.child(el().pin(Some(0.0), None, Some(0.0), Some(0.0)).h(3.0).fill(black(0.5))
-            .child(el().h_full().w_frac(pr.clamp(0.0, 1.0) as f32).fill(Color::srgb(0xe50914))));
+            .child(el().h_full().w_frac(pr.clamp(0.0, 1.0) as f32).fill(accent)));
     }
     if current {
         still = still.child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().fill(black(0.45))

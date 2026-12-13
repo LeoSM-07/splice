@@ -181,7 +181,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     // The player covers the window; what's under it stays mounted (scroll positions survive).
     let mut root = el().w_full().h_full().fill(ui.t.bg).child(if s.playing.is_some() { page.inert() } else { page });
     if let Some(p) = &s.playing {
-        root = root.child(crate::player_view::player(s, p, lead).transition(pop_transition()));
+        root = root.child(crate::player_view::player(s, p, lead, &ui).transition(pop_transition()));
     }
     let mut layer = Vec::new();
     // Every context menu (cards, downloads, the player's) is one in-app popover, not a native
