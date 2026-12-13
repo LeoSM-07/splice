@@ -11,7 +11,7 @@ use crate::card_menu::Target;
 use crate::popover::{self, Anchor, Item, Menu};
 use crate::view::Ui;
 use crate::State;
-use rune::{Align, El, Key, KeyEvent, Side, Tx, Vec2, col};
+use rune::{Align, El, Key, KeyEvent, Side, Transition, Tx, Vec2, col};
 
 const ROOT: &str = "menu/0";
 const SCRIM: &str = "menu/scrim";
@@ -131,13 +131,15 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     true
 }
 
-/// Closes the menu and runs the picked row's action.
+/// Closes the menu and runs the picked row's action. The close lands at once (an instant commit)
+/// so the menu never lingers; an action that also moves something on the page re-asks for an
+/// animated commit from inside `pick`, which wins as the handler's last word.
 fn choose(s: &mut State, id: &str, tx: &mut Tx) {
     let Some(open) = s.menu.take() else { return };
     popover::closing(tx);
     return_focus(tx, &open.menu.anchor);
     match open.action {
-        Action::Card(t) => crate::card_menu::pick(s, &t, id),
+        Action::Card(t) => crate::card_menu::pick(s, &t, id, tx),
         Action::Subs => { crate::playback::set_track(s, "sid", id); crate::playback::poke(s); }
         Action::Settings => { crate::player_view::settings_pick(s, id); crate::playback::poke(s); }
         Action::Download { id: dl_id, name } => match id {
@@ -232,6 +234,10 @@ pub fn render(s: &State, ui: &Ui, layer: &mut Vec<El>) {
             else { surface.anchored_fit(key.to_owned(), side, align, gap).anchored_round() }
         };
         let surface = popover::surface::<State>(&ui.k, t, &format!("menu/{p}"), &menu.label, menu.width).child(body);
+        // An instant menu carries no presence motion, so it is gone in the frame it closes even
+        // when a pick animates the page behind it (a card leaving a Home row, say) in the same
+        // commit; the default 0.24 s fade would otherwise leave it hanging over that motion.
+        let surface = if animate { surface } else { surface.transition(Transition::none()) };
         let surface = if p == 0 {
             let surface = surface.focusable(true).on_key(on_key).on_escape(close);
             match (&menu.anchor, point) {
