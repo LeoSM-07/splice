@@ -4,6 +4,8 @@ mod icons;
 mod mpv;
 mod playback;
 mod player_view;
+mod popover;
+mod profiles;
 mod view;
 
 use api::{Episode, Info, Item, Library, Season, Session};
@@ -19,7 +21,7 @@ pub enum Load<T> { Loading, Ready(T), Failed(String) }
 pub enum Tab { Home, Movies, Shows }
 
 #[derive(PartialEq, Eq)]
-pub enum Screen { Server, Login, Main }
+pub enum Screen { Server, Login, Main, Profiles }
 
 pub type Rows = Vec<(String, Vec<Item>)>;
 
@@ -52,9 +54,9 @@ const FRESH: Duration = Duration::from_secs(300);
 static SCALE: AtomicU32 = AtomicU32::new(0x4000_0000); // 2.0
 /// Records the scale the view draws at; true when it changed (images are then asked for again).
 pub fn set_scale(scale: f32) -> bool { SCALE.swap(scale.max(1.0).to_bits(), Ordering::Relaxed) != scale.max(1.0).to_bits() }
-fn scale() -> f32 { f32::from_bits(SCALE.load(Ordering::Relaxed)) }
+pub(crate) fn scale() -> f32 { f32::from_bits(SCALE.load(Ordering::Relaxed)) }
 /// Image widths come in a few sizes so a resize doesn't fetch a new file.
-fn bucket(px: f32) -> u32 {
+pub(crate) fn bucket(px: f32) -> u32 {
     [160, 240, 320, 400, 480, 640, 800, 1280, 1920, 2560, 3840].into_iter().find(|b| *b as f32 >= px).unwrap_or(3840)
 }
 
@@ -97,11 +99,19 @@ pub struct State {
     image_jobs: Option<mpsc::Sender<(u64, String, String)>>,
     hero_jobs: Option<mpsc::Sender<(u64, String, String)>>,
     requested: HashSet<String>,
+    /// Every profile signed in on the saved server.
+    pub profiles: profiles::Profiles,
+    /// The account popover, when open.
+    pub account: Option<profiles::Menu>,
+    /// The sign-in screen is adding a profile (it has Cancel).
+    pub adding: bool,
+    /// "Who's watching?" shows each profile's Sign out.
+    pub who_manage: bool,
 }
 
 impl State {
     fn new(handle: Option<AppHandle<State>>) -> Self {
-        let saved = api::load_session();
+        let profiles = profiles::Profiles::load();
         let mut s = State {
             screen: Screen::Server,
             server_in: TextEdit::new(""),
@@ -134,17 +144,24 @@ impl State {
             image_jobs: None,
             hero_jobs: None,
             requested: HashSet::new(),
+            profiles,
+            account: None,
+            adding: false,
+            who_manage: false,
         };
-        if let Some(saved) = saved {
-            s.server_in = TextEdit::new(&saved.server);
-            s.server = Some((saved.server.clone(), saved.server_name.clone()));
-            s.user_in = TextEdit::new(&saved.user_name);
-            if saved.token.is_some() {
+        if !s.profiles.server.is_empty() {
+            s.server_in = TextEdit::new(&s.profiles.server);
+            s.server = Some((s.profiles.server.clone(), s.profiles.server_name.clone()));
+            if let Some(saved) = s.profiles.active_session() {
+                s.user_in = TextEdit::new(&saved.user_name);
                 s.set_session(saved);
                 // The first frame shows the last Home this user saw.
                 if let Some(rows) = s.store.as_ref().and_then(|st| st.read::<Rows>("home")) {
                     s.home = Some(Load::Ready(rows));
                 }
+            } else if !s.profiles.list.is_empty() {
+                // Several profiles and none chosen: "Who's watching?".
+                s.screen = Screen::Profiles;
             } else {
                 s.screen = Screen::Login;
             }
@@ -173,6 +190,9 @@ impl State {
                     h.update(move |s, _| if s.generation == generation { done(s, r) });
                 });
             }
+            // Headless without a handle and not inline (the switch scene): the work runs, its
+            // answer is dropped, so only what the cache had shows.
+            (None, false) => { std::thread::spawn(move || { let _ = work(); }); }
             _ => done(self, work()),
         }
     }
@@ -246,7 +266,9 @@ impl State {
     /// `hero` images (backdrops, logos) skip the poster queue.
     fn want_urls(&mut self, urls: Vec<String>, hero: bool) {
         for url in urls {
-            if !self.requested.insert(url.clone()) { continue; }
+            // Avatars may be asked for before the image pool starts: they're asked again later.
+            if !self.sync && self.image_jobs.is_none() { continue; }
+            if self.images.contains_key(&url) || !self.requested.insert(url.clone()) { continue; }
             if self.sync {
                 let bytes = cache::image_get(&url).or_else(|| {
                     let b = api::bytes(&url).ok()?;
@@ -330,24 +352,21 @@ pub fn sign_in(s: &mut State) {
     s.run(move || api::sign_in(&server, &name, &user, &pw), |s, r| {
         s.busy = false;
         match r {
-            Ok(session) => {
-                api::save_session(&session);
-                s.set_session(session);
-                s.pass_in = TextEdit::new("");
-                open_tab(s, Tab::Home);
-            }
+            Ok(session) => profiles::signed_in(s, session),
             Err(e) => s.error = Some(e),
         }
     });
 }
 
+/// Signs the active profile out (the others stay).
 pub fn sign_out(s: &mut State) {
-    playback::stop(s, None);
-    let Some(mut session) = s.session.take() else { return };
-    let old = session.clone();
-    std::thread::spawn(move || api::sign_out(&old));
-    session.token = None;
-    api::save_session(&session);
+    let Some(id) = s.session.as_ref().map(|x| x.user_id.clone()) else { return };
+    profiles::sign_out(s, &id, None);
+}
+
+/// Drops everything the active profile loaded and its answers still on their way. Decoded
+/// images stay: they're keyed by URL, the same for every profile.
+pub(crate) fn clear(s: &mut State) {
     s.generation += 1;
     s.store = None;
     s.home = None;
@@ -361,11 +380,9 @@ pub fn sign_out(s: &mut State) {
     s.detail = None;
     s.palette = None;
     s.picked.clear();
-    s.images.clear();
     s.requested.clear();
-    s.tab = Tab::Home;
+    s.account = None;
     s.error = None;
-    s.screen = Screen::Login;
 }
 
 pub fn change_server(s: &mut State) {
@@ -829,6 +846,28 @@ fn main() {
                 sign_in(s);
             }),
             ("home", |s| scene_session(s)),
+            // Profiles: leo and sam signed in (sam added from the popover), back on leo, popover open.
+            ("account", |s| {
+                scene_session(s);
+                profiles::add(s, None);
+                s.user_in = TextEdit::new("sam");
+                s.pass_in = TextEdit::new("pw");
+                sign_in(s);
+                let leo = s.profiles.list.iter().find(|p| p.name == "leo").map(|p| p.user_id.clone());
+                if let Some(id) = leo { profiles::switch(s, &id, None); }
+                s.account = Some(profiles::Menu { lit: Some(0) });
+                eprintln!("playa: {}", profiles::describe(s));
+            }),
+            // From the profiles the last scene saved: switching shows the other user's cached
+            // Home at once (the network answer is dropped here, so only the cache shows).
+            ("switch", |s| {
+                s.sync = false;
+                let other = s.profiles.list.iter().find(|p| Some(&p.user_id) != s.profiles.active.as_ref()).map(|p| p.user_id.clone());
+                eprintln!("playa: before {}", profiles::describe(s));
+                if let Some(id) = other { profiles::switch(s, &id, None); }
+                eprintln!("playa: after {}", profiles::describe(s));
+            }),
+            ("who", |s| { s.sync = true; s.screen = Screen::Profiles; }),
             // What a launch shows before any network: the saved session's cached Home.
             ("cached", |s| { s.sync = true; if s.session.is_some() { s.home = s.cached::<Rows>("home").map(Load::Ready); } }),
             ("palette", |s| {
@@ -875,6 +914,9 @@ fn main() {
     let handle = app.handle();
     let ready = handle.clone();
     app.init(move || State::new(Some(handle)))
-        .on_ready(move |_| ready.update(|s, _| if s.screen == Screen::Main { open_tab(s, s.tab) }))
+        .on_ready(move |_| ready.update(|s, _| {
+            profiles::want_avatars(s);
+            if s.screen == Screen::Main { open_tab(s, s.tab) }
+        }))
         .run();
 }

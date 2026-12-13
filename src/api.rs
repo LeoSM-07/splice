@@ -345,8 +345,15 @@ pub fn load_session() -> Option<Session> {
     serde_json::from_slice(&std::fs::read(store()).ok()?).ok()
 }
 
-pub fn save_session(s: &Session) {
-    let path = store();
-    let _ = std::fs::create_dir_all(path.parent().unwrap());
-    let _ = std::fs::write(path, serde_json::to_vec_pretty(s).unwrap_or_default());
+// ── Profiles ───────────────────────────────────────────────────────────────────────────
+
+/// The signed-in user's name and avatar tag (`/Users/Me`).
+pub fn me(s: &Session) -> Result<(String, Option<String>), String> {
+    let v = get(s, "/Users/Me")?;
+    Ok((v["Name"].as_str().unwrap_or(&s.user_name).to_string(), v["PrimaryImageTag"].as_str().map(Into::into)))
+}
+
+/// A user's avatar, square, `size` pixels.
+pub fn user_image_url(server: &str, user_id: &str, tag: &str, size: u32) -> String {
+    format!("{server}/Users/{user_id}/Images/Primary?tag={tag}&fillWidth={size}&fillHeight={size}&quality=90")
 }

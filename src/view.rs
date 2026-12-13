@@ -9,8 +9,8 @@ use crate::api::{Episode, Info, Item};
 use crate::icons;
 use crate::{Detail, Grid, Load, Screen, State, Tab};
 use rune::tok::{self, TextStyle, Theme};
-use rune::{Color, Cx, El, Icon, PopupItem, PopupMenu, ScrollSpec, Spring, SpringPair, SurfaceFit, Transition, Tx, col, el, icon, row, text, text_input};
-use rune_kit_core::{IconButton, Kit, SegmentedControl};
+use rune::{Color, Cx, El, Icon, ScrollSpec, Spring, SpringPair, SurfaceFit, Transition, Tx, col, el, icon, row, text, text_input};
+use rune_kit_core::{Kit, SegmentedControl};
 
 const BODY: TextStyle = TextStyle::new(14.0, 400.0);
 const SMALL: TextStyle = TextStyle::new(12.5, 400.0);
@@ -34,10 +34,10 @@ fn sheet_transition() -> Transition { Transition::opacity().combined(Transition:
 fn pop_transition() -> Transition { Transition::opacity().combined(Transition::scale(0.98)).springs(springs()) }
 
 /// The theme plus what the view needs from the window.
-struct Ui { t: Theme, k: Kit, dark: bool, w: f32, h: f32 }
+pub(crate) struct Ui { pub t: Theme, pub k: Kit, pub dark: bool, pub w: f32, pub h: f32 }
 
 impl Ui {
-    fn danger(&self) -> Color { if self.dark { Color::srgb(0xff6b6b) } else { Color::srgb(0xd92d20) } }
+    pub fn danger(&self) -> Color { if self.dark { Color::srgb(0xff6b6b) } else { Color::srgb(0xd92d20) } }
     fn accent(&self) -> Color { tok::accent(0, self.dark) }
 }
 
@@ -50,6 +50,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let page = match s.screen {
         Screen::Server | Screen::Login => setup(s, &ui),
         Screen::Main => main(s, &ui, lead),
+        Screen::Profiles => crate::profiles::who(s, &ui),
     };
     // The player covers the window; what's under it stays mounted (scroll positions survive).
     let mut root = el().w_full().h_full().fill(ui.t.bg).child(if s.playing.is_some() { page.inert() } else { page });
@@ -120,7 +121,7 @@ fn setup(s: &State, ui: &Ui) -> El {
         _ => {
             let name = s.server.as_ref().map(|(url, name)| format!("{name} · {url}")).unwrap_or_default();
             card = card
-                .child(text(format!("Sign in to {name}")).font(BODY).color(t.text_secondary).wrap())
+                .child(text(if s.adding { format!("Add a profile on {name}") } else { format!("Sign in to {name}") }).font(BODY).color(t.text_secondary).wrap())
                 .child(input(ui, "user", &s.user_in, "Username")
                     .on_edit(|s: &mut State| &mut s.user_in)
                     .on_submit(|s: &mut State, _| crate::sign_in(s)))
@@ -130,8 +131,13 @@ fn setup(s: &State, ui: &Ui) -> El {
                     .on_submit(|s: &mut State, _| crate::sign_in(s)))
                 .child(button(ui, "sign-in", if s.busy { "Signing in…" } else { "Sign in" }, true)
                     .on_press(|s: &mut State| crate::sign_in(s)))
-                .child(text("Change server").key("change-server").role("link").font(SMALL).color(t.text_secondary)
-                    .self_center().on_press(|s: &mut State| crate::change_server(s)));
+                .child(if s.adding {
+                    text("Cancel").key("cancel-add").role("link").font(SMALL).color(t.text_secondary)
+                        .self_center().on_press(|s: &mut State| crate::profiles::cancel_add(s))
+                } else {
+                    text("Change server").key("change-server").role("link").font(SMALL).color(t.text_secondary)
+                        .self_center().on_press(|s: &mut State| crate::change_server(s))
+                });
         }
     }
     if let Some(e) = &s.error {
@@ -160,21 +166,8 @@ fn main(s: &State, ui: &Ui, lead: f32) -> El {
         (None, Tab::Home) => "Home".into(),
         (None, _) => crate::current_library(s).map(|l| l.name).unwrap_or_default(),
     };
-    let user = s.session.as_ref().map(|x| format!("{} on {}", x.user_name, x.server_name)).unwrap_or_default();
-    let account = IconButton::new(&icons::USER).label("Account")
-        .on_press(move |_: &mut State, tx: &mut Tx| {
-            let menu = PopupMenu::new()
-                .item(PopupItem::new("who", user.clone()).enabled(false))
-                .separator()
-                .item(PopupItem::new("refresh", "Refresh"))
-                .item(PopupItem::new("sign-out", "Sign Out"));
-            tx.popup_menu(menu, "titlebar/account", |s: &mut State, picked, _| match picked {
-                Some("refresh") => crate::refresh(s),
-                Some("sign-out") => crate::sign_out(s),
-                _ => {}
-            });
-        })
-        .build(&ui.k).key("titlebar/account");
+    // The account button opens the profile switcher (`profiles::menu`).
+    let account = crate::profiles::trigger(s, ui);
 
     // The band is the titlebar: it all drags the window but its controls, and starts after the
     // traffic lights. The pages' control sits in its middle, whatever is either side.
@@ -207,7 +200,7 @@ fn main(s: &State, ui: &Ui, lead: f32) -> El {
     if s.palette.is_some() {
         shell = shell.child(palette(s, ui));
     }
-    shell
+    shell.children(crate::profiles::menu(s, ui))
 }
 
 /// The floating bar at the panel's foot: "Search or jump to…" with ⌘K, the way into the palette.
