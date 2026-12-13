@@ -12,7 +12,7 @@ use crate::popover::{self, Nav};
 use crate::view::Ui;
 use crate::{Load, Screen, State, open_tab};
 use rune::tok::TextStyle;
-use rune::{Align, Color, El, Icon, KeyEvent, Side, Spring, SpringPair, SurfaceFit, TextEdit, Transition, Tx, col, el, row, text};
+use rune::{Align, Color, Drag, El, Icon, KeyEvent, Phase, Side, Spring, SpringPair, SurfaceFit, TextEdit, Transition, Tx, col, el, row, text};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -380,6 +380,57 @@ fn who_transition() -> Transition { Transition::opacity().combined(Transition::o
 /// drags the departing tile sideways (that read as a slide to the bottom-right).
 fn tile_exit() -> Transition { Transition::opacity().combined(Transition::offset(0.0, 12.0)).springs(springs()) }
 
+// ── Dragging tiles into a new order ──────────────────────────────────────────────────
+
+/// A tile's width plus the row's gap: how far a slot is from the next.
+const PITCH: f32 = 132.0 + 12.0;
+/// Pointer travel (window points) before a press on a tile becomes a reorder instead of a click.
+/// Comfortably past Rune's own click slop, so a click on a tile (or its Sign out) stays a click.
+const DRAG_SLOP: f32 = 8.0;
+
+// The reorder in flight, if any: the dragged profile's index, the slot it would drop into, and
+// the pointer's travel since the press (so the tile can follow the hand). A thread-local because
+// it is transient view state of this one screen, rebuilt from nothing each launch.
+thread_local! {
+    static REORDER: std::cell::Cell<Option<(usize, usize, f32)>> = const { std::cell::Cell::new(None) };
+}
+
+fn reordering() -> Option<(usize, usize, f32)> { REORDER.with(|c| c.get()) }
+
+/// Moves the profile at `from` to `to` and writes `profiles.json`, so the dropdown switcher, the
+/// palette's Profiles group and the next launch all list it in this order.
+fn reorder(s: &mut State, from: usize, to: usize) {
+    let n = s.profiles.list.len();
+    if from == to || from >= n || to >= n { return; }
+    let p = s.profiles.list.remove(from);
+    s.profiles.list.insert(to, p);
+    s.profiles.save();
+}
+
+/// The tile's drag: a press does nothing until the pointer travels `DRAG_SLOP`, then the tile is
+/// shown in the slot it would land in (so its neighbours step aside on the layout spring) with
+/// the leftover travel as an offset, and the drop writes the new order. Escape or a lost pointer
+/// cancels without reordering.
+fn drag_tile(s: &mut State, d: &mut Drag, tx: &mut Tx, i: usize, n: usize) {
+    let slot = |dx: f32| (i as f32 + (dx / PITCH).round()).clamp(0.0, (n.max(1) - 1) as f32) as usize;
+    match d.phase {
+        Phase::Down => REORDER.with(|c| c.set(None)),
+        Phase::Move if d.dx.abs() >= DRAG_SLOP => {
+            REORDER.with(|c| c.set(Some((i, slot(d.dx), d.dx))));
+            // The neighbours' moves land on their springs rather than snapping.
+            tx.animated();
+        }
+        Phase::Up => {
+            let dragged = REORDER.with(|c| c.replace(None)).is_some();
+            if !dragged { return; }
+            // The release can be further on than the last coalesced move: take its own travel.
+            if !d.cancelled() { reorder(s, i, slot(d.dx)); }
+            tx.animated();
+        }
+        _ => {}
+    }
+}
+
 pub fn who(s: &State, ui: &Ui) -> El {
     let t = &ui.t;
     // Manage mode is whatever the caller asked for. It survives signing the active profile out
@@ -395,16 +446,39 @@ pub fn who(s: &State, ui: &Ui) -> El {
     // tile comes or goes. Without it the row re-centres on every add/remove and every child,
     // including the one on its way out, slides sideways mid-fade.
     let mut grid = row().w_full().gap(12.0).flex_wrap().justify_center().max_w(720.0);
-    for p in &s.profiles.list {
+    let n = s.profiles.list.len();
+    let drag = reordering();
+    // While a tile is being dragged it is drawn *already in the slot it would land in*, so the
+    // tiles it passes step aside as the pointer moves; the offset below puts the bit of travel
+    // that isn't a whole slot back under the hand.
+    let mut order: Vec<usize> = (0..n).collect();
+    if let Some((from, to, _)) = drag && from < n && to < n {
+        let moved = order.remove(from);
+        order.insert(to, moved);
+    }
+    for &i in &order {
+        let p = &s.profiles.list[i];
         let id = p.user_id.clone();
         let mut t2 = tile(format!("who/{}", p.user_id), p.name.clone(), avatar(s, ui, p, 96.0))
-            .on_press(move |s: &mut State, tx: &mut Tx| switch(s, &id, Some(tx)));
-        // Manage mode adds each profile's Sign out under its tile; the tile itself still
-        // switches, so the screen is never a dead end.
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                // A press that became a drag never switches: the reorder was the gesture.
+                if reordering().is_some() { return; }
+                switch(s, &id, Some(tx));
+            });
         if manage {
+            // Only manage mode reorders: on "Who's watching?" as a switcher, a drag does nothing
+            // and the tiles are plain buttons.
+            t2 = t2.on_drag(move |s: &mut State, d: &mut Drag, tx: &mut Tx| drag_tile(s, d, tx, i, n));
+            // Each profile's Sign out under its tile; the tile itself still switches, so the
+            // screen is never a dead end.
             let out = p.user_id.clone();
             t2 = t2.child(text("Sign out").key(format!("who/{}/sign-out", p.user_id)).role("button").font(TextStyle::new(12.5, 500.0)).color(ui.danger())
                 .on_press(move |s: &mut State, tx: &mut Tx| sign_out(s, &out, Some(tx))));
+        }
+        if let Some((from, to, dx)) = drag && from == i {
+            // Lift the tile off the row (Reduce Motion keeps it flat), and carry it with the hand.
+            if !ui.reduced { t2 = t2.scale(1.03).shadow(16.0, 28.0, t.shadow); }
+            t2 = t2.offset((from as f32 - to as f32) * PITCH + dx, 0.0);
         }
         grid = grid.child(t2.transition(tile_exit()));
     }
