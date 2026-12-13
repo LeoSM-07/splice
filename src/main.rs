@@ -12,6 +12,7 @@ mod player_icons;
 mod player_view;
 mod popover;
 mod profiles;
+mod servers;
 mod toast;
 mod view;
 
@@ -210,17 +211,21 @@ pub struct State {
     generation: u64,
     /// Headless scenes run network work inline instead of on threads.
     sync: bool,
-    handle: Option<AppHandle<State>>,
+    pub(crate) handle: Option<AppHandle<State>>,
     cache: Option<ImageCache>,
     image_jobs: Option<Arc<Jobs>>,
     hero_jobs: Option<Arc<Jobs>>,
     requested: HashSet<String>,
-    /// Every profile signed in on the saved server.
+    /// Every profile signed in on the current server, and the servers this Mac knows.
     pub profiles: profiles::Profiles,
+    /// The server picker and manager.
+    pub servers: servers::Servers,
     /// The account popover, when open.
     pub account: Option<profiles::Menu>,
     /// The sign-in screen is adding a profile (it has Cancel).
     pub adding: bool,
+    /// The sign-in screen is signing in to a server just added from the manager.
+    pub adding_server: bool,
     /// "Who's watching?" shows each profile's Sign out.
     pub who_manage: bool,
 }
@@ -273,21 +278,24 @@ impl State {
             hero_jobs: None,
             requested: HashSet::new(),
             profiles,
+            servers: servers::Servers::default(),
             account: None,
             adding: false,
+            adding_server: false,
             who_manage: false,
         };
-        if !s.profiles.server.is_empty() {
-            s.server_in = TextEdit::new(&s.profiles.server);
-            s.server = Some((s.profiles.server.clone(), s.profiles.server_name.clone()));
-            if let Some(saved) = s.profiles.active_session() {
+        if let Some(v) = s.profiles.current() {
+            let (url, name, active, any) = (v.url.clone(), v.name.clone(), v.active_session(), !v.list.is_empty());
+            s.server_in = TextEdit::new(&url);
+            s.server = Some((url, name));
+            if let Some(saved) = active {
                 s.user_in = TextEdit::new(&saved.user_name);
                 s.set_session(saved);
                 // The first frame shows the last Home this user saw.
                 if let Some(rows) = s.store.as_ref().and_then(|st| st.read::<Rows>("home")) {
                     s.home = Some(Load::Ready(rows));
                 }
-            } else if !s.profiles.list.is_empty() {
+            } else if any {
                 // Several profiles and none chosen: "Who's watching?".
                 s.screen = Screen::Profiles;
             } else {
@@ -299,6 +307,8 @@ impl State {
 
     fn set_session(&mut self, session: Session) {
         self.store = Some(cache::Store::new(&session.server, &session.user_id));
+        self.server = Some((session.server.clone(), session.server_name.clone()));
+        self.server_in = TextEdit::new(&session.server);
         self.session = Some(session);
         self.screen = Screen::Main;
         downloads::open(self);
@@ -586,6 +596,7 @@ pub(crate) fn clear(s: &mut State) {
     s.infos.clear();
     s.seasons.clear();
     s.episodes.clear();
+    s.similar.clear();
     s.fresh.clear();
     // A fetch from the old profile will be dropped by its generation, never clearing this gate.
     s.home_refreshing = false;
@@ -599,11 +610,16 @@ pub(crate) fn clear(s: &mut State) {
     s.picked.clear();
     s.requested.clear();
     s.account = None;
+    s.servers.menu = None;
+    s.servers.manage = false;
+    s.servers.confirm_remove = None;
+    s.servers.renaming = None;
     s.error = None;
 }
 
 pub fn change_server(s: &mut State) {
     s.error = None;
+    s.servers.manage = false;
     s.screen = Screen::Server;
 }
 
@@ -1361,12 +1377,12 @@ pub fn palette_results(s: &State) -> Vec<Row> {
     // on the server. The one in use is marked; picking another is the account menu's switch.
     let me = s.session.as_ref().map(|x| x.user_id.as_str());
     // Stored order (the one dragged on "Who's watching?") decides ties and the empty query.
-    let mut found: Vec<(u8, usize, &profiles::Profile)> = s.profiles.list.iter().enumerate()
+    let mut found: Vec<(u8, usize, &profiles::Profile)> = s.profiles.list().iter().enumerate()
         .filter_map(|(at, p)| Some((if q.is_empty() { 0 } else { name_rank(&p.name, &q)? }, at, p)))
         .collect();
     found.sort_by_key(|(rank, at, _)| (*rank, *at));
     for (_, _, p) in found {
-        let current = me == Some(p.user_id.as_str()) || (me.is_none() && s.profiles.active.as_deref() == Some(p.user_id.as_str()));
+        let current = me == Some(p.user_id.as_str()) || (me.is_none() && s.profiles.active() == Some(p.user_id.as_str()));
         out.push(Row {
             key: format!("profile/{}", p.user_id), group: "Profiles", label: p.name.clone(),
             info: if current { "Current profile" } else { "Profile" }.into(),
@@ -1515,7 +1531,7 @@ fn main() {
                 s.user_in = TextEdit::new("sam");
                 s.pass_in = TextEdit::new("pw");
                 sign_in(s);
-                let leo = s.profiles.list.iter().find(|p| p.name == "leo").map(|p| p.user_id.clone());
+                let leo = s.profiles.list().iter().find(|p| p.name == "leo").map(|p| p.user_id.clone());
                 if let Some(id) = leo { profiles::switch(s, &id, None); }
                 s.account = Some(profiles::Menu { lit: Some(0) });
                 eprintln!("playa: {}", profiles::describe(s));
@@ -1524,12 +1540,25 @@ fn main() {
             // Home at once (the network answer is dropped here, so only the cache shows).
             ("switch", |s| {
                 s.sync = false;
-                let other = s.profiles.list.iter().find(|p| Some(&p.user_id) != s.profiles.active.as_ref()).map(|p| p.user_id.clone());
+                let other = s.profiles.list().iter()
+                    .find(|p| s.profiles.active() != Some(p.user_id.as_str())).map(|p| p.user_id.clone());
                 eprintln!("playa: before {}", profiles::describe(s));
                 if let Some(id) = other { profiles::switch(s, &id, None); }
                 eprintln!("playa: after {}", profiles::describe(s));
             }),
             ("who", |s| { s.sync = true; s.screen = Screen::Profiles; }),
+            // The server picker open, and the server manager: the two states added with servers.
+            ("server-menu", |s| {
+                s.sync = true;
+                s.screen = Screen::Profiles;
+                servers::refresh_reach(s);
+                s.servers.menu = Some(servers::Menu { lit: Some(0) });
+            }),
+            ("servers", |s| {
+                s.sync = true;
+                s.screen = Screen::Profiles;
+                servers::open_manage(s);
+            }),
             // What a launch shows before any network: the saved session's cached Home.
             ("cached", |s| { s.sync = true; if s.session.is_some() { s.home = s.cached::<Rows>("home").map(Load::Ready); } }),
             ("palette", |s| {

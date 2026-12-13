@@ -1,11 +1,15 @@
-//! Profiles: every user signed in on the saved server, each with its own token, and the one
-//! that's active. Switching is instant: the profile's cache (`cache::Store` is per
-//! server+user) shows at once and refreshes behind it; a playing video stops first, its stop
-//! reported with the old profile's token.
+//! Profiles and servers: every server this Mac knows, the users signed in on each with their own
+//! token, and the profile last in use per server. Switching is instant: the profile's cache
+//! (`cache::Store` is per server+user) shows at once and refreshes behind it; a playing video
+//! stops first, its stop reported with the old profile's token.
 //!
 //! Stored in `profiles.json` in the support directory, readable by this user only (0600, its
 //! directory 0700). Not the Keychain: the app is ad-hoc signed, so every new build is another
 //! identity to the Keychain and would ask for the login password at launch.
+//!
+//! The file is a list of servers. Before servers were a list it was one server's fields; that
+//! shape (and the even older `session.json`) is migrated on load, so an existing install opens
+//! on the same server with no user action.
 
 use crate::api::{self, Session};
 use crate::popover::{self, Nav};
@@ -14,6 +18,7 @@ use crate::{Load, Screen, State, open_tab};
 use rune::tok::TextStyle;
 use rune::{Align, Color, Drag, El, Icon, KeyEvent, Phase, Side, Spring, SpringPair, SurfaceFit, TextEdit, Transition, Tx, col, el, row, text};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::path::PathBuf;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -25,31 +30,180 @@ pub struct Profile {
     pub device_id: String,
 }
 
+/// One known server: its address, the name it reports, the profiles signed in on it and the one
+/// last in use.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Server {
+    pub url: String,
+    pub name: String,
+    #[serde(default)]
+    pub list: Vec<Profile>,
+    #[serde(default)]
+    pub active: Option<String>,
+}
+
+impl Server {
+    pub fn get(&self, user_id: &str) -> Option<&Profile> { self.list.iter().find(|p| p.user_id == user_id) }
+
+    pub fn session(&self, user_id: &str) -> Option<Session> {
+        let p = self.get(user_id)?;
+        Some(Session {
+            server: self.url.clone(), server_name: self.name.clone(), device_id: p.device_id.clone(),
+            token: Some(p.token.clone()), user_id: p.user_id.clone(), user_name: p.name.clone(),
+        })
+    }
+
+    pub fn active_session(&self) -> Option<Session> { self.session(self.active.as_deref()?) }
+}
+
+/// Every server this Mac knows, and the one in use. Each server keeps its own list of profiles,
+/// so switching never mixes tokens and each keeps its last active profile.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Profiles {
-    pub server: String,
-    pub server_name: String,
-    pub list: Vec<Profile>,
-    /// The profile in use; none after it signed out while others remain ("Who's watching?").
-    pub active: Option<String>,
+    #[serde(default)]
+    pub servers: Vec<Server>,
+    /// The address of the server in use.
+    #[serde(default)]
+    pub current: Option<String>,
+}
+
+/// `profiles.json` before servers were a list: one server and its profiles, flat.
+#[derive(Deserialize)]
+struct Legacy {
+    #[serde(default)]
+    server: String,
+    #[serde(default)]
+    server_name: String,
+    #[serde(default)]
+    list: Vec<Profile>,
+    #[serde(default)]
+    active: Option<String>,
 }
 
 fn file() -> PathBuf { api::support_dir().join("profiles.json") }
 
 impl Profiles {
-    /// `profiles.json`, else the single session saved before profiles (then removed: it held
-    /// the token in a file anyone could read).
+    /// `profiles.json` in either shape, else the single session saved before profiles (then
+    /// removed: it held the token in a file anyone could read). Migrating writes the new shape.
+    /// A file this app can't read is left untouched (nothing is ever overwritten half-understood).
     pub fn load() -> Profiles {
-        if let Some(p) = std::fs::read(file()).ok().and_then(|b| serde_json::from_slice(&b).ok()) { return p; }
-        let Some(old) = api::load_session() else { return Profiles::default() };
-        let mut p = Profiles { server: old.server.clone(), server_name: old.server_name.clone(), ..Default::default() };
-        if let Some(token) = old.token.clone() {
-            p.list.push(Profile { user_id: old.user_id.clone(), name: old.user_name.clone(), image_tag: None, token, device_id: old.device_id.clone() });
-            p.active = Some(old.user_id);
+        let existing = std::fs::read(file()).ok();
+        let (mut p, readable) = match &existing {
+            Some(b) => match serde_json::from_slice::<Value>(b) {
+                Ok(v) if v.get("servers").is_some() => match serde_json::from_value::<Profiles>(v) {
+                    Ok(p) => (p, true),
+                    Err(_) => (Profiles::default(), false),
+                },
+                Ok(v) => match serde_json::from_value::<Legacy>(v) {
+                    // The flat, single-server file.
+                    Ok(old) => (Profiles::from_legacy(old), true),
+                    Err(_) => (Profiles::default(), false),
+                },
+                Err(_) => (Profiles::default(), false),
+            },
+            None => (Profiles::default(), false),
+        };
+        let mut had_session = false;
+        if p.servers.is_empty() && let Some(old) = api::load_session() {
+            p.merge_session(old);
+            had_session = true;
         }
-        p.save();
-        let _ = std::fs::remove_file(api::support_dir().join("session.json"));
+        p.normalize();
+        // A file this app can't read is never overwritten: migrating into a fresh one is only
+        // safe when there was no file, or when the file was understood.
+        if readable || existing.is_none() { p.save(); }
+        // The pre-profiles session file held a token in a world-readable file: drop it once its
+        // server is in `profiles.json`.
+        if readable || (had_session && existing.is_none()) {
+            let _ = std::fs::remove_file(api::support_dir().join("session.json"));
+        }
         p
+    }
+
+    fn from_legacy(old: Legacy) -> Profiles {
+        let mut p = Profiles::default();
+        if !old.server.is_empty() {
+            p.current = Some(old.server.clone());
+            p.servers.push(Server { url: old.server, name: old.server_name, list: old.list, active: old.active });
+        }
+        p
+    }
+
+    fn merge_session(&mut self, old: Session) {
+        if old.server.is_empty() { return; }
+        let mut server = Server { url: old.server.clone(), name: old.server_name, ..Default::default() };
+        if let Some(token) = old.token {
+            server.list.push(Profile { user_id: old.user_id.clone(), name: old.user_name, image_tag: None, token, device_id: old.device_id });
+            server.active = Some(old.user_id);
+        }
+        self.servers.push(server);
+        self.current = Some(old.server);
+    }
+
+    /// A valid `current` (the first server when it's missing or names one that's gone) and no
+    /// duplicate addresses.
+    fn normalize(&mut self) {
+        let mut seen: Vec<String> = Vec::new();
+        self.servers.retain(|v| !v.url.is_empty() && seen.iter().all(|u| u != &v.url) && { seen.push(v.url.clone()); true });
+        for v in &mut self.servers {
+            // A profile signed out in one place left the other's pointer dangling.
+            if v.active.as_ref().is_some_and(|a| v.get(a).is_none()) { v.active = None; }
+        }
+        if self.current.as_ref().is_none_or(|c| !self.servers.iter().any(|v| &v.url == c)) {
+            self.current = self.servers.first().map(|v| v.url.clone());
+        }
+    }
+
+    pub fn current(&self) -> Option<&Server> {
+        let c = self.current.as_deref()?;
+        self.servers.iter().find(|v| v.url == c)
+    }
+
+    pub fn current_mut(&mut self) -> Option<&mut Server> {
+        let c = self.current.clone()?;
+        self.servers.iter_mut().find(|v| v.url == c)
+    }
+
+    pub fn url(&self) -> &str { self.current().map(|v| v.url.as_str()).unwrap_or("") }
+    pub fn server_name(&self) -> &str { self.current().map(|v| v.name.as_str()).unwrap_or("") }
+    pub fn list(&self) -> &[Profile] { self.current().map(|v| v.list.as_slice()).unwrap_or(&[]) }
+    pub fn active(&self) -> Option<&str> { self.current().and_then(|v| v.active.as_deref()) }
+
+    pub fn get(&self, user_id: &str) -> Option<&Profile> { self.current()?.get(user_id) }
+
+    /// The current server's `user_id` session.
+    pub fn session(&self, user_id: &str) -> Option<Session> { self.current()?.session(user_id) }
+
+    pub fn active_session(&self) -> Option<Session> { self.current()?.active_session() }
+
+    /// Makes sure `url` is a known server (named `name`), makes it the one in use and returns it.
+    pub fn ensure(&mut self, url: &str, name: &str) -> &mut Server {
+        match self.servers.iter_mut().find(|v| v.url == url) {
+            Some(v) => v.name = name.to_string(),
+            None => self.servers.push(Server { url: url.into(), name: name.into(), ..Default::default() }),
+        }
+        self.current = Some(url.into());
+        self.servers.iter_mut().find(|v| v.url == url).expect("just ensured")
+    }
+
+    /// Forgets `url`. When it was the one in use, `current` is cleared (the caller picks the next
+    /// server through `switch_server`, which activates it). The last server can't go.
+    pub fn remove(&mut self, url: &str) -> bool {
+        if self.servers.len() <= 1 { return false; }
+        let before = self.servers.len();
+        self.servers.retain(|v| v.url != url);
+        if self.servers.len() == before { return false; }
+        if self.current.as_deref() == Some(url) { self.current = None; }
+        true
+    }
+
+    /// Renames the server at `url` and returns the new name when it was found.
+    pub fn rename(&mut self, url: &str, name: &str) -> Option<String> {
+        let name = name.trim();
+        if name.is_empty() { return None; }
+        let v = self.servers.iter_mut().find(|v| v.url == url)?;
+        v.name = name.to_string();
+        Some(v.name.clone())
     }
 
     /// Written to a temp file created 0600, then renamed over the old one.
@@ -66,18 +220,6 @@ impl Profiles {
         drop(f);
         if ok { let _ = std::fs::rename(&tmp, &path); } else { let _ = std::fs::remove_file(&tmp); }
     }
-
-    pub fn get(&self, user_id: &str) -> Option<&Profile> { self.list.iter().find(|p| p.user_id == user_id) }
-
-    pub fn session(&self, user_id: &str) -> Option<Session> {
-        let p = self.get(user_id)?;
-        Some(Session {
-            server: self.server.clone(), server_name: self.server_name.clone(), device_id: p.device_id.clone(),
-            token: Some(p.token.clone()), user_id: p.user_id.clone(), user_name: p.name.clone(),
-        })
-    }
-
-    pub fn active_session(&self) -> Option<Session> { self.session(self.active.as_deref()?) }
 }
 
 // ── Avatars ──────────────────────────────────────────────────────────────────────────
@@ -85,12 +227,13 @@ impl Profiles {
 /// The avatar's URL (one size for every place it shows), when the user has one.
 fn avatar_url(s: &State, p: &Profile) -> Option<String> {
     let tag = p.image_tag.as_deref()?;
-    Some(api::user_image_url(&s.profiles.server, &p.user_id, tag, crate::bucket(96.0 * crate::scale())))
+    Some(api::user_image_url(s.profiles.url(), &p.user_id, tag, crate::bucket(96.0 * crate::scale())))
 }
 
-/// Queues every profile's avatar (already decoded or asked for ones are skipped).
+/// Queues every profile's avatar on the current server (already decoded or asked for ones are
+/// skipped).
 pub fn want_avatars(s: &mut State) {
-    let urls = s.profiles.list.iter().filter_map(|p| avatar_url(s, p)).collect();
+    let urls = s.profiles.list().iter().filter_map(|p| avatar_url(s, p)).collect();
     s.want_urls(urls, false);
 }
 
@@ -112,24 +255,27 @@ pub fn avatar(s: &State, ui: &Ui, p: &Profile, d: f32) -> El {
 
 // ── Signing in, switching, signing out ───────────────────────────────────────────────
 
-/// A sign-in succeeded: the user becomes (or stays) a profile on this server and the active one.
+/// A sign-in succeeded: the user becomes (or stays) a profile on that server and the active one,
+/// and that server becomes the one in use.
 pub fn signed_in(s: &mut State, session: Session) {
     let profile = Profile {
         user_id: session.user_id.clone(), name: session.user_name.clone(), image_tag: None,
         token: session.token.clone().unwrap_or_default(), device_id: session.device_id.clone(),
     };
-    if s.profiles.server != session.server {
-        // Another server: its profiles replace this one's (one server at a time).
-        s.profiles = Profiles { server: session.server.clone(), server_name: session.server_name.clone(), ..Default::default() };
-    }
-    let tag = s.profiles.get(&profile.user_id).and_then(|p| p.image_tag.clone());
-    s.profiles.list.retain(|p| p.user_id != profile.user_id);
-    s.profiles.list.push(Profile { image_tag: tag, ..profile });
-    s.profiles.active = Some(session.user_id.clone());
+    let (url, uid) = (session.server.clone(), session.user_id.clone());
+    let entry = s.profiles.ensure(&url, &session.server_name);
+    let tag = entry.get(&uid).and_then(|p| p.image_tag.clone());
+    entry.list.retain(|p| p.user_id != uid);
+    entry.list.push(Profile { image_tag: tag, ..profile });
+    entry.active = Some(uid);
     s.profiles.save();
     s.adding = false;
+    s.adding_server = false;
     s.who_manage = false;
+    s.servers.manage = false;
     s.pass_in = TextEdit::new("");
+    s.server = Some((session.server.clone(), session.server_name.clone()));
+    s.server_in = TextEdit::new(&session.server);
     activate(s, session);
 }
 
@@ -141,15 +287,50 @@ fn activate(s: &mut State, session: Session) {
     open_tab(s, tab);
     crate::load_index(s);
     refresh_me(s);
+    want_avatars(s);
+}
+
+/// Switches to another known server: a playing video stops (and reports so) first, then the new
+/// server's last active profile opens, else its "Who's watching?" (or sign-in when it has none).
+pub fn switch_server(s: &mut State, url: &str, tx: Option<&mut Tx>) {
+    if s.profiles.current.as_deref() == Some(url) { return; }
+    let Some(server) = s.profiles.servers.iter().find(|v| v.url == url) else { return };
+    let (name, active) = (server.name.clone(), server.active_session());
+    crate::playback::stop(s, tx);
+    s.profiles.current = Some(url.to_string());
+    s.profiles.save();
+    s.server = Some((url.to_string(), name));
+    s.server_in = TextEdit::new(url);
+    // Land on the new server's Home (its active profile) rather than whatever page of the last
+    // server was open.
+    s.tab = crate::Tab::Home;
+    s.account = None;
+    s.who_manage = false;
+    s.adding = false;
+    s.adding_server = false;
+    s.servers.manage = false;
+    s.servers.menu = None;
+    s.error = None;
+    match active {
+        Some(session) => activate(s, session),
+        None => {
+            crate::clear(s);
+            s.session = None;
+            s.user_in = TextEdit::new("");
+            s.pass_in = TextEdit::new("");
+            s.screen = if s.profiles.list().is_empty() { Screen::Login } else { Screen::Profiles };
+            want_avatars(s);
+        }
+    }
 }
 
 /// The profile's name and avatar may have changed on the server: fetched behind what shows.
 fn refresh_me(s: &mut State) {
     let Some(session) = s.session.clone() else { return };
-    let id = session.user_id.clone();
+    let (id, url) = (session.user_id.clone(), session.server.clone());
     s.run(move || api::me(&session), move |s, r| {
         let Ok((name, tag)) = r else { return };
-        let Some(p) = s.profiles.list.iter_mut().find(|p| p.user_id == id) else { return };
+        let Some(p) = s.profiles.current_mut().filter(|v| v.url == url).and_then(|v| v.list.iter_mut().find(|p| p.user_id == id)) else { return };
         if p.name != name || p.image_tag != tag {
             p.name = name.clone();
             p.image_tag = tag;
@@ -160,14 +341,14 @@ fn refresh_me(s: &mut State) {
     });
 }
 
-/// Switches to `user_id`: a playing video stops (and reports so) first.
+/// Switches to `user_id` on the current server: a playing video stops (and reports so) first.
 pub fn switch(s: &mut State, user_id: &str, tx: Option<&mut Tx>) {
     s.account = None;
     s.who_manage = false;
     if s.screen == Screen::Main && s.session.as_ref().is_some_and(|x| x.user_id == user_id) { return; }
     let Some(session) = s.profiles.session(user_id) else { return };
     crate::playback::stop(s, tx);
-    s.profiles.active = Some(user_id.to_string());
+    if let Some(v) = s.profiles.current_mut() { v.active = Some(user_id.to_string()); }
     s.profiles.save();
     activate(s, session);
 }
@@ -180,9 +361,15 @@ pub fn sign_out(s: &mut State, user_id: &str, tx: Option<&mut Tx>) {
         std::thread::spawn(move || api::sign_out(&session));
     }
     let name = s.profiles.get(user_id).map(|p| p.name.clone()).unwrap_or_default();
-    s.profiles.list.retain(|p| p.user_id != user_id);
-    let was_active = s.session.as_ref().is_some_and(|x| x.user_id == user_id) || s.profiles.active.as_deref() == Some(user_id);
-    if was_active { s.profiles.active = None; }
+    let was_active = s.session.as_ref().is_some_and(|x| x.user_id == user_id) || s.profiles.active() == Some(user_id);
+    let empty = match s.profiles.current_mut() {
+        Some(v) => {
+            v.list.retain(|p| p.user_id != user_id);
+            if was_active { v.active = None; }
+            v.list.is_empty()
+        }
+        None => false,
+    };
     s.profiles.save();
     if !was_active { return; }
     crate::playback::stop(s, tx);
@@ -192,7 +379,7 @@ pub fn sign_out(s: &mut State, user_id: &str, tx: Option<&mut Tx>) {
     // is to sign several profiles out in a row. Manage mode is only meaningless once nobody is
     // left, where the sign-in form takes over; elsewhere the caller's mode is kept (and a
     // palette sign-out, which was never in manage mode, still lands on the switcher).
-    if s.profiles.list.is_empty() {
+    if empty {
         s.who_manage = false;
         s.user_in = TextEdit::new(&name);
         s.screen = Screen::Login;
@@ -228,9 +415,17 @@ pub fn add(s: &mut State, tx: Option<&mut Tx>) {
 
 /// Cancel on the add-profile sign-in goes back to "Who's watching?" (the only place Add is
 /// offered), in whatever mode it was left in — `add` keeps `who_manage`, so no need to guess.
+/// Cancelling the sign-in of a server just added returns to the server manager, on the server
+/// that was in use before.
 pub fn cancel_add(s: &mut State) {
     s.adding = false;
     s.error = None;
+    if s.adding_server {
+        s.adding_server = false;
+        s.server = s.profiles.current().map(|v| (v.url.clone(), v.name.clone()));
+        s.server_in = TextEdit::new(s.profiles.url());
+        s.servers.manage = true;
+    }
     s.screen = Screen::Profiles;
 }
 
@@ -247,7 +442,7 @@ enum Entry { Switch(String), Who }
 /// manage mode, and Refresh in the ⌘K palette.
 fn entries(s: &State) -> Vec<Entry> {
     let me = s.session.as_ref().map(|x| x.user_id.clone()).unwrap_or_default();
-    let mut out: Vec<Entry> = s.profiles.list.iter().filter(|p| p.user_id != me).map(|p| Entry::Switch(p.user_id.clone())).collect();
+    let mut out: Vec<Entry> = s.profiles.list().iter().filter(|p| p.user_id != me).map(|p| Entry::Switch(p.user_id.clone())).collect();
     out.push(Entry::Who);
     out
 }
@@ -411,10 +606,11 @@ fn reordering() -> Option<(usize, usize, f32)> { REORDER.with(|c| c.get()) }
 /// Moves the profile at `from` to `to` and writes `profiles.json`, so the dropdown switcher, the
 /// palette's Profiles group and the next launch all list it in this order.
 fn reorder(s: &mut State, from: usize, to: usize) {
-    let n = s.profiles.list.len();
+    let Some(v) = s.profiles.current_mut() else { return };
+    let n = v.list.len();
     if from == to || from >= n || to >= n { return; }
-    let p = s.profiles.list.remove(from);
-    s.profiles.list.insert(to, p);
+    let p = v.list.remove(from);
+    v.list.insert(to, p);
     s.profiles.save();
 }
 
@@ -457,7 +653,8 @@ pub fn who(s: &State, ui: &Ui) -> El {
     // tile comes or goes. Without it the row re-centres on every add/remove and every child,
     // including the one on its way out, slides sideways mid-fade.
     let mut grid = row().w_full().gap(12.0).flex_wrap().justify_center().max_w(720.0);
-    let n = s.profiles.list.len();
+    let profiles = s.profiles.list();
+    let n = profiles.len();
     let drag = reordering();
     // While a tile is being dragged it is drawn *already in the slot it would land in*, so the
     // tiles it passes step aside as the pointer moves; the offset below puts the bit of travel
@@ -468,7 +665,7 @@ pub fn who(s: &State, ui: &Ui) -> El {
         order.insert(to, moved);
     }
     for &i in &order {
-        let p = &s.profiles.list[i];
+        let p = &profiles[i];
         let id = p.user_id.clone();
         let mut t2 = tile(format!("who/{}", p.user_id), p.name.clone(), avatar(s, ui, p, 96.0))
             .on_press(move |s: &mut State, tx: &mut Tx| {
@@ -499,7 +696,7 @@ pub fn who(s: &State, ui: &Ui) -> El {
 
     let mut c = col().key("who").gap(28.0).items_center().padding(32.0)
         .child(text("Who's watching?").font(TextStyle::new(28.0, 700.0)).color(t.text))
-        .child(text(s.profiles.server_name.as_str()).font(TextStyle::new(13.0, 400.0)).color(t.text_secondary))
+        .child(crate::servers::trigger(s, ui))
         .child(grid);
     // No edit toggle here: "Manage profiles" in the account menu is the only way in. Back
     // leaves the screen (and manage mode) entirely, so the page is never a trap.

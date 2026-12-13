@@ -4,8 +4,10 @@ A minimal Jellyfin browser built with [Rune](https://github.com/anomalyco/rune) 
 
 - Server setup (`/System/Info/Public`), sign in (`/Users/AuthenticateByName`), sign out.
 - Home (Continue Watching, Next Up, Recently Added), Movies and Shows poster grids with paging.
-- The session is saved to `~/Library/Application Support/playa-rune/session.json`
-  (`PLAYA_RUNE_HOME` overrides the directory). `PLAYA_PAGE` overrides the grid page size.
+- The servers this Mac knows and the profiles signed in on each are saved to
+  `~/Library/Application Support/playa-rune/profiles.json` (`PLAYA_RUNE_HOME` overrides the
+  directory). The old single-server `session.json` is migrated on first launch. `PLAYA_PAGE`
+  overrides the grid page size.
 
 ```sh
 cargo run                         # open the window
