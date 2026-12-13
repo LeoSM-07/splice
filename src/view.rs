@@ -2,8 +2,9 @@
 //! the window's context on the left, a centred segmented control for the pages and the
 //! account menu on the right; the page sits in an inset panel; a floating "Search or jump to"
 //! bar at the foot opens the ⌘K palette. Colours come from Rune's light/dark `tok::theme` and
-//! rune-kit's `Kit`, following the system appearance. Pages, the detail page, the palette and
-//! the player come and go on short critically damped springs (no bounce).
+//! rune-kit's `Kit`, de-tinted and stepped to OpenCode's neutral greys (see `theme`). Pages, the
+//! detail page, the palette and the player come and go on short critically damped springs (no
+//! bounce).
 
 use crate::api::{Episode, Info, Item, Person};
 use crate::icons;
@@ -54,8 +55,16 @@ fn neutral(c: Color) -> Color {
 
 fn theme(dark: bool) -> Theme {
     let t = tok::theme(dark);
+    // OpenCode's two-step greys: an almost-black root (window, titlebar band and, through
+    // `layer_01`/`bg_deep`, the season control's recessed track) under a lifted content surface
+    // (the inset panel and cards). Light mode is the same pair flipped in lightness.
+    let (bg, card) = if dark {
+        (Color::srgb(0x080808), Color::srgb(0x161616))
+    } else {
+        (Color::srgb(0xebebeb), Color::srgb(0xf5f5f5))
+    };
     Theme {
-        bg: neutral(t.bg), card: neutral(t.card), card_border: neutral(t.card_border),
+        bg, card, card_border: neutral(t.card_border),
         text: neutral(t.text), text_secondary: neutral(t.text_secondary),
         separator: neutral(t.separator), control_track: neutral(t.control_track),
         control_off: neutral(t.control_off), indicator: neutral(t.indicator),
