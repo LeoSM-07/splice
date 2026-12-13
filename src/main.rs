@@ -54,6 +54,8 @@ pub struct Detail {
     /// Season to pick once seasons arrive (an episode opened from Home).
     want_season: Option<String>,
     pub episodes: HashMap<String, Load<Vec<Episode>>>,
+    /// The bottom "More Like This" row, fetched with the page.
+    pub similar: Load<Vec<Item>>,
 }
 
 /// The ⌘K palette: pages and commands, and the server's movies and shows matching the query.
@@ -106,6 +108,7 @@ pub struct State {
     infos: HashMap<String, Info>,
     seasons: HashMap<String, Vec<Season>>,
     episodes: HashMap<String, Vec<Episode>>,
+    similar: HashMap<String, Vec<Item>>,
     pub detail: Option<Detail>,
     pub playing: Option<playback::Playing>,
     pub palette: Option<Palette>,
@@ -164,6 +167,7 @@ impl State {
             infos: HashMap::new(),
             seasons: HashMap::new(),
             episodes: HashMap::new(),
+            similar: HashMap::new(),
             detail: None,
             playing: None,
             palette: None,
@@ -276,6 +280,8 @@ impl State {
             s.want_images(&items);
             let info = s.detail.as_ref().and_then(|d| match &d.info { Load::Ready(i) => Some(i.clone()), _ => None });
             if let Some(i) = info { want_hero(s, &i); }
+            let similar = s.detail.as_ref().and_then(|d| match &d.similar { Load::Ready(l) => Some(l.clone()), _ => None });
+            if let Some(list) = similar { s.want_images(&list); }
             let eps: Vec<Episode> = s.detail.as_ref().map(|d| d.episodes.values().filter_map(|e| match e { Load::Ready(v) => Some(v.clone()), _ => None }).flatten().collect()).unwrap_or_default();
             let urls = eps.iter().filter_map(|e| s.still_url(e.still.as_ref())).collect();
             s.want_urls(urls, false);
@@ -303,10 +309,23 @@ impl State {
     }
     /// A small backdrop that arrives first and stands in until the full one is decoded.
     pub fn backdrop_low_url(&self, image: Option<&(String, String)>) -> Option<String> { self.image_url("Backdrop", image, 480) }
+    /// A square cast avatar (Jellyfin's Primary image for a person).
+    pub fn avatar_url(&self, image: Option<&(String, String)>) -> Option<String> {
+        let s = self.session.as_ref()?;
+        let (id, tag) = image?;
+        let px = bucket(120.0 * scale());
+        Some(format!("{}/Items/{id}/Images/Primary?tag={tag}&fillWidth={px}&fillHeight={px}&quality=90", s.server))
+    }
 
     /// Queues posters for `items`; each lands in `images` when decoded.
     fn want_images(&mut self, items: &[Item]) {
         let urls = items.iter().filter_map(|it| self.poster_url(it.image.as_ref())).collect();
+        self.want_urls(urls, false);
+    }
+
+    /// Queues the round avatars of an item's people.
+    fn want_people(&mut self, people: &[api::Person]) {
+        let urls = people.iter().filter_map(|p| self.avatar_url(p.image.as_ref())).collect();
         self.want_urls(urls, false);
     }
 
@@ -677,7 +696,7 @@ fn seed(it: &Item, id: &str) -> Info {
         year: if it.kind == "Episode" { String::new() } else { it.year.clone() },
         rating: None, score: None, runtime: None, genres: vec![], overview: String::new(),
         poster: it.image.clone(), backdrop: it.backdrop.clone(), logo: it.logo.clone(), resume: 0.0,
-        poster_hash: it.image_hash.clone(), backdrop_hash: it.backdrop_hash.clone(),
+        poster_hash: it.image_hash.clone(), backdrop_hash: it.backdrop_hash.clone(), people: vec![],
     }
 }
 
@@ -699,8 +718,9 @@ pub fn open_item(s: &mut State, it: &Item) {
     };
     let series = info.kind == "Series";
     if !partial { s.infos.insert(id.clone(), info.clone()); want_hero(s, &info); }
-    s.detail = Some(Detail { id: id.clone(), info: Load::Ready(info), partial, seasons: None, season: None, prev_season: None, overview_open: false, season_dir: 1.0, want_season, episodes: HashMap::new() });
+    s.detail = Some(Detail { id: id.clone(), info: Load::Ready(info), partial, seasons: None, season: None, prev_season: None, overview_open: false, season_dir: 1.0, want_season, episodes: HashMap::new(), similar: Load::Loading });
     if series { load_seasons(s, false); }
+    load_similar(s, false);
     let fetch = id.clone();
     s.revalidate(key, false, move |ss| api::info(ss, &fetch), move |s, r| {
         if let Ok(i) = &r { s.infos.insert(id.clone(), i.clone()); want_hero(s, i); }
@@ -724,6 +744,7 @@ fn want_hero(s: &mut State, i: &Info) {
     s.want_urls(urls.into_iter().flatten().collect(), true);
     let poster = s.poster_url(i.poster.as_ref());
     s.want_urls(poster.into_iter().collect(), false);
+    s.want_people(&i.people);
 }
 
 fn load_seasons(s: &mut State, force: bool) {
@@ -788,6 +809,39 @@ fn set_episodes(s: &mut State, series: &str, season: &str, eps: Vec<Episode>) {
     if !matches!(d.episodes.get(season), Some(Load::Ready(old)) if *old == eps) {
         d.episodes.insert(season.to_string(), Load::Ready(eps));
     }
+}
+
+/// The bottom "More Like This" row: cached first, refreshed in the background.
+fn load_similar(s: &mut State, force: bool) {
+    let Some(d) = s.detail.as_ref() else { return };
+    let id = d.id.clone();
+    let key = format!("similar-{id}");
+    let known = s.similar.get(&id).cloned().or_else(|| s.cached::<Vec<Item>>(&key));
+    if let Some(list) = known { set_similar(s, &id, list); }
+    else if let Some(d) = s.detail.as_mut() { d.similar = Load::Loading; }
+    let fetch = id.clone();
+    s.revalidate(key, force, move |ss| api::similar(ss, &fetch), move |s, r| match r {
+        Ok(list) => set_similar(s, &id, list),
+        Err(e) => if let Some(d) = s.detail.as_mut().filter(|d| d.id == id && !matches!(d.similar, Load::Ready(_))) {
+            d.similar = Load::Failed(e);
+        },
+    });
+}
+
+fn set_similar(s: &mut State, id: &str, list: Vec<Item>) {
+    s.want_images(&list);
+    s.similar.insert(id.to_string(), list.clone());
+    let Some(d) = s.detail.as_mut().filter(|d| d.id == id) else { return };
+    if !matches!(&d.similar, Load::Ready(old) if *old == list) { d.similar = Load::Ready(list); }
+}
+
+/// Try the recommendations row again after a failed load.
+pub fn retry_similar(s: &mut State) {
+    let Some(d) = s.detail.as_ref() else { return };
+    let (id, failed) = (d.id.clone(), matches!(d.similar, Load::Failed(_)));
+    if !failed { return; }
+    s.fresh.remove(&format!("similar-{id}"));
+    load_similar(s, true);
 }
 
 pub fn retry_detail(s: &mut State) {
