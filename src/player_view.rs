@@ -62,10 +62,13 @@ fn tool(key: &str, glyph: Option<&'static Icon>, label: &str, words: Option<&str
 }
 
 /// A round icon button, as the web app's: a 40 point target with a 24 point glyph.
-fn round(key: &str, glyph: &'static Icon, label: &str, size: f32) -> El {
+fn round(key: &str, glyph: &'static Icon, label: &str, size: f32) -> El { round_ink(key, glyph, label, size, white(1.0)) }
+
+/// [`round`] with the glyph in `ink` (a filled favourite heart in its red instead of white).
+fn round_ink(key: &str, glyph: &'static Icon, label: &str, size: f32, ink: Color) -> El {
     row().key(key).role("button").label(label).help(label).help_above().focusable(true).w(40.0).h(40.0).center()
         .radius(20.0).cursor(Cursor::Pointer).hover_fill(white(0.14)).press_fill(white(0.22))
-        .child(icon(glyph, size).color(white(1.0)).a11y_hidden())
+        .child(icon(glyph, size).color(ink).a11y_hidden())
 }
 
 fn dimmed(e: El) -> El { e.disabled(true).opacity(0.35).cursor(Cursor::Default).hover_fill(black(0.0)).press_fill(black(0.0)) }
@@ -155,7 +158,7 @@ fn bottom_bar(s: &State, p: &Playing) -> El {
             .child(el().h_full().w_frac((vol / 100.0).clamp(0.0, 1.0) as f32).radius(2.0).fill(white(0.9))))
         .on_drag(|s: &mut State, d: &mut Drag, tx: &mut Tx| scrub_volume(s, d, tx));
     let mut right = row().gap(2.0).items_center()
-        .child(if p.favorite { round("player/favorite", &ic::HEART_FILLED, "Remove from Favorites", 22.0) }
+        .child(if p.favorite { round_ink("player/favorite", &ic::HEART_FILLED, "Remove from Favorites", 22.0, crate::view::heart_red()) }
             else { round("player/favorite", &ic::HEART, "Add to Favorites", 22.0) }
             .on_press(|s: &mut State, tx: &mut Tx| { tx.instant(); pb::toggle_favorite(s) }))
         .child(cc)
