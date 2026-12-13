@@ -8,7 +8,7 @@ use crate::State;
 use crate::player_icons as ic;
 use crate::playback::{self as pb, Playing, SKIPS, SPEEDS, clock};
 use rune::tok::TextStyle;
-use rune::{Color, Cursor, Drag, El, Icon, Phase, PopupItem, PopupMenu, ScrollSpec, Spring, SurfaceFit, Tx, col, el, icon, row, text};
+use rune::{Color, Cursor, Cycle, DotCycle, DotCycleDot, Drag, El, Icon, Phase, PopupItem, PopupMenu, ScrollSpec, Spring, SpringPair, SurfaceFit, Transition, Tx, col, el, icon, row, text};
 
 const LABEL: TextStyle = TextStyle::new(13.0, 600.0);
 const SMALL: TextStyle = TextStyle::new(12.5, 500.0);
@@ -18,6 +18,32 @@ const TIME: TextStyle = TextStyle::new(12.5, 600.0);
 
 /// The queue panel's width.
 const QUEUE_W: f32 = 360.0;
+
+/// Opacity curve for one dot of the buffering spinner: each dot peaks in turn, so the ring
+/// reads as a chaser rotating around the centre.
+const SPIN_STOPS: &[(f32, f32)] = &[(0.0, 0.18), (0.25, 1.0), (1.0, 0.18)];
+static SPIN_DOTS: &[DotCycleDot] = &[
+    DotCycleDot { x: 22.50, y: 12.50, size: 3.0, radius: 1.5, still: 0.2, cycle: Some(Cycle { period: 1.0, phase: 0.0000, stops: SPIN_STOPS, still: 0.2, fps: 30.0 }) },
+    DotCycleDot { x: 21.16, y: 17.50, size: 3.0, radius: 1.5, still: 0.2, cycle: Some(Cycle { period: 1.0, phase: 0.0833, stops: SPIN_STOPS, still: 0.2, fps: 30.0 }) },
+    DotCycleDot { x: 17.50, y: 21.16, size: 3.0, radius: 1.5, still: 0.2, cycle: Some(Cycle { period: 1.0, phase: 0.1667, stops: SPIN_STOPS, still: 0.2, fps: 30.0 }) },
+    DotCycleDot { x: 12.50, y: 22.50, size: 3.0, radius: 1.5, still: 0.2, cycle: Some(Cycle { period: 1.0, phase: 0.2500, stops: SPIN_STOPS, still: 0.2, fps: 30.0 }) },
+    DotCycleDot { x: 7.50, y: 21.16, size: 3.0, radius: 1.5, still: 0.2, cycle: Some(Cycle { period: 1.0, phase: 0.3333, stops: SPIN_STOPS, still: 0.2, fps: 30.0 }) },
+    DotCycleDot { x: 3.84, y: 17.50, size: 3.0, radius: 1.5, still: 0.2, cycle: Some(Cycle { period: 1.0, phase: 0.4167, stops: SPIN_STOPS, still: 0.2, fps: 30.0 }) },
+    DotCycleDot { x: 2.50, y: 12.50, size: 3.0, radius: 1.5, still: 0.2, cycle: Some(Cycle { period: 1.0, phase: 0.5000, stops: SPIN_STOPS, still: 0.2, fps: 30.0 }) },
+    DotCycleDot { x: 3.84, y: 7.50, size: 3.0, radius: 1.5, still: 0.2, cycle: Some(Cycle { period: 1.0, phase: 0.5833, stops: SPIN_STOPS, still: 0.2, fps: 30.0 }) },
+    DotCycleDot { x: 7.50, y: 3.84, size: 3.0, radius: 1.5, still: 0.2, cycle: Some(Cycle { period: 1.0, phase: 0.6667, stops: SPIN_STOPS, still: 0.2, fps: 30.0 }) },
+    DotCycleDot { x: 12.50, y: 2.50, size: 3.0, radius: 1.5, still: 0.2, cycle: Some(Cycle { period: 1.0, phase: 0.7500, stops: SPIN_STOPS, still: 0.2, fps: 30.0 }) },
+    DotCycleDot { x: 17.50, y: 3.84, size: 3.0, radius: 1.5, still: 0.2, cycle: Some(Cycle { period: 1.0, phase: 0.8333, stops: SPIN_STOPS, still: 0.2, fps: 30.0 }) },
+    DotCycleDot { x: 21.16, y: 7.50, size: 3.0, radius: 1.5, still: 0.2, cycle: Some(Cycle { period: 1.0, phase: 0.9167, stops: SPIN_STOPS, still: 0.2, fps: 30.0 }) },
+];
+
+/// The buffering indicator: a ring of dots chasing each other. Mounted only while the player
+/// has nothing to show, so its opacity transition fades it in and out as loading starts/stops.
+fn spinner() -> El {
+    el().key("player/spinner").size(28.0, 28.0)
+        .dot_cycle(DotCycle { view: 28.0, color: white(0.9), fps: 30.0, dots: SPIN_DOTS, essential: true })
+        .transition(Transition::opacity().springs(SpringPair::new(Spring::new(0.18, 0.0), Spring::new(0.18, 0.0))))
+}
 
 fn white(a: f32) -> Color { Color::srgb(0xffffff).alpha(a) }
 fn black(a: f32) -> Color { Color::srgb(0x000000).alpha(a) }
@@ -58,8 +84,7 @@ pub fn player(s: &State, p: &Playing, lead: f32) -> El {
             .child(control("player/error-back", "Back").fill(white(0.12))
                 .on_press(|s: &mut State, tx: &mut Tx| pb::stop(s, Some(tx)))));
     } else if p.player.is_none() || !p.snap.loaded || p.snap.buffering {
-        stage = stage.child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center()
-            .child(text("Loading…").font(LABEL).color(white(0.8))));
+        stage = stage.child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().child(spinner()));
     }
     if visible { stage = stage.child(top_bar(p, lead)).child(bottom_bar(s, p)); }
 
@@ -75,7 +100,7 @@ fn top_bar(p: &Playing, lead: f32) -> El {
     row().key("player/top").pin(Some(0.0), Some(0.0), Some(0.0), None).h(72.0)
         .pl(16.0f32.max(lead + 8.0)).pr(16.0).gap(14.0).items_center().window_drag()
         .linear_gradient(std::f32::consts::PI, [(0.0, black(0.7)), (1.0, black(0.0))])
-        .child(tool("player/back", Some(&ic::BACK), "Back", Some("Back")).fill(white(0.1))
+        .child(round("player/back", &ic::CHEVRON, "Back", 22.0).fill(white(0.1))
             .on_press(|s: &mut State, tx: &mut Tx| pb::stop(s, Some(tx))))
         .child(col().gap(2.0).shrink().min_w(0.0)
             .child(text(p.title.as_str()).font(TITLE).color(white(1.0)).truncate())
@@ -109,6 +134,10 @@ fn bottom_bar(s: &State, p: &Playing) -> El {
     if dur > 0.0 && p.snap.loaded {
         let left_secs = (dur - pos).max(0.0) / p.snap.speed.max(0.1);
         left = left.child(text(format!("Ends at {}", pb::ends_at(left_secs))).font(SMALL).color(white(0.8)).ml(10.0));
+    }
+    if p.snap.hdr {
+        left = left.child(el().ml(10.0).px(6.0).py(2.0).radius(4.0).fill(white(0.14))
+            .child(text("HDR").font(TINY).color(white(0.9))));
     }
 
     // Right: favourite, subtitles, volume, queue, settings, full screen.

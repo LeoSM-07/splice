@@ -67,6 +67,8 @@ pub struct Snapshot {
     pub buffering: bool,
     pub tracks: Vec<Track>,
     pub loaded: bool,
+    /// The current video carries HDR10/HLG metadata (played tone-mapped into the SDR surface).
+    pub hdr: bool,
 }
 
 pub enum Event {
@@ -123,6 +125,13 @@ impl Player {
         set("audio-display", "no");
         set("force-media-title", &opts.title);
         set("user-agent", "Playa Rune");
+        // The IOSurface we render into is 8-bit SDR, so HDR video is tone-mapped on the GPU
+        // rather than passed through: mpv reads the HDR10/HLG metadata and rolls the highlights
+        // into range with a gentle desaturation instead of clipping them.
+        set("hdr-tone-mapping", "yes");
+        set("tone-mapping", "mobius");
+        set("tone-mapping-param", "0.4");
+        set("tone-mapping-desaturate", "0.5");
         if opts.silent {
             set("ao", "null");
             set("mute", "yes");
@@ -133,7 +142,7 @@ impl Player {
         let rc = unsafe { mpv_initialize(raw) };
         if rc < 0 { unsafe { mpv_terminate_destroy(raw) }; return Err(format!("mpv: {}", error(rc))); }
 
-        for name in ["time-pos", "duration", "pause", "volume", "mute", "speed", "track-list", "paused-for-cache", "seeking"] {
+        for name in ["time-pos", "duration", "pause", "volume", "mute", "speed", "track-list", "paused-for-cache", "seeking", "video-params/hdr"] {
             unsafe { mpv_observe_property(raw, 0, cstr(name).as_ptr(), MPV_FORMAT_NONE) };
         }
 
@@ -213,6 +222,7 @@ fn snapshot(mpv: &Handle) -> Snapshot {
         buffering: flag("paused-for-cache") || flag("seeking"),
         tracks: get(mpv, "track-list").and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default(),
         loaded: num("duration").is_some(),
+        hdr: flag("video-params/hdr"),
     }
 }
 
