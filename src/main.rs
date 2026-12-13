@@ -59,6 +59,11 @@ pub struct Detail {
     pub episodes: HashMap<String, Load<Vec<Episode>>>,
     /// The bottom "More Like This" row, fetched with the page.
     pub similar: Load<Vec<Item>>,
+    /// The page this item was opened from, when a card opened it (a Home row's title, or
+    /// `grid/{library}`): the card's picture and this page's poster share a shared-element id
+    /// scoped by it. `None` (search, a "Go to" row, a related card) means no card is the source,
+    /// and the poster simply enters by itself.
+    pub from: Option<String>,
 }
 
 /// The query and answer shared by the ⌘K palette and the titlebar search: optimistic (local
@@ -881,7 +886,13 @@ fn seed(it: &Item, id: &str) -> Info {
 }
 
 /// Opens a card: movies and series as themselves, an episode or season as its series.
-pub fn open_item(s: &mut State, it: &Item) {
+pub fn open_item(s: &mut State, it: &Item) { open_from(s, it, None) }
+
+/// As `open_item`, for a card on a page: `from` names that page (a Home row's title, or
+/// `grid/{library}`), so the card's picture flies into this page's poster and back (`poster`,
+/// `plaque_id`). Every other way into a page (search, a "Go to" row, a related card) passes
+/// `None` and the poster enters by itself.
+pub fn open_from(s: &mut State, it: &Item, from: Option<String>) {
     let (id, want_season) = match it.kind.as_str() {
         "Episode" => (it.series_id.clone().unwrap_or_else(|| it.id.clone()), it.season_id.clone()),
         "Season" => (it.series_id.clone().unwrap_or_else(|| it.id.clone()), Some(it.id.clone())),
@@ -905,7 +916,7 @@ pub fn open_item(s: &mut State, it: &Item) {
         if !s.offline { s.infos.insert(id.clone(), info.clone()); }
         want_hero(s, &info);
     }
-    s.detail = Some(Detail { id: id.clone(), info: Load::Ready(info), partial, seasons: None, season: None, prev_season: None, overview_open: false, season_dir: 1.0, want_season, episodes: HashMap::new(), similar: Load::Loading });
+    s.detail = Some(Detail { id: id.clone(), info: Load::Ready(info), partial, seasons: None, season: None, prev_season: None, overview_open: false, season_dir: 1.0, want_season, episodes: HashMap::new(), similar: Load::Loading, from });
     if series { load_seasons(s, false); }
     load_similar(s, false);
     let fetch = id.clone();
@@ -1078,7 +1089,9 @@ pub fn reopen_detail(s: &mut State) {
         },
         _ => Item { id, ..Default::default() },
     };
-    open_item(s, &it);
+    // The page stays where it was opened from, so its poster still flies back to that card.
+    let from = d.from.clone();
+    open_from(s, &it, from);
 }
 
 /// After the player closes: Continue Watching, Next Up and resume points have moved, so those
