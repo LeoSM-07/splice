@@ -11,18 +11,14 @@
 use crate::api::{self, Episode, Info, Item};
 use crate::downloads::{self as dl, Status};
 use crate::icons;
-use crate::popover::{self, Nav};
-use crate::view::{Ui, pop_transition};
+use crate::popover;
 use crate::{Load, State, Tab};
-use rune::{El, Icon, KeyEvent, PointerPress, Tx, Vec2, col, row};
+use rune::{El, PointerPress, Tx, Vec2, row};
 use rune_kit_core::{Button, ButtonVariant, Dialog, Kit};
 use rune_kit_core::glyphs::{CIRCLE_CHECK, CLOCK, EYE_OFF, INFO, MINUS, STAR, STAR_FILLED};
 use serde_json::json;
 
 pub const CONTINUE_WATCHING: &str = "Continue Watching";
-
-const MENU: &str = "card/menu";
-const SCRIM: &str = "card/scrim";
 
 /// Where the menu opens, which decides a few of its items.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -76,82 +72,59 @@ impl Target {
 
 fn playable(kind: &str) -> bool { matches!(kind, "Movie" | "Episode" | "Video" | "MusicVideo") }
 
-/// One row of the popover. `group` separates it from the group before with a hairline.
-struct Row {
-    id: &'static str,
-    label: String,
-    glyph: &'static Icon,
-    danger: bool,
-    group: usize,
-}
-
-impl Row {
-    fn new(id: &'static str, label: impl Into<String>, glyph: &'static Icon) -> Self {
-        Row { id, label: label.into(), glyph, danger: false, group: 0 }
-    }
-    fn danger(mut self) -> Self { self.danger = true; self }
-}
-
-/// The open menu: what it acts on, where it opened and which row is lit (by pointer or keys).
-pub struct Open {
-    target: Target,
-    place: Place,
-    at: Vec2,
-    lit: Option<usize>,
-}
-
-/// The menu's rows, in the same order (and groups) as the old native menu had.
-fn rows(t: &Target, place: Place, download: Option<Status>) -> Vec<Row> {
+/// The menu's rows, in the same order (and groups) as the old native menu had. `group` separates
+/// a row from the one before with a hairline in the shared menu renderer.
+fn items(t: &Target, place: Place, download: Option<Status>) -> Vec<popover::Item> {
     let resume = if t.played { 0.0 } else { t.position };
     let play = if !playable(&t.kind) { vec![] } else if resume > 0.0 {
         vec![
-            Row::new("play", format!("Resume from {}", crate::playback::clock(resume)), &CLOCK),
-            Row::new("restart", "Play from beginning", &icons::REFRESH),
+            popover::Item::new("play", format!("Resume from {}", crate::playback::clock(resume))).glyph(&CLOCK),
+            popover::Item::new("restart", "Play from beginning").glyph(&icons::REFRESH),
         ]
     } else {
-        vec![Row::new("play", "Play", &icons::PLAY)]
+        vec![popover::Item::new("play", "Play").glyph(&icons::PLAY)]
     };
 
     let mut go = vec![];
     if let (Some(it), false) = (&t.item, place == Place::Episode) {
         if it.kind == "Episode" {
-            if it.series_id.is_some() { go.push(Row::new("show", "Go to show", &icons::TV)); }
+            if it.series_id.is_some() { go.push(popover::Item::new("show", "Go to show").glyph(&icons::TV)); }
             if it.season_id.is_some() {
                 let season = it.season_name.clone().unwrap_or_else(|| "season".into());
-                go.push(Row::new("season", format!("Go to {season}"), &icons::FILM));
+                go.push(popover::Item::new("season", format!("Go to {season}")).glyph(&icons::FILM));
             }
         } else if matches!(it.kind.as_str(), "Movie" | "Series") {
-            go.push(Row::new("details", "Go to details", &INFO));
+            go.push(popover::Item::new("details", "Go to details").glyph(&INFO));
         }
     }
 
     let mut marks = vec![
-        if t.played { Row::new("unwatched", "Mark as unwatched", &EYE_OFF) }
-        else { Row::new("watched", "Mark as watched", &CIRCLE_CHECK) },
-        if t.favorite { Row::new("unfavorite", "Remove from favorites", &STAR) }
-        else { Row::new("favorite", "Add to favorites", &STAR_FILLED) },
+        if t.played { popover::Item::new("unwatched", "Mark as unwatched").glyph(&EYE_OFF) }
+        else { popover::Item::new("watched", "Mark as watched").glyph(&CIRCLE_CHECK) },
+        if t.favorite { popover::Item::new("unfavorite", "Remove from favorites").glyph(&STAR) }
+        else { popover::Item::new("favorite", "Add to favorites").glyph(&STAR_FILLED) },
     ];
     if place == Place::Card(true) {
-        marks.push(Row::new("remove-resume", "Remove from Continue Watching", &MINUS));
+        marks.push(popover::Item::new("remove-resume", "Remove from Continue Watching").glyph(&MINUS));
     }
 
     // This Mac's copy, as it stands.
-    let trash = || Row::new("delete-download", "Delete download", &icons::TRASH).danger();
+    let trash = || popover::Item::new("delete-download", "Delete download").glyph(&icons::TRASH).danger();
     let downloading = if !playable(&t.kind) { vec![] } else { match download {
-        None => vec![Row::new("download", "Download", &icons::DOWNLOAD)],
-        Some(Status::Queued | Status::Downloading) => vec![Row::new("pause-download", "Pause download", &icons::PAUSE), trash()],
-        Some(Status::Paused) => vec![Row::new("resume-download", "Resume download", &icons::REFRESH), trash()],
-        Some(Status::Failed) => vec![Row::new("resume-download", "Retry download", &icons::REFRESH), trash()],
+        None => vec![popover::Item::new("download", "Download").glyph(&icons::DOWNLOAD)],
+        Some(Status::Queued | Status::Downloading) => vec![popover::Item::new("pause-download", "Pause download").glyph(&icons::PAUSE), trash()],
+        Some(Status::Paused) => vec![popover::Item::new("resume-download", "Resume download").glyph(&icons::REFRESH), trash()],
+        Some(Status::Failed) => vec![popover::Item::new("resume-download", "Retry download").glyph(&icons::REFRESH), trash()],
         Some(Status::Done) => vec![trash()],
     } };
 
-    let del = if t.can_delete { vec![Row::new("delete", "Delete from server…", &icons::TRASH).danger()] } else { vec![] };
+    let del = if t.can_delete { vec![popover::Item::new("delete", "Delete from server…").glyph(&icons::TRASH).danger()] } else { vec![] };
 
     let mut out = Vec::new();
     let mut group = 0;
-    for items in [play, go, marks, downloading, del] {
-        if items.is_empty() { continue; }
-        out.extend(items.into_iter().map(|mut r| { r.group = group; r }));
+    for group_items in [play, go, marks, downloading, del] {
+        if group_items.is_empty() { continue; }
+        out.extend(group_items.into_iter().map(|r| r.group(group)));
         group += 1;
     }
     out
@@ -160,80 +133,10 @@ fn rows(t: &Target, place: Place, download: Option<Status>) -> Vec<Row> {
 /// Opens the menu at the pointer (an `on_secondary_press` handler calls this).
 pub fn open(s: &mut State, t: Target, place: Place, press: PointerPress, tx: &mut Tx) {
     let download = s.dl.get(&t.id).map(|e| e.status);
-    if rows(&t, place, download).is_empty() { return; }
-    s.card_menu = Some(Open { target: t, place, at: Vec2::new(press.x, press.y), lit: None });
-    popover::opening(tx);
-    // Focus moves onto the surface (no ring), so its keys work; nothing is lit until the pointer
-    // or an arrow lights a row.
-    tx.focus_when_shown(MENU, false);
-}
-
-fn close(s: &mut State, tx: &mut Tx) {
-    s.card_menu = None;
-    popover::closing(tx);
-}
-
-fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    let Some(nav) = popover::nav(ev) else { return false };
-    let Some(m) = s.card_menu.as_ref() else { return false };
-    let (target, place) = (m.target.clone(), m.place);
-    let len = rows(&target, place, s.dl.get(&target.id).map(|e| e.status)).len();
-    match nav {
-        Nav::Step(step) => {
-            tx.instant();
-            if let Some(open) = s.card_menu.as_mut() { open.lit = Some(popover::cycle(len, open.lit, step)); }
-        }
-        Nav::Choose => {
-            let Some(i) = s.card_menu.as_ref().and_then(|m| m.lit) else { return false };
-            let Some(id) = rows(&target, place, s.dl.get(&target.id).map(|e| e.status)).get(i).map(|r| r.id) else { return false };
-            let id = id.to_string();
-            close(s, tx);
-            pick(s, &target, &id);
-        }
-        Nav::Close | Nav::Leave => close(s, tx),
-    }
-    true
-}
-
-/// The menu's scrim and themed surface, in the window's overlay layer.
-pub fn render(s: &State, ui: &Ui, layer: &mut Vec<El>) {
-    let Some(m) = &s.card_menu else { return };
-    let t = &ui.t;
-    let items = rows(&m.target, m.place, s.dl.get(&m.target.id).map(|e| e.status));
-    if items.is_empty() { return; }
-
-    let w = 256.0f32;
-    let groups = items.last().map(|r| r.group + 1).unwrap_or(0);
-    let h = popover::INSET * 2.0 + items.len() as f32 * popover::ROW_H
-        + groups.saturating_sub(1) as f32 * (popover::INSET * 2.0 + 1.0);
-    // Open out of the pointer, flipped back inside the window if it's near an edge.
-    let x = m.at.x.clamp(8.0, (ui.w - w - 8.0).max(8.0));
-    let y = m.at.y.clamp(8.0, (ui.h - h - 8.0).max(8.0));
-
-    let target = m.target.clone();
-    let mut body = col().w_full();
-    for (i, r) in items.iter().enumerate() {
-        if i > 0 && r.group != items[i - 1].group { body = body.child(popover::divider(t)); }
-        let ink = if r.danger { ui.danger() } else { t.text };
-        let id = r.id;
-        let target = target.clone();
-        body = body.child(popover::option(t, format!("card-menu/row/{i}"), &r.label,
-            Some(popover::glyph(r.glyph, ink)), m.lit == Some(i), r.danger.then_some(ui.danger()),
-            move |s: &mut State, inside| if let Some(open) = s.card_menu.as_mut() {
-                if inside { open.lit = Some(i) } else if open.lit == Some(i) { open.lit = None }
-            },
-            move |s: &mut State, tx: &mut Tx| {
-                close(s, tx);
-                pick(s, &target, id);
-            }));
-    }
-
-    let mut surface = popover::surface::<State>(&ui.k, t, MENU, "Menu", w)
-        .focusable(true).on_key(on_key).on_escape(close).child(body)
-        .absolute(x, y);
-    if !ui.reduced { surface = surface.transition(pop_transition()); }
-    layer.push(popover::scrim(SCRIM, close));
-    layer.push(surface);
+    let rows = items(&t, place, download);
+    if rows.is_empty() { return; }
+    let menu = popover::Menu::new("Menu", 256.0, popover::Anchor::Point(Vec2::new(press.x, press.y)), rows);
+    crate::menu::open(s, menu, crate::menu::Action::Card(t), tx);
 }
 
 pub fn pick(s: &mut State, t: &Target, id: &str) {

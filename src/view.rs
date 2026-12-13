@@ -60,9 +60,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         root = root.child(crate::player_view::player(s, p, lead).transition(pop_transition()));
     }
     let mut layer = Vec::new();
-    // The card's context menu is an in-app popover, not a native one: its scrim and surface
-    // sit above the page (and below any confirmation the menu asks for).
-    crate::card_menu::render(s, &ui, &mut layer);
+    // Every context menu (cards, downloads, the player's) is one in-app popover, not a native
+    // one: its scrim and surface sit above the page, below any confirmation it asks for.
+    crate::menu::render(s, &ui, &mut layer);
     crate::downloads_view::confirm(s, &ui, &mut layer);
     crate::card_menu::confirm(s, &ui.k, &mut layer);
     for e in layer { root = root.child(e); }

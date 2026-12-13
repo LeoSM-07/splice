@@ -11,6 +11,7 @@
 use rune::tok::{TextStyle, Theme};
 use rune::{Align, Color, El, Icon, Key, KeyEvent, Side, Spring, SpringPair, Transition, Tx, Vec2, col, el, icon, row, text};
 use rune_kit_core::Kit;
+use rune_kit_core::glyphs::{CHECK, CHEVRON_RIGHT};
 
 /// From the surface's edge to a row's highlight.
 pub const INSET: f32 = 4.0;
@@ -76,20 +77,112 @@ pub fn option<S: 'static>(
     hover: impl Fn(&mut S, bool) + 'static,
     pick: impl Fn(&mut S, &mut Tx) + 'static,
 ) -> El {
-    let ink = danger.unwrap_or(t.text);
-    row().key(key).role("menuitem").label(label.to_owned()).w_full().h(ROW_H).px(8.0).gap(10.0).items_center()
-        .radius(ROW_R).fill(if lit { t.control_track } else { Color::TRANSPARENT })
-        .transition(Transition::none())
-        .cursor(rune::Cursor::Pointer)
-        // Not `on_hover`: its commit would animate the highlight's fill from row to row.
-        .on_hover_change(move |s: &mut S, inside, tx: &mut Tx| { tx.instant(); hover(s, inside); })
-        .on_press(pick)
-        .children(lead)
-        .child(text(label.to_owned()).font(LABEL).color(ink).grow(1.0).shrink().min_w(0.0).truncate())
+    let mut row = Line::new(label);
+    if let Some(lead) = lead { row = row.lead(lead); }
+    line(t, key, row, lit, danger, hover, pick)
 }
 
 /// A row's 16 pt glyph, muted (or in the row's danger ink).
 pub fn glyph(g: &'static Icon, c: Color) -> El { icon(g, 16.0).color(c).a11y_hidden() }
+
+/// What a generic menu row shows beside its label: a leading glyph, a check mark when it's the
+/// current choice, and a chevron when it opens a submenu.
+pub struct Line<'a> {
+    pub label: &'a str,
+    pub lead: Option<El>,
+    pub checked: bool,
+    pub submenu: bool,
+}
+
+impl<'a> Line<'a> {
+    pub fn new(label: &'a str) -> Self { Line { label, lead: None, checked: false, submenu: false } }
+    pub fn lead(mut self, lead: El) -> Self { self.lead = Some(lead); self }
+    pub fn checked(mut self, on: bool) -> Self { self.checked = on; self }
+    pub fn submenu(mut self, on: bool) -> Self { self.submenu = on; self }
+}
+
+/// One action row with the generic menu's decorations. `hover` hears the pointer coming in
+/// (`true`) and leaving; `pick` runs on a press.
+#[allow(clippy::too_many_arguments)]
+pub fn line<S: 'static>(
+    t: &Theme,
+    key: String,
+    line: Line,
+    lit: bool,
+    danger: Option<Color>,
+    hover: impl Fn(&mut S, bool) + 'static,
+    pick: impl Fn(&mut S, &mut Tx) + 'static,
+) -> El {
+    let ink = danger.unwrap_or(t.text);
+    let mut r = row().key(key).role("menuitem").label(line.label.to_owned()).w_full().h(ROW_H).px(8.0).gap(10.0).items_center()
+        .radius(ROW_R).fill(if lit { t.control_track } else { Color::TRANSPARENT })
+        .transition(Transition::none())
+        .cursor(rune::Cursor::Pointer)
+        .on_hover_change(move |s: &mut S, inside, tx: &mut Tx| { tx.instant(); hover(s, inside); })
+        .on_press(pick)
+        .children(line.lead)
+        .child(text(line.label.to_owned()).font(LABEL).color(ink).grow(1.0).shrink().min_w(0.0).truncate());
+    if line.checked { r = r.child(icon(&CHECK, 14.0).color(if lit { t.text } else { t.text_secondary }).a11y_hidden()); }
+    if line.submenu { r = r.child(icon(&CHEVRON_RIGHT, 12.0).color(t.text_secondary).a11y_hidden()); }
+    r
+}
+
+// ── A generic menu model ──────────────────────────────────────────────────────────────
+//
+// Card menus, the downloads controls and the player's subtitle/settings menus share one model:
+// rows of ids and labels (optionally with a glyph, a check mark, a submenu, or danger ink) and
+// where the root opens. `crate::menu` draws it with the helpers above and maps its keys.
+
+/// A row in a generic menu.
+#[derive(Clone)]
+pub struct Item {
+    pub id: String,
+    pub label: String,
+    pub glyph: Option<&'static Icon>,
+    pub checked: bool,
+    pub danger: bool,
+    /// Rows with a different `group` than the one before get a hairline between them.
+    pub group: usize,
+    pub submenu: Vec<Item>,
+}
+
+impl Item {
+    pub fn new(id: impl Into<String>, label: impl Into<String>) -> Self {
+        Item { id: id.into(), label: label.into(), glyph: None, checked: false, danger: false, group: 0, submenu: Vec::new() }
+    }
+    pub fn glyph(mut self, g: &'static Icon) -> Self { self.glyph = Some(g); self }
+    pub fn checked(mut self, on: bool) -> Self { self.checked = on; self }
+    pub fn danger(mut self) -> Self { self.danger = true; self }
+    pub fn group(mut self, group: usize) -> Self { self.group = group; self }
+    pub fn submenu(mut self, rows: Vec<Item>) -> Self { self.submenu = rows; self }
+}
+
+/// Where a menu's root panel opens: at a pointer point, or on a side of an element's key (so
+/// the window keeps it on screen).
+#[derive(Clone)]
+pub enum Anchor {
+    Point(Vec2),
+    Element { key: String, side: Side, align: Align },
+}
+
+/// One open menu: its root rows, where it opened, the open submenu chain and the lit row of the
+/// deepest panel.
+#[derive(Clone)]
+pub struct Menu {
+    pub label: String,
+    pub width: f32,
+    pub anchor: Anchor,
+    pub rows: Vec<Item>,
+    /// The row chosen at each level that opened the next panel.
+    pub path: Vec<usize>,
+    pub lit: Option<usize>,
+}
+
+impl Menu {
+    pub fn new(label: impl Into<String>, width: f32, anchor: Anchor, rows: Vec<Item>) -> Self {
+        Menu { label: label.into(), width, anchor, rows, path: Vec::new(), lit: None }
+    }
+}
 
 /// A full-width hairline between groups, with the inset's room around it.
 pub fn divider(t: &Theme) -> El {
