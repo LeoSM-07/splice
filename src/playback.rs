@@ -52,6 +52,9 @@ pub struct Playing {
 }
 
 impl Playing {
+    /// Playing a downloaded file from disk, so there is no second quality to offer.
+    pub fn local(&self) -> bool { self.local }
+
     pub fn controls_visible(&self) -> bool {
         self.snap.paused || self.player.is_none() || self.error.is_some() || self.scrub.is_some()
             || self.queue_open || self.hover.is_some() || self.active.elapsed() < Duration::from_secs(3)
