@@ -92,6 +92,8 @@ pub struct Options {
     pub title: String,
     /// Tests: no audio device at all.
     pub silent: bool,
+    /// External subtitle files to load beside the video (saved with a download).
+    pub sub_files: Vec<String>,
 }
 
 fn cstr(s: &str) -> CString { CString::new(s).unwrap_or_default() }
@@ -126,6 +128,7 @@ impl Player {
             set("mute", "yes");
             set("volume", "0");
         }
+        if !opts.sub_files.is_empty() { set("sub-files", &opts.sub_files.join(":")); }
         if opts.start > 1.0 { set("start", &format!("{:.3}", opts.start)); }
         let rc = unsafe { mpv_initialize(raw) };
         if rc < 0 { unsafe { mpv_terminate_destroy(raw) }; return Err(format!("mpv: {}", error(rc))); }

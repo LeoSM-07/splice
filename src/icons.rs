@@ -4,7 +4,7 @@
 
 use rune::Icon;
 
-pub use rune_kit_core::glyphs::{CHECK, CHEVRON_LEFT, SEARCH};
+pub use rune_kit_core::glyphs::{CHECK, CHEVRON_LEFT, CLOSE, SEARCH};
 
 macro_rules! icon {
     ($id:ident, $name:literal, $body:expr) => {
@@ -18,3 +18,8 @@ icon!(TV, "playa-tv", r#"<rect x="1.75" y="3.5" width="12.5" height="8.5" rx="1.
 icon!(PLAY, "playa-play", r#"<path d="M4.5 2.75L13 8L4.5 13.25Z" fill="currentColor" stroke="currentColor" stroke-width="1" stroke-linejoin="round"/>"#);
 icon!(USER, "playa-user", r#"<circle cx="8" cy="5.5" r="2.75" stroke="currentColor" stroke-width="1.25" fill="none"/><path d="M2.75 13.75C3.5 11.25 5.5 10 8 10C10.5 10 12.5 11.25 13.25 13.75" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/>"#);
 icon!(REFRESH, "playa-refresh", r#"<path d="M13 8.25A5 5 0 1 1 11.35 4.5" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/><path d="M11.75 1.75V4.75H8.75" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#);
+icon!(DOWNLOAD, "playa-download", r#"<path d="M8 2.25V10M4.75 6.75L8 10L11.25 6.75" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round" stroke-linejoin="round"/><path d="M2.75 10.5V12.25C2.75 12.94 3.31 13.5 4 13.5H12C12.69 13.5 13.25 12.94 13.25 12.25V10.5" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/>"#);
+icon!(DOWNLOADED, "playa-downloaded", r#"<path d="M2.75 10.5V12.25C2.75 12.94 3.31 13.5 4 13.5H12C12.69 13.5 13.25 12.94 13.25 12.25V10.5" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/><path d="M4.75 6.25L7.1 8.6L11.5 3.5" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#);
+icon!(TRASH, "playa-trash", r#"<path d="M2.75 4.25H13.25M6.25 4.25V2.75H9.75V4.25M4 4.25L4.75 13.25H11.25L12 4.25" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round" stroke-linejoin="round"/><path d="M6.75 6.75V10.75M9.25 6.75V10.75" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/>"#);
+icon!(OFFLINE, "playa-offline", r#"<path d="M4.5 12.75H11.75C13.13 12.75 14.25 11.63 14.25 10.25C14.25 8.95 13.26 7.89 12 7.76C11.7 5.6 10 4 7.9 4C7.3 4 6.73 4.13 6.22 4.37M4.1 5.6C3.73 6.12 3.5 6.74 3.45 7.42C2.5 7.8 1.75 8.75 1.75 9.9C1.75 11.4 2.95 12.6 4.45 12.6" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round" stroke-linejoin="round"/><path d="M2.25 2.25L13.75 13.75" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/>"#);
+icon!(PAUSE, "playa-pause", r#"<rect x="3.75" y="2.75" width="3" height="10.5" rx="0.75" fill="currentColor"/><rect x="9.25" y="2.75" width="3" height="10.5" rx="0.75" fill="currentColor"/>"#);

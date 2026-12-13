@@ -42,6 +42,9 @@ pub struct Playing {
     started: bool,
     last_report: Instant,
     last_paused: bool,
+    /// Playing a downloaded file: positions are kept with the download, and reported later
+    /// when the server can't be reached.
+    local: bool,
 }
 
 impl Playing {
@@ -122,10 +125,12 @@ fn apply_sub_prefs(p: &Playing, prefs: &Prefs) {
 
 static INSTANCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-/// Plays `item_id` from `resume` seconds.
+/// Plays `item_id` from `resume` seconds: from its download when there is one.
 pub fn play(s: &mut State, item_id: String, title: String, subtitle: String, resume: f64) {
     if s.playing.is_some() { stop(s, None); }
     let Some(session) = s.session.clone() else { return };
+    let local = crate::downloads::local(s, &item_id);
+    let resume = crate::downloads::resume_for(s, &item_id).unwrap_or(resume);
     let surface = NativeSurface::new();
     if let Some(w) = &s.waker { surface.set_waker(w.clone()); }
     let instance = INSTANCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -135,41 +140,52 @@ pub fn play(s: &mut State, item_id: String, title: String, subtitle: String, res
         error: None, scrub: None, vol_scrub: None, active: Instant::now(), full_screen: false,
         meta: None, favorite: false, queue: Vec::new(), queue_open: false, hover: None, drag: None,
         last_scrub_seek: Instant::now(), sheets: Vec::new(),
-        started: false, last_report: Instant::now(), last_paused: false,
+        started: false, last_report: Instant::now(), last_paused: false, local: local.is_some(),
     });
     load_meta(s, instance, item_id.clone());
+    if let Some((path, media_source_id, subs)) = local {
+        if std::env::var_os("PLAYA_DEBUG").is_some() { eprintln!("playa: playing from disk {path}"); }
+        let pb = Playback { item_id, url: path, media_source_id, play_session_id: format!("playa-{instance}-{}", std::process::id()) };
+        begin(s, instance, Ok(pb), subs);
+        return;
+    }
     let handle = s.handle.clone();
     std::thread::spawn(move || {
         let r = api::playback(&session, &item_id);
         let Some(h) = handle else { return };
-        h.clone().update(move |s, _| {
-            let Some(p) = s.playing.as_mut().filter(|p| p.instance == instance) else { return };
-            match r {
-                Err(e) => p.error = Some(e),
-                Ok(pb) => {
-                    let opts = mpv::Options {
-                        url: pb.url.clone(),
-                        start: p.resume,
-                        title: p.title.clone(),
-                        silent: std::env::var_os("PLAYA_TEST_SILENT").is_some(),
-                    };
-                    let events = h.clone();
-                    let started = mpv::Player::start(opts, p.surface.clone(), move |ev| {
-                        events.update(move |s, tx| on_event(s, instance, ev, tx));
-                    });
-                    match started {
-                        Ok(player) => {
-                            p.player = Some(player);
-                            p.pb = Some(pb);
-                            apply_sub_prefs(p, &prefs());
-                        }
-                        Err(e) => p.error = Some(e),
-                    }
-                }
-            }
-        });
+        h.update(move |s, _| begin(s, instance, r, vec![]));
     });
 }
+
+/// Starts mpv on what `play` found to play.
+fn begin(s: &mut State, instance: u64, r: Result<Playback, String>, sub_files: Vec<String>) {
+    let Some(h) = s.handle.clone() else { return };
+    let Some(p) = s.playing.as_mut().filter(|p| p.instance == instance) else { return };
+    match r {
+        Err(e) => p.error = Some(e),
+        Ok(pb) => {
+            let opts = mpv::Options {
+                url: pb.url.clone(),
+                start: p.resume,
+                title: p.title.clone(),
+                silent: std::env::var_os("PLAYA_TEST_SILENT").is_some(),
+                sub_files,
+            };
+            let started = mpv::Player::start(opts, p.surface.clone(), move |ev| {
+                h.update(move |s, tx| on_event(s, instance, ev, tx));
+            });
+            match started {
+                Ok(player) => {
+                    p.player = Some(player);
+                    p.pb = Some(pb);
+                    apply_sub_prefs(p, &prefs());
+                }
+                Err(e) => p.error = Some(e),
+            }
+        }
+    }
+}
+
 
 /// Fetches the item's favourite flag, chapters and trickplay, then the series' episodes.
 fn load_meta(s: &mut State, instance: u64, item_id: String) {
@@ -349,6 +365,8 @@ pub fn stop(s: &mut State, tx: Option<&mut Tx>) {
     for u in p.sheets.drain(..) { s.images.remove(&u); s.requested.remove(&u); }
     if p.full_screen && let Some(tx) = tx { tx.set_full_screen(false); }
     let (session, player) = (s.session.clone(), p.player.take());
+    if p.local && let Some(pb) = &p.pb { crate::downloads::played(s, &pb.item_id.clone(), p.snap.time, p.snap.duration); }
+    let local = p.local;
     let stopped = match (&p.pb, p.started) {
         (Some(pb), true) => Some(json!({
             "ItemId": pb.item_id,
@@ -363,8 +381,19 @@ pub fn stop(s: &mut State, tx: Option<&mut Tx>) {
     std::thread::spawn(move || {
         drop(player);
         if let (Some(session), Some(body)) = (session, stopped) {
-            if let Err(e) = api::report(&session, "Playing/Stopped", body) { eprintln!("playa: report stopped: {e}"); }
-            if let Some(h) = handle { h.update(|s, _| crate::refresh_after_playback(s)); }
+            let r = api::report(&session, "Playing/Stopped", body.clone());
+            if let Err(e) = &r { eprintln!("playa: report stopped: {e}"); }
+            let Some(h) = handle else { return };
+            let item = body["ItemId"].as_str().unwrap_or_default().to_string();
+            match r {
+                Ok(()) => h.update(move |s, _| { crate::downloads::reported(s, &item); crate::refresh_after_playback(s) }),
+                // Watched offline: report it when the server is back.
+                Err(e) if local && api::unreachable(&e) => h.update(move |s, _| {
+                    let ms = body["MediaSourceId"].as_str().unwrap_or_default().to_string();
+                    crate::downloads::queue_report(s, item, ms, body["PositionTicks"].as_i64().unwrap_or(0));
+                }),
+                Err(_) => {}
+            }
         }
     });
 }

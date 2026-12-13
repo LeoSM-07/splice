@@ -1,5 +1,7 @@
 mod api;
 mod cache;
+mod downloads;
+mod downloads_view;
 mod icons;
 mod mpv;
 mod playback;
@@ -18,7 +20,7 @@ use std::time::{Duration, Instant};
 pub enum Load<T> { Loading, Ready(T), Failed(String) }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Tab { Home, Movies, Shows }
+pub enum Tab { Home, Movies, Shows, Downloads }
 
 #[derive(PartialEq, Eq)]
 pub enum Screen { Server, Login, Main }
@@ -108,6 +110,9 @@ pub struct State {
     pub index: Vec<Item>,
     /// The palette's server search: debounced, latest wins.
     search: rune::Latest<(String, Result<Vec<Item>, String>)>,
+    pub dl: downloads::Downloads,
+    /// The server didn't answer the last request: cached pages show, with a small indicator.
+    pub offline: bool,
     waker: Option<Waker>,
     /// Decoded images by URL, kept for the session: going back never re-decodes.
     pub images: HashMap<String, Image>,
@@ -151,6 +156,8 @@ impl State {
             palette: None,
             index: Vec::new(),
             search: rune::Latest::default().debounce(Duration::from_millis(200)),
+            dl: downloads::Downloads::default(),
+            offline: false,
             waker: None,
             images: HashMap::new(),
             fresh: HashMap::new(),
@@ -183,6 +190,7 @@ impl State {
         self.store = Some(cache::Store::new(&session.server, &session.user_id));
         self.session = Some(session);
         self.screen = Screen::Main;
+        downloads::open(self);
     }
 
     /// Runs `work` off the UI thread, then `done` back on it — unless the session changed.
@@ -226,7 +234,10 @@ impl State {
             store.write(&k, &v);
             Ok(v)
         }, move |s, r| {
-            if r.is_err() { s.fresh.remove(&key); }
+            match &r {
+                Err(e) => { s.fresh.remove(&key); if api::unreachable(e) { downloads::set_offline(s, true); } }
+                Ok(_) => downloads::set_offline(s, false),
+            }
             apply(s, r)
         });
     }
@@ -281,7 +292,7 @@ impl State {
         for url in urls {
             if !self.requested.insert(url.clone()) { continue; }
             if self.sync {
-                let bytes = cache::image_get(&url).or_else(|| {
+                let bytes = cache::image_get(&url).or_else(|| downloads::art_get(&url)).or_else(|| {
                     let b = api::bytes(&url).ok()?;
                     cache::image_put(&url, &b);
                     Some(b)
@@ -309,7 +320,7 @@ impl State {
                 std::thread::spawn(move || loop {
                     let (generation, url) = jobs.pop();
                     // Disk first; the network only for what was never fetched.
-                    let bytes = match cache::image_get(&url) {
+                    let bytes = match cache::image_get(&url).or_else(|| downloads::art_get(&url)) {
                         Some(b) => { debug_count(true); b }
                         None => match api::bytes(&url) {
                             Ok(b) => { debug_count(false); cache::image_put(&url, &b); b }
@@ -401,6 +412,7 @@ pub fn sign_in(s: &mut State) {
 
 pub fn sign_out(s: &mut State) {
     playback::stop(s, None);
+    downloads::close(s);
     let Some(mut session) = s.session.take() else { return };
     let old = session.clone();
     std::thread::spawn(move || api::sign_out(&old));
@@ -441,6 +453,10 @@ pub fn open_tab(s: &mut State, tab: Tab) {
     match tab {
         Tab::Home => load_home(s, false),
         Tab::Movies | Tab::Shows => load_libs(s, false),
+        Tab::Downloads => {
+            let urls = s.dl.entries.iter().flat_map(|e| [s.poster_url(e.poster.as_ref()), s.still_url(e.still.as_ref())]).flatten().collect();
+            s.want_urls(urls, false);
+        }
     }
 }
 
@@ -480,6 +496,7 @@ fn load_libs(s: &mut State, force: bool) {
 pub fn retry(s: &mut State) {
     match s.tab {
         Tab::Home => { s.home = None; load_home(s, true); }
+        Tab::Downloads => {}
         _ => {
             if matches!(s.libs, Some(Load::Failed(_))) { s.libs = None; }
             if let Some(lib) = current_library(s) {
@@ -494,6 +511,7 @@ pub fn retry(s: &mut State) {
 pub fn refresh(s: &mut State) {
     match s.tab {
         Tab::Home => load_home(s, true),
+        Tab::Downloads => {}
         _ => { load_libs(s, true); load_grid(s, true); }
     }
 }
@@ -671,6 +689,8 @@ pub fn open_item(s: &mut State, it: &Item) {
                 d.partial = false;
                 if i.kind == "Series" && (!was_series || d.seasons.is_none()) { load_seasons(s, false); }
             }
+            // Offline, what the card (or the download) knew stands in.
+            Err(e) if d.partial && api::unreachable(&e) => d.partial = false,
             Err(e) => if d.partial { d.info = Load::Failed(e) },
         }
     });
@@ -891,6 +911,7 @@ pub fn palette_results(s: &State) -> Vec<Row> {
         ("Home", Pick::Tab(Tab::Home)),
         ("Movies", Pick::Tab(Tab::Movies)),
         ("Shows", Pick::Tab(Tab::Shows)),
+        ("Downloads", Pick::Tab(Tab::Downloads)),
         ("Refresh", Pick::Refresh),
         ("Sign Out", Pick::SignOut),
     ] {
@@ -940,15 +961,15 @@ pub fn palette_pick(s: &mut State, index: usize, tx: &mut rune::Tx) {
     let _ = tx;
 }
 
-/// App keys: ⌘K (palette), ⌘1–3 (pages), then the player's.
+/// App keys: ⌘K (palette), ⌘1–4 (pages), then the player's.
 fn on_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
     match ev.key {
         rune::Key::Command('k') => { toggle_palette(s, tx); return true; }
         // ⌘[ goes back: out of the player, else off the detail page.
         rune::Key::Command('[') if s.playing.is_some() => { playback::stop(s, Some(tx)); return true; }
         rune::Key::Command('[') if s.detail.is_some() => { close_detail(s); return true; }
-        rune::Key::Command(c @ '1'..='3') if s.screen == Screen::Main && s.playing.is_none() => {
-            open_tab(s, [Tab::Home, Tab::Movies, Tab::Shows][(c as u8 - b'1') as usize]);
+        rune::Key::Command(c @ '1'..='4') if s.screen == Screen::Main && s.playing.is_none() => {
+            open_tab(s, [Tab::Home, Tab::Movies, Tab::Shows, Tab::Downloads][(c as u8 - b'1') as usize]);
             return true;
         }
         _ => {}
@@ -978,6 +999,7 @@ fn main() {
             s.search.set_waker(waker.clone());
             s.image_cache(Some(waker));
             s.start_image_pool();
+            if let Some(h) = s.handle.clone() { downloads::start_probe(h); }
             std::thread::spawn(cache::trim_images);
         }),
         scenes: &[
@@ -1042,6 +1064,29 @@ fn main() {
                 let id = std::env::var("PLAYA_TEST_ITEM").ok().or(first.map(|i| i.id));
                 let start = std::env::var("PLAYA_TEST_START").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
                 if let Some(id) = id { playback::play(s, id, "Test".into(), String::new(), start); }
+            }),
+            // Downloads PLAYA_TEST_ITEM (a movie or an episode): run with --realtime and PLAYA_DEBUG=1.
+            ("download", |s| {
+                scene_session(s);
+                s.sync = false;
+                let id = std::env::var("PLAYA_TEST_ITEM").unwrap_or_default();
+                let info = s.session.clone().and_then(|ss| api::info(&ss, &id).ok());
+                if let Some(info) = info { downloads::add(s, vec![downloads::movie(&info)]); }
+                open_tab(s, Tab::Downloads);
+            }),
+            // The saved session's downloads, continued (or played: PLAYA_TEST_ITEM), no sign-in.
+            ("downloads", |s| {
+                s.sync = false;
+                downloads::pump(s);
+                if s.session.is_some() { s.tab = Tab::Downloads; }
+                if let Ok(id) = std::env::var("PLAYA_TEST_ITEM") {
+                    let start = std::env::var("PLAYA_TEST_START").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
+                    playback::play(s, id, "Test".into(), String::new(), start);
+                    // PLAYA_TEST_STOP: leave the player after that many seconds (its Stopped report).
+                    if let (Some(secs), Some(h)) = (std::env::var("PLAYA_TEST_STOP").ok().and_then(|v| v.parse().ok()), s.handle.clone()) {
+                        std::thread::spawn(move || { std::thread::sleep(Duration::from_secs(secs)); h.update(|s, _| playback::stop(s, None)); });
+                    }
+                }
             }),
             ("paged", |s| {
                 scene_session(s);

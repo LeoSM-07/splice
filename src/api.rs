@@ -374,6 +374,62 @@ pub fn report(s: &Session, path: &str, body: Value) -> Result<(), String> {
     Ok(())
 }
 
+/// The `Authorization` header for `s`, for requests made outside this module (downloads).
+pub fn auth_header(s: &Session) -> String { auth(&s.device_id, s.token.as_deref()) }
+
+/// True when `e` (from `describe`) means the server couldn't be reached at all.
+pub fn unreachable(e: &str) -> bool { e.starts_with("Couldn't reach") }
+
+/// For downloads: no overall deadline (a file takes as long as it takes), only stalls fail.
+pub fn download_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(std::time::Duration::from_secs(10))
+        .timeout_read(std::time::Duration::from_secs(30))
+        .build()
+}
+
+pub fn describe_error(e: ureq::Error) -> String { describe(e) }
+
+/// What downloading an item needs: its media source, the file's extension and size, and the
+/// external text subtitles worth saving beside it (embedded ones come with the file).
+#[derive(Clone, Debug)]
+pub struct Source {
+    pub media_source_id: String,
+    pub ext: String,
+    pub size: u64,
+    /// (stream index, file extension, language)
+    pub subs: Vec<(i64, String, String)>,
+}
+
+pub fn source(s: &Session, item: &str) -> Result<Source, String> {
+    let v: Value = agent().post(&format!("{}/Items/{item}/PlaybackInfo?userId={}", s.server, s.user_id))
+        .set("Authorization", &auth(&s.device_id, s.token.as_deref()))
+        .send_json(serde_json::json!({ "UserId": s.user_id })).map_err(describe)?
+        .into_json().map_err(|e| e.to_string())?;
+    let src = &v["MediaSources"][0];
+    let ms = src["Id"].as_str().ok_or("This item has nothing to download.")?.to_string();
+    let from_path = src["Path"].as_str().and_then(|p| std::path::Path::new(p).extension()?.to_str().map(String::from));
+    let container = src["Container"].as_str().and_then(|c| c.split(',').next()).map(String::from);
+    let ext: String = from_path.or(container).unwrap_or_else(|| "mkv".into())
+        .chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase();
+    let subs = src["MediaStreams"].as_array().cloned().unwrap_or_default().iter()
+        .filter(|x| x["Type"] == "Subtitle" && x["IsExternal"] == true && x["IsTextSubtitleStream"] == true)
+        .filter_map(|x| {
+            let ext = match x["Codec"].as_str()? { "subrip" | "srt" => "srt", "ass" => "ass", "ssa" => "ssa", "webvtt" | "vtt" => "vtt", _ => return None };
+            Some((x["Index"].as_i64()?, ext.to_string(), x["Language"].as_str().unwrap_or("und").to_string()))
+        }).collect();
+    Ok(Source { media_source_id: ms, ext: if ext.is_empty() { "mkv".into() } else { ext }, size: src["Size"].as_u64().unwrap_or(0), subs })
+}
+
+/// The original file, as is (`static=true`): what downloads fetch, with HTTP ranges.
+pub fn file_url(s: &Session, item: &str, ms: &str) -> String {
+    format!("{}/Videos/{item}/stream?static=true&mediaSourceId={ms}&DeviceId={}", s.server, s.device_id)
+}
+
+pub fn subtitle_url(s: &Session, item: &str, ms: &str, index: i64, ext: &str) -> String {
+    format!("{}/Videos/{item}/{ms}/Subtitles/{index}/Stream.{ext}", s.server)
+}
+
 pub fn bytes(url: &str) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     let resp = agent().get(url).call().map_err(describe)?;
