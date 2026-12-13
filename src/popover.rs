@@ -13,14 +13,16 @@ use rune::{Align, Color, El, Icon, Key, KeyEvent, Side, Spring, SpringPair, Tran
 use rune_kit_core::Kit;
 use rune_kit_core::glyphs::{CHECK, CHEVRON_RIGHT};
 
-/// From the surface's edge to a row's highlight.
-pub const INSET: f32 = 4.0;
+/// From the surface's edge to a row's highlight, and the panel's padding above the first row,
+/// below the last and around separators (opencode's menus are tight).
+pub const INSET: f32 = 3.0;
 pub const ROW_R: f32 = 6.0;
-pub const ROW_H: f32 = 38.0;
+/// A row's height: about 1.7× the label's line height, opencode's compact rows.
+pub const ROW_H: f32 = 32.0;
 /// The surface's corner radius (a row's is `SURFACE_R - INSET`, concentric).
 pub const SURFACE_R: f32 = 10.0;
 /// A row's side padding, between its highlight and its icon/label.
-pub const ROW_PX: f32 = 14.0;
+pub const ROW_PX: f32 = 12.0;
 const LABEL: TextStyle = TextStyle::new(13.5, 450.0);
 
 fn is_dark(t: &Theme) -> bool { t.bg.to_oklab()[0] < 0.5 }
@@ -131,7 +133,7 @@ pub fn line<S: 'static>(
     let ink = danger.unwrap_or(t.text);
     // Inset from the panel edge (`mx`) so the highlight's rounding sits inside the surface's;
     // the row stretches to the remaining width in the menu's column.
-    let mut r = row().key(key).role("menuitem").label(line.label.to_owned()).h(ROW_H).mx(INSET).px(ROW_PX).gap(12.0).items_center()
+    let mut r = row().key(key).role("menuitem").label(line.label.to_owned()).h(ROW_H).mx(INSET).px(ROW_PX).gap(10.0).items_center()
         .radius(ROW_R).fill(if lit { hover_bg(t) } else { Color::TRANSPARENT })
         .transition(Transition::none())
         .cursor(rune::Cursor::Pointer)
