@@ -1,0 +1,517 @@
+//! Updates through GitHub Releases.
+//!
+//! A release publishes `latest.json`, a detached `latest.json.sig`, an `appcast.xml` for
+//! Sparkle-compatible clients, and the app's `.zip`/`.dmg`. `latest.json` names the release, its
+//! notes, and one archive per target with the archive's size and SHA-256. The signature is
+//! Ed25519 over the exact bytes of `latest.json`, made by a key that exists only in the release
+//! workflow's protected environment; the public half is stamped into the app's `Info.plist`
+//! (`PlayaUpdatePublicKey`). A compromised release asset therefore cannot become an update:
+//! neither a swapped manifest nor a swapped archive passes both this check and the Developer ID
+//! check the downloader does before swapping the bundle in.
+//!
+//! Updates stay off until a feed is configured: `PLAYA_RUNE_UPDATE_FEED` at runtime (or
+//! `PlayaUpdateFeed` in `Info.plist`), plus `PLAYA_RUNE_UPDATE_PUBKEY`/`PlayaUpdatePublicKey`.
+//! `PLAYA_RUNE_UPDATE_CHANNEL` (default `stable`) must match the manifest's channel.
+//!
+//! This module is the check half of the updater: fetch, verify, compare, and say what is newer.
+//! Downloading, verifying the bundle's code signature, staging beside the install, swapping with
+//! `renamex_np(RENAME_SWAP)`, relaunching, and rolling back are described in `docs/updates.md`.
+
+use base64::Engine as _;
+use ring::signature;
+use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use crate::State;
+use rune::Tx;
+
+/// The app this feed serves; a manifest for anything else is refused.
+const APP_ID: &str = "app.playa.rune";
+const SCHEMA: u32 = 1;
+/// A manifest is a few kilobytes; anything near this is a mistake or an attack.
+const MAX_MANIFEST: u64 = 128 * 1024;
+const MAX_SIGNATURE: u64 = 4 * 1024;
+/// No archive of this app should approach this; a larger one fails closed.
+const MAX_ARCHIVE: u64 = 2 * 1024 * 1024 * 1024;
+
+pub const FEED_ENV: &str = "PLAYA_RUNE_UPDATE_FEED";
+pub const KEY_ENV: &str = "PLAYA_RUNE_UPDATE_PUBKEY";
+pub const CHANNEL_ENV: &str = "PLAYA_RUNE_UPDATE_CHANNEL";
+pub const CHANNEL: &str = "stable";
+
+/// What a configured feed needs: where the manifest lives, the key that signs it, and the
+/// channel this build follows.
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub feed: String,
+    pub key: [u8; 32],
+    pub channel: String,
+}
+
+/// The running build, read from the bundle (or Cargo's own version when run from `cargo`).
+#[derive(Clone, Debug)]
+pub struct Running {
+    pub version: Version,
+    pub build: String,
+    pub commit: String,
+}
+
+/// A newer release the feed offers.
+#[derive(Clone, Debug)]
+pub struct Update {
+    pub version: String,
+    pub build: String,
+    pub notes_url: Option<String>,
+    pub target: Target,
+}
+
+/// The archive this Mac would download.
+#[derive(Clone, Debug)]
+pub struct Target {
+    pub name: String,
+    pub url: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub enum Check {
+    #[default]
+    Idle,
+    Checking,
+    Current(String),
+    Available(Update),
+    Failed(String),
+}
+
+/// The palette's update row and the last check, kept across commits.
+#[derive(Default)]
+pub struct Updates {
+    pub state: Check,
+}
+
+impl Updates {
+    /// The second line of the palette's "Check for Updates…" row.
+    pub fn info(&self) -> String {
+        match &self.state {
+            Check::Idle => "Update".into(),
+            Check::Checking => "Checking…".into(),
+            Check::Current(v) => format!("Up to date · {v}"),
+            Check::Available(u) => format!("{} available", u.version),
+            Check::Failed(_) => "Couldn't check".into(),
+        }
+    }
+
+    /// The full failure, for the row's tooltip (there is none yet) and the next UI that wants it.
+    pub fn failure(&self) -> Option<&str> {
+        match &self.state {
+            Check::Failed(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+/// Whether the palette offers the check, and why not when it doesn't.
+pub fn config() -> Result<Config, &'static str> {
+    let feed = setting(FEED_ENV, "PlayaUpdateFeed").ok_or("no update feed configured")?;
+    if !(feed.starts_with("https://") || feed.starts_with("file://")) {
+        return Err("the update feed must be HTTPS");
+    }
+    let raw = setting(KEY_ENV, "PlayaUpdatePublicKey").ok_or("no update public key configured")?;
+    let key = decode_key(&raw).ok_or("the update public key is not a 32-byte Ed25519 key")?;
+    let channel = setting(CHANNEL_ENV, "PlayaUpdateChannel").unwrap_or_else(|| CHANNEL.into());
+    Ok(Config { feed, key, channel })
+}
+
+/// True when a manual check can run; the palette dims the row otherwise.
+pub fn enabled() -> bool { config().is_ok() }
+
+/// A runtime environment variable wins over the bundle's `Info.plist` and the compile-time value.
+fn setting(env: &str, plist_key: &str) -> Option<String> {
+    std::env::var(env).ok().filter(|v| !v.trim().is_empty())
+        .or_else(|| plist_string(plist_key))
+        .or_else(|| match env {
+            FEED_ENV => option_env!("PLAYA_RUNE_UPDATE_FEED").map(str::to_owned),
+            KEY_ENV => option_env!("PLAYA_RUNE_UPDATE_PUBKEY").map(str::to_owned),
+            _ => None,
+        })
+        .map(|v| v.trim().to_owned())
+}
+
+// ── The running build ─────────────────────────────────────────────────────────────────
+
+/// Reads the version, build stamp and commit from the app bundle; from Cargo when `cargo run`.
+pub fn running() -> Running {
+    let version = plist_string("CFBundleShortVersionString")
+        .or_else(|| Some(env!("CARGO_PKG_VERSION").into()))
+        .and_then(|v| Version::parse(&v))
+        .unwrap_or(Version::ZERO);
+    Running {
+        version,
+        build: plist_string("CFBundleVersion").unwrap_or_default(),
+        commit: plist_string("PlayaGitCommit")
+            .or_else(|| option_env!("PLAYA_GIT_COMMIT").map(str::to_owned))
+            .unwrap_or_default(),
+    }
+}
+
+/// `.../PlayaRune.app/Contents/Info.plist` for the running executable, when there is one.
+fn bundle_plist() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let contents = exe.parent()?.parent()?;
+    (contents.file_name()? == "Contents")
+        .then(|| contents.join("Info.plist"))
+        .filter(|p| p.is_file())
+}
+
+/// A string from the bundle's XML `Info.plist`. The file is generated by the bundle script and
+/// holds only flat strings, so this stays a small lookup rather than a plist dependency.
+fn plist_string(key: &str) -> Option<String> {
+    let text = std::fs::read_to_string(bundle_plist()?).ok()?;
+    let marker = format!("<key>{key}</key>");
+    let at = text.find(&marker)? + marker.len();
+    let rest = text[at..].trim_start();
+    let value = rest.strip_prefix("<string>")?;
+    let end = value.find("</string>")?;
+    Some(unescape(value[..end].trim()))
+}
+
+fn unescape(s: &str) -> String {
+    s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")
+}
+
+// ── Versions ──────────────────────────────────────────────────────────────────────────
+
+/// A `major.minor.patch` version with an optional pre-release tail (`0.2.0-beta.2`). Ordering is
+/// semver's: numeric segments compare as numbers, and a pre-release sorts before its release.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Version {
+    core: [u64; 3],
+    pre: Vec<Segment>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Segment {
+    Num(u64),
+    Text(String),
+}
+
+impl Version {
+    pub const ZERO: Version = Version { core: [0, 0, 0], pre: Vec::new() };
+
+    pub fn parse(text: &str) -> Option<Version> {
+        let text = text.trim().strip_prefix('v').unwrap_or(text.trim());
+        let text = text.split('+').next()?;
+        let (core, pre) = match text.split_once('-') {
+            Some((core, pre)) => (core, Some(pre)),
+            None => (text, None),
+        };
+        let mut nums = core.split('.');
+        let major = nums.next()?.parse().ok()?;
+        let minor = nums.next().unwrap_or("0").parse().ok()?;
+        let patch = nums.next().unwrap_or("0").parse().ok()?;
+        if nums.next().is_some() { return None; }
+        let pre = match pre {
+            None => Vec::new(),
+            Some(pre) if pre.is_empty() => return None,
+            Some(pre) => pre.split('.').map(|s| match s.parse::<u64>() {
+                Ok(n) if s.chars().all(|c| c.is_ascii_digit()) => Segment::Num(n),
+                _ => Segment::Text(s.to_owned()),
+            }).collect(),
+        };
+        Some(Version { core: [major, minor, patch], pre })
+    }
+
+    pub fn is_newer_than(&self, other: &Version) -> bool { self > other }
+}
+
+impl std::fmt::Display for Version {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}.{}", self.core[0], self.core[1], self.core[2])?;
+        if !self.pre.is_empty() {
+            let tails: Vec<String> = self.pre.iter().map(|s| match s {
+                Segment::Num(n) => n.to_string(),
+                Segment::Text(t) => t.clone(),
+            }).collect();
+            write!(f, "-{}", tails.join("."))?;
+        }
+        Ok(())
+    }
+}
+
+impl Ord for Version {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        self.core.cmp(&other.core).then_with(|| match (self.pre.is_empty(), other.pre.is_empty()) {
+            // A release outranks any pre-release of the same core.
+            (true, true) => Ordering::Equal,
+            (true, false) => Ordering::Greater,
+            (false, true) => Ordering::Less,
+            (false, false) => {
+                for (a, b) in self.pre.iter().zip(&other.pre) {
+                    let ord = match (a, b) {
+                        (Segment::Num(a), Segment::Num(b)) => a.cmp(b),
+                        (Segment::Num(_), Segment::Text(_)) => Ordering::Less,
+                        (Segment::Text(_), Segment::Num(_)) => Ordering::Greater,
+                        (Segment::Text(a), Segment::Text(b)) => a.cmp(b),
+                    };
+                    if ord != Ordering::Equal { return ord; }
+                }
+                self.pre.len().cmp(&other.pre.len())
+            }
+        })
+    }
+}
+
+impl PartialOrd for Version {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> { Some(self.cmp(other)) }
+}
+
+// ── The feed ──────────────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Deserialize)]
+struct Manifest {
+    schema: u32,
+    app: String,
+    channel: String,
+    version: String,
+    #[serde(default)]
+    build: String,
+    #[serde(default)]
+    notes_url: Option<String>,
+    #[serde(default)]
+    minimum_system: Option<String>,
+    targets: BTreeMap<String, Asset>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct Asset {
+    url: String,
+    size: u64,
+    sha256: String,
+}
+
+pub enum Outcome {
+    Current(String),
+    Available(Update),
+}
+
+/// Fetches, authenticates, and compares the feed against the running build. Everything here is
+/// pure I/O plus `ring`'s verification, so it runs on the check thread.
+pub fn check_feed(config: &Config) -> Result<Outcome, String> {
+    let bytes = fetch(&config.feed, MAX_MANIFEST)?;
+    let signature = fetch(&format!("{}.sig", config.feed), MAX_SIGNATURE)?;
+    check_manifest(&bytes, &signature, config)
+}
+
+/// Verifies the detached signature over `bytes`, then compares the manifest with this build.
+/// Split from `check_feed` so a signed fixture can exercise it without a network.
+fn check_manifest(bytes: &[u8], signature: &[u8], config: &Config) -> Result<Outcome, String> {
+    let signature = decode_signature(signature)?;
+    signature::UnparsedPublicKey::new(&signature::ED25519, config.key)
+        .verify(bytes, &signature)
+        .map_err(|_| "the update feed's signature is not valid".to_owned())?;
+
+    let manifest: Manifest = serde_json::from_slice(bytes)
+        .map_err(|e| format!("the update feed is not a manifest ({e})"))?;
+    if manifest.schema != SCHEMA { return Err(format!("unsupported update manifest schema {}", manifest.schema)); }
+    if manifest.app != APP_ID { return Err("the update feed is for another app".into()); }
+    if manifest.channel != config.channel {
+        return Err(format!("the update feed is for the {} channel", manifest.channel));
+    }
+    let version = Version::parse(&manifest.version).ok_or("the update feed has no valid version")?;
+    let running = running();
+    if !version.is_newer_than(&running.version) {
+        let stamp = if running.build.is_empty() { running.commit } else { running.build };
+        let shown = if stamp.is_empty() { running.version.to_string() } else { format!("{} ({stamp})", running.version) };
+        return Ok(Outcome::Current(shown));
+    }
+    if let Some(min) = manifest.minimum_system.as_deref()
+        && Version::parse(min).is_some_and(|min| macos_version().is_some_and(|os| os < min))
+    {
+        return Err(format!("this update needs macOS {min}"));
+    }
+
+    let (name, asset) = target(&manifest.targets).ok_or("the update has no archive for this Mac")?;
+    validate_asset(asset)?;
+    if asset.url.starts_with("file://") && !config.feed.starts_with("file://") {
+        return Err("the update archive is not served over HTTPS".into());
+    }
+    Ok(Outcome::Available(Update {
+        version: manifest.version,
+        build: manifest.build,
+        notes_url: manifest.notes_url,
+        target: Target { name: name.to_owned(), url: asset.url.clone(), size: asset.size, sha256: asset.sha256.to_lowercase() },
+    }))
+}
+
+/// This Mac's archives, best first: a native build, then a universal one.
+fn targets() -> &'static [&'static str] {
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        &["macos-arm64", "macos-universal"]
+    } else if cfg!(target_os = "macos") {
+        &["macos-x64", "macos-universal"]
+    } else {
+        &[]
+    }
+}
+
+fn target(assets: &BTreeMap<String, Asset>) -> Option<(&'static str, &Asset)> {
+    targets().iter().find_map(|name| assets.get(*name).map(|a| (*name, a)))
+}
+
+fn validate_asset(asset: &Asset) -> Result<(), String> {
+    if !(asset.url.starts_with("https://") || asset.url.starts_with("file://")) {
+        return Err("the update archive is not served over HTTPS".into());
+    }
+    if asset.size == 0 || asset.size > MAX_ARCHIVE { return Err("the update archive has an impossible size".into()); }
+    if asset.sha256.len() != 64 || !asset.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("the update archive has no SHA-256".into());
+    }
+    Ok(())
+}
+
+fn macos_version() -> Option<Version> {
+    let out = std::process::Command::new("/usr/bin/sw_vers").arg("-productVersion").output().ok()?;
+    Version::parse(std::str::from_utf8(&out.stdout).ok()?.trim())
+}
+
+// ── Bytes and keys ───────────────────────────────────────────────────────────────────
+
+fn fetch(url: &str, cap: u64) -> Result<Vec<u8>, String> {
+    if let Some(path) = url.strip_prefix("file://") {
+        let bytes = std::fs::read(path).map_err(|e| format!("couldn't read the update feed ({e})"))?;
+        if bytes.len() as u64 > cap { return Err("the update feed is too large".into()); }
+        return Ok(bytes);
+    }
+    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(20)).build();
+    let response = agent.get(url)
+        .set("User-Agent", concat!("PlayaRune/", env!("CARGO_PKG_VERSION")))
+        .call()
+        .map_err(|e| format!("couldn't reach the update feed ({e})"))?;
+    let mut bytes = Vec::new();
+    response.into_reader().take(cap + 1).read_to_end(&mut bytes)
+        .map_err(|e| format!("couldn't read the update feed ({e})"))?;
+    if bytes.len() as u64 > cap { return Err("the update feed is too large".into()); }
+    Ok(bytes)
+}
+
+/// A signature asset may be raw base64, base64 with a trailing newline, or hex; accept all three.
+fn decode_signature(raw: &[u8]) -> Result<Vec<u8>, String> {
+    let text = std::str::from_utf8(raw).map_err(|_| "the update signature is not text")?.trim();
+    // A 64-byte signature is 128 hex digits; check that shape before base64, since hex digits
+    // are also a valid base64 alphabet.
+    if text.len() == 128 && text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return (0..text.len()).step_by(2).map(|i| u8::from_str_radix(&text[i..i + 2], 16).map_err(|_| "invalid update signature".into())).collect();
+    }
+    let engine = base64::engine::general_purpose::STANDARD;
+    if let Ok(bytes) = engine.decode(text) { return Ok(bytes); }
+    let no_pad = base64::engine::general_purpose::STANDARD_NO_PAD;
+    if let Ok(bytes) = no_pad.decode(text) { return Ok(bytes); }
+    Err("the update signature is not base64 or hex".into())
+}
+
+fn decode_key(text: &str) -> Option<[u8; 32]> {
+    let engine = base64::engine::general_purpose::STANDARD;
+    let bytes = engine.decode(text.trim())
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(text.trim()))
+        .ok()?;
+    bytes.try_into().ok()
+}
+
+// ── The palette's check ──────────────────────────────────────────────────────────────
+
+/// Starts a check on a thread and folds its answer into the palette's row. Safe to call with
+/// nothing configured: the row is disabled, and this stays a no-op.
+pub fn check(s: &mut State, tx: &mut Tx) {
+    let Ok(config) = config() else { return };
+    if matches!(s.updates.state, Check::Checking) { return; }
+    let Some(handle) = s.handle.clone() else {
+        // Headless scenes never open the palette; running inline keeps that path deterministic.
+        s.updates.state = settled(check_feed(&config));
+        return;
+    };
+    s.updates.state = Check::Checking;
+    tx.animated();
+    let started = std::thread::Builder::new().name("update-check".into()).spawn(move || {
+        let state = settled(check_feed(&config));
+        handle.update(move |s, tx| {
+            s.updates.state = state;
+            tx.animated();
+        });
+    });
+    if started.is_err() { s.updates.state = Check::Failed("couldn't start the check".into()); }
+}
+
+fn settled(result: Result<Outcome, String>) -> Check {
+    match result {
+        Ok(Outcome::Current(v)) => Check::Current(v),
+        Ok(Outcome::Available(u)) => Check::Available(u),
+        Err(e) => Check::Failed(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versions_order_like_semver() {
+        let p = Version::parse;
+        assert!(p("0.10.0") > p("0.9.9"));
+        assert!(p("1.0.0") > p("1.0.0-beta.2"));
+        assert!(p("1.0.0-beta.10") > p("1.0.0-beta.2"));
+        assert!(p("v2.0") == p("2.0.0"));
+        assert_eq!(p("0.1.0").unwrap().to_string(), "0.1.0");
+    }
+
+    #[test]
+    fn the_rfc_8032_signature_verifies() {
+        // RFC 8032 §7.1 test 1: an empty message, its public key and signature.
+        let key = hex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a");
+        let sig = hex("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b");
+        let key: [u8; 32] = key.try_into().unwrap();
+        signature::UnparsedPublicKey::new(&signature::ED25519, key).verify(b"", &sig).unwrap();
+        assert!(signature::UnparsedPublicKey::new(&signature::ED25519, key).verify(b"x", &sig).is_err());
+    }
+
+    #[test]
+    fn a_target_is_chosen_and_validated() {
+        let mut assets = BTreeMap::new();
+        assets.insert("macos-arm64".to_owned(), Asset {
+            url: "https://example.com/app.zip".into(),
+            size: 10,
+            sha256: "a".repeat(64),
+        });
+        assert!(target(&assets).is_some());
+        assert!(validate_asset(&assets["macos-arm64"]).is_ok());
+        let bad = Asset { url: "http://example.com/app.zip".into(), size: 10, sha256: "a".repeat(64) };
+        assert!(validate_asset(&bad).is_err());
+    }
+
+    #[test]
+    fn a_signed_manifest_offers_the_archive() {
+        // Generated once with `openssl genpkey -algorithm ed25519`; signed with `pkeyutl -rawin`.
+        const KEY: &str = "prR11AAZ1N2fKDUGkE50IuI9NDwO7ir8d19OX2nazTg=";
+        const SIG: &str = "jZVjQySHP5VCvimBepUu56GEErMVQrVNcVQEi5/BzjgwizIgUfqjEwfrfAVxkdwf1CAQDl9TF0qatZ9s9cKLBg==";
+        const JSON: &[u8] = br#"{"schema":1,"app":"app.playa.rune","channel":"stable","version":"0.2.0","build":"42","notes_url":"https://example.com/notes","targets":{"macos-arm64":{"url":"https://example.com/PlayaRune-0.2.0-macos-arm64.zip","size":123,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}}"#;
+        let config = Config { feed: "file:///unused".into(), key: decode_key(KEY).unwrap(), channel: "stable".into() };
+        let Outcome::Available(update) = check_manifest(JSON, SIG.as_bytes(), &config).unwrap() else {
+            panic!("expected an available update");
+        };
+        assert_eq!(update.version, "0.2.0");
+        assert_eq!(update.target.name, "macos-arm64");
+        assert_eq!(update.target.size, 123);
+
+        let mut tampered = JSON.to_vec();
+        tampered[20] ^= 1;
+        assert!(check_manifest(&tampered, SIG.as_bytes(), &config).is_err());
+    }
+
+    fn hex(s: &str) -> Vec<u8> {
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+    }
+}
