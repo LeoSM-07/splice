@@ -46,11 +46,11 @@ impl Kind {
             Kind::Online => &CIRCLE_CHECK,
         }
     }
-    /// The glyph's ink alone: a reconnect wears the online green, a drop stays neutral, as before.
-    /// The label stays neutral either way, and so does the rest of the pill.
+    /// The glyph's ink alone: a reconnect wears the online green, a drop the app's danger red.
+    /// The label stays neutral in both, and so do the pill's fill and shadow.
     fn glyph_color(self, ui: &Ui) -> Color {
         match self {
-            Kind::Offline => ui.t.text_secondary,
+            Kind::Offline => ui.danger(),
             Kind::Online => crate::view::online_green(),
         }
     }
