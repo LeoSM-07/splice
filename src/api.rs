@@ -22,7 +22,7 @@ pub struct Session {
     pub user_name: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Item {
     pub id: String,
     pub kind: String,
@@ -39,10 +39,17 @@ pub struct Item {
     pub logo: Option<(String, String)>,
     #[serde(default)]
     pub year: String,
+    /// BlurHashes for `image` and `backdrop`, drawn until the pictures arrive.
+    #[serde(default)]
+    pub image_hash: Option<String>,
+    #[serde(default)]
+    pub backdrop_hash: Option<String>,
+    #[serde(default)]
+    pub original: String,
 }
 
 /// One movie or series, for the detail page.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Info {
     pub id: String,
     pub kind: String,
@@ -58,6 +65,10 @@ pub struct Info {
     pub logo: Option<(String, String)>,
     /// Seconds to resume from (0 when not started).
     pub resume: f64,
+    #[serde(default)]
+    pub poster_hash: Option<String>,
+    #[serde(default)]
+    pub backdrop_hash: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -76,6 +87,8 @@ pub struct Episode {
     pub progress: Option<f64>,
     pub resume: f64,
     pub season: Option<u64>,
+    #[serde(default)]
+    pub still_hash: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -184,7 +197,16 @@ fn item(v: &Value) -> Item {
         (Some(y), _) => y.to_string(),
         _ => String::new(),
     };
-    Item { id: s("Id"), kind: s("Type"), series_id: opt("SeriesId"), season_id: opt("SeasonId"), title, sub, image, backdrop, logo, year }
+    let image_hash = image.as_ref().and_then(|(_, t)| blur(v, "Primary", t));
+    let backdrop_hash = backdrop.as_ref().and_then(|(_, t)| blur(v, "Backdrop", t));
+    Item { id: s("Id"), kind: s("Type"), series_id: opt("SeriesId"), season_id: opt("SeasonId"), title, sub, image, backdrop, logo, year,
+        image_hash, backdrop_hash, original: s("OriginalTitle") }
+}
+
+/// The BlurHash Jellyfin sent for an image of `kind` with `tag` (related items' images, a
+/// series' poster for its episode, sit in the same map).
+fn blur(v: &Value, kind: &str, tag: &str) -> Option<String> {
+    v["ImageBlurHashes"][kind][tag].as_str().map(String::from)
 }
 
 fn runtime(v: &Value) -> Option<String> {
@@ -221,6 +243,8 @@ pub fn info(s: &Session, id: &str) -> Result<Info, String> {
         logo: tag(&v, id, "Logo"),
         backdrop,
         resume: ticks(&v["UserData"]["PlaybackPositionTicks"]),
+        poster_hash: v["ImageTags"]["Primary"].as_str().and_then(|t| blur(&v, "Primary", t)),
+        backdrop_hash: v["BackdropImageTags"][0].as_str().or(v["ParentBackdropImageTags"][0].as_str()).and_then(|t| blur(&v, "Backdrop", t)),
         kind,
     })
 }
@@ -248,6 +272,7 @@ pub fn episodes(s: &Session, series: &str, season: &str) -> Result<Vec<Episode>,
             progress: ud["PlayedPercentage"].as_f64().filter(|p| *p > 0.0).map(|p| p / 100.0),
             resume: ticks(&ud["PlaybackPositionTicks"]),
             season: x["ParentIndexNumber"].as_u64(),
+            still_hash: x["ImageTags"]["Primary"].as_str().and_then(|t| blur(x, "Primary", t)),
             id,
         }
     }).collect())
@@ -262,6 +287,16 @@ pub fn home(s: &Session) -> Result<Vec<(String, Vec<Item>)>, String> {
         ("Next Up".into(), items(&get(s, &format!("/Shows/NextUp?userId={u}&Limit=24&{FIELDS}"))?)),
         ("Recently Added".into(), items(&get(s, &format!("/Items/Latest?userId={u}&Limit=24&{FIELDS}"))?)),
     ])
+}
+
+/// Every movie and series the user can see, lightly (names, years, poster tags and hashes):
+/// the palette searches it locally while the server answers.
+pub fn index(s: &Session) -> Result<Vec<Item>, String> {
+    let v = get(s, &format!(
+        "/Items?userId={}&IncludeItemTypes=Movie,Series&Recursive=true&SortBy=SortName&Fields=OriginalTitle,Status,EndDate&EnableImageTypes=Primary&ImageTypeLimit=1&EnableUserData=false",
+        s.user_id
+    ))?;
+    Ok(items(&v))
 }
 
 /// Movies and series whose names match `term` (the ⌘K palette).

@@ -11,6 +11,7 @@ use crate::{Detail, Grid, Load, Screen, State, Tab};
 use rune::tok::{self, TextStyle, Theme};
 use rune::{Color, Cx, El, Icon, PopupItem, PopupMenu, ScrollSpec, Spring, SpringPair, SurfaceFit, Transition, Tx, col, el, icon, row, text, text_input};
 use rune_kit_core::{IconButton, Kit, SegmentedControl};
+use std::collections::HashMap;
 
 const BODY: TextStyle = TextStyle::new(14.0, 400.0);
 const SMALL: TextStyle = TextStyle::new(12.5, 400.0);
@@ -34,7 +35,7 @@ fn sheet_transition() -> Transition { Transition::opacity().combined(Transition:
 fn pop_transition() -> Transition { Transition::opacity().combined(Transition::scale(0.98)).springs(springs()) }
 
 /// The theme plus what the view needs from the window.
-struct Ui { t: Theme, k: Kit, dark: bool, w: f32, h: f32 }
+struct Ui { t: Theme, k: Kit, dark: bool, w: f32, h: f32, reduced: bool }
 
 impl Ui {
     fn danger(&self) -> Color { if self.dark { Color::srgb(0xff6b6b) } else { Color::srgb(0xd92d20) } }
@@ -45,7 +46,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let dark = cx.system_dark();
     let (w, h) = cx.window_size();
     if crate::set_scale(cx.env().scale) { s.scale_changed(); }
-    let ui = Ui { t: tok::theme(dark), k: Kit::neutral(dark), dark, w, h };
+    let ui = Ui { t: tok::theme(dark), k: Kit::neutral(dark), dark, w, h, reduced: cx.is_reduced_motion() };
     let lead = cx.chrome_insets().leading;
     let page = match s.screen {
         Screen::Server | Screen::Login => setup(s, &ui),
@@ -91,14 +92,42 @@ fn input(ui: &Ui, key: &str, edit: &rune::TextEdit, placeholder: &str) -> El {
 }
 
 /// A picture from `images` once decoded, else `fallback` centred on a placeholder.
-fn picture(s: &State, ui: &Ui, url: Option<String>, fallback: &str) -> El {
-    let img = url.and_then(|u| s.images.get(&u));
-    let base = el().fill(ui.t.control_track).center();
-    match img {
-        Some(img) if img.is_ready() => base.pixels_fit(img.pixels(), SurfaceFit::Fill),
-        _ => base.child(text(fallback.chars().next().map(String::from).unwrap_or_default())
-            .font(H1).color(ui.t.text_secondary)),
+/// The BlurHash `hash` as a small decoded picture, made once per hash and kept: it's drawn the
+/// first frame a card shows, before (or without) the network.
+fn blur(s: &State, hash: Option<&String>) -> Option<rune::Image> {
+    thread_local! { static DECODED: std::cell::RefCell<HashMap<String, rune::Image>> = Default::default(); }
+    let hash = hash?;
+    DECODED.with(|m| {
+        if let Some(img) = m.borrow().get(hash) { return Some(img.clone()); }
+        let (w, h) = (24, 24);
+        let rgba = blurhash::decode(hash, w, h, 1.0).ok()?;
+        let img = s.decoder()?.rgba(w, h, rgba);
+        if m.borrow().len() > 4000 { m.borrow_mut().clear(); }
+        m.borrow_mut().insert(hash.clone(), img.clone());
+        Some(img)
+    })
+}
+
+/// How a decoded picture comes in over its placeholder: a fade, no movement.
+fn image_fade() -> Transition { Transition::opacity().springs(SpringPair::new(Spring::new(0.3, 0.0), Spring::new(0.25, 0.0))) }
+
+/// A picture: its BlurHash at once, the image fading in over it once decoded (a letter when
+/// there's neither).
+fn picture(s: &State, ui: &Ui, url: Option<String>, hash: Option<&String>, fallback: &str) -> El {
+    let img = url.as_ref().and_then(|u| s.images.get(u)).filter(|i| i.is_ready());
+    let placeholder = blur(s, hash);
+    let mut base = el().fill(ui.t.control_track).center();
+    match &placeholder {
+        Some(b) => base = base.child(el().key("pic/blur").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).pixels_fit(b.pixels(), SurfaceFit::Fill)),
+        None if img.is_none() => base = base.child(text(fallback.chars().next().map(String::from).unwrap_or_default())
+            .key("pic/letter").font(H1).color(ui.t.text_secondary)),
+        None => {}
     }
+    if let (Some(img), Some(url)) = (img, url) {
+        base = base.child(el().key(format!("pic/{url}")).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .pixels_fit(img.pixels(), SurfaceFit::Fill).transition(image_fade()));
+    }
+    base
 }
 
 // ── Setup ────────────────────────────────────────────────────────────────────────────
@@ -179,14 +208,19 @@ fn main(s: &State, ui: &Ui, lead: f32) -> El {
     // The band is the titlebar: it all drags the window but its controls, and starts after the
     // traffic lights. The pages' control sits in its middle, whatever is either side.
     let band = el().key("titlebar").w_full().h(BAR_H).window_drag()
-        .child(row().w_full().h_full().pl(16f32.max(lead + 10.0)).pr(12.0).items_center().gap(10.0)
-            .children(s.detail.as_ref().map(|_| swap("titlebar/back".into(),
-                IconButton::new(&icons::CHEVRON_LEFT).label("Back").help("Back (⌘[)")
-                    .on_press(|s: &mut State| crate::close_detail(s)).build(&ui.k))))
-            .child(col().gap(1.0).shrink().min_w(0.0).max_w((ui.w / 2.0 - 140.0).max(80.0))
-                .child(text("Playa").font(STRONG).color(t.text))
-                .child(text(context).key("titlebar/context").font(SMALL).color(t.text_secondary).truncate()))
-            .child(el().grow(1.0))
+        // Every child keeps one key, so the chevron coming or going only slides the title over
+        // (its layout spring) and never re-creates it; only the subtitle's words crossfade.
+        .child(row().key("titlebar/row").w_full().h_full().pl(16f32.max(lead + 10.0)).pr(12.0).items_center().gap(10.0)
+            .children(s.detail.as_ref().map(|_| IconButton::new(&icons::CHEVRON_LEFT).label("Back").help("Back (⌘[)")
+                .on_press(|s: &mut State| crate::close_detail(s)).build(&ui.k)
+                .key("titlebar/back")
+                .transition(Transition::opacity().combined(Transition::offset(-6.0, 0.0)).springs(springs()))))
+            .child(col().key("titlebar/title").gap(1.0).shrink().min_w(0.0).max_w((ui.w / 2.0 - 140.0).max(80.0))
+                .motion(Spring::new(0.22, 0.0))
+                .child(text("Playa").key("titlebar/app").font(STRONG).color(t.text))
+                .child(el().key("titlebar/context").w_full().h(16.0)
+                    .child(swap(format!("titlebar/context/{context}"), text(context.as_str()).font(SMALL).color(t.text_secondary).truncate()))))
+            .child(el().key("titlebar/spacer").grow(1.0))
             .child(search_trigger(ui))
             .child(account))
         .child(row().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().child(tabs));
@@ -249,7 +283,8 @@ fn palette(s: &State, ui: &Ui) -> El {
         .placeholder("Search movies and shows, or jump to a page…", t.text_secondary).color(t.text)
         .single_line().grow(1.0).h(44.0).align_y(rune::Align::Center)
         .on_edit(|s: &mut State| &mut s.palette.as_mut().unwrap().query)
-        .on_input_change(|s: &mut State, _: &mut Tx| crate::palette_query_changed(s))
+        // Typing lands at once in Rune unless asked; the rows it adds and drops should move.
+        .on_input_change(|s: &mut State, tx: &mut Tx| { tx.animated(); crate::palette_query_changed(s) })
         .on_input_key(|s: &mut State, ev: &rune::KeyEvent, _: &mut Tx| match ev.key {
             rune::Key::Down => { crate::palette_move(s, 1); true }
             rune::Key::Up => { crate::palette_move(s, -1); true }
@@ -272,7 +307,7 @@ fn palette(s: &State, ui: &Ui) -> El {
         }
         if i == p.sel { hl_y = Some(y); }
         let thumb: El = match &r.pick {
-            crate::Pick::Item(_) => picture(s, ui, s.poster_url(r.image.as_ref()), &r.label).size(26.0, 39.0).radius(4.0).clip_rounded(4.0),
+            crate::Pick::Item(_) => picture(s, ui, s.poster_url(r.image.as_ref()), r.hash.as_ref(), &r.label).size(26.0, 39.0).radius(4.0).clip_rounded(4.0),
             crate::Pick::Tab(tab) => el().size(26.0, 26.0).center().child(icon(match tab { Tab::Home => &icons::HOME, Tab::Movies => &icons::FILM, Tab::Shows => &icons::TV }, 15.0).color(t.text_secondary)),
             _ => el().size(26.0, 26.0).center().child(icon(&icons::REFRESH, 15.0).color(t.text_secondary)),
         };
@@ -288,13 +323,15 @@ fn palette(s: &State, ui: &Ui) -> El {
     }
     let searching = term.chars().count() >= 2;
     // Below the rows: placeholders on the first search, else what there is to say.
+    let has_items = results.iter().any(|r| matches!(r.pick, crate::Pick::Item(_)));
     let note = match (&p.hits, p.waiting) {
+        _ if has_items => None,
         (None, true) => Some(swap("palette/skeleton".into(), (0..3).fold(col().w_full(), |c, i| c.child(
             row().key(format!("palette/skeleton/{i}")).h(PALETTE_ROW_H).px(10.0).gap(11.0).items_center()
                 .child(bar(ui, 26.0, 39.0).radius(4.0))
                 .child(col().gap(7.0).child(bar(ui, if i == 1 { 150.0 } else { 210.0 }, 11.0)).child(bar(ui, 70.0, 9.0))))))),
         (Some(Err(_)), false) if searching => Some(swap("palette/error".into(), text("Couldn’t search right now.").font(SMALL).color(ui.danger()).px(10.0).py(10.0))),
-        (Some(Ok(items)), false) if searching && items.iter().all(|i| i.kind != "Movie" && i.kind != "Series") =>
+        (Some(Ok(_)), false) if searching =>
             Some(swap(format!("palette/none/{}", p.hits_term), text(format!("No results for “{}”", p.hits_term)).font(SMALL).color(t.text_secondary).px(10.0).py(10.0))),
         _ => None,
     };
@@ -304,7 +341,8 @@ fn palette(s: &State, ui: &Ui) -> El {
     }
     // Last results stay, dimmed, until the newer ones land.
     let mut list = list;
-    if p.waiting && p.hits.is_some() { list = list.opacity(0.5); }
+    // Local matches show at once; only a stale server answer with nothing local dims.
+    if p.waiting && p.hits.is_some() && !has_items { list = list.opacity(0.5); }
     rows = rows.child(col().w_full().child(list).children(note));
 
     let card = col().key("palette/card").w(560.0).radius(14.0).fill(t.card).border(1.0, t.card_border)
@@ -412,7 +450,7 @@ fn poster(s: &State, ui: &Ui, scope: &str, it: &Item, w: f32) -> El {
     let (card, hover) = (it.clone(), it.clone());
     col().key(format!("poster/{scope}/{}", it.id)).role("button").label(it.title.as_str()).focusable(true)
         .w(w).gap(6.0)
-        .child(picture(s, ui, url, &it.title).size(w, w * 1.5).radius(8.0).clip_rounded(8.0))
+        .child(picture(s, ui, url, it.image_hash.as_ref(), &it.title).size(w, w * 1.5).radius(8.0).clip_rounded(8.0))
         .child(text(it.title.as_str()).font(BODY).color(ui.t.text).truncate())
         .child(text(it.sub.as_str()).font(SMALL).color(ui.t.text_secondary).truncate())
         .cursor(rune::Cursor::Pointer)
@@ -474,11 +512,15 @@ fn hero(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
     let full = s.backdrop_url(info.backdrop.as_ref());
     let low = s.backdrop_low_url(info.backdrop.as_ref());
     let mut stage = el().key("detail/hero").w_full().h(hero_h).fill(t.control_track);
+    // BlurHash, then the small backdrop, then the full one: each fades in over the last.
+    if let Some(b) = blur(s, info.backdrop_hash.as_ref()) {
+        stage = stage.child(el().key("hero/blur").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).pixels_fit(b.pixels(), SurfaceFit::Fill));
+    }
     let shown = ready(full.clone()).map(|i| (full.clone().unwrap_or_default(), i))
         .or_else(|| ready(low.clone()).map(|i| (low.clone().unwrap_or_default(), i)));
     if let Some((url, img)) = shown {
-        stage = stage.child(swap(format!("hero/{url}"), el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .pixels_fit(img.pixels(), SurfaceFit::Fill)));
+        stage = stage.child(el().key(format!("hero/{url}")).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .pixels_fit(img.pixels(), SurfaceFit::Fill).transition(image_fade()));
     }
     let scrim = el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .linear_gradient(std::f32::consts::PI, [(0.0, t.card.alpha(0.0)), (0.55, t.card.alpha(0.55)), (1.0, t.card)]);
@@ -512,7 +554,7 @@ fn hero(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
         swap(format!("genres/{genres}"), text(genres).font(SMALL).color(t.text_secondary).truncate())
     });
 
-    let poster = picture(s, ui, s.poster_url(info.poster.as_ref()), &info.title)
+    let poster = picture(s, ui, s.poster_url(info.poster.as_ref()), info.poster_hash.as_ref(), &info.title)
         .key("detail/poster").size(140.0, 210.0).radius(8.0).clip_rounded(8.0);
     let block = col().gap(10.0).shrink().grow(1.0).min_w(0.0).child(title_box).child(meta_line).child(genre_line);
     let over = row().pin(Some(32.0), None, Some(32.0), Some(24.0)).gap(24.0).items_end().child(poster).child(block);
@@ -598,11 +640,16 @@ fn seasons(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
         Some(Load::Failed(e)) => swap("seasons/failed".into(), row().h(CHIP_ROW_H).gap(10.0).items_center()
             .child(text(e.as_str()).font(SMALL).color(ui.danger()))
             .child(button(ui, "seasons-retry", "Retry", false).h(26.0).on_press(|s: &mut State| crate::retry_detail(s)))),
-        Some(Load::Ready(list)) => swap("seasons/list".into(), list.iter().fold(row().gap(8.0).flex_wrap(), |r, season| {
-            let id = season.id.clone();
-            r.child(chip(ui, format!("season/{}", season.id), &season.name, d.season.as_ref() == Some(&season.id))
-                .on_press(move |s: &mut State| crate::pick_season(s, id.clone())))
-        })),
+        // The kit's segmented control: its raised pill slides to the picked season, and the row
+        // scrolls sideways to keep it in sight when there are many.
+        Some(Load::Ready(list)) => {
+            let names: Vec<&str> = list.iter().map(|x| x.name.as_str()).collect();
+            let ids: Vec<String> = list.iter().map(|x| x.id.clone()).collect();
+            let at = d.season.as_ref().and_then(|id| ids.iter().position(|x| x == id));
+            swap("seasons/list".into(), el().max_w_full().child(SegmentedControl::new(&names, at).label("Seasons").fit().scrolls(true)
+                .on_pick(move |s: &mut State, i: usize, _: &mut Tx| if let Some(id) = ids.get(i) { crate::pick_season(s, id.clone()) })
+                .build(&ui.k)))
+        }
     });
     let series = info.title.clone();
     let (shown, stale) = shown_episodes(d);
@@ -611,21 +658,35 @@ fn seasons(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
         (_, Some(e)) => swap("eps/failed".into(), col().w_full().h(EP_ROW_H).center().gap(10.0)
             .child(text(e).font(SMALL).color(ui.danger()))
             .child(button(ui, "eps-retry", "Retry", false).h(30.0).on_press(|s: &mut State| crate::retry_detail(s)))),
-        (Some(list), None) if list.is_empty() => swap("eps/empty".into(), el().w_full().h(EP_ROW_H).center()
+        (Some(list), None) if list.is_empty() => swap(format!("eps/empty/{}", d.season.clone().unwrap_or_default()), el().w_full().h(EP_ROW_H).center()
             .child(text("No episodes.").font(SMALL).color(t.text_secondary))),
         (Some(list), None) => {
             // The season before stays, dimmed and still, until the picked one arrives.
             let key = if stale { d.prev_season.clone() } else { d.season.clone() }.unwrap_or_default();
             let mut c = list.iter().fold(col().w_full().gap(18.0), |c, e| c.child(episode(s, ui, e, &series)));
             if stale { c = c.opacity(0.45).inert(); }
-            swap(format!("eps/{key}"), c)
+            c.key(format!("eps/{key}"))
         }
         (None, None) => swap("eps/wait".into(), (0..3).fold(col().w_full().gap(18.0), |c, i| c.child(episode_placeholder(ui, i)))),
     };
     col().w_full().px(32.0).pt(28.0).gap(18.0)
         .child(text("Episodes").font(H2).color(t.text))
         .child(picker)
-        .child(el().key("detail/episodes").w_full().child(eps))
+        .child(season_slide(ui, d, eps))
+}
+
+/// Seasons turn like pages: a later one slides in from the right as the old list leaves to the
+/// left (an earlier one the other way), on the pages' spring. The parent sets the exit, so the
+/// leaving list goes the way of the switch that removed it. Reduce Motion: at once.
+fn season_slide(ui: &Ui, d: &Detail, eps: El) -> El {
+    let by = 48.0 * d.season_dir;
+    let (enter, exit) = if ui.reduced {
+        (Transition::none(), Transition::none())
+    } else {
+        (Transition::offset(by, 0.0).combined(Transition::opacity()).springs(springs()),
+         Transition::offset(-by, 0.0).combined(Transition::opacity()).springs(springs()))
+    };
+    el().key("detail/episodes").w_full().clip_rounded(0.0).child_exit(exit).child(eps.transition(enter))
 }
 
 /// An episode row's shape, with grey where its picture and words will be.
@@ -638,7 +699,7 @@ fn episode_placeholder(ui: &Ui, i: usize) -> El {
 fn episode(s: &State, ui: &Ui, e: &Episode, series: &str) -> El {
     let t = &ui.t;
     let (w, h) = (STILL_W, STILL_H);
-    let mut still = picture(s, ui, s.still_url(e.still.as_ref()), &e.title)
+    let mut still = picture(s, ui, s.still_url(e.still.as_ref()), e.still_hash.as_ref(), &e.title)
         .size(w, h).radius(6.0).clip_rounded(6.0);
     if let Some(p) = e.progress.filter(|_| !e.played) {
         still = still
