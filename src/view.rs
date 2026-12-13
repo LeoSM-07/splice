@@ -401,6 +401,9 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
     // titlebar, tabs and all — which read as the entire page animating in rather than its content.
     let mut shell = el().w_full().h_full().transition(Transition::none())
         .child(col().w_full().h_full().child(band).child(panel));
+    // The foot-of-window notice sits over the page, under the palette, the search popover and
+    // the account menu (each added below).
+    shell = shell.child(crate::toast::layer(s, ui));
     if s.palette.is_some() {
         shell = shell.child(palette(s, ui));
     }
