@@ -318,7 +318,7 @@ fn subs_menu(s: &mut State, tx: &mut Tx) {
         rows.push(popover::Item::new(t.id.to_string(), t.label()).checked(t.selected));
     }
     let menu = popover::Menu::new("Subtitles", 240.0,
-        popover::Anchor::Element { key: "player/subs".into(), side: Side::Top, align: Align::End }, rows);
+        popover::Anchor::Element { key: "player/subs".into(), side: Side::Top, align: Align::End }, rows).instant();
     crate::menu::open(s, menu, crate::menu::Action::Subs, tx);
 }
 
@@ -348,7 +348,7 @@ fn settings_menu(s: &mut State, tx: &mut Tx) {
         popover::Item::new("sub:place", "Subtitle Position").group(2).submenu(place),
     ]);
     let menu = popover::Menu::new("Settings", 260.0,
-        popover::Anchor::Element { key: "player/settings".into(), side: Side::Top, align: Align::End }, rows);
+        popover::Anchor::Element { key: "player/settings".into(), side: Side::Top, align: Align::End }, rows).instant();
     crate::menu::open(s, menu, crate::menu::Action::Settings, tx);
 }
 

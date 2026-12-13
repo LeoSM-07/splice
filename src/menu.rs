@@ -36,10 +36,12 @@ pub struct Open {
     pub action: Action,
 }
 
-/// Opens `menu`, whose picks go through `action`.
+/// Opens `menu`, whose picks go through `action`. Context menus mount fully formed in the press's
+/// frame: only the colour motion is set up for an animated popover.
 pub fn open(s: &mut State, menu: Menu, action: Action, tx: &mut Tx) {
+    let animate = menu.animate;
     s.menu = Some(Open { menu, action });
-    popover::opening(tx);
+    if animate { popover::opening(tx); } else { tx.instant(); }
     tx.focus_when_shown(ROOT, false);
 }
 
@@ -222,18 +224,19 @@ pub fn render(s: &State, ui: &Ui, layer: &mut Vec<El>) {
             body = body.child(row);
         }
 
-        // Anchored surfaces grow out of their anchor on the shared popup spring; Reduce Motion
-        // places them at once, with no movement.
+        // A right-click menu mounts fully formed; an animated popover grows out of its anchor on
+        // the shared spring. Reduce Motion also places them at once, with no movement.
+        let animate = menu.animate && !ui.reduced;
         let anchored = |surface: El, key: &str, side: Side, align: Align, gap: f32| {
-            if ui.reduced { surface.anchored_fit(key.to_owned(), side, align, gap).anchored_round() }
-            else { popover::place(surface, key, side, align, gap) }
+            if animate { popover::place(surface, key, side, align, gap) }
+            else { surface.anchored_fit(key.to_owned(), side, align, gap).anchored_round() }
         };
         let surface = popover::surface::<State>(&ui.k, t, &format!("menu/{p}"), &menu.label, menu.width).child(body);
         let surface = if p == 0 {
             let surface = surface.focusable(true).on_key(on_key).on_escape(close);
             match (&menu.anchor, point) {
                 (Anchor::Element { key, side, align }, _) => anchored(surface, key, *side, *align, 6.0),
-                (_, Some(at)) if ui.reduced => surface.absolute(at.x, at.y),
+                (_, Some(at)) if !animate => surface.absolute(at.x, at.y),
                 (_, Some(at)) => surface.absolute(at.x, at.y).transition(crate::view::pop_transition()),
                 _ => surface,
             }
