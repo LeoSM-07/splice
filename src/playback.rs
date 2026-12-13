@@ -160,6 +160,8 @@ pub fn play(s: &mut State, item_id: String, title: String, subtitle: String, res
 /// Starts mpv on what `play` found to play.
 fn begin(s: &mut State, instance: u64, r: Result<Playback, String>, sub_files: Vec<String>) {
     let Some(h) = s.handle.clone() else { return };
+    // Couldn't reach the server for the stream: notice the outage behind the player too.
+    if matches!(&r, Err(e) if api::unreachable(e)) { crate::downloads::set_offline(s, true); }
     let Some(p) = s.playing.as_mut().filter(|p| p.instance == instance) else { return };
     match r {
         Err(e) => p.error = Some(e),
@@ -353,9 +355,17 @@ fn report(s: &mut State, path: &'static str, event: Option<&str>) {
         "CanSeek": true,
     });
     if let Some(e) = event { body["EventName"] = json!(e); }
+    let handle = s.handle.clone();
     std::thread::spawn(move || {
         if std::env::var_os("PLAYA_DEBUG").is_some() { eprintln!("playa: report {path} {}", body["PositionTicks"]); }
-        if let Err(e) = api::report(&session, path, body) { eprintln!("playa: report {path}: {e}"); }
+        if let Err(e) = api::report(&session, path, body) {
+            eprintln!("playa: report {path}: {e}");
+            // A report that couldn't reach the server is an outage signal too; the shell swaps
+            // behind the player, which keeps playing what it already has.
+            if api::unreachable(&e) && let Some(h) = handle {
+                h.update(|s, tx| if !s.offline { tx.animated(); crate::downloads::set_offline(s, true) });
+            }
+        }
     });
 }
 
@@ -393,8 +403,12 @@ pub fn stop(s: &mut State, tx: Option<&mut Tx>) {
                     crate::downloads::queue_report(s, item, ms, body["PositionTicks"].as_i64().unwrap_or(0));
                 }),
                 // The report didn't land (a busy server, an error): the player still closed and
-                // Home reappeared, so refetch it instead of leaving it stale.
-                Err(_) => h.update(move |s, _| crate::refresh_after_playback(s)),
+                // Home reappeared, so refetch it instead of leaving it stale. If the server was
+                // unreachable, the app drops into its offline shell now rather than at the probe.
+                Err(e) => h.update(move |s, tx| {
+                    if api::unreachable(&e) { tx.animated(); crate::downloads::set_offline(s, true); }
+                    crate::refresh_after_playback(s)
+                }),
             }
         }
     });

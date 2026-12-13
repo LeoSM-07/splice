@@ -311,14 +311,25 @@ fn setup(s: &State, ui: &Ui) -> El {
 
 fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
     let t = &ui.t;
-    let tab_index = match s.tab { Tab::Home => 0, Tab::Movies => 1, Tab::Shows => 2, Tab::Downloads => 3 };
-    let tabs = SegmentedControl::new(&["Home", "Movies", "Shows", "Downloads"], Some(tab_index))
-        .icons(&[Some(&icons::HOME), Some(&icons::FILM), Some(&icons::TV), Some(&icons::DOWNLOAD)])
-        .label("Pages")
-        .as_tabs()
-        .fit()
-        .on_pick(|s: &mut State, i: usize, _: &mut Tx| crate::open_tab(s, [Tab::Home, Tab::Movies, Tab::Shows, Tab::Downloads][i]))
-        .build(&ui.k);
+    // Offline the app is just Downloads: one segment, no dead Home / Movies / Shows tabs.
+    let tabs = if s.offline {
+        SegmentedControl::new(&["Downloads"], Some(0))
+            .icons(&[Some(&icons::DOWNLOAD)])
+            .label("Page")
+            .as_tabs()
+            .fit()
+            .on_pick(|s: &mut State, _: usize, _: &mut Tx| crate::open_tab(s, Tab::Downloads))
+            .build(&ui.k)
+    } else {
+        let tab_index = match s.tab { Tab::Home => 0, Tab::Movies => 1, Tab::Shows => 2, Tab::Downloads => 3 };
+        SegmentedControl::new(&["Home", "Movies", "Shows", "Downloads"], Some(tab_index))
+            .icons(&[Some(&icons::HOME), Some(&icons::FILM), Some(&icons::TV), Some(&icons::DOWNLOAD)])
+            .label("Pages")
+            .as_tabs()
+            .fit()
+            .on_pick(|s: &mut State, i: usize, _: &mut Tx| crate::open_tab(s, [Tab::Home, Tab::Movies, Tab::Shows, Tab::Downloads][i]))
+            .build(&ui.k)
+    };
 
     // The window's context: only a detail page's title, since the pages carry their own big
     // titles and needn't repeat them here. The line stays reserved either way, so the app's
@@ -434,7 +445,7 @@ fn nav_search_popover(s: &State, ui: &Ui) -> El {
     let note = if !searching {
         Some(swap(format!("nav-search/typing/{term}"), text("Keep typing to search…").font(SMALL).color(t.text_secondary).px(10.0).py(10.0)))
     } else {
-        search_note(ui, &n.search, has_items, &term, "nav-search")
+        search_note(ui, &n.search, has_items, &term, "nav-search", s.offline)
     };
     let dim = n.search.waiting && n.search.hits.is_some() && !has_items;
     let rows = result_rows(s, ui, &results, n.sel, "nav-search", crate::nav_hover, crate::nav_pick, dim, note);
@@ -444,7 +455,7 @@ fn nav_search_popover(s: &State, ui: &Ui) -> El {
             .border_sides([0.0, 0.0, 1.0, 0.0], t.separator)
             .child(icon(&icons::SEARCH, 14.0).color(t.text_secondary).a11y_hidden())
             .child(text_input(&n.search.query, BODY).key(crate::NAV_POPOVER_INPUT).label("Search")
-                .placeholder("Search movies and shows…", t.text_secondary).color(t.text)
+                .placeholder(if s.offline { "Search your downloads…" } else { "Search movies and shows…" }, t.text_secondary).color(t.text)
                 .single_line().grow(1.0).h(28.0).align_y(rune::Align::Center)
                 .select_all_on_focus(true)
                 .on_edit(|s: &mut State| &mut s.nav_search.search.query)
@@ -475,12 +486,15 @@ fn nav_search_popover(s: &State, ui: &Ui) -> El {
 }
 
 /// What sits below the rows: placeholders on the first search, else what there is to say. Shared
-/// by the palette and the titlebar popover, so both read the same.
-fn search_note(ui: &Ui, q: &crate::Search, has_items: bool, term: &str, prefix: &str) -> Option<El> {
+/// by the palette and the titlebar popover, so both read the same. Offline the search only looks
+/// through downloads, and says so when nothing there matches.
+fn search_note(ui: &Ui, q: &crate::Search, has_items: bool, term: &str, prefix: &str, offline: bool) -> Option<El> {
     let t = &ui.t;
     let searching = term.chars().count() >= crate::MIN_QUERY;
     match (&q.hits, q.waiting) {
         _ if has_items => None,
+        _ if offline && searching =>
+            Some(swap(format!("{prefix}/offline/none"), text("Nothing downloaded matches").font(SMALL).color(t.text_secondary).px(10.0).py(10.0))),
         (None, true) => Some(swap(format!("{prefix}/skeleton"), (0..3).fold(col().w_full(), |c, i| c.child(
             row().key(format!("{prefix}/skeleton/{i}")).h(PALETTE_ROW_H).px(10.0).gap(11.0).items_center()
                 .child(bar(ui, 26.0, 39.0).radius(4.0))
@@ -552,7 +566,7 @@ fn palette(s: &State, ui: &Ui) -> El {
     let results = crate::palette_results(s);
     let term = p.search.term();
     let field = text_input(&p.search.query, BODY).key("palette/input").label("Search")
-        .placeholder("Search movies, shows and profiles, or jump to a page…", t.text_secondary).color(t.text)
+        .placeholder(if s.offline { "Search your downloads or profiles, or jump to a page…" } else { "Search movies, shows and profiles, or jump to a page…" }, t.text_secondary).color(t.text)
         .single_line().grow(1.0).h(44.0).align_y(rune::Align::Center)
         .on_edit(|s: &mut State| &mut s.palette.as_mut().unwrap().search.query)
         // Typing lands at once in Rune unless asked; the rows it adds and drops should move.
@@ -570,7 +584,7 @@ fn palette(s: &State, ui: &Ui) -> El {
     // Local matches show at once; only a stale server answer with nothing local dims.
     // Profiles count as matches: a name that only hits a profile must not also read "No results".
     let has_items = results.iter().any(|r| matches!(r.pick, crate::Pick::Item(_) | crate::Pick::Profile(_)));
-    let note = search_note(ui, &p.search, has_items, &term, "palette");
+    let note = search_note(ui, &p.search, has_items, &term, "palette", s.offline);
     let dim = p.search.waiting && p.search.hits.is_some() && !has_items;
     let rows = result_rows(s, ui, &results, p.sel, "palette", crate::palette_hover, crate::palette_pick, dim, note);
 
@@ -804,6 +818,9 @@ fn shelf(ui: &Ui, key: &str, label: &str, height: f32, body: El) -> El {
 /// and right-click menu. Grey stand-ins hold the row's height until the server answers.
 fn recommendations(s: &State, ui: &Ui, d: &Detail) -> El {
     let t = &ui.t;
+    // Offline with nothing saved to show, the shelf would only say it can't be loaded: leave it
+    // out rather than put an error on the page.
+    if s.offline && !matches!(d.similar, Load::Ready(_)) { return el(); }
     let (key, strip) = match &d.similar {
         Load::Loading => ("wait".to_string(), (0..6).fold(row().gap(16.0), |r, i| {
             r.child(col().key(format!("similar/wait/{i}")).w(REC_W).gap(6.0)
@@ -1018,6 +1035,9 @@ fn seasons(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
         // A bar of the control's own height, centred in the track's reserved row.
         None | Some(Load::Loading) => swap("seasons/wait".into(), row().h(track_h).items_center()
             .child(bar(ui, 92.0, track_h - 2.0 * SEASON_TRACK_PAD))),
+        // Offline, what wasn't saved quietly says so: the downloads themselves are on their page.
+        Some(Load::Failed(_)) if s.offline => swap("seasons/offline".into(), row().h(track_h).items_center()
+            .child(text("Seasons aren't saved for offline.").font(SMALL).color(t.text_secondary))),
         Some(Load::Failed(e)) => swap("seasons/failed".into(), row().h(track_h).gap(10.0).items_center()
             .child(text(e.as_str()).font(SMALL).color(ui.danger()))
             .child(button(ui, "seasons-retry", "Retry", false).h(26.0).on_press(|s: &mut State| crate::retry_detail(s)))),
@@ -1042,6 +1062,8 @@ fn seasons(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
     let (shown, stale) = shown_episodes(d);
     let failed = match d.season.as_ref().and_then(|id| d.episodes.get(id)) { Some(Load::Failed(e)) => Some(e.clone()), _ => None };
     let eps = match (shown, failed) {
+        (_, Some(_)) if s.offline => swap("eps/offline".into(), col().w_full().h(EP_ROW_H).center()
+            .child(text("This season's episodes aren't saved for offline. Downloaded episodes play from the Downloads page.").font(SMALL).color(t.text_secondary))),
         (_, Some(e)) => swap("eps/failed".into(), col().w_full().h(EP_ROW_H).center().gap(10.0)
             .child(text(e).font(SMALL).color(ui.danger()))
             .child(button(ui, "eps-retry", "Retry", false).h(30.0).on_press(|s: &mut State| crate::retry_detail(s)))),
