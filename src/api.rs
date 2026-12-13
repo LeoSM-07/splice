@@ -195,7 +195,15 @@ fn item(v: &Value) -> Item {
         .or_else(|| Some((v["ParentBackdropItemId"].as_str()?.to_string(), v["ParentBackdropImageTags"][0].as_str()?.to_string())));
     let logo = v["ImageTags"]["Logo"].as_str().map(|t| (s("Id"), t.to_string()))
         .or_else(|| Some((v["ParentLogoItemId"].as_str()?.to_string(), v["ParentLogoImageTag"].as_str()?.to_string())));
-    let year = v["ProductionYear"].as_u64().map(|y| y.to_string()).unwrap_or_default();
+    let year = match (v["ProductionYear"].as_u64(), s("Type").as_str()) {
+        (Some(y), "Series") => match (v["Status"].as_str(), v["EndDate"].as_str()) {
+            (Some("Continuing"), _) => format!("{y}–"),
+            (_, Some(end)) if end.len() >= 4 && !end.starts_with(&y.to_string()) => format!("{y}–{}", &end[..4]),
+            _ => y.to_string(),
+        },
+        (Some(y), _) => y.to_string(),
+        _ => String::new(),
+    };
     let ud = &v["UserData"];
     let season_name = opt("SeasonName").or_else(|| v["ParentIndexNumber"].as_u64().map(|n| format!("Season {n}")));
     Item {
@@ -286,6 +294,19 @@ pub fn home(s: &Session) -> Result<Vec<(String, Vec<Item>)>, String> {
         ("Next Up".into(), items(&get(s, &format!("/Shows/NextUp?userId={u}&Limit=24&{FIELDS}"))?)),
         ("Recently Added".into(), items(&get(s, &format!("/Items/Latest?userId={u}&Limit=24&{FIELDS}"))?)),
     ])
+}
+
+/// Movies and series whose names match `term` (the ⌘K palette).
+pub fn search(s: &Session, term: &str) -> Result<Vec<Item>, String> {
+    let q: String = term.bytes().map(|b| match b {
+        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+        _ => format!("%{b:02X}"),
+    }).collect();
+    let v = get(s, &format!(
+        "/Items?userId={}&searchTerm={q}&IncludeItemTypes=Movie,Series&Recursive=true&Limit=24&Fields=PrimaryImageAspectRatio,Status,EndDate&EnableImageTypes=Primary,Backdrop,Logo&ImageTypeLimit=1",
+        s.user_id
+    ))?;
+    Ok(items(&v))
 }
 
 pub fn libraries(s: &Session) -> Result<Vec<Library>, String> {
