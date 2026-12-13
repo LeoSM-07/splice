@@ -7,11 +7,13 @@
 
 use crate::api::{Episode, Info, Item, Person};
 use crate::icons;
+use crate::popover;
 use crate::{Detail, Grid, Load, Screen, State, Tab};
 use rune::tok::{self, TextStyle, Theme};
-use rune::{Color, Cx, El, Icon, ScrollSpec, Spring, SpringPair, SurfaceFit, Transition, Tx, col, el, icon, row, text, text_input};
+use rune::{Align, Color, Cx, El, Icon, ScrollSpec, Side, Spring, SpringPair, SurfaceFit, Transition, Tx, col, el, icon, row, text, text_input};
 use rune_kit_core::{IconButton, Kit, Palette, ScrollBar, ScrollBarStyle, SegmentedControl, SegmentedMetrics};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(crate) const BODY: TextStyle = TextStyle::new(14.0, 400.0);
 pub(crate) const SMALL: TextStyle = TextStyle::new(12.5, 400.0);
@@ -21,6 +23,10 @@ pub(crate) const H2: TextStyle = TextStyle::new(18.0, 650.0);
 const HERO: TextStyle = TextStyle::new(38.0, 750.0);
 
 pub const BAR_H: f32 = 52.0;
+/// Whether the titlebar is too narrow for the search field (it then shows just its glyph). The
+/// app's key handler reads this to know which of the two search fields ⌘F should focus.
+static NAV_NARROW: AtomicBool = AtomicBool::new(false);
+pub(crate) fn nav_narrow() -> bool { NAV_NARROW.load(Ordering::Relaxed) }
 /// The inset panel's margin from the window and its corners.
 const INSET: f32 = 8.0;
 const PANEL_R: f32 = 12.0;
@@ -138,6 +144,7 @@ impl Ui {
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let dark = cx.system_dark();
     let (w, h) = cx.window_size();
+    NAV_NARROW.store(w < 860.0, Ordering::Relaxed);
     if crate::set_scale(cx.env().scale) { s.scale_changed(); }
     let t = theme(dark);
     let ui = Ui { k: kit(dark, &t), t, dark, w, h, reduced: cx.is_reduced_motion() };
@@ -331,7 +338,7 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
                     .child(swap(format!("titlebar/context/{context}"), text(context.as_str()).font(SMALL).color(t.text_secondary).truncate()))))
             .child(el().key("titlebar/spacer").grow(1.0))
             .child(crate::downloads_view::offline_badge(s, ui))
-            .child(search_trigger(ui))
+            .child(nav_search(s, ui))
             .child(account))
         .child(row().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().child(el().key("titlebar/tabs").child(tabs)));
 
@@ -365,27 +372,151 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
     if s.palette.is_some() {
         shell = shell.child(palette(s, ui));
     }
+    // The titlebar search's results float under the field, over an invisible scrim that closes
+    // them on a press anywhere else (the palette and this never open together).
+    if s.nav_search.open {
+        shell = shell.child(popover::scrim("nav-search/scrim", |s: &mut State, _: &mut Tx| {
+            s.nav_search.open = false;
+            s.nav_search.search.cancel(&mut s.search);
+        }));
+        shell = shell.child(nav_search_popover(s, ui));
+    }
     shell.children(crate::profiles::menu(s, ui))
 }
 
-/// The way into the ⌘K palette, at the titlebar's end beside the account button: a small
-/// field-like button ("Search", ⌘K), or just its glyph when the window is too narrow for it
-/// to keep clear of the centred pages control.
-fn search_trigger(ui: &Ui) -> El {
+/// The titlebar search, at the end beside the account button: a small field ("Search", ⌘F)
+/// whose results float in a popover under it, or just its glyph when the window is too narrow
+/// for the field to keep clear of the centred pages control. The glyph is the anchor then, and
+/// the popover carries the field itself.
+fn nav_search(s: &State, ui: &Ui) -> El {
     let t = &ui.t;
-    let open = |s: &mut State, tx: &mut Tx| crate::toggle_palette(s, tx);
-    if ui.w < 860.0 {
-        return IconButton::new(&icons::SEARCH).label("Search").help("Search (⌘K)").on_press(open).build(&ui.k).key("titlebar/search");
+    if nav_narrow() {
+        return IconButton::new(&icons::SEARCH).label("Search").help("Search (⌘F)")
+            .on_press(|s: &mut State, tx: &mut Tx| crate::focus_nav_search(s, tx, false))
+            .build(&ui.k).key(crate::NAV_INPUT);
     }
-    row().key("titlebar/search").role("button").label("Search").help("Search (⌘K)").focusable(true)
-        .w(176.0).h(28.0).pl(9.0).pr(5.0).gap(7.0).items_center().radius(7.0)
-        .fill(t.control_track).border(1.0, t.card_border)
-        .hover_fill(t.control_off).cursor(rune::Cursor::Pointer)
+    row().key("titlebar/search-field").w(176.0).h(28.0).pl(9.0).pr(5.0).gap(6.0).items_center().radius(7.0)
+        .fill(t.control_track).border(1.0, t.card_border).hover_fill(t.control_off)
         .child(icon(&icons::SEARCH, 13.0).color(t.text_secondary).a11y_hidden())
-        .child(text("Search").font(SMALL).color(t.text_secondary).grow(1.0).a11y_hidden())
+        .child(text_input(&s.nav_search.search.query, SMALL).key(crate::NAV_INPUT).label("Search")
+            .placeholder("Search", t.text_secondary).color(t.text)
+            .single_line().grow(1.0).shrink().min_w(0.0).h(26.0).align_y(rune::Align::Center)
+            .select_all_on_focus(true)
+            .on_edit(|s: &mut State| &mut s.nav_search.search.query)
+            // Typing lands at once in Rune unless asked; the rows it adds and drops should move.
+            .on_input_change(|s: &mut State, tx: &mut Tx| { tx.animated(); crate::nav_query_changed(s) })
+            .on_input_key(|s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx| crate::nav_on_input_key(s, ev, tx))
+            .on_focus_change(|s: &mut State, focused: bool, _: &mut Tx| crate::nav_focus_changed(s, focused)))
         .child(el().px(5.0).h(18.0).center().radius(4.0).fill(t.control_off)
-            .child(text("⌘K").font(TextStyle::new(11.0, 500.0)).color(t.text_secondary).a11y_hidden()))
-        .on_press(open)
+            .child(text("⌘F").font(TextStyle::new(11.0, 500.0)).color(t.text_secondary).a11y_hidden()))
+        .on_press(|s: &mut State, tx: &mut Tx| crate::focus_nav_search(s, tx, false))
+}
+
+/// The titlebar search's results: a raised surface anchored under the field (or its glyph), at
+/// the window's top right. Narrow, the field rides inside it. A scrim under it (in `main`)
+/// closes it on a press elsewhere.
+fn nav_search_popover(s: &State, ui: &Ui) -> El {
+    let t = &ui.t;
+    let n = &s.nav_search;
+    let term = n.search.term();
+    let results = crate::nav_results(s);
+    let has_items = !results.is_empty();
+    let searching = term.chars().count() >= crate::MIN_QUERY;
+    let note = if !searching {
+        Some(swap(format!("nav-search/typing/{term}"), text("Keep typing to search…").font(SMALL).color(t.text_secondary).px(10.0).py(10.0)))
+    } else {
+        search_note(ui, &n.search, has_items, &term, "nav-search")
+    };
+    let dim = n.search.waiting && n.search.hits.is_some() && !has_items;
+    let rows = result_rows(s, ui, &results, n.sel, "nav-search", crate::nav_hover, crate::nav_pick, dim, note);
+
+    let field = nav_narrow().then(|| {
+        row().key("nav-search/field").w_full().px(10.0).py(8.0).gap(8.0).items_center()
+            .border_sides([0.0, 0.0, 1.0, 0.0], t.separator)
+            .child(icon(&icons::SEARCH, 14.0).color(t.text_secondary).a11y_hidden())
+            .child(text_input(&n.search.query, BODY).key(crate::NAV_POPOVER_INPUT).label("Search")
+                .placeholder("Search movies and shows…", t.text_secondary).color(t.text)
+                .single_line().grow(1.0).h(28.0).align_y(rune::Align::Center)
+                .select_all_on_focus(true)
+                .on_edit(|s: &mut State| &mut s.nav_search.search.query)
+                .on_input_change(|s: &mut State, tx: &mut Tx| { tx.animated(); crate::nav_query_changed(s) })
+                .on_input_key(|s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx| crate::nav_on_input_key(s, ev, tx))
+                .on_focus_change(|s: &mut State, focused: bool, _: &mut Tx| crate::nav_focus_changed(s, focused)))
+    });
+
+    let body = col().w_full().px(6.0).py(6.0).max_h(ui.h * 0.55).scroll(ScrollSpec::default()).child(rows);
+    let card = popover::surface::<State>(&ui.k, t, "nav-search/card", "Search results", 440.0);
+    let card = match field {
+        Some(field) => card.child(field).child(el().w_full().h(1.0).fill(t.separator)).child(body),
+        None => card.child(body),
+    };
+    if ui.reduced {
+        card.anchored_fit(crate::NAV_INPUT.to_owned(), Side::Bottom, Align::End, 6.0).anchored_round()
+    } else {
+        popover::place(card, crate::NAV_INPUT, Side::Bottom, Align::End, 6.0)
+    }
+}
+
+/// What sits below the rows: placeholders on the first search, else what there is to say. Shared
+/// by the palette and the titlebar popover, so both read the same.
+fn search_note(ui: &Ui, q: &crate::Search, has_items: bool, term: &str, prefix: &str) -> Option<El> {
+    let t = &ui.t;
+    let searching = term.chars().count() >= crate::MIN_QUERY;
+    match (&q.hits, q.waiting) {
+        _ if has_items => None,
+        (None, true) => Some(swap(format!("{prefix}/skeleton"), (0..3).fold(col().w_full(), |c, i| c.child(
+            row().key(format!("{prefix}/skeleton/{i}")).h(PALETTE_ROW_H).px(10.0).gap(11.0).items_center()
+                .child(bar(ui, 26.0, 39.0).radius(4.0))
+                .child(col().gap(7.0).child(bar(ui, if i == 1 { 150.0 } else { 210.0 }, 11.0)).child(bar(ui, 70.0, 9.0))))))),
+        (Some(Err(_)), false) if searching => Some(swap(format!("{prefix}/error"), text("Couldn’t search right now.").font(SMALL).color(ui.danger()).px(10.0).py(10.0))),
+        (Some(Ok(_)), false) if searching =>
+            Some(swap(format!("{prefix}/none/{}", q.hits_term), text(format!("No results for “{}”", q.hits_term)).font(SMALL).color(t.text_secondary).px(10.0).py(10.0))),
+        _ => None,
+    }
+}
+
+/// The result list shared by both searches: headers where the group changes, rows keyed by what
+/// they show so the ones that stay slide to their new places, and the highlight where `sel` is.
+/// `hover` and `pick` are the owner's (palette or popover) handlers.
+#[allow(clippy::too_many_arguments)]
+fn result_rows(
+    s: &State, ui: &Ui, results: &[crate::Row], sel: usize, prefix: &str,
+    hover: fn(&mut State, usize), pick: fn(&mut State, usize, &mut Tx),
+    dim: bool, note: Option<El>,
+) -> El {
+    let t = &ui.t;
+    let mut list = col().key(format!("{prefix}/list")).w_full();
+    let (mut y, mut hl_y, mut group) = (0.0f32, None, "");
+    for (i, r) in results.iter().enumerate() {
+        if r.group != group {
+            group = r.group;
+            list = list.child(swap(format!("{prefix}/head/{group}"), el().h(PALETTE_HEAD_H).px(10.0).pt(8.0)
+                .child(text(group).font(TextStyle::new(11.5, 600.0)).color(t.text_secondary))));
+            y += PALETTE_HEAD_H;
+        }
+        if i == sel { hl_y = Some(y); }
+        let thumb: El = match &r.pick {
+            crate::Pick::Item(_) => picture(s, ui, s.poster_url(r.image.as_ref()), r.hash.as_ref(), &r.label).size(26.0, 39.0).radius(4.0).clip_rounded(4.0),
+            crate::Pick::Tab(tab) => el().size(26.0, 26.0).center().child(icon(match tab { Tab::Home => &icons::HOME, Tab::Movies => &icons::FILM, Tab::Shows => &icons::TV, Tab::Downloads => &icons::DOWNLOAD }, 15.0).color(t.text_secondary)),
+            _ => el().size(26.0, 26.0).center().child(icon(&icons::REFRESH, 15.0).color(t.text_secondary)),
+        };
+        list = list.child(swap(format!("{prefix}/row/{}", r.key), row().role("option").label(r.label.as_str()).checked(i == sel)
+            .w_full().h(PALETTE_ROW_H).px(10.0).gap(11.0).items_center().cursor(rune::Cursor::Pointer)
+            .child(thumb)
+            .child(col().gap(2.0).grow(1.0).shrink().min_w(0.0)
+                .child(text(r.label.as_str()).font(BODY).color(t.text).truncate())
+                .child(text(r.info.as_str()).font(SMALL).color(t.text_secondary).truncate()))
+            .on_hover(move |s: &mut State| hover(s, i))
+            .on_press(move |s: &mut State, tx: &mut Tx| pick(s, i, tx))));
+        y += PALETTE_ROW_H;
+    }
+    // Last results stay, dimmed, until the newer ones land.
+    if dim { list = list.opacity(0.5); }
+    let mut rows = el().w_full().py(6.0);
+    if let Some(y) = hl_y {
+        rows = rows.child(el().key(format!("{prefix}/highlight")).absolute(0.0, y + 6.0).w_full().h(PALETTE_ROW_H).radius(8.0).fill(t.control_track));
+    }
+    rows.child(col().w_full().child(list).children(note))
 }
 
 const PALETTE_ROW_H: f32 = 46.0;
@@ -399,11 +530,11 @@ fn palette(s: &State, ui: &Ui) -> El {
     let t = &ui.t;
     let Some(p) = &s.palette else { return el() };
     let results = crate::palette_results(s);
-    let term = p.query.text.trim().to_string();
-    let field = text_input(&p.query, BODY).key("palette/input").label("Search")
+    let term = p.search.term();
+    let field = text_input(&p.search.query, BODY).key("palette/input").label("Search")
         .placeholder("Search movies and shows, or jump to a page…", t.text_secondary).color(t.text)
         .single_line().grow(1.0).h(44.0).align_y(rune::Align::Center)
-        .on_edit(|s: &mut State| &mut s.palette.as_mut().unwrap().query)
+        .on_edit(|s: &mut State| &mut s.palette.as_mut().unwrap().search.query)
         // Typing lands at once in Rune unless asked; the rows it adds and drops should move.
         .on_input_change(|s: &mut State, tx: &mut Tx| { tx.animated(); crate::palette_query_changed(s) })
         .on_input_key(|s: &mut State, ev: &rune::KeyEvent, _: &mut Tx| match ev.key {
@@ -416,55 +547,11 @@ fn palette(s: &State, ui: &Ui) -> El {
             crate::palette_pick(s, sel, tx)
         });
 
-    // Rows, with a header where the group changes; `y` tracks where the highlight goes.
-    let mut list = col().key("palette/list").w_full();
-    let (mut y, mut hl_y, mut group) = (0.0f32, None, "");
-    for (i, r) in results.iter().enumerate() {
-        if r.group != group {
-            group = r.group;
-            list = list.child(swap(format!("palette/head/{group}"), el().h(PALETTE_HEAD_H).px(10.0).pt(8.0)
-                .child(text(group).font(TextStyle::new(11.5, 600.0)).color(t.text_secondary))));
-            y += PALETTE_HEAD_H;
-        }
-        if i == p.sel { hl_y = Some(y); }
-        let thumb: El = match &r.pick {
-            crate::Pick::Item(_) => picture(s, ui, s.poster_url(r.image.as_ref()), r.hash.as_ref(), &r.label).size(26.0, 39.0).radius(4.0).clip_rounded(4.0),
-            crate::Pick::Tab(tab) => el().size(26.0, 26.0).center().child(icon(match tab { Tab::Home => &icons::HOME, Tab::Movies => &icons::FILM, Tab::Shows => &icons::TV, Tab::Downloads => &icons::DOWNLOAD }, 15.0).color(t.text_secondary)),
-            _ => el().size(26.0, 26.0).center().child(icon(&icons::REFRESH, 15.0).color(t.text_secondary)),
-        };
-        list = list.child(swap(format!("palette/row/{}", r.key), row().role("option").label(r.label.as_str()).checked(i == p.sel)
-            .w_full().h(PALETTE_ROW_H).px(10.0).gap(11.0).items_center().cursor(rune::Cursor::Pointer)
-            .child(thumb)
-            .child(col().gap(2.0).grow(1.0).shrink().min_w(0.0)
-                .child(text(r.label.as_str()).font(BODY).color(t.text).truncate())
-                .child(text(r.info.as_str()).font(SMALL).color(t.text_secondary).truncate()))
-            .on_hover(move |s: &mut State| crate::palette_hover(s, i))
-            .on_press(move |s: &mut State, tx: &mut Tx| crate::palette_pick(s, i, tx))));
-        y += PALETTE_ROW_H;
-    }
-    let searching = term.chars().count() >= 2;
-    // Below the rows: placeholders on the first search, else what there is to say.
-    let has_items = results.iter().any(|r| matches!(r.pick, crate::Pick::Item(_)));
-    let note = match (&p.hits, p.waiting) {
-        _ if has_items => None,
-        (None, true) => Some(swap("palette/skeleton".into(), (0..3).fold(col().w_full(), |c, i| c.child(
-            row().key(format!("palette/skeleton/{i}")).h(PALETTE_ROW_H).px(10.0).gap(11.0).items_center()
-                .child(bar(ui, 26.0, 39.0).radius(4.0))
-                .child(col().gap(7.0).child(bar(ui, if i == 1 { 150.0 } else { 210.0 }, 11.0)).child(bar(ui, 70.0, 9.0))))))),
-        (Some(Err(_)), false) if searching => Some(swap("palette/error".into(), text("Couldn’t search right now.").font(SMALL).color(ui.danger()).px(10.0).py(10.0))),
-        (Some(Ok(_)), false) if searching =>
-            Some(swap(format!("palette/none/{}", p.hits_term), text(format!("No results for “{}”", p.hits_term)).font(SMALL).color(t.text_secondary).px(10.0).py(10.0))),
-        _ => None,
-    };
-    let mut rows = el().w_full().py(6.0);
-    if let Some(y) = hl_y {
-        rows = rows.child(el().key("palette/highlight").absolute(0.0, y + 6.0).w_full().h(PALETTE_ROW_H).radius(8.0).fill(t.control_track));
-    }
-    // Last results stay, dimmed, until the newer ones land.
-    let mut list = list;
     // Local matches show at once; only a stale server answer with nothing local dims.
-    if p.waiting && p.hits.is_some() && !has_items { list = list.opacity(0.5); }
-    rows = rows.child(col().w_full().child(list).children(note));
+    let has_items = results.iter().any(|r| matches!(r.pick, crate::Pick::Item(_)));
+    let note = search_note(ui, &p.search, has_items, &term, "palette");
+    let dim = p.search.waiting && p.search.hits.is_some() && !has_items;
+    let rows = result_rows(s, ui, &results, p.sel, "palette", crate::palette_hover, crate::palette_pick, dim, note);
 
     let card = col().key("palette/card").w(560.0).radius(14.0).fill(t.card).border(1.0, t.card_border)
         .shadow(18.0, 48.0, t.shadow).clip_rounded(14.0)
