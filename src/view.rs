@@ -543,12 +543,15 @@ fn detail(s: &State, ui: &Ui, d: &Detail) -> El {
         .child(col().key("detail/scroll").w_full().h_full().scroll(ScrollSpec::default()).child(body.pb(40.0)))
 }
 
-/// A labelled, horizontally scrolling shelf. `height` is reserved from the first frame, so
-/// whatever sits below it doesn't move while its cards arrive.
+/// A labelled, horizontally scrolling shelf. The viewport spans the page edge to edge and the
+/// strip carries the 32 pt inset itself, so the first card starts exactly on the title's left
+/// edge at rest, the row scrolls out under both panel edges, and the scroll origin is never
+/// in doubt. `height` is reserved from the first frame, so whatever sits below it doesn't move
+/// while its cards arrive.
 fn shelf(ui: &Ui, key: &str, label: &str, height: f32, body: El) -> El {
-    col().w_full().px(32.0).pt(28.0).gap(12.0)
-        .child(text(label).font(H2).color(ui.t.text))
-        .child(el().key(format!("detail/{key}/row")).w_full().h(height).scroll_x().child(body))
+    col().w_full().pt(28.0).gap(12.0)
+        .child(text(label).font(H2).color(ui.t.text).px(32.0))
+        .child(el().key(format!("detail/{key}/row")).w_full().h(height).scroll_x().child(body.px(32.0)))
 }
 
 /// The bottom "More Like This" row: the same poster cards as Home, with their hover prefetch
