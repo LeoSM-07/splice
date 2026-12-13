@@ -39,13 +39,29 @@ pub struct Detail {
     pub partial: bool,
     pub seasons: Option<Load<Vec<Season>>>,
     pub season: Option<String>,
+    /// The season shown before the picked one, kept (dimmed) until the picked one arrives.
+    pub prev_season: Option<String>,
+    /// The overview opened past its four lines.
+    pub overview_open: bool,
     /// Season to pick once seasons arrive (an episode opened from Home).
     want_season: Option<String>,
     pub episodes: HashMap<String, Load<Vec<Episode>>>,
 }
 
-/// The ⌘K palette: jump to a page or a title already loaded.
-pub struct Palette { pub query: TextEdit }
+/// The ⌘K palette: pages and commands, and the server's movies and shows matching the query.
+pub struct Palette {
+    pub query: TextEdit,
+    /// The highlighted row.
+    pub sel: usize,
+    /// The last answer that landed, and the term it was for; kept (dimmed) while a newer one
+    /// is on its way so the list never jumps.
+    pub hits: Option<Result<Vec<Item>, String>>,
+    pub hits_term: String,
+    pub waiting: bool,
+}
+
+/// Searches start at two characters: one matches half the library.
+const MIN_QUERY: usize = 2;
 
 /// How long a fetched answer counts as fresh: revisiting within it fetches nothing.
 const FRESH: Duration = Duration::from_secs(300);
@@ -85,6 +101,8 @@ pub struct State {
     pub detail: Option<Detail>,
     pub playing: Option<playback::Playing>,
     pub palette: Option<Palette>,
+    /// The palette's server search: debounced, latest wins.
+    search: rune::Latest<(String, Result<Vec<Item>, String>)>,
     waker: Option<Waker>,
     /// Decoded images by URL, kept for the session: going back never re-decodes.
     pub images: HashMap<String, Image>,
@@ -134,6 +152,7 @@ impl State {
             detail: None,
             playing: None,
             palette: None,
+            search: rune::Latest::default().debounce(Duration::from_millis(200)),
             waker: None,
             images: HashMap::new(),
             fresh: HashMap::new(),
@@ -616,7 +635,7 @@ pub fn open_item(s: &mut State, it: &Item) {
     };
     let series = info.kind == "Series";
     if !partial { s.infos.insert(id.clone(), info.clone()); want_hero(s, &info); }
-    s.detail = Some(Detail { id: id.clone(), info: Load::Ready(info), partial, seasons: None, season: None, want_season, episodes: HashMap::new() });
+    s.detail = Some(Detail { id: id.clone(), info: Load::Ready(info), partial, seasons: None, season: None, prev_season: None, overview_open: false, want_season, episodes: HashMap::new() });
     if series { load_seasons(s, false); }
     let fetch = id.clone();
     s.revalidate(key, false, move |ss| api::info(ss, &fetch), move |s, r| {
@@ -669,6 +688,9 @@ fn set_seasons(s: &mut State, series: &str, list: Vec<Season>) {
 
 pub fn pick_season(s: &mut State, season: String) {
     let Some(d) = s.detail.as_mut() else { return };
+    if d.season.as_ref() != Some(&season) && d.season.as_ref().is_some_and(|old| matches!(d.episodes.get(old), Some(Load::Ready(_)))) {
+        d.prev_season = d.season.clone();
+    }
     d.season = Some(season.clone());
     let id = d.id.clone();
     let key = format!("episodes-{season}");
@@ -736,6 +758,10 @@ pub fn refresh_after_playback(s: &mut State) {
     }
 }
 
+pub fn toggle_overview(s: &mut State) {
+    if let Some(d) = s.detail.as_mut() { d.overview_open = !d.overview_open; }
+}
+
 pub fn close_detail(s: &mut State) {
     s.detail = None;
 }
@@ -745,44 +771,98 @@ pub fn close_detail(s: &mut State) {
 pub fn toggle_palette(s: &mut State, tx: &mut rune::Tx) {
     if s.screen != Screen::Main || s.playing.is_some() { return; }
     if s.palette.take().is_none() {
-        s.palette = Some(Palette { query: TextEdit::new("") });
+        s.palette = Some(Palette { query: TextEdit::new(""), sel: 0, hits: None, hits_term: String::new(), waiting: false });
         tx.focus_when_shown("palette/input", false);
+    } else {
+        s.search.cancel();
     }
+}
+
+/// The query changed: ask the server (after a pause in typing), keeping what's shown meanwhile.
+pub fn palette_query_changed(s: &mut State) {
+    let Some(session) = s.session.clone() else { return };
+    let Some(p) = s.palette.as_mut() else { return };
+    p.sel = 0;
+    let term = p.query.text.trim().to_string();
+    if term.chars().count() < MIN_QUERY {
+        p.waiting = false;
+        p.hits = None;
+        s.search.cancel();
+        return;
+    }
+    p.waiting = true;
+    s.search.request(term, move |t: String| { let r = api::search(&session, &t); (t, r) });
+}
+
+/// `poll`: a search answer landed.
+fn poll(s: &mut State, _: f64, _: &mut rune::Tx) -> bool {
+    let Some((term, result)) = s.search.take() else { return false };
+    let Some(p) = s.palette.as_mut() else { return false };
+    if p.query.text.trim() != term { return false; }
+    if let Ok(items) = &result {
+        let items = items.clone();
+        p.hits = Some(result);
+        p.hits_term = term;
+        p.waiting = false;
+        p.sel = 0;
+        s.want_images(&items);
+    } else {
+        p.hits = Some(result);
+        p.hits_term = term;
+        p.waiting = false;
+    }
+    true
 }
 
 pub enum Pick { Tab(Tab), Item(Item), Refresh, SignOut }
 
-/// Pages and commands, then loaded titles matching the query.
-pub fn palette_results(s: &State) -> Vec<(String, String, Pick)> {
-    let q = s.palette.as_ref().map(|p| p.query.text.trim().to_lowercase()).unwrap_or_default();
-    let mut out: Vec<(String, String, Pick)> = Vec::new();
-    for (label, hint, pick) in [
-        ("Home", "Page", Pick::Tab(Tab::Home)),
-        ("Movies", "Page", Pick::Tab(Tab::Movies)),
-        ("Shows", "Page", Pick::Tab(Tab::Shows)),
-        ("Refresh", "Command", Pick::Refresh),
-        ("Sign Out", "Command", Pick::SignOut),
+/// One row of the palette.
+pub struct Row { pub key: String, pub group: &'static str, pub label: String, pub info: String, pub image: Option<(String, String)>, pub pick: Pick }
+
+/// Commands first when the query names them (all of them when it's empty), then the search's
+/// movies and shows, a few of each.
+pub fn palette_results(s: &State) -> Vec<Row> {
+    let Some(p) = &s.palette else { return vec![] };
+    let q = p.query.text.trim().to_lowercase();
+    let mut out: Vec<Row> = Vec::new();
+    for (label, pick) in [
+        ("Home", Pick::Tab(Tab::Home)),
+        ("Movies", Pick::Tab(Tab::Movies)),
+        ("Shows", Pick::Tab(Tab::Shows)),
+        ("Refresh", Pick::Refresh),
+        ("Sign Out", Pick::SignOut),
     ] {
-        if q.is_empty() || label.to_lowercase().contains(&q) { out.push((label.into(), hint.into(), pick)); }
+        if q.is_empty() || label.to_lowercase().starts_with(&q) {
+            let info = if matches!(pick, Pick::Tab(_)) { "Page" } else { "Command" };
+            out.push(Row { key: format!("cmd/{label}"), group: "Go to", label: label.into(), info: info.into(), image: None, pick });
+        }
     }
-    if q.is_empty() { return out; }
-    let mut seen = HashSet::new();
-    let home = match &s.home { Some(Load::Ready(rows)) => rows.iter().flat_map(|r| r.1.iter()).collect::<Vec<_>>(), _ => vec![] };
-    let grids = s.grids.values().filter_map(|g| match g { Load::Ready(g) => Some(g.items.iter()), _ => None }).flatten();
-    for it in home.into_iter().chain(grids) {
-        let id = if it.kind == "Episode" { it.series_id.clone().unwrap_or_default() } else { it.id.clone() };
-        if it.title.to_lowercase().contains(&q) && seen.insert(id) {
-            let hint = match it.kind.as_str() { "Movie" => "Movie", "Episode" | "Series" => "Show", other => other };
-            out.push((it.title.clone(), hint.to_string(), Pick::Item(it.clone())));
-            if out.len() >= 12 { break; }
+    if let Some(Ok(items)) = &p.hits {
+        for (group, kind, what) in [("Movies", "Movie", "Movie"), ("Shows", "Series", "Show")] {
+            for it in items.iter().filter(|i| i.kind == kind).take(5) {
+                let info = if it.year.is_empty() { what.to_string() } else { format!("{} · {what}", it.year) };
+                out.push(Row { key: format!("item/{}", it.id), group, label: it.title.clone(), info, image: it.image.clone(), pick: Pick::Item(it.clone()) });
+            }
         }
     }
     out
 }
 
+pub fn palette_move(s: &mut State, by: i32) {
+    let n = palette_results(s).len();
+    if let Some(p) = s.palette.as_mut() && n > 0 {
+        p.sel = (p.sel as i32 + by).rem_euclid(n as i32) as usize;
+    }
+}
+
+pub fn palette_hover(s: &mut State, i: usize) {
+    if let Some(p) = s.palette.as_mut() { p.sel = i; }
+}
+
 pub fn palette_pick(s: &mut State, index: usize, tx: &mut rune::Tx) {
-    let Some(pick) = palette_results(s).into_iter().nth(index).map(|r| r.2) else { return };
+    let Some(pick) = palette_results(s).into_iter().nth(index).map(|r| r.pick) else { return };
     s.palette = None;
+    s.search.cancel();
     match pick {
         Pick::Tab(t) => open_tab(s, t),
         Pick::Item(it) => open_item(s, &it),
@@ -796,6 +876,9 @@ pub fn palette_pick(s: &mut State, index: usize, tx: &mut rune::Tx) {
 fn on_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
     match ev.key {
         rune::Key::Command('k') => { toggle_palette(s, tx); return true; }
+        // ⌘[ goes back: out of the player, else off the detail page.
+        rune::Key::Command('[') if s.playing.is_some() => { playback::stop(s, Some(tx)); return true; }
+        rune::Key::Command('[') if s.detail.is_some() => { close_detail(s); return true; }
         rune::Key::Command(c @ '1'..='3') if s.screen == Screen::Main && s.playing.is_none() => {
             open_tab(s, [Tab::Home, Tab::Movies, Tab::Shows][(c as u8 - b'1') as usize]);
             return true;
@@ -821,8 +904,10 @@ fn main() {
     let spec = AppSpec::<State> {
         min_size: Some((520.0, 400.0)),
         on_key: Some(on_key),
+        poll: Some(poll),
         setup: Some(|s, waker| {
             s.waker = Some(waker.clone());
+            s.search.set_waker(waker.clone());
             s.image_cache(Some(waker));
             s.start_image_pool();
             std::thread::spawn(cache::trim_images);
@@ -872,7 +957,7 @@ fn main() {
             ("cached", |s| { s.sync = true; if s.session.is_some() { s.home = s.cached::<Rows>("home").map(Load::Ready); } }),
             ("palette", |s| {
                 scene_session(s);
-                s.palette = Some(Palette { query: TextEdit::new("sp") });
+                s.palette = Some(Palette { query: TextEdit::new(""), sel: 0, hits: None, hits_term: String::new(), waiting: false });
             }),
             ("movies", |s| { scene_session(s); open_tab(s, Tab::Movies); }),
             ("shows", |s| { scene_session(s); open_tab(s, Tab::Shows); }),
@@ -881,6 +966,25 @@ fn main() {
                 open_tab(s, Tab::Movies);
                 let f9 = match s.grids.values().next() { Some(Load::Ready(g)) => g.items.iter().find(|i| i.title == "F9").cloned(), _ => None };
                 if let Some(it) = f9 { open_item(s, &it); }
+            }),
+            // The series of the first Next Up episode, loading for real (run with --realtime).
+            ("detail-async", |s| {
+                scene_session(s);
+                s.sync = false;
+                let ep = match &s.home { Some(Load::Ready(rows)) => rows.iter().flat_map(|r| r.1.iter()).find(|i| i.kind == "Episode").cloned(), _ => None };
+                if let Some(it) = ep { open_item(s, &it); }
+            }),
+            // PLAYA_TEST_ITEM's series with its first season loaded, then its last picked while
+            // it loads for real (run with --realtime): the season switch.
+            ("detail-season-switch", |s| {
+                scene_session(s);
+                let id = std::env::var("PLAYA_TEST_ITEM").unwrap_or_default();
+                let it = Item { id, kind: "Series".into(), series_id: None, season_id: None, title: "Test".into(), sub: String::new(),
+                    image: None, backdrop: None, logo: None, year: String::new() };
+                open_item(s, &it);
+                s.sync = false;
+                let last = match s.detail.as_ref().and_then(|d| d.seasons.as_ref()) { Some(Load::Ready(l)) => l.last().map(|x| x.id.clone()), _ => None };
+                if let Some(season) = last { pick_season(s, season); }
             }),
             ("detail-episode", |s| {
                 scene_session(s);
@@ -914,9 +1018,12 @@ fn main() {
     let handle = app.handle();
     let ready = handle.clone();
     app.init(move || State::new(Some(handle)))
+        // After the first frame: load (or revalidate) the current page, leaving open overlays be.
         .on_ready(move |_| ready.update(|s, _| {
             profiles::want_avatars(s);
-            if s.screen == Screen::Main { open_tab(s, s.tab) }
+            if s.screen == Screen::Main {
+                match s.tab { Tab::Home => load_home(s, false), _ => load_libs(s, false) }
+            }
         }))
         .run();
 }
