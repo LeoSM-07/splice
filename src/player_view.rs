@@ -144,6 +144,13 @@ fn bottom_bar(s: &State, p: &Playing) -> El {
         left = left.child(el().ml(10.0).px(6.0).py(2.0).radius(4.0).fill(white(0.14))
             .child(text("HDR").font(TINY).color(white(0.9))));
     }
+    // A transcoded stream: say so, with the cap it was asked for. Direct play stays unmarked.
+    if p.transcode {
+        let q = pb::quality(p.quality);
+        let label = if q.bits == 0 { "Transcoding".to_string() } else { format!("Transcoding · {}", q.short) };
+        left = left.child(el().ml(10.0).px(6.0).py(2.0).radius(4.0).fill(white(0.14))
+            .child(text(label).font(TINY).color(white(0.9))));
+    }
 
     // Right: favourite, subtitles, volume, queue, settings, full screen.
     let has_subs = p.snap.tracks.iter().any(|t| t.kind == "sub");
@@ -325,11 +332,14 @@ fn subs_menu(s: &mut State, tx: &mut Tx) {
     crate::menu::open(s, menu, crate::menu::Action::Subs, tx);
 }
 
-/// Settings: speed, audio track, skip lengths, subtitle size and position, as submenus.
+/// Settings: quality, speed, audio track, skip lengths, subtitle size and position, as submenus.
 fn settings_menu(s: &mut State, tx: &mut Tx) {
     let Some(p) = s.playing.as_ref() else { return };
     let prefs = pb::prefs();
     let item = |id: String, title: String, on: bool| popover::Item::new(id, title).checked(on);
+    let quality = pb::quality(prefs.quality);
+    let qualities = pb::QUALITIES.iter()
+        .map(|q| item(format!("quality:{}", q.bits), q.name.to_string(), q.bits == prefs.quality)).collect();
     let speed = SPEEDS.iter().map(|v| item(format!("speed:{v}"), format!("{}×", trim(*v)), (v - p.snap.speed).abs() < 0.01)).collect();
     let audio: Vec<popover::Item> = p.snap.tracks.iter().filter(|t| t.kind == "audio")
         .map(|t| item(format!("aid:{}", t.id), t.label(), t.selected)).collect();
@@ -341,6 +351,7 @@ fn settings_menu(s: &mut State, tx: &mut Tx) {
     let place = places.iter().map(|(v, n)| item(format!("subpos:{v}"), n.to_string(), *v == prefs.sub_pos)).collect();
 
     let mut rows = vec![
+        popover::Item::new("sub:quality", format!("Quality: {}", quality.name)).submenu(qualities),
         popover::Item::new("sub:speed", format!("Speed: {}×", trim(p.snap.speed))).submenu(speed),
     ];
     if !audio.is_empty() { rows.push(popover::Item::new("sub:audio", "Audio").submenu(audio)); }
@@ -360,6 +371,7 @@ pub fn settings_pick(s: &mut State, id: &str) {
     let Some((k, v)) = id.split_once(':') else { return };
     match k {
         "speed" => if let Ok(v) = v.parse() { pb::set_speed(s, v) },
+        "quality" => if let Ok(n) = v.parse() { pb::set_quality(s, n) },
         "aid" => pb::set_track(s, "aid", v),
         "back" => if let Ok(n) = v.parse() { pb::set_prefs(s, |p| p.skip_back = n) },
         "fwd" => if let Ok(n) = v.parse() { pb::set_prefs(s, |p| p.skip_forward = n) },
