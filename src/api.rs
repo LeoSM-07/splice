@@ -22,7 +22,7 @@ pub struct Session {
     pub user_name: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Item {
     pub id: String,
     pub kind: String,
@@ -39,6 +39,22 @@ pub struct Item {
     pub logo: Option<(String, String)>,
     #[serde(default)]
     pub year: String,
+    /// The user's marks, for the card's menu and its progress bar.
+    #[serde(default)]
+    pub played: bool,
+    #[serde(default)]
+    pub favorite: bool,
+    /// Seconds to resume from (0 when not started).
+    #[serde(default)]
+    pub position: f64,
+    /// 0..1 when partly watched.
+    #[serde(default)]
+    pub progress: Option<f64>,
+    #[serde(default)]
+    pub can_delete: bool,
+    /// "Season 1" for an episode.
+    #[serde(default)]
+    pub season_name: Option<String>,
 }
 
 /// One movie or series, for the detail page.
@@ -76,6 +92,10 @@ pub struct Episode {
     pub progress: Option<f64>,
     pub resume: f64,
     pub season: Option<u64>,
+    #[serde(default)]
+    pub favorite: bool,
+    #[serde(default)]
+    pub can_delete: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -176,7 +196,17 @@ fn item(v: &Value) -> Item {
     let logo = v["ImageTags"]["Logo"].as_str().map(|t| (s("Id"), t.to_string()))
         .or_else(|| Some((v["ParentLogoItemId"].as_str()?.to_string(), v["ParentLogoImageTag"].as_str()?.to_string())));
     let year = v["ProductionYear"].as_u64().map(|y| y.to_string()).unwrap_or_default();
-    Item { id: s("Id"), kind: s("Type"), series_id: opt("SeriesId"), season_id: opt("SeasonId"), title, sub, image, backdrop, logo, year }
+    let ud = &v["UserData"];
+    let season_name = opt("SeasonName").or_else(|| v["ParentIndexNumber"].as_u64().map(|n| format!("Season {n}")));
+    Item {
+        id: s("Id"), kind: s("Type"), series_id: opt("SeriesId"), season_id: opt("SeasonId"), title, sub, image, backdrop, logo, year,
+        played: ud["Played"].as_bool().unwrap_or(false),
+        favorite: ud["IsFavorite"].as_bool().unwrap_or(false),
+        position: ticks(&ud["PlaybackPositionTicks"]),
+        progress: ud["PlayedPercentage"].as_f64().filter(|p| *p > 0.0).map(|p| p / 100.0),
+        can_delete: v["CanDelete"].as_bool().unwrap_or(false),
+        season_name,
+    }
 }
 
 fn runtime(v: &Value) -> Option<String> {
@@ -226,7 +256,7 @@ pub fn seasons(s: &Session, series: &str) -> Result<Vec<Season>, String> {
 }
 
 pub fn episodes(s: &Session, series: &str, season: &str) -> Result<Vec<Episode>, String> {
-    let v = get(s, &format!("/Shows/{series}/Episodes?userId={}&seasonId={season}&Fields=Overview", s.user_id))?;
+    let v = get(s, &format!("/Shows/{series}/Episodes?userId={}&seasonId={season}&Fields=Overview,CanDelete", s.user_id))?;
     Ok(v["Items"].as_array().cloned().unwrap_or_default().iter().map(|x| {
         let id = x["Id"].as_str().unwrap_or_default().to_string();
         let ud = &x["UserData"];
@@ -240,12 +270,14 @@ pub fn episodes(s: &Session, series: &str, season: &str) -> Result<Vec<Episode>,
             progress: ud["PlayedPercentage"].as_f64().filter(|p| *p > 0.0).map(|p| p / 100.0),
             resume: ticks(&ud["PlaybackPositionTicks"]),
             season: x["ParentIndexNumber"].as_u64(),
+            favorite: ud["IsFavorite"].as_bool().unwrap_or(false),
+            can_delete: x["CanDelete"].as_bool().unwrap_or(false),
             id,
         }
     }).collect())
 }
 
-const FIELDS: &str = "Fields=PrimaryImageAspectRatio&EnableImageTypes=Primary,Backdrop,Logo&ImageTypeLimit=1";
+const FIELDS: &str = "Fields=PrimaryImageAspectRatio,CanDelete&EnableImageTypes=Primary,Backdrop,Logo&ImageTypeLimit=1";
 
 pub fn home(s: &Session) -> Result<Vec<(String, Vec<Item>)>, String> {
     let u = &s.user_id;
@@ -315,6 +347,14 @@ pub fn report(s: &Session, path: &str, body: Value) -> Result<(), String> {
     agent().post(&format!("{}/Sessions/{path}", s.server))
         .set("Authorization", &auth(&s.device_id, s.token.as_deref()))
         .send_json(body).map_err(describe)?;
+    Ok(())
+}
+
+/// A write (`POST` or `DELETE`, with an optional JSON body) whose answer isn't needed.
+pub fn send(s: &Session, method: &str, path: &str, body: Option<Value>) -> Result<(), String> {
+    let req = agent().request(method, &format!("{}{path}", s.server))
+        .set("Authorization", &auth(&s.device_id, s.token.as_deref()));
+    match body { Some(b) => req.send_json(b), None => req.call() }.map_err(describe)?;
     Ok(())
 }
 

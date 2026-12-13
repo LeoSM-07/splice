@@ -207,7 +207,7 @@ fn main(s: &State, ui: &Ui, lead: f32) -> El {
     if s.palette.is_some() {
         shell = shell.child(palette(s, ui));
     }
-    shell
+    shell.children(crate::card_menu::confirm_layer(s, &ui.k, t.text_secondary))
 }
 
 /// The floating bar at the panel's foot: "Search or jump to…" with ⌘K, the way into the palette.
@@ -350,16 +350,32 @@ fn grid(s: &State, ui: &Ui, lib: &crate::api::Library, g: &Grid) -> El {
 
 fn poster(s: &State, ui: &Ui, scope: &str, it: &Item, w: f32) -> El {
     let url = s.poster_url(it.image.as_ref());
-    let (card, hover) = (it.clone(), it.clone());
+    let (card, hover, target) = (it.clone(), it.clone(), crate::card_menu::Target::item(it));
+    let place = crate::card_menu::Place::Card(scope == crate::card_menu::CONTINUE_WATCHING);
     col().key(format!("poster/{scope}/{}", it.id)).role("button").label(it.title.as_str()).focusable(true)
         .w(w).gap(6.0)
-        .child(picture(s, ui, url, &it.title).size(w, w * 1.5).radius(8.0).clip_rounded(8.0))
+        .child(marks(ui, picture(s, ui, url, &it.title).size(w, w * 1.5).radius(8.0).clip_rounded(8.0), w, it.played, it.progress))
         .child(text(it.title.as_str()).font(BODY).color(ui.t.text).truncate())
         .child(text(it.sub.as_str()).font(SMALL).color(ui.t.text_secondary).truncate())
         .cursor(rune::Cursor::Pointer)
         // The detail page's backdrop starts loading while the pointer rests on the card.
         .on_hover(move |s: &mut State| crate::prefetch(s, &hover))
         .on_press(move |s: &mut State| crate::open_item(s, &card))
+        .on_secondary_press(move |_: &mut State, press: rune::PointerPress, tx: &mut Tx| crate::card_menu::open(target.clone(), place, press, tx))
+}
+
+/// A picture's progress bar (partly watched) or watched check, in its corner and foot.
+fn marks(ui: &Ui, mut pic: El, w: f32, played: bool, progress: Option<f64>) -> El {
+    if let Some(p) = progress.filter(|_| !played) {
+        pic = pic
+            .child(el().pin(Some(0.0), None, Some(0.0), Some(0.0)).h(4.0).fill(ui.t.edge))
+            .child(el().pin(Some(0.0), None, None, Some(0.0)).h(4.0).w(w * p as f32).fill(ui.accent()));
+    }
+    if played {
+        pic = pic.child(el().absolute(w - 30.0, 8.0).size(22.0, 22.0).radius(11.0).fill(ui.accent()).center()
+            .label("Watched").child(icon(&icons::CHECK, 13.0).color(Color::srgb(0xffffff))));
+    }
+    pic
 }
 
 // ── Detail ───────────────────────────────────────────────────────────────────────────
@@ -489,17 +505,8 @@ fn seasons(s: &State, ui: &Ui, d: &Detail) -> El {
 fn episode(s: &State, ui: &Ui, e: &Episode, series: &str) -> El {
     let t = &ui.t;
     let (w, h) = (240.0, 135.0);
-    let mut still = picture(s, ui, s.still_url(e.still.as_ref()), &e.title)
-        .size(w, h).radius(6.0).clip_rounded(6.0);
-    if let Some(p) = e.progress.filter(|_| !e.played) {
-        still = still
-            .child(el().pin(Some(0.0), None, Some(0.0), Some(0.0)).h(4.0).fill(t.edge))
-            .child(el().pin(Some(0.0), None, None, Some(0.0)).h(4.0).w(w * p as f32).fill(ui.accent()));
-    }
-    if e.played {
-        still = still.child(el().absolute(w - 30.0, 8.0).size(22.0, 22.0).radius(11.0).fill(ui.accent()).center()
-            .label("Watched").child(icon(&icons::CHECK, 13.0).color(Color::srgb(0xffffff))));
-    }
+    let still = marks(ui, picture(s, ui, s.still_url(e.still.as_ref()), &e.title)
+        .size(w, h).radius(6.0).clip_rounded(6.0), w, e.played, e.progress);
     let title = match e.number {
         Some(n) => format!("{n}. {}", e.title),
         None => e.title.clone(),
@@ -508,10 +515,12 @@ fn episode(s: &State, ui: &Ui, e: &Episode, series: &str) -> El {
     if e.played { meta = if meta.is_empty() { "Watched".into() } else { format!("{meta} · Watched") }; }
     else if let Some(p) = e.progress { meta = format!("{meta} · {}% watched", (p * 100.0).round()); }
     let (id, series, name, resume) = (e.id.clone(), series.to_string(), e.title.clone(), if e.played { 0.0 } else { e.resume });
+    let target = crate::card_menu::Target::episode(e, &series);
     row().key(format!("episode/{}", e.id)).role("button").label(e.title.as_str()).focusable(true).w_full().gap(16.0)
         .padding(6.0).radius(10.0).hover_fill(t.hover)
         .cursor(rune::Cursor::Pointer)
         .on_press(move |s: &mut State| crate::playback::play(s, id.clone(), series.clone(), name.clone(), resume))
+        .on_secondary_press(move |_: &mut State, press: rune::PointerPress, tx: &mut Tx| crate::card_menu::open(target.clone(), crate::card_menu::Place::Episode, press, tx))
         .child(still)
         .child(col().gap(4.0).grow(1.0).shrink().min_w(0.0)
             .child(text(title).font(STRONG).color(t.text).truncate())

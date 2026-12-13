@@ -1,5 +1,6 @@
 mod api;
 mod cache;
+mod card_menu;
 mod icons;
 mod mpv;
 mod playback;
@@ -83,6 +84,8 @@ pub struct State {
     pub detail: Option<Detail>,
     pub playing: Option<playback::Playing>,
     pub palette: Option<Palette>,
+    /// The card menu's Delete from server, waiting for its confirmation.
+    pub confirm_delete: Option<card_menu::Target>,
     waker: Option<Waker>,
     /// Decoded images by URL, kept for the session: going back never re-decodes.
     pub images: HashMap<String, Image>,
@@ -124,6 +127,7 @@ impl State {
             detail: None,
             playing: None,
             palette: None,
+            confirm_delete: None,
             waker: None,
             images: HashMap::new(),
             fresh: HashMap::new(),
@@ -360,6 +364,7 @@ pub fn sign_out(s: &mut State) {
     s.fresh.clear();
     s.detail = None;
     s.palette = None;
+    s.confirm_delete = None;
     s.picked.clear();
     s.images.clear();
     s.requested.clear();
@@ -687,8 +692,7 @@ pub fn retry_detail(s: &mut State) {
         (matches!(d.info, Load::Failed(_)), matches!(d.seasons, Some(Load::Failed(_))), d.id.clone(), d.season.clone());
     if info_failed {
         s.fresh.remove(&format!("info-{id}"));
-        let it = Item { id, kind: String::new(), series_id: None, season_id: None, title: String::new(), sub: String::new(),
-            image: None, backdrop: None, logo: None, year: String::new() };
+        let it = Item { id, ..Default::default() };
         open_item(s, &it);
     } else if seasons_failed {
         load_seasons(s, true);
