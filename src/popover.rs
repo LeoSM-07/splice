@@ -16,25 +16,27 @@ use rune_kit_core::glyphs::{CHECK, CHEVRON_RIGHT};
 /// From the surface's edge to a row's highlight.
 pub const INSET: f32 = 4.0;
 pub const ROW_R: f32 = 6.0;
-pub const ROW_H: f32 = 32.0;
+pub const ROW_H: f32 = 38.0;
+/// The surface's corner radius (a row's is `SURFACE_R - INSET`, concentric).
+pub const SURFACE_R: f32 = 10.0;
+/// A row's side padding, between its highlight and its icon/label.
+pub const ROW_PX: f32 = 14.0;
 const LABEL: TextStyle = TextStyle::new(13.5, 450.0);
 
-/// A fill a step away from the panel it floats over, in the theme's own neutral grey. The panel
-/// is filled with `card`, so a menu filled with plain `card` has no edge against it; lifting it
-/// (dark) or dropping it a shade (light) is what makes the surface read as raised.
-fn raised_fill(t: &Theme, dark: bool) -> Color {
-    let [l, _, _, a] = t.card.to_oklab();
-    let step = if dark { 0.07 } else { -0.035 };
-    Color::from_oklab([(l + step).clamp(0.0, 1.0), 0.0, 0.0, a])
-}
+fn is_dark(t: &Theme) -> bool { t.bg.to_oklab()[0] < 0.5 }
 
-/// The surface: raised fill, a definite hairline, floating elevation plus a deeper shadow, and
-/// corners of the inset plus a row's so the highlight sits concentric in it. Presses on its own
-/// empty space stop here, so they don't reach the scrim under it.
+/// opencode's menu palette: a flat #242424 panel in dark, white in light, with its hover and
+/// full-width separator greys. Kept local to the menus so the rest of the app's theme is free.
+pub fn menu_bg(t: &Theme) -> Color { if is_dark(t) { Color::srgb(0x242424) } else { Color::srgb(0xffffff) } }
+pub fn hover_bg(t: &Theme) -> Color { if is_dark(t) { Color::srgb(0x3a3a3a) } else { Color::srgb(0xf0f0f0) } }
+pub fn sep_color(t: &Theme) -> Color { if is_dark(t) { Color::srgb(0x3a3a3a) } else { Color::srgb(0xe5e5e5) } }
+
+/// The surface: a flat, borderless panel with opencode's soft elevation and a 10 pt corner. Rows
+/// carry their own inset (`line`), so the group separators can run the full width. Presses on its
+/// own empty space stop here, so they don't reach the scrim under it.
 pub fn surface<S: 'static>(k: &Kit, t: &Theme, key: &str, label: &str, w: f32) -> El {
-    let e = col().key(key.to_owned()).role("menu").label(label.to_owned()).w(w).padding(INSET)
-        .radius(INSET + ROW_R).fill(raised_fill(t, k.dark)).border(1.0, t.text.alpha(0.12))
-        .shadow(8.0, 24.0, t.shadow).clip_rounded(INSET + ROW_R)
+    let e = col().key(key.to_owned()).role("menu").label(label.to_owned()).w(w).pt(INSET).pb(INSET)
+        .radius(SURFACE_R).fill(menu_bg(t)).clip_rounded(SURFACE_R).shadow(14.0, 36.0, t.shadow)
         .on_press(|_: &mut S| {});
     k.elevate(e, &k.elevation.floating)
 }
@@ -127,16 +129,18 @@ pub fn line<S: 'static>(
     pick: impl Fn(&mut S, &mut Tx) + 'static,
 ) -> El {
     let ink = danger.unwrap_or(t.text);
-    let mut r = row().key(key).role("menuitem").label(line.label.to_owned()).w_full().h(ROW_H).px(8.0).gap(10.0).items_center()
-        .radius(ROW_R).fill(if lit { t.control_track } else { Color::TRANSPARENT })
+    // Inset from the panel edge (`mx`) so the highlight's rounding sits inside the surface's;
+    // the row stretches to the remaining width in the menu's column.
+    let mut r = row().key(key).role("menuitem").label(line.label.to_owned()).h(ROW_H).mx(INSET).px(ROW_PX).gap(12.0).items_center()
+        .radius(ROW_R).fill(if lit { hover_bg(t) } else { Color::TRANSPARENT })
         .transition(Transition::none())
         .cursor(rune::Cursor::Pointer)
         .on_hover_change(move |s: &mut S, inside, tx: &mut Tx| { tx.instant(); hover(s, inside); })
         .on_press(pick)
         .children(line.lead)
         .child(text(line.label.to_owned()).font(LABEL).color(ink).grow(1.0).shrink().min_w(0.0).truncate());
-    if line.checked { r = r.child(icon(&CHECK, 14.0).color(if lit { t.text } else { t.text_secondary }).a11y_hidden()); }
-    if line.submenu { r = r.child(icon(&CHEVRON_RIGHT, 12.0).color(t.text_secondary).a11y_hidden()); }
+    if line.checked { r = r.child(icon(&CHECK, 15.0).color(if lit { t.text } else { t.text_secondary }).a11y_hidden()); }
+    if line.submenu { r = r.child(icon(&CHEVRON_RIGHT, 13.0).color(t.text_secondary).a11y_hidden()); }
     r
 }
 
@@ -204,7 +208,7 @@ impl Menu {
 
 /// A full-width hairline between groups, with the inset's room around it.
 pub fn divider(t: &Theme) -> El {
-    el().w_full().py(INSET).child(rune::hairline(t.separator).w_full())
+    el().w_full().py(INSET).child(rune::hairline(sep_color(t)).w_full())
 }
 
 /// What a key asks an open popover to do.
