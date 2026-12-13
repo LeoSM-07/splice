@@ -192,7 +192,7 @@ pub fn toggle_mute(s: &mut State) { with(s, |p| { p.snap.muted = !p.snap.muted; 
 pub fn set_speed(s: &mut State, v: f64) {
     with(s, |p| {
         let v = (v * 100.0).round() / 100.0;
-        let v = v.clamp(0.25, 3.0);
+        let v = v.clamp(0.5, 3.0);
         p.snap.speed = v;
         if let Some(m) = &p.player { m.set("speed", &format!("{v}")); }
     })
@@ -209,9 +209,10 @@ pub fn toggle_full_screen(s: &mut State, tx: &mut Tx) {
     with(s, |p| { p.full_screen = !p.full_screen; tx.set_full_screen(p.full_screen) })
 }
 
-pub const SPEEDS: [f64; 8] = [0.5, 0.75, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0];
+/// Speeds step by 0.5× (menu, S and D); R goes back to 1×.
+pub const SPEEDS: [f64; 6] = [0.5, 1.0, 1.5, 2.0, 2.5, 3.0];
 
-/// Player keys: Space, ←/→ (±10 s), ↑/↓ (volume), F, M, S/D (speed), R (1×), Escape.
+/// Player keys: Space, ←/→ (±10 s), ↑/↓ (volume), F, M, S/D (speed ∓0.5×), R (1×), Escape.
 pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if std::env::var_os("PLAYA_DEBUG").is_some() { eprintln!("playa: key {:?}", ev.key); }
     if s.playing.is_none() || ev.mods.cmd || ev.mods.ctrl { return false; }
@@ -229,8 +230,8 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Text(t) => match t.to_lowercase().as_str() {
             "f" => toggle_full_screen(s, tx),
             "m" => toggle_mute(s),
-            "s" => set_speed(s, speed - 0.1),
-            "d" => set_speed(s, speed + 0.1),
+            "s" => set_speed(s, speed - 0.5),
+            "d" => set_speed(s, speed + 0.5),
             "r" => set_speed(s, 1.0),
             _ => return false,
         },

@@ -2616,7 +2616,9 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 name = "playa-rune"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "rune",
+ "rune-kit-core",
  "serde",
  "serde_json",
  "ureq",
@@ -3133,6 +3135,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-headless"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=d81a070ccbb97d4352779c2a7dce3fdb587ee5d2#d81a070ccbb97d4352779c2a7dce3fdb587ee5d2"
+dependencies = [
+ "rune",
+]
+
+[[package]]
 name = "rune-image"
 version = "0.0.1"
 source = "git+https://github.com/anomalyco/rune?rev=d81a070ccbb97d4352779c2a7dce3fdb587ee5d2#d81a070ccbb97d4352779c2a7dce3fdb587ee5d2"
@@ -3157,6 +3167,19 @@ dependencies = [
 name = "rune-justify"
 version = "0.1.0"
 source = "git+https://github.com/anomalyco/rune?rev=d81a070ccbb97d4352779c2a7dce3fdb587ee5d2#d81a070ccbb97d4352779c2a7dce3fdb587ee5d2"
+
+[[package]]
+name = "rune-kit-core"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=d81a070ccbb97d4352779c2a7dce3fdb587ee5d2#d81a070ccbb97d4352779c2a7dce3fdb587ee5d2"
+dependencies = [
+ "icu_normalizer",
+ "procwatch",
+ "rune",
+ "rune-headless",
+ "rune-motion",
+ "unicode-segmentation",
+]
 
 [[package]]
 name = "rune-media"

@@ -4,7 +4,8 @@
 use crate::State;
 use crate::playback::{self as pb, Playing, SPEEDS, clock};
 use rune::tok::TextStyle;
-use rune::{Color, Cursor, Drag, El, Phase, PopupMenu, SurfaceFit, Tx, col, el, row, text};
+use crate::icons;
+use rune::{Color, Cursor, Drag, El, Icon, Phase, PopupMenu, SurfaceFit, Tx, col, el, icon, row, text};
 
 const LABEL: TextStyle = TextStyle::new(13.0, 600.0);
 const SMALL: TextStyle = TextStyle::new(12.5, 500.0);
@@ -13,10 +14,16 @@ const TITLE: TextStyle = TextStyle::new(16.0, 650.0);
 fn white(a: f32) -> Color { Color::srgb(0xffffff).alpha(a) }
 fn black(a: f32) -> Color { Color::srgb(0x000000).alpha(a) }
 
-fn control(key: &str, label: &str) -> El {
-    el().key(key).role("button").label(label).focusable(true).h(32.0).px(10.0).center().radius(7.0)
-        .hover_fill(white(0.14)).press_fill(white(0.22))
-        .child(text(label).font(LABEL).color(white(1.0)))
+fn control(key: &str, label: &str) -> El { tool(key, None, label, Some(label)) }
+
+/// A control: a glyph, optional words beside it, and the label a screen reader says.
+fn tool(key: &str, glyph: Option<&'static Icon>, label: &str, words: Option<&str>) -> El {
+    let mut r = row().key(key).role("button").label(label).help(label).focusable(true).h(32.0).px(9.0).gap(6.0)
+        .items_center().radius(7.0).cursor(Cursor::Pointer)
+        .hover_fill(white(0.14)).press_fill(white(0.22));
+    if let Some(g) = glyph { r = r.child(icon(g, 16.0).color(white(1.0)).a11y_hidden()); }
+    if let Some(w) = words { r = r.child(text(w).font(LABEL).color(white(1.0)).a11y_hidden()); }
+    r
 }
 
 pub fn player(p: &Playing, lead: f32) -> El {
@@ -42,7 +49,7 @@ pub fn player(p: &Playing, lead: f32) -> El {
     let top = row().key("player/top").pin(Some(0.0), Some(0.0), Some(0.0), None).h(72.0)
         .pl(16.0f32.max(lead + 8.0)).pr(16.0).gap(14.0).items_center().window_drag()
         .linear_gradient(std::f32::consts::PI, [(0.0, black(0.7)), (1.0, black(0.0))])
-        .child(control("player/back", "‹ Back").fill(white(0.1))
+        .child(tool("player/back", Some(&icons::CHEVRON_LEFT), "Back", Some("Back")).fill(white(0.1))
             .on_press(|s: &mut State, tx: &mut Tx| pb::stop(s, Some(tx))))
         .child(col().gap(2.0).shrink().min_w(0.0)
             .child(text(p.title.as_str()).font(TITLE).color(white(1.0)).truncate())
@@ -63,25 +70,25 @@ pub fn player(p: &Playing, lead: f32) -> El {
 
     let has = |kind: &str| p.snap.tracks.iter().any(|t| t.kind == kind);
     let mut buttons = row().w_full().gap(4.0).items_center()
-        .child(control("player/play", if p.snap.paused { "▶  Play" } else { "❚❚  Pause" }).w(86.0)
+        .child(if p.snap.paused { tool("player/play", Some(&icons::PLAY), "Play", None) } else { tool("player/play", Some(&icons::PAUSE), "Pause", None) }
             .on_press(|s: &mut State, tx: &mut Tx| { tx.instant(); pb::toggle_pause(s) }))
-        .child(control("player/back10", "−10s").on_press(|s: &mut State| pb::seek_by(s, -10.0)))
-        .child(control("player/fwd10", "+10s").on_press(|s: &mut State| pb::seek_by(s, 10.0)))
-        .child(control("player/fwd30", "+30s").on_press(|s: &mut State| pb::seek_by(s, 30.0)))
+        .child(tool("player/back10", Some(&icons::SKIP_BACK), "Back 10 seconds", Some("10")).on_press(|s: &mut State| pb::seek_by(s, -10.0)))
+        .child(tool("player/fwd10", Some(&icons::SKIP_FORWARD), "Forward 10 seconds", Some("10")).on_press(|s: &mut State| pb::seek_by(s, 10.0)))
+        .child(tool("player/fwd30", Some(&icons::SKIP_FORWARD), "Forward 30 seconds", Some("30")).on_press(|s: &mut State| pb::seek_by(s, 30.0)))
         .child(text(format!("{} / −{}", clock(pos), clock(dur - pos))).font(SMALL).color(white(0.85)).ml(10.0))
         .child(el().grow(1.0));
     if has("audio") {
-        buttons = buttons.child(control("player/audio", "Audio").on_press(|s: &mut State, tx: &mut Tx| tracks_menu(s, tx, "audio")));
+        buttons = buttons.child(tool("player/audio", Some(&icons::AUDIO), "Audio", None).on_press(|s: &mut State, tx: &mut Tx| tracks_menu(s, tx, "audio")));
     }
     if has("sub") {
-        buttons = buttons.child(control("player/subs", "Subtitles").on_press(|s: &mut State, tx: &mut Tx| tracks_menu(s, tx, "sub")));
+        buttons = buttons.child(tool("player/subs", Some(&icons::SUBTITLES), "Subtitles", None).on_press(|s: &mut State, tx: &mut Tx| tracks_menu(s, tx, "sub")));
     }
     buttons = buttons
-        .child(control("player/speed", &format!("{}×", trim(p.snap.speed))).on_press(speed_menu))
-        .child(control("player/mute", if p.snap.muted || p.snap.volume == 0.0 { "Unmute" } else { "Mute" })
+        .child(tool("player/speed", Some(&icons::SPEED), "Speed", Some(&format!("{}×", trim(p.snap.speed)))).on_press(speed_menu))
+        .child(if p.snap.muted || p.snap.volume == 0.0 { tool("player/mute", Some(&icons::MUTED), "Unmute", None) } else { tool("player/mute", Some(&icons::VOLUME), "Mute", None) }
             .on_press(|s: &mut State| pb::toggle_mute(s)))
         .child(volume)
-        .child(control("player/full", if p.full_screen { "Exit Full Screen" } else { "Full Screen" })
+        .child(if p.full_screen { tool("player/full", Some(&icons::SHRINK), "Exit Full Screen", None) } else { tool("player/full", Some(&icons::EXPAND), "Full Screen", None) }
             .on_press(|s: &mut State, tx: &mut Tx| pb::toggle_full_screen(s, tx)));
 
     let bottom = col().key("player/bottom").pin(Some(0.0), None, Some(0.0), Some(0.0)).px(20.0).pt(40.0).pb(14.0).gap(6.0)

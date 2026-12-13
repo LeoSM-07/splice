@@ -22,7 +22,7 @@ pub struct Session {
     pub user_name: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Item {
     pub id: String,
     pub kind: String,
@@ -32,10 +32,17 @@ pub struct Item {
     pub sub: String,
     /// (item id whose Primary image to show, its tag)
     pub image: Option<(String, String)>,
+    /// The backdrop (the series' for an episode) and logo, for prefetching the detail page.
+    #[serde(default)]
+    pub backdrop: Option<(String, String)>,
+    #[serde(default)]
+    pub logo: Option<(String, String)>,
+    #[serde(default)]
+    pub year: String,
 }
 
 /// One movie or series, for the detail page.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Info {
     pub id: String,
     pub kind: String,
@@ -53,10 +60,10 @@ pub struct Info {
     pub resume: f64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Season { pub id: String, pub name: String }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Episode {
     pub id: String,
     pub number: Option<u64>,
@@ -71,7 +78,7 @@ pub struct Episode {
     pub season: Option<u64>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Library {
     pub id: String,
     pub name: String,
@@ -164,7 +171,12 @@ fn item(v: &Value) -> Item {
     let series = v["SeriesPrimaryImageTag"].as_str().map(|t| (s("SeriesId"), t.to_string()));
     let image = if episode { series.or(own) } else { own };
     let opt = |k: &str| v[k].as_str().map(String::from);
-    Item { id: s("Id"), kind: s("Type"), series_id: opt("SeriesId"), season_id: opt("SeasonId"), title, sub, image }
+    let backdrop = v["BackdropImageTags"][0].as_str().map(|t| (s("Id"), t.to_string()))
+        .or_else(|| Some((v["ParentBackdropItemId"].as_str()?.to_string(), v["ParentBackdropImageTags"][0].as_str()?.to_string())));
+    let logo = v["ImageTags"]["Logo"].as_str().map(|t| (s("Id"), t.to_string()))
+        .or_else(|| Some((v["ParentLogoItemId"].as_str()?.to_string(), v["ParentLogoImageTag"].as_str()?.to_string())));
+    let year = v["ProductionYear"].as_u64().map(|y| y.to_string()).unwrap_or_default();
+    Item { id: s("Id"), kind: s("Type"), series_id: opt("SeriesId"), season_id: opt("SeasonId"), title, sub, image, backdrop, logo, year }
 }
 
 fn runtime(v: &Value) -> Option<String> {
@@ -233,14 +245,14 @@ pub fn episodes(s: &Session, series: &str, season: &str) -> Result<Vec<Episode>,
     }).collect())
 }
 
-const FIELDS: &str = "Fields=PrimaryImageAspectRatio&EnableImageTypes=Primary&ImageTypeLimit=1";
+const FIELDS: &str = "Fields=PrimaryImageAspectRatio&EnableImageTypes=Primary,Backdrop,Logo&ImageTypeLimit=1";
 
-pub fn home(s: &Session) -> Result<Vec<(&'static str, Vec<Item>)>, String> {
+pub fn home(s: &Session) -> Result<Vec<(String, Vec<Item>)>, String> {
     let u = &s.user_id;
     Ok(vec![
-        ("Continue Watching", items(&get(s, &format!("/UserItems/Resume?userId={u}&Limit=24&MediaTypes=Video&{FIELDS}"))?)),
-        ("Next Up", items(&get(s, &format!("/Shows/NextUp?userId={u}&Limit=24&{FIELDS}"))?)),
-        ("Recently Added", items(&get(s, &format!("/Items/Latest?userId={u}&Limit=24&{FIELDS}"))?)),
+        ("Continue Watching".into(), items(&get(s, &format!("/UserItems/Resume?userId={u}&Limit=24&MediaTypes=Video&{FIELDS}"))?)),
+        ("Next Up".into(), items(&get(s, &format!("/Shows/NextUp?userId={u}&Limit=24&{FIELDS}"))?)),
+        ("Recently Added".into(), items(&get(s, &format!("/Items/Latest?userId={u}&Limit=24&{FIELDS}"))?)),
     ])
 }
 
@@ -256,12 +268,12 @@ pub fn libraries(s: &Session) -> Result<Vec<Library>, String> {
     }).collect())
 }
 
-/// One page of a library's movies or series: (items, total).
-pub fn library_page(s: &Session, lib: &Library, start: usize) -> Result<(Vec<Item>, usize), String> {
+/// One page of a library's movies or series: (items, total). `limit` 0 means a normal page.
+pub fn library_page(s: &Session, lib: &Library, start: usize, limit: usize) -> Result<(Vec<Item>, usize), String> {
     let ty = if lib.kind == "movies" { "Movie" } else { "Series" };
     let v = get(s, &format!(
         "/Items?userId={}&ParentId={}&IncludeItemTypes={ty}&Recursive=true&SortBy=SortName&SortOrder=Ascending&StartIndex={start}&Limit={}&{FIELDS}",
-        s.user_id, lib.id, page()
+        s.user_id, lib.id, if limit == 0 { page() } else { limit }
     ))?;
     Ok((items(&v), v["TotalRecordCount"].as_u64().unwrap_or(0) as usize))
 }
@@ -320,12 +332,14 @@ fn new_device_id() -> String {
 
 // ── Saved session ──────────────────────────────────────────────────────────────────────
 
-fn store() -> PathBuf {
-    let dir = std::env::var_os("PLAYA_RUNE_HOME").map(PathBuf::from).unwrap_or_else(|| {
+/// The app's support directory (`PLAYA_RUNE_HOME` overrides it).
+pub fn support_dir() -> PathBuf {
+    std::env::var_os("PLAYA_RUNE_HOME").map(PathBuf::from).unwrap_or_else(|| {
         PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("Library/Application Support/playa-rune")
-    });
-    dir.join("session.json")
+    })
 }
+
+fn store() -> PathBuf { support_dir().join("session.json") }
 
 pub fn load_session() -> Option<Session> {
     serde_json::from_slice(&std::fs::read(store()).ok()?).ok()
