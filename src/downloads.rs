@@ -317,13 +317,14 @@ pub fn open(s: &mut State) {
     flush(s);
 }
 
-/// Signing out stops the workers (their files stay for the next sign-in).
+/// Signing out (or switching servers) stops the workers (their files stay for the next sign-in).
 pub fn close(s: &mut State) {
     for (_, (_, flag)) in s.dl.running.drain() { flag.store(true, Ordering::Relaxed); }
     s.dl = Downloads::default();
     s.offline = false;
     s.offline_return = None;
     OFFLINE.store(false, Ordering::Relaxed);
+    SERVER.lock().unwrap().clear();
 }
 
 fn blank(id: &str, kind: &str) -> Entry {

@@ -185,6 +185,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     // Every context menu (cards, downloads, the player's) is one in-app popover, not a native
     // one: its scrim and surface sit above the page, below any confirmation it asks for.
     crate::menu::render(s, &ui, &mut layer);
+    // The server picker on "Who's watching?", then the manager dialog above it.
+    layer.extend(crate::servers::menu(s, &ui));
+    crate::servers::dialog(s, &ui, &mut layer);
     crate::downloads_view::confirm(s, &ui, &mut layer);
     crate::card_menu::confirm(s, &ui.k, &mut layer);
     for e in layer { root = root.child(e); }
@@ -297,7 +300,7 @@ fn setup(s: &State, ui: &Ui) -> El {
                     .on_submit(|s: &mut State, _| crate::sign_in(s)))
                 .child(button(ui, "sign-in", if s.busy { "Signing in…" } else { "Sign in" }, true)
                     .on_press(|s: &mut State| crate::sign_in(s)))
-                .child(if s.adding {
+                .child(if s.adding || s.adding_server {
                     text("Cancel").key("cancel-add").role("link").font(SMALL).color(t.text_secondary)
                         .self_center().on_press(|s: &mut State| crate::profiles::cancel_add(s))
                 } else {
