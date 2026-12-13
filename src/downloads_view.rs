@@ -144,12 +144,17 @@ pub fn season_button(s: &State, ui: &Ui, info: &Info, season: Option<String>, ep
 /// Refresh that asks the server whether it's back.
 pub fn offline_badge(s: &State, ui: &Ui) -> El {
     if !s.offline { return el(); }
-    row().key("titlebar/offline").label("Offline: showing saved content").help("The server can't be reached. Saved pages and downloads still work.")
-        .h(26.0).px(8.0).gap(6.0).items_center().radius(13.0).fill(ui.t.control_off)
-        .child(icon(&icons::OFFLINE, 13.0).color(ui.t.text_secondary))
-        .child(text("Offline").font(SMALL).color(ui.t.text_secondary))
+    offline_badge_only(ui).key("titlebar/offline").label("Offline: showing saved content").help("The server can't be reached. Saved pages and downloads still work.")
         .child(el().w(1.0).h(12.0).fill(ui.t.separator))
         .child(refresh_button(ui, "titlebar/offline/refresh", s.dl.checking))
+}
+
+/// The badge's grey pill on its own: the offline glyph and its word, no Refresh. Used beside the
+/// titlebar's one (which adds the Refresh) and in a page's header to say what it's showing.
+pub fn offline_badge_only(ui: &Ui) -> El {
+    row().h(26.0).px(8.0).gap(6.0).items_center().radius(13.0).fill(ui.t.control_off)
+        .child(icon(&icons::OFFLINE, 13.0).color(ui.t.text_secondary))
+        .child(text("Offline").font(SMALL).color(ui.t.text_secondary))
 }
 
 /// The offline "Refresh": one press asks the server now (the retry probe's turn comes anyway),
