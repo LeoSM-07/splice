@@ -537,8 +537,13 @@ fn grid(s: &State, ui: &Ui, lib: &crate::api::Library, g: &Grid) -> El {
     let cols = ((avail + GAP) / (POSTER_W + GAP)).floor().max(2.0);
     let card_w = ((avail - (cols - 1.0) * GAP) / cols).floor();
     let posters = g.items.iter().fold(row().w_full().gap(GAP).flex_wrap(), |r, it| r.child(poster(s, ui, &lib.id, it, card_w)));
-    let mut c = col().w_full().gap(20.0)
-        .child(text(format!("{} · {} titles", lib.name, g.total)).font(SMALL).color(ui.t.text_secondary));
+    // The same page header as the Downloads page: a large title over a small count. Only the
+    // count is keyed, so loading another page never re-creates (or moves) the title.
+    let count = format!("{} {}", g.total, if g.total == 1 { "title" } else { "titles" });
+    let head = col().gap(4.0)
+        .child(text(lib.name.as_str()).font(H1).color(ui.t.text))
+        .child(swap(format!("grid/count/{}/{}", lib.id, count), text(count).font(SMALL).color(ui.t.text_secondary)));
+    let mut c = col().w_full().gap(28.0).child(head);
     if g.items.is_empty() {
         return c.child(status(ui, "This library is empty.", false, crate::retry));
     }
