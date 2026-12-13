@@ -413,7 +413,7 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
     // full rect instead of riding that card's box out to the window's edges.
     let mut shell = el().key("screen/main").w_full().h_full().transition(Transition::none())
         .child(col().w_full().h_full().child(band).child(panel));
-    // The foot-of-window notice sits over the page, under the palette, the search popover and
+    // The bottom-right notice sits over the page, under the palette, the search popover and
     // the account menu (each added below).
     shell = shell.child(crate::toast::layer(s, ui));
     if s.palette.is_some() {
