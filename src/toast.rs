@@ -1,4 +1,4 @@
-//! A small notice at the foot of the window: "You're offline" and back again.
+//! A small notice in the window's bottom-right corner: "You're offline" and back again.
 //!
 //! One at a time. A connection drop waits out [`SETTLE`] before it announces anything, so a blip
 //! that recovers on the next probe says nothing at all; a reconnect after a settled drop says it
@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 const SETTLE: Duration = Duration::from_secs(1);
 /// How long the notice stays up before it leaves on its own.
 const LIFE: Duration = Duration::from_secs(3);
-/// Its distance from the window's foot.
+/// Its distance from the window's foot and right edge.
 const FOOT: f32 = 24.0;
 const LABEL: TextStyle = TextStyle::new(13.0, 500.0);
 /// One key for the expiry wake, so rescheduling across frames replaces it rather than piling up.
@@ -132,9 +132,10 @@ pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
     changed
 }
 
-/// The always-mounted bottom layer; the notice is its only child while one is up.
+/// The always-mounted bottom-right layer; the notice is its only child while one is up. Pinned
+/// by its right edge alone, so its box is the notice's and presses elsewhere pass through.
 pub fn layer(s: &State, ui: &Ui) -> El {
-    let mut layer = el().key("toast").pin(Some(0.0), None, Some(0.0), Some(FOOT)).items_center();
+    let mut layer = el().key("toast").pin(None, None, Some(FOOT), Some(FOOT));
     if let Some(t) = &s.toast.current { layer = layer.child(toast(t, ui)); }
     layer
 }
