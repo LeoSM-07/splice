@@ -33,6 +33,8 @@ done
 for lib in "$APP"/Contents/Frameworks/*.dylib; do
   codesign --force -s - "$lib"
 done
+mkdir -p "$APP/Contents/Resources"
+cp macos/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"  # regenerate with scripts/render-icon.sh
 sed "s/@VERSION@/$VERSION/g" macos/Info.plist > "$APP/Contents/Info.plist"
 # CFBundleVersion names the exact build: the short commit, "-dirty" with uncommitted changes.
 COMMIT=$(git rev-parse --short HEAD)
