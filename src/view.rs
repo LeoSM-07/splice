@@ -320,12 +320,12 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
         .on_pick(|s: &mut State, i: usize, _: &mut Tx| crate::open_tab(s, [Tab::Home, Tab::Movies, Tab::Shows, Tab::Downloads][i]))
         .build(&ui.k);
 
-    // The window's context: what's open, under the app's name.
-    let context = match (&s.detail, s.tab) {
-        (Some(d), _) => match &d.info { Load::Ready(i) => i.title.clone(), _ => String::new() },
-        (None, Tab::Home) => "Home".into(),
-        (None, Tab::Downloads) => "Downloads".into(),
-        (None, _) => crate::current_library(s).map(|l| l.name).unwrap_or_default(),
+    // The window's context: only a detail page's title, since the pages carry their own big
+    // titles and needn't repeat them here. The line stays reserved either way, so the app's
+    // name never moves as a detail page opens or closes.
+    let context = match &s.detail {
+        Some(d) => match &d.info { Load::Ready(i) => i.title.clone(), _ => String::new() },
+        None => String::new(),
     };
     // The account button opens the profile switcher (`profiles::menu`).
     let account = crate::profiles::trigger(s, ui);
