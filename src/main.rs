@@ -129,6 +129,10 @@ pub struct State {
     pub images: HashMap<String, Image>,
     /// When each cached resource was last fetched this session.
     fresh: HashMap<String, Instant>,
+    /// A Home fetch is on its way (see `refresh_home`: only one at a time).
+    home_refreshing: bool,
+    /// Home was asked to refresh again while one was in flight: run it when that lands.
+    home_again: bool,
     /// Bumped on sign-out so late answers from the old session are dropped.
     generation: u64,
     /// Headless scenes run network work inline instead of on threads.
@@ -183,6 +187,8 @@ impl State {
             waker: None,
             images: HashMap::new(),
             fresh: HashMap::new(),
+            home_refreshing: false,
+            home_again: false,
             generation: 0,
             sync: handle.is_none(),
             handle,
@@ -249,16 +255,17 @@ impl State {
     fn cached<T: serde::de::DeserializeOwned>(&self, key: &str) -> Option<T> { self.store.as_ref()?.read(key) }
 
     /// Stale-while-revalidate: fetches `key` in the background (writing it to disk there) unless
-    /// it was fetched in the last few minutes, then hands the answer to `apply`.
+    /// it was fetched in the last few minutes, then hands the answer to `apply`. Returns whether
+    /// a fetch was actually started.
     fn revalidate<T: serde::Serialize + Send + 'static>(
         &mut self,
         key: String,
         force: bool,
         fetch: impl FnOnce(&Session) -> Result<T, String> + Send + 'static,
         apply: impl FnOnce(&mut State, Result<T, String>) + Send + 'static,
-    ) {
-        if !force && self.fresh.get(&key).is_some_and(|t| t.elapsed() < FRESH) { return; }
-        let (Some(session), Some(store)) = (self.session.clone(), self.store.clone()) else { return };
+    ) -> bool {
+        if !force && self.fresh.get(&key).is_some_and(|t| t.elapsed() < FRESH) { return false; }
+        let (Some(session), Some(store)) = (self.session.clone(), self.store.clone()) else { return false };
         self.fresh.insert(key.clone(), Instant::now());
         let k = key.clone();
         self.run(move || {
@@ -272,6 +279,7 @@ impl State {
             }
             apply(s, r)
         });
+        true
     }
 
     /// The view's scale changed (first frame, or the window moved to another display): ask for
@@ -475,6 +483,9 @@ pub(crate) fn clear(s: &mut State) {
     s.seasons.clear();
     s.episodes.clear();
     s.fresh.clear();
+    // A fetch from the old profile will be dropped by its generation, never clearing this gate.
+    s.home_refreshing = false;
+    s.home_again = false;
     s.detail = None;
     s.palette = None;
     s.confirm_delete = None;
@@ -498,13 +509,25 @@ pub fn open_tab(s: &mut State, tab: Tab) {
     s.palette = None;
     if s.session.is_none() { return; }
     match tab {
-        Tab::Home => load_home(s, false),
+        Tab::Home => refresh_home(s),
         Tab::Movies | Tab::Shows => load_libs(s, false),
         Tab::Downloads => {
             let urls = s.dl.entries.iter().flat_map(|e| [s.poster_url(e.poster.as_ref()), s.still_url(e.still.as_ref())]).flatten().collect();
             s.want_urls(urls, false);
         }
     }
+}
+
+/// Forces Home's rows to revalidate, keeping what's shown mounted until the answer lands. Every
+/// way Home reappears (a closed detail page, the player closing, the Home tab, the window coming
+/// back from the background, a profile switch) goes through here, so the rows never stay stale.
+/// One fetch at a time: a call while one is in flight queues a single follow-up instead of piling
+/// up when the user bounces between pages quickly.
+pub fn refresh_home(s: &mut State) {
+    if s.screen != Screen::Main || s.tab != Tab::Home || s.detail.is_some() || s.playing.is_some() { return; }
+    if s.session.is_none() || s.store.is_none() { return; }
+    s.fresh.remove("home");
+    load_home(s, true);
 }
 
 fn load_home(s: &mut State, force: bool) {
@@ -515,15 +538,31 @@ fn load_home(s: &mut State, force: bool) {
         let all: Vec<Item> = rows.iter().flat_map(|r| r.1.iter().cloned()).collect();
         s.want_images(&all);
     }
-    s.revalidate("home".into(), force, api::home, |s, r| match r {
-        Ok(rows) => {
-            let all: Vec<Item> = rows.iter().flat_map(|r| r.1.iter().cloned()).collect();
-            s.want_images(&all);
-            // Swap in only what changed, so an unchanged Home doesn't redraw.
-            if !matches!(&s.home, Some(Load::Ready(old)) if *old == rows) { s.home = Some(Load::Ready(rows)); }
+    // Cards move between rows by item id (see `poster` in the view); swapping the whole `Rows`
+    // in one commit lets Rune match them and fly them to their new place.
+    if s.home_refreshing {
+        // A forced caller (a reappearance) wants the latest state, not this fetch's; run once
+        // more when it lands. A non-forced one can use the answer already on its way.
+        s.home_again |= force;
+        return;
+    }
+    s.home_refreshing = true;
+    let started = s.revalidate("home".into(), force, api::home, |s, r| {
+        s.home_refreshing = false;
+        match r {
+            Ok(rows) => {
+                let all: Vec<Item> = rows.iter().flat_map(|r| r.1.iter().cloned()).collect();
+                s.want_images(&all);
+                // Swap in only what changed, so an unchanged Home doesn't redraw.
+                if !matches!(&s.home, Some(Load::Ready(old)) if *old == rows) { s.home = Some(Load::Ready(rows)); }
+            }
+            Err(e) => if !matches!(s.home, Some(Load::Ready(_))) { s.home = Some(Load::Failed(e)) },
         }
-        Err(e) => if !matches!(s.home, Some(Load::Ready(_))) { s.home = Some(Load::Failed(e)) },
+        if std::mem::take(&mut s.home_again) { refresh_home(s); }
     });
+    // Nothing was started (already fresh for a non-forced call, or no session/store): let the
+    // next reappearance try, and don't leave the one-fetch gate closed.
+    if !started { s.home_refreshing = false; }
 }
 
 fn load_libs(s: &mut State, force: bool) {
@@ -868,8 +907,7 @@ pub fn retry_detail(s: &mut State) {
 /// After the player closes: Continue Watching, Next Up and resume points have moved, so those
 /// refetch now (in the background, the screen keeps what it shows until they land).
 pub fn refresh_after_playback(s: &mut State) {
-    s.fresh.remove("home");
-    if s.detail.is_none() && s.tab == Tab::Home { load_home(s, true); }
+    refresh_home(s);
     let Some(d) = s.detail.as_ref() else { return };
     let (id, season) = (d.id.clone(), d.season.clone());
     s.fresh.remove(&format!("info-{id}"));
@@ -892,6 +930,7 @@ pub fn toggle_overview(s: &mut State) {
 
 pub fn close_detail(s: &mut State) {
     s.detail = None;
+    refresh_home(s);
 }
 
 /// The library index the palette searches locally: from disk at once, refreshed in the background.
@@ -1217,5 +1256,9 @@ fn main() {
                 load_index(s);
             }
         }))
+        // Coming back to the window from another app: Home may have changed underneath (resume
+        // points, newly added titles). Coalesced by `refresh_home`, and ignored while a detail
+        // page or the player covers Home.
+        .on_focus(|s, focused, _| if focused { refresh_home(s) })
         .run();
 }

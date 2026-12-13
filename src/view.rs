@@ -30,6 +30,9 @@ const GAP: f32 = 20.0;
 
 /// Fast, no bounce: enters in 0.22 s, leaves a little quicker.
 pub(crate) fn springs() -> SpringPair { SpringPair::new(Spring::new(0.22, 0.0), Spring::new(0.17, 0.0)) }
+/// The spring cards and rows take when they change place (a card moving between Home rows, a row
+/// reflowing as cards come and go, a progress bar filling a little further): fast, no bounce.
+const MOVE: Spring = Spring::new(0.22, 0.0);
 /// A page enters by lifting a few points and fading. Deliberately scale-free: a scale needs an
 /// anchor, and when a keyed page is replaced that anchor can belong to the element that just
 /// left — it then appears to grow out of that element's corner instead of its own centre.
@@ -488,10 +491,11 @@ fn home(s: &State, ui: &Ui) -> El {
     if rows.iter().all(|r| r.1.is_empty()) {
         return status(ui, "Nothing here yet.", false, crate::retry);
     }
-    let mut c = col().gap(32.0);
+    let mut c = col().gap(32.0).motion(MOVE);
     for (title, items) in rows.iter().filter(|r| !r.1.is_empty()) {
-        let strip = items.iter().fold(row().gap(16.0), |r, it| r.child(poster(s, ui, title, it, POSTER_W)));
-        c = c.child(col().w_full().gap(12.0)
+        let strip = items.iter().fold(row().gap(16.0), |r, it| r.child(
+            poster(s, ui, title, it, POSTER_W).matched(format!("item/{}", it.id))));
+        c = c.child(col().key(format!("rowcol/{title}")).w_full().gap(12.0).motion(MOVE)
             .child(text(title.as_str()).font(H2).color(ui.t.text))
             .child(el().key(format!("row/{title}")).w_full().scroll_x().child(strip)));
     }
@@ -559,7 +563,10 @@ fn poster(s: &State, ui: &Ui, scope: &str, it: &Item, w: f32) -> El {
     let url = s.poster_url(it.image.as_ref());
     let (card, hover, target) = (it.clone(), it.clone(), crate::card_menu::Target::item(it));
     let place = crate::card_menu::Place::Card(scope == crate::card_menu::CONTINUE_WATCHING);
-    col().key(format!("poster/{scope}/{}", it.id)).role("button").label(it.title.as_str()).focusable(true)
+    // Keyed by item id (never by row), so the same episode keeps one identity when it moves from
+    // Next Up to Continue Watching. `home` adds the matching id that flies it between rows.
+    col().key(format!("poster/{}", it.id)).motion(MOVE)
+        .role("button").label(it.title.as_str()).focusable(true)
         .w(w).gap(6.0)
         .child(marks(ui, picture(s, ui, url, it.image_hash.as_ref(), &it.title).size(w, w * 1.5).radius(8.0).clip_rounded(8.0), w, it.played, it.progress))
         .child(text(it.title.as_str()).font(BODY).color(ui.t.text).truncate())
@@ -576,7 +583,7 @@ fn marks(ui: &Ui, mut pic: El, w: f32, played: bool, progress: Option<f64>) -> E
     if let Some(p) = progress.filter(|_| !played) {
         pic = pic
             .child(el().pin(Some(0.0), None, Some(0.0), Some(0.0)).h(4.0).fill(ui.t.edge))
-            .child(el().pin(Some(0.0), None, None, Some(0.0)).h(4.0).w(w * p as f32).fill(ui.accent()));
+            .child(el().pin(Some(0.0), None, None, Some(0.0)).h(4.0).w(w * p as f32).motion(MOVE).fill(ui.accent()));
     }
     if played {
         pic = pic.child(el().absolute(w - 30.0, 8.0).size(22.0, 22.0).radius(11.0).fill(ui.accent()).center()
