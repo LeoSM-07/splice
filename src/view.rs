@@ -49,9 +49,16 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     if crate::set_scale(cx.env().scale) { s.scale_changed(); }
     let ui = Ui { t: tok::theme(dark), k: Kit::neutral(dark), dark, w, h, reduced: cx.is_reduced_motion() };
     let lead = cx.chrome_insets().leading;
+    // How much room the titlebar's title has before the centred pages control. Measured from
+    // last frame's layout (the control and the title both exist then), so it follows the window
+    // width and the back chevron coming or going; the first frame uses a conservative estimate.
+    let title_room = match (cx.layout("titlebar/tabs"), cx.layout("titlebar/title")) {
+        (Some(tabs), Some(title)) => (tabs[0] - title[0] - 16.0).max(48.0),
+        _ => (w / 2.0 - 220.0).max(80.0),
+    };
     let page = match s.screen {
         Screen::Server | Screen::Login => setup(s, &ui),
-        Screen::Main => main(s, &ui, lead),
+        Screen::Main => main(s, &ui, lead, title_room),
         Screen::Profiles => crate::profiles::who(s, &ui),
     };
     // The player covers the window; what's under it stays mounted (scroll positions survive).
@@ -193,7 +200,7 @@ fn setup(s: &State, ui: &Ui) -> El {
 
 // ── Main ─────────────────────────────────────────────────────────────────────────────
 
-fn main(s: &State, ui: &Ui, lead: f32) -> El {
+fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
     let t = &ui.t;
     let tab_index = match s.tab { Tab::Home => 0, Tab::Movies => 1, Tab::Shows => 2, Tab::Downloads => 3 };
     let tabs = SegmentedControl::new(&["Home", "Movies", "Shows", "Downloads"], Some(tab_index))
@@ -224,7 +231,7 @@ fn main(s: &State, ui: &Ui, lead: f32) -> El {
                 .on_press(|s: &mut State| crate::close_detail(s)).build(&ui.k)
                 .key("titlebar/back")
                 .transition(Transition::opacity().combined(Transition::offset(-6.0, 0.0)).springs(springs()))))
-            .child(col().key("titlebar/title").gap(1.0).shrink().min_w(0.0).max_w((ui.w / 2.0 - 140.0).max(80.0))
+            .child(col().key("titlebar/title").gap(1.0).shrink().min_w(0.0).max_w(title_room)
                 .motion(Spring::new(0.22, 0.0))
                 .child(text("Playa").key("titlebar/app").font(STRONG).color(t.text))
                 .child(el().key("titlebar/context").w_full().h(16.0)
@@ -233,7 +240,7 @@ fn main(s: &State, ui: &Ui, lead: f32) -> El {
             .child(crate::downloads_view::offline_badge(s, ui))
             .child(search_trigger(ui))
             .child(account))
-        .child(row().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().child(tabs));
+        .child(row().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().child(el().key("titlebar/tabs").child(tabs)));
 
     // The browse view stays mounted under an open detail page so its scroll position survives;
     // each page is keyed, so switching crossfades one into the other.
