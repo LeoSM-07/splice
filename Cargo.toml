@@ -1,0 +1,29 @@
+[package]
+name = "playa-rune"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+hot = ["rune/hot"]
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "d81a070ccbb97d4352779c2a7dce3fdb587ee5d2" }
+
+# Cargo does not inherit [patch.crates-io] from dependencies; keep these on the same URL and rev as `rune`.
+[patch.crates-io]
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "d81a070ccbb97d4352779c2a7dce3fdb587ee5d2" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "d81a070ccbb97d4352779c2a7dce3fdb587ee5d2" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "d81a070ccbb97d4352779c2a7dce3fdb587ee5d2" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "d81a070ccbb97d4352779c2a7dce3fdb587ee5d2" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "d81a070ccbb97d4352779c2a7dce3fdb587ee5d2" }
+
+[profile.rune-hot]
+inherits = "dev"
+debug = 0
+incremental = true
+
+[profile.rune-hot.package.png]
+opt-level = 3
+
+[profile.rune-hot.package.fdeflate]
+opt-level = 3
