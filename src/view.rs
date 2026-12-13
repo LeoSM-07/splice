@@ -917,7 +917,7 @@ fn recommendations(s: &State, ui: &Ui, d: &Detail) -> El {
 }
 
 /// The bottom "Cast & Crew" row, from the item's `People`: actors first, then directors,
-/// writers and the rest, in Jellyfin's order, like the desktop app.
+/// writers and the rest, in Jellyfin's order.
 fn cast(s: &State, ui: &Ui, info: &Info) -> El {
     let rank = |p: &Person| match p.kind.as_str() { "Actor" => 0, "Director" => 1, "Writer" => 2, _ => 3 };
     let mut people: Vec<&Person> = info.people.iter().collect();

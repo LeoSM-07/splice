@@ -1,6 +1,5 @@
-//! The player's glyphs: Tabler Icons (MIT, https://tabler.io/icons), the set the web app's
-//! player uses, on Tabler's 24 point grid. Outline icons stroke at 1.5 like the web app's.
-//! Generated from @tabler/icons; edit by regenerating, not by hand.
+//! The player's glyphs: Tabler Icons (MIT, https://tabler.io/icons) on Tabler's 24 point grid.
+//! Outline icons stroke at 1.5. Generated from @tabler/icons; edit by regenerating, not by hand.
 
 use rune::Icon;
 

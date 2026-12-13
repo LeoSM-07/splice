@@ -1,8 +1,8 @@
-//! The player screen, laid out as the web app's: the video, a top bar (Back, title), and at the
-//! bottom the seek bar between elapsed and remaining time, then previous / skip back / play /
-//! skip forward / next and "Ends at" on the left, favourite, subtitles, volume, queue, settings
-//! and full screen on the right. The queue slides in from the right and the video shrinks to
-//! fit beside it. Always dark, whatever the system appearance.
+//! The player screen: the video, a top bar (Back, title), and at the bottom the seek bar between
+//! elapsed and remaining time, then previous / skip back / play / skip forward / next and
+//! "Ends at" on the left, favourite, subtitles, volume, queue, settings and full screen on the
+//! right. The queue slides in from the right and the video shrinks to fit beside it. Always dark,
+//! whatever the system appearance.
 
 use crate::State;
 use crate::player_icons as ic;
@@ -63,7 +63,7 @@ fn tool(key: &str, glyph: Option<&'static Icon>, label: &str, words: Option<&str
     r
 }
 
-/// A round icon button, as the web app's: a 40 point target with a 24 point glyph.
+/// A round icon button: a 40 point target with a 24 point glyph.
 fn round(key: &str, glyph: &'static Icon, label: &str, size: f32) -> El { round_ink(key, glyph, label, size, white(1.0)) }
 
 /// [`round`] with the glyph in `ink` (a filled favourite heart in its red instead of white).
