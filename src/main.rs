@@ -59,20 +59,82 @@ pub struct Detail {
     pub similar: Load<Vec<Item>>,
 }
 
-/// The ⌘K palette: pages and commands, and the server's movies and shows matching the query.
-pub struct Palette {
+/// The query and answer shared by the ⌘K palette and the titlebar search: optimistic (local
+/// matches show at once), debounced, latest wins. The last answer that landed is kept (dimmed)
+/// while a newer one is on its way, so the list never jumps.
+pub struct Search {
     pub query: TextEdit,
-    /// The highlighted row.
-    pub sel: usize,
-    /// The last answer that landed, and the term it was for; kept (dimmed) while a newer one
-    /// is on its way so the list never jumps.
+    /// The last answer that landed, and the term it was for.
     pub hits: Option<Result<Vec<Item>, String>>,
     pub hits_term: String,
     pub waiting: bool,
 }
 
+impl Search {
+    fn new() -> Self {
+        Search { query: TextEdit::new(""), hits: None, hits_term: String::new(), waiting: false }
+    }
+
+    pub fn term(&self) -> String { self.query.text.trim().to_string() }
+
+    /// The query changed: ask the server (after a pause in typing), keeping what's shown
+    /// meanwhile. Below `MIN_QUERY` there is nothing to ask for.
+    pub fn changed(&mut self, session: Option<Session>, latest: &mut rune::Latest<(String, Result<Vec<Item>, String>)>) {
+        let term = self.term();
+        if term.chars().count() < MIN_QUERY {
+            self.waiting = false;
+            self.hits = None;
+            self.hits_term.clear();
+            latest.cancel();
+            return;
+        }
+        let Some(session) = session else { return };
+        self.waiting = true;
+        latest.request(term, move |t: String| { let r = api::search(&session, &t); (t, r) });
+    }
+
+    /// An answer landed: take it when it still matches what's typed. Returns the items to ask
+    /// images for.
+    fn landed(&mut self, term: String, result: Result<Vec<Item>, String>) -> Option<Vec<Item>> {
+        if self.term() != term { return None; }
+        let items = result.as_ref().ok().cloned();
+        self.hits = Some(result);
+        self.hits_term = term;
+        self.waiting = false;
+        items
+    }
+
+    pub fn cancel(&mut self, latest: &mut rune::Latest<(String, Result<Vec<Item>, String>)>) {
+        self.waiting = false;
+        latest.cancel();
+    }
+}
+
+/// The ⌘K palette: pages and commands, and what the shared search finds.
+pub struct Palette {
+    pub search: Search,
+    /// The highlighted row.
+    pub sel: usize,
+}
+
+/// The titlebar search's popover: where it sits open, and its highlighted result.
+#[derive(Default)]
+pub struct NavSearch {
+    pub search: Search,
+    pub sel: usize,
+    pub open: bool,
+}
+
+impl Default for Search {
+    fn default() -> Self { Search::new() }
+}
+
 /// Searches start at two characters: one matches half the library.
-const MIN_QUERY: usize = 2;
+pub(crate) const MIN_QUERY: usize = 2;
+
+/// The element keys the titlebar search and its narrow-window popover field answer to.
+pub const NAV_INPUT: &str = "titlebar/search";
+pub const NAV_POPOVER_INPUT: &str = "nav-search/input";
 
 /// How long a fetched answer counts as fresh: revisiting within it fetches nothing.
 const FRESH: Duration = Duration::from_secs(300);
@@ -113,6 +175,8 @@ pub struct State {
     pub detail: Option<Detail>,
     pub playing: Option<playback::Playing>,
     pub palette: Option<Palette>,
+    /// The titlebar search: its query stays when the popover closes.
+    pub nav_search: NavSearch,
     /// Every movie and series, lightly: the palette's local search.
     pub index: Vec<Item>,
     /// The palette's server search: debounced, latest wins.
@@ -178,6 +242,7 @@ impl State {
             detail: None,
             playing: None,
             palette: None,
+            nav_search: NavSearch::default(),
             index: Vec::new(),
             search: rune::Latest::default().debounce(Duration::from_millis(200)),
             confirm_delete: None,
@@ -488,6 +553,8 @@ pub(crate) fn clear(s: &mut State) {
     s.home_again = false;
     s.detail = None;
     s.palette = None;
+    s.nav_search = NavSearch::default();
+    s.search.cancel();
     s.confirm_delete = None;
     s.menu = None;
     s.picked.clear();
@@ -507,6 +574,8 @@ pub fn open_tab(s: &mut State, tab: Tab) {
     s.tab = tab;
     s.detail = None;
     s.palette = None;
+    s.nav_search.open = false;
+    s.nav_search.search.waiting = false;
     if s.session.is_none() { return; }
     match tab {
         Tab::Home => refresh_home(s),
@@ -752,6 +821,8 @@ pub fn open_item(s: &mut State, it: &Item) {
         _ => (it.id.clone(), None),
     };
     s.palette = None;
+    s.nav_search.open = false;
+    s.nav_search.search.waiting = false;
     prefetch(s, it);
     let key = format!("info-{id}");
     let known = s.infos.get(&id).cloned().or_else(|| s.cached::<Info>(&key));
@@ -939,52 +1010,119 @@ fn load_index(s: &mut State) {
     s.revalidate("index".into(), false, api::index, |s, r| if let Ok(ix) = r { s.index = ix; });
 }
 
-// ── ⌘K palette ───────────────────────────────────────────────────────────────────────
+// ── Search: the ⌘K palette and the titlebar field ────────────────────────────────────
 
 pub fn toggle_palette(s: &mut State, tx: &mut rune::Tx) {
     if s.screen != Screen::Main || s.playing.is_some() { return; }
     if s.palette.take().is_none() {
-        s.palette = Some(Palette { query: TextEdit::new(""), sel: 0, hits: None, hits_term: String::new(), waiting: false });
+        // Only one search is open at a time; the titlebar field keeps its query for later.
+        s.nav_search.open = false;
+        s.nav_search.search.cancel(&mut s.search);
+        s.palette = Some(Palette { search: Search::new(), sel: 0 });
         tx.focus_when_shown("palette/input", false);
     } else {
-        s.search.cancel();
+        if let Some(p) = s.palette.as_mut() { p.search.cancel(&mut s.search); }
     }
 }
 
-/// The query changed: ask the server (after a pause in typing), keeping what's shown meanwhile.
-pub fn palette_query_changed(s: &mut State) {
-    let Some(session) = s.session.clone() else { return };
-    let Some(p) = s.palette.as_mut() else { return };
-    p.sel = 0;
-    let term = p.query.text.trim().to_string();
-    if term.chars().count() < MIN_QUERY {
-        p.waiting = false;
-        p.hits = None;
-        s.search.cancel();
+/// Focuses the titlebar search, opening its popover when there is something to show; with
+/// `select`, ⌘F's ask, it also selects what the field holds. Below the width where the field
+/// fits, the popover carries the field. A click into the field passes `false`, so it keeps its
+/// caret where clicked even when already focused.
+pub fn focus_nav_search(s: &mut State, tx: &mut rune::Tx, select: bool) {
+    if s.screen != Screen::Main || s.playing.is_some() { return; }
+    // The palette and the titlebar search never share the keyboard: taking the titlebar's
+    // closes the palette's (and drops its search, if any was on its way).
+    if s.palette.take().is_some() { s.search.cancel(); }
+    if crate::view::nav_narrow() {
+        s.nav_search.open = true;
+        if select && tx.focused() == Some(NAV_POPOVER_INPUT) {
+            let len = s.nav_search.search.query.text.len();
+            s.nav_search.search.query.set_selection(0, len);
+        }
+        tx.focus_when_shown(NAV_POPOVER_INPUT, false);
         return;
     }
-    p.waiting = true;
-    s.search.request(term, move |t: String| { let r = api::search(&session, &t); (t, r) });
+    s.nav_search.open = !s.nav_search.search.term().is_empty();
+    // Already focused: `focus` changes nothing, so select the text here.
+    if select && tx.focused() == Some(NAV_INPUT) {
+        let len = s.nav_search.search.query.text.len();
+        s.nav_search.search.query.set_selection(0, len);
+    }
+    tx.focus(NAV_INPUT, false);
+}
+
+/// The titlebar query changed: keep the popover open while there is a query (or while the
+/// popover holds the field), then ask the shared search pipeline.
+pub fn nav_query_changed(s: &mut State) {
+    let session = s.session.clone();
+    let empty = s.nav_search.search.term().is_empty();
+    s.nav_search.sel = 0;
+    s.nav_search.open = !empty || crate::view::nav_narrow();
+    s.nav_search.search.changed(session, &mut s.search);
+}
+
+/// The titlebar field gained or lost focus: show results for what it already holds, and close
+/// the popover when it leaves.
+pub fn nav_focus_changed(s: &mut State, focused: bool) {
+    if focused {
+        if !s.nav_search.search.term().is_empty() { s.nav_search.open = true; }
+    } else if s.nav_search.open {
+        // Only while its popover is the search in charge: a blur as the ⌘K palette takes over
+        // must not cancel the palette's own query.
+        s.nav_search.open = false;
+        s.nav_search.search.cancel(&mut s.search);
+    }
+}
+
+/// Keys while a nav search field has focus. Fields of their own (a dialog's) never come here.
+pub fn nav_on_input_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
+    if !s.nav_search.open { return false; }
+    let plain = !ev.mods.alt && !ev.mods.cmd && !ev.mods.shift;
+    match &ev.key {
+        rune::Key::Down if plain => nav_move(s, 1),
+        rune::Key::Up if plain => nav_move(s, -1),
+        rune::Key::Enter => {
+            let sel = s.nav_search.sel;
+            nav_pick(s, sel, tx);
+        }
+        rune::Key::Escape => {
+            s.nav_search.open = false;
+            s.nav_search.search.cancel(&mut s.search);
+            // Narrow, the field lives in the popover: hand focus back to its glyph.
+            if crate::view::nav_narrow() { tx.focus(NAV_INPUT, false); }
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// The palette's query changed: same pipeline, same optimistic rows.
+pub fn palette_query_changed(s: &mut State) {
+    let session = s.session.clone();
+    let Some(p) = s.palette.as_mut() else { return };
+    p.sel = 0;
+    p.search.changed(session, &mut s.search);
 }
 
 /// `poll`: a search answer landed.
 fn poll(s: &mut State, _: f64, tx: &mut rune::Tx) -> bool {
     let Some((term, result)) = s.search.take() else { return false };
     tx.animated();
-    let Some(p) = s.palette.as_mut() else { return false };
-    if p.query.text.trim() != term { return false; }
-    if let Ok(items) = &result {
-        let items = items.clone();
-        p.hits = Some(result);
-        p.hits_term = term;
-        p.waiting = false;
+    let images = if let Some(p) = s.palette.as_mut() {
+        if p.search.term() != term { return false; }
+        let items = p.search.landed(term, result);
         p.sel = 0;
-        s.want_images(&items);
+        items
+    } else if s.nav_search.open {
+        if s.nav_search.search.term() != term { return false; }
+        let items = s.nav_search.search.landed(term, result);
+        s.nav_search.sel = 0;
+        items
     } else {
-        p.hits = Some(result);
-        p.hits_term = term;
-        p.waiting = false;
-    }
+        return false;
+    };
+    if let Some(items) = images { s.want_images(&items); }
     true
 }
 
@@ -1021,12 +1159,30 @@ fn local_matches(s: &State, q: &str) -> Vec<Item> {
     found.into_iter().map(|f| f.1).collect()
 }
 
+/// The movies and shows matching `q`: local matches at once, the server's extra answers after
+/// them when they land, so what's shown keeps its place. The same rows feed both searches.
+fn item_rows(s: &State, q: &str, hits: &Option<Result<Vec<Item>, String>>) -> Vec<Row> {
+    let mut items = local_matches(s, q);
+    if let Some(Ok(hits)) = hits {
+        let have: HashSet<String> = items.iter().map(|i| i.id.clone()).collect();
+        items.extend(hits.iter().filter(|h| !have.contains(&h.id) && rank(h, q).is_some()).cloned());
+    }
+    let mut out = Vec::new();
+    for (group, kind, what) in [("Movies", "Movie", "Movie"), ("Shows", "Series", "Show")] {
+        for it in items.iter().filter(|i| i.kind == kind).take(6) {
+            let info = if it.year.is_empty() { what.to_string() } else { format!("{} · {what}", it.year) };
+            out.push(Row { key: format!("item/{}", it.id), group, label: it.title.clone(), info, image: it.image.clone(),
+                hash: it.image_hash.clone(), pick: Pick::Item(it.clone()) });
+        }
+    }
+    out
+}
+
 /// Commands first when the query names them (all of them when it's empty), then movies and
-/// shows: local matches at once, the server's extra answers after them when they land, so
-/// what's shown keeps its place.
+/// shows from the shared search.
 pub fn palette_results(s: &State) -> Vec<Row> {
     let Some(p) = &s.palette else { return vec![] };
-    let q = p.query.text.trim().to_lowercase();
+    let q = p.search.term().to_lowercase();
     let mut out: Vec<Row> = Vec::new();
     for (label, pick) in [
         ("Home", Pick::Tab(Tab::Home)),
@@ -1042,20 +1198,15 @@ pub fn palette_results(s: &State) -> Vec<Row> {
         }
     }
     if q.chars().count() < MIN_QUERY { return out; }
-    let mut items = local_matches(s, &q);
-    // The server's answer (still matching what's typed) after what was found locally.
-    if let Some(Ok(hits)) = &p.hits {
-        let have: HashSet<String> = items.iter().map(|i| i.id.clone()).collect();
-        items.extend(hits.iter().filter(|h| !have.contains(&h.id) && rank(h, &q).is_some()).cloned());
-    }
-    for (group, kind, what) in [("Movies", "Movie", "Movie"), ("Shows", "Series", "Show")] {
-        for it in items.iter().filter(|i| i.kind == kind).take(6) {
-            let info = if it.year.is_empty() { what.to_string() } else { format!("{} · {what}", it.year) };
-            out.push(Row { key: format!("item/{}", it.id), group, label: it.title.clone(), info, image: it.image.clone(),
-                hash: it.image_hash.clone(), pick: Pick::Item(it.clone()) });
-        }
-    }
+    out.extend(item_rows(s, &q, &p.search.hits));
     out
+}
+
+/// The titlebar popover's rows: movies and shows only, from the shared search.
+pub fn nav_results(s: &State) -> Vec<Row> {
+    let q = s.nav_search.search.term().to_lowercase();
+    if q.chars().count() < MIN_QUERY { return Vec::new(); }
+    item_rows(s, &q, &s.nav_search.search.hits)
 }
 
 pub fn palette_move(s: &mut State, by: i32) {
@@ -1069,10 +1220,22 @@ pub fn palette_hover(s: &mut State, i: usize) {
     if let Some(p) = s.palette.as_mut() { p.sel = i; }
 }
 
-pub fn palette_pick(s: &mut State, index: usize, tx: &mut rune::Tx) {
-    let Some(pick) = palette_results(s).into_iter().nth(index).map(|r| r.pick) else { return };
+pub fn nav_move(s: &mut State, by: i32) {
+    let n = nav_results(s).len();
+    if n > 0 {
+        s.nav_search.sel = (s.nav_search.sel as i32 + by).rem_euclid(n as i32) as usize;
+    }
+}
+
+pub fn nav_hover(s: &mut State, i: usize) {
+    s.nav_search.sel = i;
+}
+
+/// Closes whichever search is open and runs a picked row.
+fn choose(s: &mut State, pick: Pick, tx: &mut rune::Tx) {
     s.palette = None;
-    s.search.cancel();
+    s.nav_search.open = false;
+    s.nav_search.search.cancel(&mut s.search);
     match pick {
         Pick::Tab(t) => open_tab(s, t),
         Pick::Item(it) => open_item(s, &it),
@@ -1082,10 +1245,35 @@ pub fn palette_pick(s: &mut State, index: usize, tx: &mut rune::Tx) {
     let _ = tx;
 }
 
-/// App keys: ⌘K (palette), ⌘1–4 (pages), then the player's.
+pub fn palette_pick(s: &mut State, index: usize, tx: &mut rune::Tx) {
+    let Some(pick) = palette_results(s).into_iter().nth(index).map(|r| r.pick) else { return };
+    choose(s, pick, tx);
+}
+
+pub fn nav_pick(s: &mut State, index: usize, tx: &mut rune::Tx) {
+    let Some(pick) = nav_results(s).into_iter().nth(index).map(|r| r.pick) else { return };
+    choose(s, pick, tx);
+}
+
+/// Whether one of the titlebar search's two fields holds the keyboard.
+fn nav_focused(tx: &rune::Tx) -> bool {
+    tx.focused() == Some(NAV_INPUT) || tx.focused() == Some(NAV_POPOVER_INPUT)
+}
+
+/// App keys: ⌘K (palette), ⌘F (titlebar search), ⌘1–4 (pages), then the player's. Plain keys
+/// belong to a focused text field, so typing never reaches the app's shortcuts.
 fn on_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
     match ev.key {
         rune::Key::Command('k') => { toggle_palette(s, tx); return true; }
+        // ⌘F focuses the titlebar search; a dialog's text field keeps its own keys.
+        rune::Key::Command('f') if !tx.text_focused() || nav_focused(tx) => {
+            focus_nav_search(s, tx, true);
+            return true;
+        }
+        _ => {}
+    }
+    if tx.text_focused() { return false; }
+    match ev.key {
         // ⌘[ goes back: out of the player, else off the detail page.
         rune::Key::Command('[') if s.playing.is_some() => { playback::stop(s, Some(tx)); return true; }
         rune::Key::Command('[') if s.detail.is_some() => { close_detail(s); return true; }
@@ -1168,7 +1356,7 @@ fn main() {
             ("cached", |s| { s.sync = true; if s.session.is_some() { s.home = s.cached::<Rows>("home").map(Load::Ready); } }),
             ("palette", |s| {
                 scene_session(s);
-                s.palette = Some(Palette { query: TextEdit::new(""), sel: 0, hits: None, hits_term: String::new(), waiting: false });
+                s.palette = Some(Palette { search: Search::new(), sel: 0 });
             }),
             ("movies", |s| { scene_session(s); open_tab(s, Tab::Movies); }),
             ("shows", |s| { scene_session(s); open_tab(s, Tab::Shows); }),
