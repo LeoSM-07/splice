@@ -515,6 +515,9 @@ fn result_rows(
         let thumb: El = match &r.pick {
             crate::Pick::Item(_) => picture(s, ui, s.poster_url(r.image.as_ref()), r.hash.as_ref(), &r.label).size(26.0, 39.0).radius(4.0).clip_rounded(4.0),
             crate::Pick::Tab(tab) => el().size(26.0, 26.0).center().child(icon(match tab { Tab::Home => &icons::HOME, Tab::Movies => &icons::FILM, Tab::Shows => &icons::TV, Tab::Downloads => &icons::DOWNLOAD }, 15.0).color(t.text_secondary)),
+            // A profile shows the same avatar (or initials) as the account menu.
+            crate::Pick::Profile(id) => s.profiles.get(id).map_or_else(|| el().size(26.0, 26.0),
+                |p| crate::profiles::avatar(s, ui, p, 26.0)),
             _ => el().size(26.0, 26.0).center().child(icon(&icons::REFRESH, 15.0).color(t.text_secondary)),
         };
         list = list.child(swap(format!("{prefix}/row/{}", r.key), row().role("option").label(r.label.as_str()).checked(i == sel)
@@ -549,7 +552,7 @@ fn palette(s: &State, ui: &Ui) -> El {
     let results = crate::palette_results(s);
     let term = p.search.term();
     let field = text_input(&p.search.query, BODY).key("palette/input").label("Search")
-        .placeholder("Search movies and shows, or jump to a page…", t.text_secondary).color(t.text)
+        .placeholder("Search movies, shows and profiles, or jump to a page…", t.text_secondary).color(t.text)
         .single_line().grow(1.0).h(44.0).align_y(rune::Align::Center)
         .on_edit(|s: &mut State| &mut s.palette.as_mut().unwrap().search.query)
         // Typing lands at once in Rune unless asked; the rows it adds and drops should move.
@@ -565,7 +568,8 @@ fn palette(s: &State, ui: &Ui) -> El {
         });
 
     // Local matches show at once; only a stale server answer with nothing local dims.
-    let has_items = results.iter().any(|r| matches!(r.pick, crate::Pick::Item(_)));
+    // Profiles count as matches: a name that only hits a profile must not also read "No results".
+    let has_items = results.iter().any(|r| matches!(r.pick, crate::Pick::Item(_) | crate::Pick::Profile(_)));
     let note = search_note(ui, &p.search, has_items, &term, "palette");
     let dim = p.search.waiting && p.search.hits.is_some() && !has_items;
     let rows = result_rows(s, ui, &results, p.sel, "palette", crate::palette_hover, crate::palette_pick, dim, note);
