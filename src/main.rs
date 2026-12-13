@@ -132,8 +132,11 @@ impl Default for Search {
 /// Searches start at two characters: one matches half the library.
 pub(crate) const MIN_QUERY: usize = 2;
 
-/// The element keys the titlebar search and its narrow-window popover field answer to.
+/// The element keys the titlebar search and its narrow-window popover field answer to. The
+/// popover anchors to the field's whole box (`NAV_FIELD`), so its trailing edge lines up with
+/// the field's, not with the inner text area; narrow, the glyph button is its own anchor.
 pub const NAV_INPUT: &str = "titlebar/search";
+pub const NAV_FIELD: &str = "titlebar/search-field";
 pub const NAV_POPOVER_INPUT: &str = "nav-search/input";
 
 /// How long a fetched answer counts as fresh: revisiting within it fetches nothing.
