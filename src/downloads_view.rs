@@ -46,7 +46,7 @@ fn menu(s: &mut State, tx: &mut Tx, anchor: &str, e: &Entry, name: String) {
         ],
     };
     let menu = popover::Menu::new(name.clone(), 220.0,
-        popover::Anchor::Element { key: anchor.to_owned(), side: Side::Bottom, align: Align::Start }, rows);
+        popover::Anchor::Element { key: anchor.to_owned(), side: Side::Bottom, align: Align::Start }, rows).instant();
     crate::menu::open(s, menu, crate::menu::Action::Download { id: e.id.clone(), name }, tx);
 }
 
@@ -118,7 +118,7 @@ pub fn season_button(s: &State, ui: &Ui, info: &Info, season: Option<String>, ep
         .on_press(move |s: &mut State, tx: &mut Tx| {
             let rows = vec![popover::Item::new("delete", "Delete Season Downloads…").glyph(&icons::TRASH).danger()];
             let menu = popover::Menu::new(name.clone(), 240.0,
-                popover::Anchor::Element { key: "season/download".into(), side: Side::Bottom, align: Align::Start }, rows);
+                popover::Anchor::Element { key: "season/download".into(), side: Side::Bottom, align: Align::Start }, rows).instant();
             crate::menu::open(s, menu, crate::menu::Action::Season { ids: ids.clone(), name: name.clone() }, tx);
         })
 }

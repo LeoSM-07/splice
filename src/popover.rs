@@ -189,12 +189,17 @@ pub struct Menu {
     /// The row chosen at each level that opened the next panel.
     pub path: Vec<usize>,
     pub lit: Option<usize>,
+    /// Whether the menu plays its popup entrance. Right-click context menus open instantly;
+    /// picker-style popovers (the palette, a search field) keep the spring.
+    pub animate: bool,
 }
 
 impl Menu {
     pub fn new(label: impl Into<String>, width: f32, anchor: Anchor, rows: Vec<Item>) -> Self {
-        Menu { label: label.into(), width, anchor, rows, path: Vec::new(), lit: None }
+        Menu { label: label.into(), width, anchor, rows, path: Vec::new(), lit: None, animate: true }
     }
+    /// Open fully formed, with no entrance motion (context menus).
+    pub fn instant(mut self) -> Self { self.animate = false; self }
 }
 
 /// A full-width hairline between groups, with the inset's room around it.

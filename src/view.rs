@@ -37,7 +37,10 @@ const MOVE: Spring = Spring::new(0.22, 0.0);
 /// anchor, and when a keyed page is replaced that anchor can belong to the element that just
 /// left — it then appears to grow out of that element's corner instead of its own centre.
 fn page_transition() -> Transition { Transition::opacity().combined(Transition::offset(0.0, 6.0)).springs(springs()) }
-fn sheet_transition() -> Transition { Transition::opacity().combined(Transition::offset(28.0, 0.0)).springs(springs()) }
+/// The detail sheet enters as a plain crossfade. It used to lift in from the right, but its big
+/// hero image is then carried by that transform while its blurs and backdrops fade in underneath
+/// it; a crossfade keeps the hero perfectly still (the page's no-movement-while-loading rule).
+fn sheet_transition() -> Transition { Transition::opacity().springs(springs()) }
 /// The entrance for in-app popups: a crossfade and a small scale, on the shared spring.
 pub(crate) fn pop_transition() -> Transition { Transition::opacity().combined(Transition::scale(0.98)).springs(springs()) }
 
@@ -739,11 +742,15 @@ fn hero(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
     if let Some(b) = blur_sized(s, info.backdrop_hash.as_ref(), bw, bh) {
         stage = stage.child(el().key("hero/blur").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).pixels_fit(b.pixels(), SurfaceFit::Fill));
     }
-    let shown = ready(full.clone()).map(|i| (full.clone().unwrap_or_default(), i))
-        .or_else(|| ready(low.clone()).map(|i| (low.clone().unwrap_or_default(), i)));
-    if let Some((url, img)) = shown {
-        stage = stage.child(el().key(format!("hero/{url}")).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .pixels_fit(img.pixels(), SurfaceFit::Fill).transition(image_fade()));
+    // Each stage is its own element, pinned to the same box and filled the same way, so the
+    // small and full backdrops crossfade in place: the small one stays under the full one until
+    // it fades out, and neither ever changes size or position.
+    for (stage_key, url) in [("hero/low", low), ("hero/full", full)] {
+        if let Some(img) = ready(url.clone()) {
+            let url = url.unwrap_or_default();
+            stage = stage.child(el().key(format!("{stage_key}/{url}")).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .pixels_fit(img.pixels(), SurfaceFit::Fill).transition(image_fade()));
+        }
     }
     let scrim = el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .linear_gradient(std::f32::consts::PI, [(0.0, t.card.alpha(0.0)), (0.55, t.card.alpha(0.55)), (1.0, t.card)]);
