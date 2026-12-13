@@ -3,7 +3,7 @@
 mod api;
 mod view;
 
-use api::{Item, Library, Session};
+use api::{Episode, Info, Item, Library, Season, Session};
 use rune::{App, AppHandle, AppSpec, Image, ImageCache, TextEdit, Waker};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, mpsc};
@@ -17,6 +17,18 @@ pub enum Tab { Home, Movies, Shows }
 pub enum Screen { Server, Login, Main }
 
 pub struct Grid { pub items: Vec<Item>, pub total: usize, pub more: Option<Load<()>> }
+
+/// The open detail page: a movie or series, laid over the browse view (which stays mounted,
+/// so its scroll position survives Back).
+pub struct Detail {
+    pub id: String,
+    pub info: Load<Info>,
+    pub seasons: Option<Load<Vec<Season>>>,
+    pub season: Option<String>,
+    /// Season to pick once seasons arrive (an episode opened from Home).
+    want_season: Option<String>,
+    pub episodes: HashMap<String, Load<Vec<Episode>>>,
+}
 
 pub struct State {
     pub screen: Screen,
@@ -33,6 +45,9 @@ pub struct State {
     /// Picked library per kind ("movies" / "tvshows").
     pub picked: HashMap<&'static str, String>,
     pub grids: HashMap<String, Load<Grid>>,
+    /// Per library: whether its grid's scroll viewport is within ~1.5 screens of the end.
+    near_end: HashMap<String, bool>,
+    pub detail: Option<Detail>,
     pub images: HashMap<String, Image>,
     /// Bumped on sign-out so late answers from the old session are dropped.
     generation: u64,
@@ -61,6 +76,8 @@ impl State {
             libs: None,
             picked: HashMap::new(),
             grids: HashMap::new(),
+            near_end: HashMap::new(),
+            detail: None,
             images: HashMap::new(),
             generation: 0,
             sync: handle.is_none(),
@@ -108,12 +125,19 @@ impl State {
 
     /// Queues posters for `items` on a small fetch pool; each lands in `images` when decoded.
     fn want_images(&mut self, items: &[Item]) {
-        let Some(session) = self.session.clone() else { return };
-        for it in items {
-            let Some((id, tag)) = &it.image else { continue };
-            let key = format!("{id}:{tag}");
+        let urls = items.iter().filter_map(|it| self.image_url("Primary", it.image.as_ref(), 300)).collect();
+        self.want_urls(urls);
+    }
+
+    /// The URL an image is fetched from and keyed by in `images`.
+    pub fn image_url(&self, kind: &str, image: Option<&(String, String)>, width: u32) -> Option<String> {
+        Some(api::image_url(self.session.as_ref()?, kind, image?, width))
+    }
+
+    fn want_urls(&mut self, urls: Vec<String>) {
+        for url in urls {
+            let key = url.clone();
             if !self.requested.insert(key.clone()) { continue; }
-            let url = api::image_url(&session, id, tag);
             if self.sync {
                 if let Ok(b) = api::bytes(&url) {
                     let img = self.image_cache(None).load(b);
@@ -193,6 +217,8 @@ pub fn sign_out(s: &mut State) {
     s.home = None;
     s.libs = None;
     s.grids.clear();
+    s.near_end.clear();
+    s.detail = None;
     s.picked.clear();
     s.images.clear();
     s.requested.clear();
@@ -208,6 +234,7 @@ pub fn change_server(s: &mut State) {
 
 pub fn open_tab(s: &mut State, tab: Tab) {
     s.tab = tab;
+    s.detail = None;
     let Some(session) = s.session.clone() else { return };
     match tab {
         Tab::Home => {
@@ -280,24 +307,132 @@ fn load_grid(s: &mut State) {
     let id = lib.id.clone();
     s.run(move || api::library_page(&session, &lib, 0), move |s, r| {
         if let Ok((items, _)) = &r { s.want_images(items); }
-        s.grids.insert(id, r.map_or_else(Load::Failed, |(items, total)| Load::Ready(Grid { items, total, more: None })));
+        s.grids.insert(id.clone(), r.map_or_else(Load::Failed, |(items, total)| Load::Ready(Grid { items, total, more: None })));
+        keep_filling(s, &id);
     });
+}
+
+/// The grid's viewport reports whether its end is near; near means fetch the next page.
+pub fn near_end(s: &mut State, lib: String, near: bool) {
+    s.near_end.insert(lib.clone(), near);
+    keep_filling(s, &lib);
+}
+
+/// After a page lands the viewport may still be near the end (it only reports changes), so
+/// keep fetching until it isn't or the library runs out.
+fn keep_filling(s: &mut State, lib: &str) {
+    let current = current_library(s).is_some_and(|l| l.id == lib);
+    if current && s.near_end.get(lib) == Some(&true) && s.detail.is_none() {
+        load_more(s);
+    }
 }
 
 pub fn load_more(s: &mut State) {
     let (Some(lib), Some(session)) = (current_library(s), s.session.clone()) else { return };
     let Some(Load::Ready(g)) = s.grids.get_mut(&lib.id) else { return };
-    if matches!(g.more, Some(Load::Loading)) || g.items.len() >= g.total { return; }
+    // A failed page waits for its Retry press instead of refetching on every report.
+    if matches!(g.more, Some(Load::Loading) | Some(Load::Failed(_))) || g.items.len() >= g.total { return; }
     g.more = Some(Load::Loading);
     let (start, id) = (g.items.len(), lib.id.clone());
     s.run(move || api::library_page(&session, &lib, start), move |s, r| {
         if let Ok((items, _)) = &r { s.want_images(items); }
         let Some(Load::Ready(g)) = s.grids.get_mut(&id) else { return };
         match r {
-            Ok((items, total)) => { g.items.extend(items); g.total = total; g.more = None; }
-            Err(e) => g.more = Some(Load::Failed(e)),
+            Ok((items, total)) => {
+                // Skip anything already shown if the library shifted between pages.
+                let seen: HashSet<String> = g.items.iter().map(|i| i.id.clone()).collect();
+                g.items.extend(items.into_iter().filter(|i| !seen.contains(&i.id)));
+                g.total = if g.items.len() < total { total } else { g.items.len() };
+                g.more = None;
+            }
+            Err(e) => { g.more = Some(Load::Failed(e)); return; }
         }
+        keep_filling(s, &id);
     });
+}
+
+pub fn retry_more(s: &mut State) {
+    let Some(lib) = current_library(s) else { return };
+    if let Some(Load::Ready(g)) = s.grids.get_mut(&lib.id) { g.more = None; }
+    load_more(s);
+}
+
+// ── Detail page ──────────────────────────────────────────────────────────────────────
+
+/// Opens a card: movies and series as themselves, an episode or season as its series.
+pub fn open_item(s: &mut State, it: &Item) {
+    let (id, want_season) = match it.kind.as_str() {
+        "Episode" => (it.series_id.clone().unwrap_or_else(|| it.id.clone()), it.season_id.clone()),
+        "Season" => (it.series_id.clone().unwrap_or_else(|| it.id.clone()), Some(it.id.clone())),
+        _ => (it.id.clone(), None),
+    };
+    let Some(session) = s.session.clone() else { return };
+    s.detail = Some(Detail { id: id.clone(), info: Load::Loading, seasons: None, season: None, want_season, episodes: HashMap::new() });
+    let fetch = id.clone();
+    s.run(move || api::info(&session, &fetch), move |s, r| {
+        if s.detail.as_ref().is_none_or(|d| d.id != id) { return; }
+        let series = matches!(&r, Ok(i) if i.kind == "Series");
+        if let Ok(i) = &r {
+            let urls = [
+                s.image_url("Backdrop", i.backdrop.as_ref(), 1600),
+                s.image_url("Logo", i.logo.as_ref(), 800),
+                s.image_url("Primary", i.poster.as_ref(), 300),
+            ];
+            s.want_urls(urls.into_iter().flatten().collect());
+        }
+        if let Some(d) = s.detail.as_mut() { d.info = r.map_or_else(Load::Failed, Load::Ready); }
+        if series { load_seasons(s); }
+    });
+}
+
+fn load_seasons(s: &mut State) {
+    let (Some(d), Some(session)) = (s.detail.as_mut(), s.session.clone()) else { return };
+    d.seasons = Some(Load::Loading);
+    let id = d.id.clone();
+    s.run({ let id = id.clone(); move || api::seasons(&session, &id) }, move |s, r| {
+        let Some(d) = s.detail.as_mut().filter(|d| d.id == id) else { return };
+        if let Ok(list) = &r {
+            let want = d.want_season.take();
+            d.season = list.iter().find(|x| Some(&x.id) == want.as_ref()).or(list.first()).map(|x| x.id.clone());
+        }
+        d.seasons = Some(r.map_or_else(Load::Failed, Load::Ready));
+        if let Some(season) = s.detail.as_ref().and_then(|d| d.season.clone()) { pick_season(s, season); }
+    });
+}
+
+pub fn pick_season(s: &mut State, season: String) {
+    let (Some(d), Some(session)) = (s.detail.as_mut(), s.session.clone()) else { return };
+    d.season = Some(season.clone());
+    if matches!(d.episodes.get(&season), Some(Load::Ready(_) | Load::Loading)) { return; }
+    d.episodes.insert(season.clone(), Load::Loading);
+    let id = d.id.clone();
+    s.run({ let (id, season) = (id.clone(), season.clone()); move || api::episodes(&session, &id, &season) }, move |s, r| {
+        if let Ok(eps) = &r {
+            let urls = eps.iter().filter_map(|e| s.image_url("Primary", e.still.as_ref(), 480)).collect();
+            s.want_urls(urls);
+        }
+        let Some(d) = s.detail.as_mut().filter(|d| d.id == id) else { return };
+        d.episodes.insert(season, r.map_or_else(Load::Failed, Load::Ready));
+    });
+}
+
+pub fn retry_detail(s: &mut State) {
+    let Some(d) = &s.detail else { return };
+    let (info_failed, seasons_failed, id, season) =
+        (matches!(d.info, Load::Failed(_)), matches!(d.seasons, Some(Load::Failed(_))), d.id.clone(), d.season.clone());
+    if info_failed {
+        let it = Item { id, kind: String::new(), series_id: None, season_id: None, title: String::new(), sub: String::new(), image: None };
+        open_item(s, &it);
+    } else if seasons_failed {
+        load_seasons(s);
+    } else if let Some(season) = season {
+        if let Some(d) = s.detail.as_mut() { d.episodes.remove(&season); }
+        pick_season(s, season);
+    }
+}
+
+pub fn close_detail(s: &mut State) {
+    s.detail = None;
 }
 
 // ── Headless scenes: sign in to the test server inline so `--snap` shows real data ────
@@ -340,6 +475,17 @@ fn main() {
             ("home", |s| scene_session(s)),
             ("movies", |s| { scene_session(s); open_tab(s, Tab::Movies); }),
             ("shows", |s| { scene_session(s); open_tab(s, Tab::Shows); }),
+            ("detail-movie", |s| {
+                scene_session(s);
+                open_tab(s, Tab::Movies);
+                let f9 = match s.grids.values().next() { Some(Load::Ready(g)) => g.items.iter().find(|i| i.title == "F9").cloned(), _ => None };
+                if let Some(it) = f9 { open_item(s, &it); }
+            }),
+            ("detail-episode", |s| {
+                scene_session(s);
+                let ep = match &s.home { Some(Load::Ready(rows)) => rows[1].1.first().cloned(), _ => None };
+                if let Some(it) = ep { open_item(s, &it); }
+            }),
             ("paged", |s| {
                 scene_session(s);
                 open_tab(s, Tab::Movies);
@@ -351,7 +497,9 @@ fn main() {
         ],
         ..AppSpec::new("Playa", (1100.0, 760.0), || unreachable!(), view::view)
     };
-    let app = App::new(spec);
+    // Draw the top nav as the titlebar: the traffic lights sit over it and the nav keeps clear
+    // of them through `Cx::chrome_insets`.
+    let app = App::new(spec).titlebar(rune::Titlebar::new(56.0));
     let handle = app.handle();
     let ready = handle.clone();
     app.init(move || State::new(Some(handle)))

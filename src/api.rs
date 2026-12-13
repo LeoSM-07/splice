@@ -25,10 +25,46 @@ pub struct Session {
 #[derive(Clone, Debug)]
 pub struct Item {
     pub id: String,
+    pub kind: String,
+    pub series_id: Option<String>,
+    pub season_id: Option<String>,
     pub title: String,
     pub sub: String,
     /// (item id whose Primary image to show, its tag)
     pub image: Option<(String, String)>,
+}
+
+/// One movie or series, for the detail page.
+#[derive(Clone, Debug)]
+pub struct Info {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub year: String,
+    pub rating: Option<String>,
+    pub score: Option<f64>,
+    pub runtime: Option<String>,
+    pub genres: Vec<String>,
+    pub overview: String,
+    pub poster: Option<(String, String)>,
+    pub backdrop: Option<(String, String)>,
+    pub logo: Option<(String, String)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Season { pub id: String, pub name: String }
+
+#[derive(Clone, Debug)]
+pub struct Episode {
+    pub id: String,
+    pub number: Option<u64>,
+    pub title: String,
+    pub runtime: Option<String>,
+    pub overview: String,
+    pub still: Option<(String, String)>,
+    pub played: bool,
+    /// 0..1 when partly watched.
+    pub progress: Option<f64>,
 }
 
 #[derive(Clone, Debug)]
@@ -123,7 +159,71 @@ fn item(v: &Value) -> Item {
     let own = v["ImageTags"]["Primary"].as_str().map(|t| (s("Id"), t.to_string()));
     let series = v["SeriesPrimaryImageTag"].as_str().map(|t| (s("SeriesId"), t.to_string()));
     let image = if episode { series.or(own) } else { own };
-    Item { id: s("Id"), title, sub, image }
+    let opt = |k: &str| v[k].as_str().map(String::from);
+    Item { id: s("Id"), kind: s("Type"), series_id: opt("SeriesId"), season_id: opt("SeasonId"), title, sub, image }
+}
+
+fn runtime(v: &Value) -> Option<String> {
+    let min = v["RunTimeTicks"].as_u64()? / 600_000_000;
+    Some(if min >= 60 { format!("{}h {}m", min / 60, min % 60) } else { format!("{min}m") })
+}
+
+fn tag(v: &Value, id: &str, kind: &str) -> Option<(String, String)> {
+    v["ImageTags"][kind].as_str().map(|t| (id.to_string(), t.to_string()))
+}
+
+pub fn info(s: &Session, id: &str) -> Result<Info, String> {
+    let v = get(s, &format!("/Items/{id}?userId={}&Fields=Genres,Overview,ChildCount", s.user_id))?;
+    let str_ = |k: &str| v[k].as_str().unwrap_or_default().to_string();
+    let kind = str_("Type");
+    let year = match (v["ProductionYear"].as_u64(), v["EndDate"].as_str(), v["Status"].as_str()) {
+        (Some(y), _, Some("Continuing")) if kind == "Series" => format!("{y}–"),
+        (Some(y), Some(end), _) if kind == "Series" && !end.starts_with(&y.to_string()) => format!("{y}–{}", &end[..4]),
+        (Some(y), _, _) => y.to_string(),
+        _ => String::new(),
+    };
+    let backdrop = v["BackdropImageTags"][0].as_str().map(|t| (id.to_string(), t.to_string()))
+        .or_else(|| Some((v["ParentBackdropItemId"].as_str()?.to_string(), v["ParentBackdropImageTags"][0].as_str()?.to_string())));
+    Ok(Info {
+        id: id.into(),
+        title: str_("Name"),
+        year,
+        rating: v["OfficialRating"].as_str().map(Into::into),
+        score: v["CommunityRating"].as_f64(),
+        runtime: if kind == "Series" { None } else { runtime(&v) },
+        genres: v["Genres"].as_array().map(|g| g.iter().filter_map(|x| x.as_str().map(Into::into)).collect()).unwrap_or_default(),
+        overview: str_("Overview"),
+        poster: tag(&v, id, "Primary"),
+        logo: tag(&v, id, "Logo"),
+        backdrop,
+        kind,
+    })
+}
+
+pub fn seasons(s: &Session, series: &str) -> Result<Vec<Season>, String> {
+    let v = get(s, &format!("/Shows/{series}/Seasons?userId={}", s.user_id))?;
+    Ok(v["Items"].as_array().cloned().unwrap_or_default().iter().map(|x| Season {
+        id: x["Id"].as_str().unwrap_or_default().into(),
+        name: x["Name"].as_str().unwrap_or_default().into(),
+    }).collect())
+}
+
+pub fn episodes(s: &Session, series: &str, season: &str) -> Result<Vec<Episode>, String> {
+    let v = get(s, &format!("/Shows/{series}/Episodes?userId={}&seasonId={season}&Fields=Overview", s.user_id))?;
+    Ok(v["Items"].as_array().cloned().unwrap_or_default().iter().map(|x| {
+        let id = x["Id"].as_str().unwrap_or_default().to_string();
+        let ud = &x["UserData"];
+        Episode {
+            number: x["IndexNumber"].as_u64(),
+            title: x["Name"].as_str().unwrap_or_default().into(),
+            runtime: runtime(x),
+            overview: x["Overview"].as_str().unwrap_or_default().into(),
+            still: tag(x, &id, "Primary"),
+            played: ud["Played"].as_bool().unwrap_or(false),
+            progress: ud["PlayedPercentage"].as_f64().filter(|p| *p > 0.0).map(|p| p / 100.0),
+            id,
+        }
+    }).collect())
 }
 
 const FIELDS: &str = "Fields=PrimaryImageAspectRatio&EnableImageTypes=Primary&ImageTypeLimit=1";
@@ -159,8 +259,9 @@ pub fn library_page(s: &Session, lib: &Library, start: usize) -> Result<(Vec<Ite
     Ok((items(&v), v["TotalRecordCount"].as_u64().unwrap_or(0) as usize))
 }
 
-pub fn image_url(s: &Session, id: &str, tag: &str) -> String {
-    format!("{}/Items/{id}/Images/Primary?fillWidth=300&quality=90&tag={tag}", s.server)
+/// `kind` is Primary, Backdrop or Logo; `width` in pixels.
+pub fn image_url(s: &Session, kind: &str, (id, tag): &(String, String), width: u32) -> String {
+    format!("{}/Items/{id}/Images/{kind}?fillWidth={width}&quality=90&tag={tag}", s.server)
 }
 
 pub fn bytes(url: &str) -> Result<Vec<u8>, String> {
