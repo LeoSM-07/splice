@@ -155,6 +155,8 @@ pub(crate) fn gold() -> Color { Color::srgb(0xF2B01D) }
 /// The warm, slightly desaturated red of a filled favourite heart (#E5484D): the gold's
 /// counterpart, readable on the player's dark controls and in the light theme's menus.
 pub(crate) fn heart_red() -> Color { Color::srgb(0xE5484D) }
+/// The green of a fresh connection (#6AD586): the back-online glyph's ink, beside the gold.
+pub(crate) fn online_green() -> Color { Color::srgb(0x6AD586) }
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let dark = cx.system_dark();

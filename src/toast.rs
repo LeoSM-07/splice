@@ -1,8 +1,8 @@
 //! A small notice at the foot of the window: "You're offline" and back again.
 //!
 //! One at a time. A connection drop waits out [`SETTLE`] before it announces anything, so a blip
-//! that recovers on the next probe says nothing at all; a reconnect after a settled drop says the
-//! library is back. The notice leaves itself after [`LIFE`], on the app's own clock: `poll` asks
+//! that recovers on the next probe says nothing at all; a reconnect after a settled drop says it
+//! is back. The notice leaves itself after [`LIFE`], on the app's own clock: `poll` asks
 //! the runtime for a wake at whichever deadline comes first, rather than ticking frames.
 //!
 //! The pill is inert, so presses go through it to the page under it — but its box also watches
@@ -11,7 +11,7 @@
 use crate::icons;
 use crate::view::{springs, Ui};
 use crate::State;
-use rune::{el, icon, row, text, El, Icon, TextStyle, Transition, Tx, WakeKey};
+use rune::{el, icon, row, text, Color, El, Icon, TextStyle, Transition, Tx, WakeKey};
 use rune_kit_core::glyphs::CIRCLE_CHECK;
 use std::time::{Duration, Instant};
 
@@ -36,14 +36,22 @@ pub enum Kind {
 impl Kind {
     fn label(self) -> &'static str {
         match self {
-            Kind::Offline => "You're offline — showing downloads",
-            Kind::Online => "Back online — your library is back",
+            Kind::Offline => "You're offline",
+            Kind::Online => "Back online",
         }
     }
     fn glyph(self) -> &'static Icon {
         match self {
             Kind::Offline => &icons::OFFLINE,
             Kind::Online => &CIRCLE_CHECK,
+        }
+    }
+    /// The glyph's ink alone: a reconnect wears the online green, a drop stays neutral, as before.
+    /// The label stays neutral either way, and so does the rest of the pill.
+    fn glyph_color(self, ui: &Ui) -> Color {
+        match self {
+            Kind::Offline => ui.t.text_secondary,
+            Kind::Online => crate::view::online_green(),
         }
     }
 }
@@ -83,7 +91,7 @@ pub fn dropped(s: &mut State) {
     s.toast.settled = false;
 }
 
-/// The server answered again. Cancel a drop that never settled; otherwise say the library is back.
+/// The server answered again. Cancel a drop that never settled; otherwise say it's back online.
 pub fn restored(s: &mut State) {
     if s.toast.due.take().is_some() {
         s.toast.settled = false;
@@ -140,7 +148,7 @@ fn toast(t: &Toast, ui: &Ui) -> El {
         .shadow(14.0, 36.0, theme.shadow)
         // Visual only: every press goes through to the page under it.
         .inert()
-        .child(icon(t.kind.glyph(), 15.0).color(theme.text_secondary).a11y_hidden())
+        .child(icon(t.kind.glyph(), 15.0).color(t.kind.glyph_color(ui)).a11y_hidden())
         .child(text(t.kind.label()).font(LABEL).color(theme.text).max_w(440.0).truncate());
     pill = ui.k.elevate(pill, &ui.k.elevation.floating);
     // The wrapper's box is the pill's box. Watching presses there (the wrapper takes no hits)
