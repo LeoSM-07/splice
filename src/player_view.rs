@@ -1,15 +1,23 @@
-//! The player screen: video, a top bar (Back, title) and bottom controls that hide while
-//! playing. Always dark, whatever the system appearance.
+//! The player screen, laid out as the web app's: the video, a top bar (Back, title), and at the
+//! bottom the seek bar between elapsed and remaining time, then previous / skip back / play /
+//! skip forward / next and "Ends at" on the left, favourite, subtitles, volume, queue, settings
+//! and full screen on the right. The queue slides in from the right and the video shrinks to
+//! fit beside it. Always dark, whatever the system appearance.
 
 use crate::State;
-use crate::playback::{self as pb, Playing, SPEEDS, clock};
+use crate::player_icons as ic;
+use crate::playback::{self as pb, Playing, SKIPS, SPEEDS, clock};
 use rune::tok::TextStyle;
-use crate::icons;
-use rune::{Color, Cursor, Drag, El, Icon, Phase, PopupMenu, SurfaceFit, Tx, col, el, icon, row, text};
+use rune::{Color, Cursor, Drag, El, Icon, Phase, PopupItem, PopupMenu, ScrollSpec, Spring, SurfaceFit, Tx, col, el, icon, row, text};
 
 const LABEL: TextStyle = TextStyle::new(13.0, 600.0);
 const SMALL: TextStyle = TextStyle::new(12.5, 500.0);
+const TINY: TextStyle = TextStyle::new(11.5, 600.0);
 const TITLE: TextStyle = TextStyle::new(16.0, 650.0);
+const TIME: TextStyle = TextStyle::new(12.5, 600.0);
+
+/// The queue panel's width.
+const QUEUE_W: f32 = 360.0;
 
 fn white(a: f32) -> Color { Color::srgb(0xffffff).alpha(a) }
 fn black(a: f32) -> Color { Color::srgb(0x000000).alpha(a) }
@@ -26,93 +34,236 @@ fn tool(key: &str, glyph: Option<&'static Icon>, label: &str, words: Option<&str
     r
 }
 
-pub fn player(p: &Playing, lead: f32) -> El {
+/// A round icon button, as the web app's: a 40 point target with a 24 point glyph.
+fn round(key: &str, glyph: &'static Icon, label: &str, size: f32) -> El {
+    row().key(key).role("button").label(label).help(label).help_above().focusable(true).w(40.0).h(40.0).center()
+        .radius(20.0).cursor(Cursor::Pointer).hover_fill(white(0.14)).press_fill(white(0.22))
+        .child(icon(glyph, size).color(white(1.0)).a11y_hidden())
+}
+
+fn dimmed(e: El) -> El { e.disabled(true).opacity(0.35).cursor(Cursor::Default).hover_fill(black(0.0)).press_fill(black(0.0)) }
+
+pub fn player(s: &State, p: &Playing, lead: f32) -> El {
     let visible = p.controls_visible();
-    let mut root = el().key("player").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(black(1.0))
+    let mut stage = el().key("player/stage").h_full().grow(1.0).min_w(0.0)
         .on_pointer_move(|s: &mut State, _| pb::poke(s))
         .child(el().key("player/video").w_full().h_full().native_surface(&p.surface, SurfaceFit::Fit)
             .on_press(|s: &mut State, tx: &mut Tx| { tx.instant(); pb::toggle_pause(s) }));
-    if !visible { root = root.cursor(Cursor::Hidden); }
+    if !visible { stage = stage.cursor(Cursor::Hidden); }
 
     // Centre: errors, and loading/buffering.
     if let Some(e) = &p.error {
-        root = root.child(col().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().gap(14.0)
+        stage = stage.child(col().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().gap(14.0)
             .child(text(e.as_str()).font(LABEL).color(white(0.9)).wrap().max_w(520.0))
             .child(control("player/error-back", "Back").fill(white(0.12))
                 .on_press(|s: &mut State, tx: &mut Tx| pb::stop(s, Some(tx)))));
     } else if p.player.is_none() || !p.snap.loaded || p.snap.buffering {
-        root = root.child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center()
+        stage = stage.child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center()
             .child(text("Loading…").font(LABEL).color(white(0.8))));
     }
-    if !visible { return root; }
+    if visible { stage = stage.child(top_bar(p, lead)).child(bottom_bar(s, p)); }
 
-    let top = row().key("player/top").pin(Some(0.0), Some(0.0), Some(0.0), None).h(72.0)
+    // The queue: always mounted while there is one, so opening and closing spring its width
+    // (the video and the control bar give way beside it).
+    let mut root = row().key("player").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(black(1.0))
+        .motion(Spring::new(0.3, 0.0)).child(stage);
+    if !p.queue.is_empty() { root = root.child(queue_panel(s, p)); }
+    root
+}
+
+fn top_bar(p: &Playing, lead: f32) -> El {
+    row().key("player/top").pin(Some(0.0), Some(0.0), Some(0.0), None).h(72.0)
         .pl(16.0f32.max(lead + 8.0)).pr(16.0).gap(14.0).items_center().window_drag()
         .linear_gradient(std::f32::consts::PI, [(0.0, black(0.7)), (1.0, black(0.0))])
-        .child(tool("player/back", Some(&icons::CHEVRON_LEFT), "Back", Some("Back")).fill(white(0.1))
+        .child(tool("player/back", Some(&ic::BACK), "Back", Some("Back")).fill(white(0.1))
             .on_press(|s: &mut State, tx: &mut Tx| pb::stop(s, Some(tx))))
         .child(col().gap(2.0).shrink().min_w(0.0)
             .child(text(p.title.as_str()).font(TITLE).color(white(1.0)).truncate())
-            .child(text(p.subtitle.as_str()).font(SMALL).color(white(0.7)).truncate()));
+            .child(text(p.subtitle.as_str()).font(SMALL).color(white(0.7)).truncate()))
+}
 
+fn bottom_bar(s: &State, p: &Playing) -> El {
     let (pos, dur) = (p.position(), p.snap.duration);
-    let frac = if dur > 0.0 { (pos / dur).clamp(0.0, 1.0) as f32 } else { 0.0 };
-    let seek = el().key("player/seek").w_full().h(22.0).items_center().cursor(Cursor::Pointer)
-        .child(el().w_full().h(5.0).radius(2.5).fill(white(0.25))
-            .child(el().h_full().w_frac(frac).radius(2.5).fill(white(0.95))))
-        .on_drag(|s: &mut State, d: &mut Drag, tx: &mut Tx| scrub_seek(s, d, tx));
+    let prefs = pb::prefs();
 
+    let timeline = row().w_full().gap(12.0).items_center()
+        .child(text(clock(pos)).font(TIME).color(white(0.9)).min_w(44.0))
+        .child(seek_bar(s, p))
+        .child(text(format!("−{}", clock(dur - pos))).font(TIME).color(white(0.9)).min_w(44.0));
+
+    // Left: previous, skip back, play/pause, skip forward, next, ends at.
+    let prev = round("player/prev", &ic::PREV, "Previous Episode", 20.0);
+    let prev = if p.prev().is_some() { prev.on_press(|s: &mut State| pb::play_prev(s)) } else { dimmed(prev) };
+    let next = round("player/next", &ic::NEXT, "Next Episode", 20.0);
+    let next = if p.next().is_some() { next.on_press(|s: &mut State| pb::play_next(s)) } else { dimmed(next) };
+    let (back, fwd) = (prefs.skip_back, prefs.skip_forward);
+    let mut left = row().gap(2.0).items_center()
+        .child(prev)
+        .child(round("player/skip-back", ic::skip(true, back), &format!("Back {back} seconds"), 24.0)
+            .on_press(move |s: &mut State| pb::seek_by(s, -(back as f64))))
+        .child(if p.snap.paused { round("player/play", &ic::PLAY, "Play", 26.0) } else { round("player/play", &ic::PAUSE, "Pause", 26.0) }
+            .on_press(|s: &mut State, tx: &mut Tx| { tx.instant(); pb::toggle_pause(s) }))
+        .child(round("player/skip-forward", ic::skip(false, fwd), &format!("Forward {fwd} seconds"), 24.0)
+            .on_press(move |s: &mut State| pb::seek_by(s, fwd as f64)))
+        .child(next);
+    if dur > 0.0 && p.snap.loaded {
+        let left_secs = (dur - pos).max(0.0) / p.snap.speed.max(0.1);
+        left = left.child(text(format!("Ends at {}", pb::ends_at(left_secs))).font(SMALL).color(white(0.8)).ml(10.0));
+    }
+
+    // Right: favourite, subtitles, volume, queue, settings, full screen.
+    let has_subs = p.snap.tracks.iter().any(|t| t.kind == "sub");
+    let subs_on = p.snap.tracks.iter().any(|t| t.kind == "sub" && t.selected);
+    let cc = round("player/subs", if subs_on { &ic::CC_ON } else { &ic::CC }, "Subtitles", 24.0);
+    let cc = if has_subs { cc.on_press(|s: &mut State, tx: &mut Tx| subs_menu(s, tx)) } else { dimmed(cc) };
     let vol = if p.snap.muted { 0.0 } else { p.vol_scrub.unwrap_or(p.snap.volume) };
-    let volume = el().key("player/volume").w(90.0).h(22.0).items_center().cursor(Cursor::Pointer)
+    let vol_icon = if vol <= 0.0 { &ic::VOLUME_OFF } else if vol < 50.0 { &ic::VOLUME_LOW } else { &ic::VOLUME_HIGH };
+    let volume = el().key("player/volume").w(84.0).h(22.0).items_center().cursor(Cursor::Pointer)
+        .role("slider").label("Volume")
         .child(el().w_full().h(4.0).radius(2.0).fill(white(0.25))
             .child(el().h_full().w_frac((vol / 100.0).clamp(0.0, 1.0) as f32).radius(2.0).fill(white(0.9))))
         .on_drag(|s: &mut State, d: &mut Drag, tx: &mut Tx| scrub_volume(s, d, tx));
-
-    let has = |kind: &str| p.snap.tracks.iter().any(|t| t.kind == kind);
-    let mut buttons = row().w_full().gap(4.0).items_center()
-        .child(if p.snap.paused { tool("player/play", Some(&icons::PLAY), "Play", None) } else { tool("player/play", Some(&icons::PAUSE), "Pause", None) }
-            .on_press(|s: &mut State, tx: &mut Tx| { tx.instant(); pb::toggle_pause(s) }))
-        .child(tool("player/back10", Some(&icons::SKIP_BACK), "Back 10 seconds", Some("10")).on_press(|s: &mut State| pb::seek_by(s, -10.0)))
-        .child(tool("player/fwd10", Some(&icons::SKIP_FORWARD), "Forward 10 seconds", Some("10")).on_press(|s: &mut State| pb::seek_by(s, 10.0)))
-        .child(tool("player/fwd30", Some(&icons::SKIP_FORWARD), "Forward 30 seconds", Some("30")).on_press(|s: &mut State| pb::seek_by(s, 30.0)))
-        .child(text(format!("{} / −{}", clock(pos), clock(dur - pos))).font(SMALL).color(white(0.85)).ml(10.0))
-        .child(el().grow(1.0));
-    if has("audio") {
-        buttons = buttons.child(tool("player/audio", Some(&icons::AUDIO), "Audio", None).on_press(|s: &mut State, tx: &mut Tx| tracks_menu(s, tx, "audio")));
-    }
-    if has("sub") {
-        buttons = buttons.child(tool("player/subs", Some(&icons::SUBTITLES), "Subtitles", None).on_press(|s: &mut State, tx: &mut Tx| tracks_menu(s, tx, "sub")));
-    }
-    buttons = buttons
-        .child(tool("player/speed", Some(&icons::SPEED), "Speed", Some(&format!("{}×", trim(p.snap.speed)))).on_press(speed_menu))
-        .child(if p.snap.muted || p.snap.volume == 0.0 { tool("player/mute", Some(&icons::MUTED), "Unmute", None) } else { tool("player/mute", Some(&icons::VOLUME), "Mute", None) }
+    let mut right = row().gap(2.0).items_center()
+        .child(if p.favorite { round("player/favorite", &ic::HEART_FILLED, "Remove from Favorites", 22.0) }
+            else { round("player/favorite", &ic::HEART, "Add to Favorites", 22.0) }
+            .on_press(|s: &mut State, tx: &mut Tx| { tx.instant(); pb::toggle_favorite(s) }))
+        .child(cc)
+        .child(round("player/mute", vol_icon, if p.snap.muted { "Unmute" } else { "Mute" }, 22.0)
             .on_press(|s: &mut State| pb::toggle_mute(s)))
-        .child(volume)
-        .child(if p.full_screen { tool("player/full", Some(&icons::SHRINK), "Exit Full Screen", None) } else { tool("player/full", Some(&icons::EXPAND), "Full Screen", None) }
+        .child(volume.mr(6.0));
+    if !p.queue.is_empty() {
+        right = right.child(round("player/queue", &ic::QUEUE, if p.queue_open { "Hide Queue" } else { "Queue" }, 22.0)
+            .fill(if p.queue_open { white(0.16) } else { black(0.0) })
+            .on_press(|s: &mut State| pb::toggle_queue(s)));
+    }
+    right = right
+        .child(round("player/settings", &ic::SETTINGS, "Settings", 22.0).on_press(settings_menu))
+        .child(if p.full_screen { round("player/full", &ic::MINIMIZE, "Exit Full Screen", 22.0) } else { round("player/full", &ic::MAXIMIZE, "Full Screen", 22.0) }
             .on_press(|s: &mut State, tx: &mut Tx| pb::toggle_full_screen(s, tx)));
 
-    let bottom = col().key("player/bottom").pin(Some(0.0), None, Some(0.0), Some(0.0)).px(20.0).pt(40.0).pb(14.0).gap(6.0)
-        .linear_gradient(std::f32::consts::PI, [(0.0, black(0.0)), (1.0, black(0.75))])
-        .child(seek).child(buttons);
-    root.child(top).child(bottom)
+    col().key("player/bottom").pin(Some(0.0), None, Some(0.0), Some(0.0)).px(20.0).pt(48.0).pb(12.0).gap(4.0)
+        .linear_gradient(std::f32::consts::PI, [(0.0, black(0.0)), (1.0, black(0.8))])
+        .child(timeline)
+        .child(row().w_full().items_center().child(left).child(el().grow(1.0)).child(right))
 }
+
+/// The seek bar, with a tooltip over the pointer while hovered or dragged: the time there, the
+/// chapter, and the trickplay thumbnail when the server has them.
+fn seek_bar(s: &State, p: &Playing) -> El {
+    let dur = p.snap.duration;
+    let frac = if dur > 0.0 { (p.position() / dur).clamp(0.0, 1.0) as f32 } else { 0.0 };
+    let active = p.drag.is_some() || p.hover.is_some();
+    let thick = if active { 6.0 } else { 4.0 };
+    let mut bar = el().key("player/seek").grow(1.0).min_w(0.0).h(22.0).items_center().cursor(Cursor::Pointer)
+        .role("slider").label("Seek")
+        .child(el().w_full().h(thick).radius(thick / 2.0).fill(white(0.25))
+            .child(el().h_full().w_frac(frac).radius(thick / 2.0).fill(white(0.95))))
+        .on_pointer_move_local(|s: &mut State, ev: rune::PointerEvent, tx: &mut Tx| {
+            tx.instant();
+            pb::hover_seek(s, Some((ev.x, ev.w)));
+        })
+        .on_hover_change(|s: &mut State, on: bool, tx: &mut Tx| if !on { tx.instant(); pb::hover_seek(s, None) })
+        .on_drag(|s: &mut State, d: &mut Drag, tx: &mut Tx| {
+            tx.instant();
+            pb::drag_seek(s, d.x, d.w, d.phase == Phase::Up, d.cancelled());
+        });
+    // Chapter marks.
+    if let Some(m) = &p.meta && dur > 0.0 {
+        for (at, _) in m.chapters.iter().filter(|c| c.0 > 0.5) {
+            let x = (at / dur).clamp(0.0, 1.0) as f32;
+            bar = bar.child(el().absolute_frac(x, 0.5).w(2.0).h(thick).offset(-1.0, -thick / 2.0).fill(black(0.55)).inert());
+        }
+    }
+    if let Some((x, w)) = p.drag.or(p.hover) && dur > 0.0 {
+        bar = bar.child(scrub_tip(s, p, x, w));
+    }
+    bar
+}
+
+fn scrub_tip(s: &State, p: &Playing, x: f32, w: f32) -> El {
+    let secs = (x / w.max(1.0)).clamp(0.0, 1.0) as f64 * p.snap.duration;
+    let mut tip = col().items_center().gap(6.0);
+    let mut width = 120.0;
+    if let Some(thumb) = trickplay_thumb(s, p, secs) { width = 176.0; tip = tip.child(thumb); }
+    let mut label = col().items_center().gap(1.0).px(8.0).py(4.0).radius(6.0).fill(black(0.82)).max_w(width)
+        .child(text(clock(secs)).font(TIME).color(white(1.0)));
+    if let Some(ch) = p.chapter_at(secs) { label = label.child(text(ch).font(TINY).color(white(0.75)).truncate()); }
+    tip = tip.child(label);
+    let left = (x - width / 2.0).clamp(-12.0, (w - width + 12.0).max(-12.0));
+    col().key("player/scrub-tip").w(width).pin(Some(left), None, None, Some(24.0)).items_center().inert().child(tip)
+}
+
+/// The trickplay tile at `secs`, cut out of its sheet: the sheet drawn whole, offset, inside a
+/// clip the size of one tile.
+fn trickplay_thumb(s: &State, p: &Playing, secs: f64) -> Option<El> {
+    let tp = p.meta.as_ref()?.trickplay.as_ref()?;
+    let url = pb::sheet_url(s, secs)?;
+    let img = s.images.get(&url).filter(|i| i.is_ready())?;
+    let (sheet, c, r) = tp.locate(secs);
+    let tw = 176.0f32;
+    let th = tw * tp.height as f32 / tp.width as f32;
+    let sheet_w = tw * tp.cols as f32;
+    let sheet_h = th * tp.rows_in(sheet) as f32;
+    Some(el().w(tw).h(th).radius(6.0).clip_rounded(6.0).fill(black(1.0))
+        .child(el().absolute(-(c as f32) * tw, -(r as f32) * th).w(sheet_w).h(sheet_h).pixels_fit(img.pixels(), SurfaceFit::Fill)))
+}
+
+// ── Queue ────────────────────────────────────────────────────────────────────────────
+
+fn queue_panel(s: &State, p: &Playing) -> El {
+    let from = p.queue_index().unwrap_or(0);
+    let mut list = col().w_full().gap(2.0).px(8.0).pb(16.0);
+    for e in &p.queue[from..] { list = list.child(queue_row(s, p, e)); }
+    let content = col().w(QUEUE_W).h_full().fill(Color::srgb(0x141414)).border_sides([0.0, 0.0, 0.0, 1.0], white(0.08))
+        .child(row().h(56.0).pl(18.0).pr(8.0).items_center().window_drag()
+            .child(text("Up Next").font(TITLE).color(white(1.0)).grow(1.0))
+            .child(round("player/queue-close", &ic::CLOSE, "Close Queue", 20.0).on_press(|s: &mut State| pb::toggle_queue(s))))
+        .child(col().key("player/queue-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(list));
+    let panel = el().key("player/queue").h_full().w(if p.queue_open { QUEUE_W } else { 0.0 }).clip_x().child(content);
+    if p.queue_open { panel } else { panel.inert() }
+}
+
+fn queue_row(s: &State, p: &Playing, e: &crate::player_api::QueueEp) -> El {
+    let current = e.id == p.item_id;
+    let still = el().w(120.0).h(68.0).radius(6.0).clip_rounded(6.0).fill(white(0.08));
+    let mut still = match s.still_url(e.still.as_ref()).and_then(|u| s.images.get(&u)) {
+        Some(img) if img.is_ready() => still.pixels_fit(img.pixels(), SurfaceFit::Fill),
+        _ => still,
+    };
+    if let Some(pr) = e.progress.filter(|_| !e.played && !current) {
+        still = still.child(el().pin(Some(0.0), None, Some(0.0), Some(0.0)).h(3.0).fill(black(0.5))
+            .child(el().h_full().w_frac(pr.clamp(0.0, 1.0) as f32).fill(Color::srgb(0xe50914))));
+    }
+    if current {
+        still = still.child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().fill(black(0.45))
+            .child(icon(if p.snap.paused { &ic::PAUSE } else { &ic::PLAY }, 22.0).color(white(1.0))));
+    }
+    let se = match (e.season, e.number) {
+        (Some(a), Some(b)) => format!("S{a}:E{b}"),
+        (None, Some(b)) => format!("E{b}"),
+        _ => String::new(),
+    };
+    let mut meta = se;
+    if current { meta = if meta.is_empty() { "Now Playing".into() } else { format!("{meta} · Now Playing") }; }
+    else if e.runtime > 0.0 { meta = format!("{meta} · {}m", (e.runtime / 60.0).round() as u64); }
+    let id = e.id.clone();
+    let label = format!("{} {}", meta, e.title);
+    let r = row().key(format!("player/queue/{}", e.id)).w_full().padding(8.0).gap(12.0).items_center().radius(8.0)
+        .role("button").label(label).focusable(true).cursor(Cursor::Pointer)
+        .fill(if current { white(0.1) } else { black(0.0) })
+        .hover_fill(white(if current { 0.12 } else { 0.06 })).press_fill(white(0.14))
+        .child(still)
+        .child(col().gap(3.0).grow(1.0).min_w(0.0)
+            .child(text(meta).font(TINY).color(white(if current { 0.9 } else { 0.6 })))
+            .child(text(e.title.as_str()).font(LABEL).color(white(1.0)).wrap().max_lines(2)));
+    if current { r } else { r.on_press(move |s: &mut State, tx: &mut Tx| { tx.instant(); pb::jump(s, &id) }) }
+}
+
+// ── Menus ────────────────────────────────────────────────────────────────────────────
 
 fn trim(v: f64) -> String {
     let s = format!("{v:.2}");
     s.trim_end_matches('0').trim_end_matches('.').to_string()
-}
-
-fn scrub_seek(s: &mut State, d: &mut Drag, tx: &mut Tx) {
-    let Some(p) = s.playing.as_mut() else { return };
-    let at = (d.x / d.w.max(1.0)).clamp(0.0, 1.0) as f64 * p.snap.duration;
-    tx.instant();
-    if d.phase == Phase::Up {
-        p.scrub = None;
-        if !d.cancelled() { pb::seek_to(s, at); }
-    } else {
-        p.scrub = Some(at);
-        pb::poke(s);
-    }
 }
 
 fn scrub_volume(s: &mut State, d: &mut Drag, tx: &mut Tx) {
@@ -128,30 +279,55 @@ fn scrub_volume(s: &mut State, d: &mut Drag, tx: &mut Tx) {
     }
 }
 
-/// mpv's audio or subtitle tracks as a native menu.
-fn tracks_menu(s: &mut State, tx: &mut Tx, kind: &'static str) {
+/// Subtitles: Off and mpv's subtitle tracks.
+fn subs_menu(s: &mut State, tx: &mut Tx) {
     let Some(p) = s.playing.as_ref() else { return };
-    let mut items: Vec<(String, String)> = Vec::new();
-    if kind == "sub" { items.push(("no".into(), "Off".into())); }
+    let mut items: Vec<(String, String)> = vec![("no".into(), "Off".into())];
     let mut selected = "no".to_string();
-    for t in p.snap.tracks.iter().filter(|t| t.kind == kind) {
+    for t in p.snap.tracks.iter().filter(|t| t.kind == "sub") {
         if t.selected { selected = t.id.to_string(); }
         items.push((t.id.to_string(), t.label()));
     }
     let menu = PopupMenu::picker(items.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect::<Vec<_>>(), selected.as_str());
-    let anchor = if kind == "sub" { "player/subs" } else { "player/audio" };
-    let prop = if kind == "sub" { "sid" } else { "aid" };
-    tx.popup_menu(menu, anchor, move |s: &mut State, picked, _| {
-        if let Some(id) = picked { pb::set_track(s, prop, id); }
+    tx.popup_menu(menu, "player/subs", |s: &mut State, picked, _| {
+        if let Some(id) = picked { pb::set_track(s, "sid", id); }
     });
 }
 
-fn speed_menu(s: &mut State, tx: &mut Tx) {
+/// Settings: speed, audio track, skip lengths, subtitle size and position, as submenus.
+fn settings_menu(s: &mut State, tx: &mut Tx) {
     let Some(p) = s.playing.as_ref() else { return };
-    let items: Vec<(String, String)> = SPEEDS.iter().map(|v| (v.to_string(), format!("{}×", trim(*v)))).collect();
-    let current = SPEEDS.iter().find(|v| (**v - p.snap.speed).abs() < 0.01).map(|v| v.to_string()).unwrap_or_default();
-    let menu = PopupMenu::picker(items.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect::<Vec<_>>(), current.as_str());
-    tx.popup_menu(menu, "player/speed", |s: &mut State, picked, _| {
-        if let Some(v) = picked.and_then(|v| v.parse::<f64>().ok()) { pb::set_speed(s, v); }
+    let prefs = pb::prefs();
+    let item = |id: String, title: String, on: bool| PopupItem::new(id, title).checked(on);
+    let speed = PopupMenu::new().items(SPEEDS.iter().map(|v| item(format!("speed:{v}"), format!("{}×", trim(*v)), (v - p.snap.speed).abs() < 0.01)));
+    let audio: Vec<PopupItem> = p.snap.tracks.iter().filter(|t| t.kind == "audio")
+        .map(|t| item(format!("aid:{}", t.id), t.label(), t.selected)).collect();
+    let back = PopupMenu::new().items(SKIPS.iter().map(|n| item(format!("back:{n}"), format!("{n} seconds"), *n == prefs.skip_back)));
+    let fwd = PopupMenu::new().items(SKIPS.iter().map(|n| item(format!("fwd:{n}"), format!("{n} seconds"), *n == prefs.skip_forward)));
+    let sizes = [(0.75, "Small"), (1.0, "Normal"), (1.25, "Large"), (1.5, "Extra Large")];
+    let size = PopupMenu::new().items(sizes.iter().map(|(v, n)| item(format!("subscale:{v}"), n.to_string(), (v - prefs.sub_scale).abs() < 0.01)));
+    let places = [(100, "Bottom"), (92, "Raised"), (84, "Higher")];
+    let place = PopupMenu::new().items(places.iter().map(|(v, n)| item(format!("subpos:{v}"), n.to_string(), *v == prefs.sub_pos)));
+    let has_audio = !audio.is_empty();
+    let menu = PopupMenu::new()
+        .submenu(format!("Speed: {}×", trim(p.snap.speed)), speed)
+        .submenu_enabled("Audio", PopupMenu::new().items(audio), has_audio)
+        .separator()
+        .submenu(format!("Skip Back: {} s", prefs.skip_back), back)
+        .submenu(format!("Skip Forward: {} s", prefs.skip_forward), fwd)
+        .separator()
+        .submenu("Subtitle Size", size)
+        .submenu("Subtitle Position", place);
+    tx.popup_menu(menu, "player/settings", |s: &mut State, picked, _| {
+        let Some((k, v)) = picked.and_then(|p| p.split_once(':')) else { return };
+        match k {
+            "speed" => if let Ok(v) = v.parse() { pb::set_speed(s, v) },
+            "aid" => pb::set_track(s, "aid", v),
+            "back" => if let Ok(n) = v.parse() { pb::set_prefs(s, |p| p.skip_back = n) },
+            "fwd" => if let Ok(n) = v.parse() { pb::set_prefs(s, |p| p.skip_forward = n) },
+            "subscale" => if let Ok(x) = v.parse() { pb::set_prefs(s, |p| p.sub_scale = x) },
+            "subpos" => if let Ok(n) = v.parse() { pb::set_prefs(s, |p| p.sub_pos = n) },
+            _ => {}
+        }
     });
 }

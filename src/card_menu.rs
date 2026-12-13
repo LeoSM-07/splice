@@ -1,14 +1,15 @@
 //! Right-click menus on cards (Home rows, library grids) and episode rows: play or resume, go to
 //! the show / season / page, watched and favourite marks, Remove from Continue Watching, and
-//! Delete from server behind a confirmation dialog. Menus are Rune's native pop-up menus
+//! Download / its pause, resume or delete, and Delete from server behind a confirmation dialog. Menus are Rune's native pop-up menus
 //! (`NSMenu` on macOS), so their glyphs are SF Symbols names.
 //!
 //! An action changes what's on screen at once (rows, progress, watched state), then the server
 //! is told and the affected cached answers refetch in the background.
 
-use crate::api::{self, Episode, Item};
+use crate::api::{self, Episode, Info, Item};
+use crate::downloads::{self as dl, Status};
 use crate::{Load, State, Tab};
-use rune::{El, PointerPress, PopupItem, PopupMenu, Tx, col, text};
+use rune::{El, PointerPress, PopupItem, PopupMenu, Tx, row};
 use rune_kit_core::{Button, ButtonVariant, Dialog, Kit};
 use serde_json::json;
 
@@ -37,6 +38,8 @@ pub struct Target {
     pub can_delete: bool,
     /// The card, for the "Go to" items.
     item: Option<Item>,
+    /// An episode row's series and season, which its download needs.
+    series: Option<(Info, Option<String>, Episode)>,
 }
 
 impl Target {
@@ -44,14 +47,15 @@ impl Target {
         Target {
             id: it.id.clone(), kind: it.kind.clone(), title: it.title.clone(), sub: it.sub.clone(),
             played: it.played, favorite: it.favorite, position: it.position, can_delete: it.can_delete,
-            item: Some(it.clone()),
+            item: Some(it.clone()), series: None,
         }
     }
 
-    pub fn episode(e: &Episode, series: &str) -> Target {
+    pub fn episode(e: &Episode, info: &Info, season_id: Option<String>) -> Target {
         Target {
-            id: e.id.clone(), kind: "Episode".into(), title: series.into(), sub: e.title.clone(),
+            id: e.id.clone(), kind: "Episode".into(), title: info.title.clone(), sub: e.title.clone(),
             played: e.played, favorite: e.favorite, position: e.resume, can_delete: e.can_delete, item: None,
+            series: Some((info.clone(), season_id, e.clone())),
         }
     }
 
@@ -63,7 +67,7 @@ impl Target {
 
 fn playable(kind: &str) -> bool { matches!(kind, "Movie" | "Episode" | "Video" | "MusicVideo") }
 
-fn menu(t: &Target, place: Place) -> PopupMenu {
+fn menu(t: &Target, place: Place, download: Option<Status>) -> PopupMenu {
     let mut m = PopupMenu::new();
     let mut groups = 0;
     let mut group = |m: PopupMenu, items: Vec<PopupItem>| {
@@ -109,6 +113,17 @@ fn menu(t: &Target, place: Place) -> PopupMenu {
     }
     m = group(m, marks);
 
+    // This Mac's copy, as it stands.
+    let delete_download = || PopupItem::new("delete-download", "Delete download").symbol("trash");
+    let downloading = if !playable(&t.kind) { vec![] } else { match download {
+        None => vec![PopupItem::new("download", "Download").symbol("arrow.down.circle")],
+        Some(Status::Queued | Status::Downloading) => vec![PopupItem::new("pause-download", "Pause download").symbol("pause.circle"), delete_download()],
+        Some(Status::Paused) => vec![PopupItem::new("resume-download", "Resume download").symbol("arrow.down.circle"), delete_download()],
+        Some(Status::Failed) => vec![PopupItem::new("resume-download", "Retry download").symbol("arrow.clockwise"), delete_download()],
+        Some(Status::Done) => vec![delete_download()],
+    } };
+    m = group(m, downloading);
+
     if t.can_delete {
         m = group(m, vec![PopupItem::new("delete", "Delete from server…").symbol("trash").destructive(true)]);
     }
@@ -116,8 +131,9 @@ fn menu(t: &Target, place: Place) -> PopupMenu {
 }
 
 /// Opens the menu at the pointer (an `on_secondary_press` handler calls this).
-pub fn open(t: Target, place: Place, press: PointerPress, tx: &mut Tx) {
-    tx.popup_menu(menu(&t, place), press, move |s: &mut State, picked, _| {
+pub fn open(s: &State, t: Target, place: Place, press: PointerPress, tx: &mut Tx) {
+    let download = s.dl.get(&t.id).map(|e| e.status);
+    tx.popup_menu(menu(&t, place, download), press, move |s: &mut State, picked, _| {
         if let Some(id) = picked { pick(s, &t, id); }
     });
 }
@@ -153,9 +169,34 @@ pub fn pick(s: &mut State, t: &Target, id: &str) {
             drop_from_resume(s, &t.id);
             write(s, "POST", format!("/UserItems/{}/UserData", t.id), Some(json!({ "PlaybackPositionTicks": 0 })));
         }
+        "download" => download(s, t),
+        "pause-download" => dl::pause(s, &t.id),
+        "resume-download" => dl::resume(s, &t.id),
+        "delete-download" => dl::ask_delete(s, vec![t.id.clone()], t.name()),
         "delete" => s.confirm_delete = Some(t.clone()),
         _ => {}
     }
+}
+
+/// Queues the download. A card knows too little for the downloads list (the episode's still
+/// and number, the series' page), so its details are fetched first; an episode row has them.
+fn download(s: &mut State, t: &Target) {
+    if let Some((info, season, e)) = &t.series { return dl::add(s, vec![dl::episode(info, season.clone(), e)]); }
+    let Some(session) = s.session.clone() else { return };
+    let (id, kind) = (t.id.clone(), t.kind.clone());
+    let (series, season) = t.item.as_ref().map(|i| (i.series_id.clone(), i.season_id.clone())).unwrap_or_default();
+    s.run(move || {
+        if kind != "Episode" { return Ok(dl::movie(&api::info(&session, &id)?)); }
+        let series = series.ok_or("This episode has no series.")?;
+        let season = season.ok_or("This episode has no season.")?;
+        let info = api::info(&session, &series)?;
+        let eps = api::episodes(&session, &series, &season)?;
+        let e = eps.iter().find(|e| e.id == id).ok_or("The episode is gone from the server.")?;
+        Ok(dl::episode(&info, Some(season), e))
+    }, |s, r| match r {
+        Ok(entry) => dl::add(s, vec![entry]),
+        Err(e) => eprintln!("playa: download: {e}"),
+    });
 }
 
 /// The confirmation's Delete: off every list now, then off the server.
@@ -238,23 +279,15 @@ fn write(s: &mut State, method: &'static str, path: String, body: Option<serde_j
     });
 }
 
-/// The delete confirmation, as a layer over the window (empty when it's closed).
-pub fn confirm_layer(s: &State, k: &Kit, secondary: rune::Color) -> Vec<El> {
-    let mut layer = Vec::new();
-    let Some(t) = &s.confirm_delete else { return layer };
+/// The Delete from server confirmation, in the window's overlay layer (as the downloads one).
+pub fn confirm(s: &State, k: &Kit, layer: &mut Vec<El>) {
+    let Some(t) = &s.confirm_delete else { return };
     let what = match t.kind.as_str() { "Series" => "the whole show, every season and episode,", "Season" => "the whole season", _ => "the file" };
-    let footer = rune::row().w_full().gap(8.0).justify_end()
-        .child(Button::new("Cancel").on_press(|s: &mut State| s.confirm_delete = None).build(k).key("confirm/cancel"))
-        .child(Button::new("Delete").variant(ButtonVariant::Danger).on_press(|s: &mut State| confirm_delete(s)).build(k).key("confirm/delete"));
-    Dialog::new("confirm-delete", format!("Delete “{}”?", t.name()))
-        .open(true)
-        .width(400.0)
-        .fit()
-        .close_button(false)
-        .child(col().w_full().child(text(format!("This removes {what} from the server, for everyone. It can't be undone."))
-            .font(rune::tok::TextStyle::new(13.5, 400.0)).color(secondary).wrap()))
-        .footer(footer)
-        .on_close(|s: &mut State| s.confirm_delete = None)
-        .build(k, &mut layer);
-    layer
+    let actions = row().w_full().padding(16.0).gap(8.0).justify_end()
+        .child(Button::new("Cancel").variant(ButtonVariant::Ghost).on_press(|s: &mut State| s.confirm_delete = None).build(k).key("server-delete/cancel"))
+        .child(Button::new("Delete from Server").variant(ButtonVariant::Danger).on_press(|s: &mut State| confirm_delete(s)).build(k).key("server-delete/delete"));
+    Dialog::new("server-delete/confirm", format!("Delete “{}” from the server?", t.name()))
+        .description(format!("This removes {what} from the server, for everyone. It can't be undone."))
+        .width(420.0).fit().open(true)
+        .on_close(|s: &mut State| s.confirm_delete = None).child(actions).build(k, layer);
 }
