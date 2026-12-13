@@ -878,8 +878,13 @@ pub fn open_item(s: &mut State, it: &Item) {
         None if !it.title.is_empty() => (seed(it, &id), true),
         None => (seed(it, &id), true),
     };
+    // Offline nothing further arrives: what the card (or the download) knew is the page.
+    let partial = partial && !s.offline;
     let series = info.kind == "Series";
-    if !partial { s.infos.insert(id.clone(), info.clone()); want_hero(s, &info); }
+    if !partial {
+        if !s.offline { s.infos.insert(id.clone(), info.clone()); }
+        want_hero(s, &info);
+    }
     s.detail = Some(Detail { id: id.clone(), info: Load::Ready(info), partial, seasons: None, season: None, prev_season: None, overview_open: false, season_dir: 1.0, want_season, episodes: HashMap::new(), similar: Load::Loading });
     if series { load_seasons(s, false); }
     load_similar(s, false);
@@ -912,13 +917,17 @@ fn want_hero(s: &mut State, i: &Info) {
 fn load_seasons(s: &mut State, force: bool) {
     let Some(d) = s.detail.as_ref() else { return };
     let id = d.id.clone();
+    // Offline the picker is the downloads: only seasons with a downloaded episode, never the
+    // server's list nor a stale cached one.
+    if s.offline {
+        let list = downloads::seasons(s, &id);
+        set_seasons(s, &id, list);
+        return;
+    }
     let key = format!("seasons-{id}");
     let known = s.seasons.get(&id).cloned().or_else(|| s.cached::<Vec<Season>>(&key));
-    let offline = s.offline;
     if let Some(list) = known { set_seasons(s, &id, list); }
-    else if let Some(d) = s.detail.as_mut() {
-        d.seasons = Some(if offline { Load::Failed("Seasons aren't saved for offline.".into()) } else { Load::Loading });
-    }
+    else if let Some(d) = s.detail.as_mut() { d.seasons = Some(Load::Loading); }
     let fetch = id.clone();
     s.revalidate(key, force, move |ss| api::seasons(ss, &fetch), move |s, r| match r {
         Ok(list) => set_seasons(s, &id, list),
@@ -929,7 +938,9 @@ fn load_seasons(s: &mut State, force: bool) {
 }
 
 fn set_seasons(s: &mut State, series: &str, list: Vec<Season>) {
-    s.seasons.insert(series.to_string(), list.clone());
+    // Offline the list is the downloads' and stands in for nothing else: it must not be what an
+    // online page reads back first.
+    if !s.offline { s.seasons.insert(series.to_string(), list.clone()); }
     let Some(d) = s.detail.as_mut().filter(|d| d.id == series) else { return };
     if !matches!(&d.seasons, Some(Load::Ready(old)) if *old == list) { d.seasons = Some(Load::Ready(list.clone())); }
     let keep = d.season.clone().filter(|id| list.iter().any(|x| &x.id == id));
@@ -949,13 +960,18 @@ pub fn pick_season(s: &mut State, season: String) {
     }
     d.season = Some(season.clone());
     let id = d.id.clone();
+    // Offline the list is what was downloaded for this season, never the server's or the cache's.
+    if s.offline {
+        let eps = downloads::episodes(s, &id, &season);
+        set_episodes(s, &id, &season, eps);
+        return;
+    }
     let key = format!("episodes-{season}");
     let known = s.episodes.get(&season).cloned().or_else(|| s.cached::<Vec<Episode>>(&key));
-    let offline = s.offline;
     match known {
         Some(eps) => set_episodes(s, &id, &season, eps),
         None => if let Some(d) = s.detail.as_mut() && !matches!(d.episodes.get(&season), Some(Load::Ready(_))) {
-            d.episodes.insert(season.clone(), if offline { Load::Failed("This season's episodes aren't saved for offline.".into()) } else { Load::Loading });
+            d.episodes.insert(season.clone(), Load::Loading);
         },
     }
     let (fetch_id, fetch_season) = (id.clone(), season.clone());
@@ -970,7 +986,8 @@ pub fn pick_season(s: &mut State, season: String) {
 fn set_episodes(s: &mut State, series: &str, season: &str, eps: Vec<Episode>) {
     let urls = eps.iter().filter_map(|e| s.still_url(e.still.as_ref())).collect();
     s.want_urls(urls, false);
-    s.episodes.insert(season.to_string(), eps.clone());
+    // Offline these are the downloads, which the online page must refetch rather than reuse.
+    if !s.offline { s.episodes.insert(season.to_string(), eps.clone()); }
     let Some(d) = s.detail.as_mut().filter(|d| d.id == series) else { return };
     if !matches!(d.episodes.get(season), Some(Load::Ready(old)) if *old == eps) {
         d.episodes.insert(season.to_string(), Load::Ready(eps));
@@ -1025,6 +1042,23 @@ pub fn retry_detail(s: &mut State) {
         s.fresh.remove(&format!("episodes-{season}"));
         pick_season(s, season);
     }
+}
+
+/// Back online with a detail page open: its seasons and episodes were the downloads' (an
+/// offline-only view), so the page is opened again from the item itself — cached info first,
+/// then the server's own seasons and recommendations.
+pub fn reopen_detail(s: &mut State) {
+    let Some(d) = s.detail.as_ref() else { return };
+    let (id, kind) = (d.id.clone(), match &d.info { Load::Ready(i) => i.kind.clone(), _ => "Series".into() });
+    let it = match &d.info {
+        Load::Ready(i) => Item {
+            id, kind, title: i.title.clone(), year: i.year.clone(), image: i.poster.clone(),
+            backdrop: i.backdrop.clone(), logo: i.logo.clone(), image_hash: i.poster_hash.clone(),
+            backdrop_hash: i.backdrop_hash.clone(), ..Default::default()
+        },
+        _ => Item { id, ..Default::default() },
+    };
+    open_item(s, &it);
 }
 
 /// After the player closes: Continue Watching, Next Up and resume points have moved, so those

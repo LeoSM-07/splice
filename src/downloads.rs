@@ -17,7 +17,7 @@
 //! Two downloads run at once, each on its own thread; the rest wait in order. Workers post
 //! progress to the UI thread at most four times a second.
 
-use crate::api::{self, Episode, Info, Session};
+use crate::api::{self, Episode, Info, Season, Session};
 use crate::State;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -201,8 +201,9 @@ pub fn set_offline(s: &mut State, offline: bool) {
         // Restore the page the person was on when the connection dropped (Downloads if that was
         // already the page), with the full tab set back.
         s.tab = s.offline_return.take().unwrap_or(crate::Tab::Downloads);
-        // A detail page opened while offline (from a download) picks its saved sections back up.
-        if s.detail.is_some() { crate::retry_detail(s); }
+        // A detail page opened while offline was built from the downloads; it goes back to the
+        // server's seasons and episodes now that it can.
+        if s.detail.is_some() { crate::reopen_detail(s); }
         flush(s);
         pump(s);
         crate::refresh(s);
@@ -350,6 +351,60 @@ pub fn episode(series: &Info, season_id: Option<String>, e: &Episode) -> Entry {
         resume: if e.played { 0.0 } else { e.resume },
         ..blank(&e.id, "Episode")
     }
+}
+
+// ── The offline detail page ───────────────────────────────────────────────────────────
+//
+// A show's page while offline is built from what was downloaded, never from the server or the
+// episode cache: only its seasons that have a finished download, and inside them only those
+// episodes. The entries carry everything a row needs (numbers, titles, runtime, still, resume).
+
+/// The finished downloads of `series`, in playing order.
+fn downloaded<'a>(s: &'a State, series: &'a str) -> impl Iterator<Item = &'a Entry> + 'a {
+    s.dl.entries.iter()
+        .filter(move |e| e.kind == "Episode" && e.status == Status::Done && e.series_id.as_deref() == Some(series))
+}
+
+/// A season's key on the offline page: the server's season id when the entry had one, else a
+/// stable stand-in from its number (the picker only needs it to tell seasons apart).
+fn season_key(e: &Entry) -> String {
+    e.season_id.clone().unwrap_or_else(|| format!("season-{}", e.season.unwrap_or(0)))
+}
+
+/// The entry doesn't carry season names, so they're read from the number as Jellyfin names them.
+fn season_name(e: &Entry) -> String {
+    match e.season {
+        Some(0) => "Specials".into(),
+        Some(n) => format!("Season {n}"),
+        None => "Episodes".into(),
+    }
+}
+
+/// The seasons of `series` with at least one downloaded episode, in order. Empty when nothing
+/// of the show was downloaded.
+pub fn seasons(s: &State, series: &str) -> Vec<Season> {
+    let mut list: Vec<(u64, Season)> = Vec::new();
+    for e in downloaded(s, series) {
+        let id = season_key(e);
+        if list.iter().all(|(_, x)| x.id != id) {
+            list.push((e.season.unwrap_or(0), Season { id, name: season_name(e) }));
+        }
+    }
+    list.sort_by_key(|(n, _)| *n);
+    list.into_iter().map(|(_, x)| x).collect()
+}
+
+/// One season's downloaded episodes of `series`, in order.
+pub fn episodes(s: &State, series: &str, season: &str) -> Vec<Episode> {
+    let mut list: Vec<&Entry> = downloaded(s, series).filter(|e| season_key(e) == season).collect();
+    list.sort_by_key(|e| e.number.unwrap_or(0));
+    list.into_iter().map(|e| Episode {
+        id: e.id.clone(), number: e.number,
+        title: if e.title.is_empty() { e.code() } else { e.title.clone() },
+        runtime: e.runtime.clone(), overview: e.overview.clone(), still: e.still.clone(),
+        played: false, progress: None, resume: e.resume, season: e.season,
+        favorite: false, can_delete: false, still_hash: None,
+    }).collect()
 }
 
 // ── Actions ───────────────────────────────────────────────────────────────────────────

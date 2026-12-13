@@ -818,9 +818,9 @@ fn shelf(ui: &Ui, key: &str, label: &str, height: f32, body: El) -> El {
 /// and right-click menu. Grey stand-ins hold the row's height until the server answers.
 fn recommendations(s: &State, ui: &Ui, d: &Detail) -> El {
     let t = &ui.t;
-    // Offline with nothing saved to show, the shelf would only say it can't be loaded: leave it
-    // out rather than put an error on the page.
-    if s.offline && !matches!(d.similar, Load::Ready(_)) { return el(); }
+    // It's a server-side shelf of other titles, and offline there are no other titles: leave it
+    // out rather than put a note or an error on the page.
+    if s.offline { return el(); }
     let (key, strip) = match &d.similar {
         Load::Loading => ("wait".to_string(), (0..6).fold(row().gap(16.0), |r, i| {
             r.child(col().key(format!("similar/wait/{i}")).w(REC_W).gap(6.0)
@@ -926,11 +926,14 @@ fn hero(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
         swap(format!("meta/{meta}"), text(meta).font(BODY).color(t.text_secondary).truncate())
     });
     let genres = info.genres.join(", ");
-    let genre_line = el().key("detail/genres").w_full().h(GENRES_H).items_center().child(if d.partial {
-        swap("genres/wait".into(), bar(ui, 110.0, 8.0))
-    } else {
-        swap(format!("genres/{genres}"), text(genres).font(SMALL).color(t.text_secondary).truncate())
-    });
+    // Offline, a page whose cached metadata has no genres just leaves the line out.
+    let genre_line = if s.offline && genres.is_empty() { el() } else {
+        el().key("detail/genres").w_full().h(GENRES_H).items_center().child(if d.partial {
+            swap("genres/wait".into(), bar(ui, 110.0, 8.0))
+        } else {
+            swap(format!("genres/{genres}"), text(genres).font(SMALL).color(t.text_secondary).truncate())
+        })
+    };
 
     let poster = picture(s, ui, s.poster_url(info.poster.as_ref()), info.poster_hash.as_ref(), &info.title)
         .key("detail/poster").size(140.0, 210.0).radius(8.0).clip_rounded(8.0);
@@ -940,14 +943,16 @@ fn hero(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
     col().w_full().gap(18.0)
         .child(stage.child(scrim).child(over))
         .child(row().px(32.0).gap(10.0).items_center().child(play_button(s, ui, d, info))
-            .children((info.kind != "Series" && !d.partial).then(|| crate::downloads_view::movie_button(s, ui, info))))
-        .child(overview(ui, d, info))
+            .children((info.kind != "Series" && !d.partial && !s.offline).then(|| crate::downloads_view::movie_button(s, ui, info))))
+        .child(overview(s, ui, d, info))
 }
 
 /// Four lines tall whatever is known: grey lines until the text arrives, then the text,
-/// clamped. A press opens the rest (the only time the page below it moves).
-fn overview(ui: &Ui, d: &Detail, info: &Info) -> El {
+/// clamped. A press opens the rest (the only time the page below it moves). Offline an unsaved
+/// overview isn't waited for: the block is left out.
+fn overview(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
     let t = &ui.t;
+    if s.offline && info.overview.is_empty() { return el(); }
     let reserved = OVERVIEW_LH * OVERVIEW_LINES as f32;
     let mut boxed = el().key("detail/overview").w_full().max_w(820.0 + 64.0).px(32.0);
     boxed = if d.overview_open { boxed.min_h(reserved) } else { boxed.h(reserved) };
@@ -1028,16 +1033,22 @@ fn season_track_radius(k: &Kit) -> f32 {
 fn season_track_height(k: &Kit) -> f32 { season_segmented_metrics(k).height + 2.0 * SEASON_TRACK_PAD }
 
 fn seasons(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
-    let _ = s;
     let t = &ui.t;
+    // Offline, the seasons and episodes below come from the downloads. A show with nothing
+    // downloaded says so plainly instead of showing an empty picker and page.
+    if s.offline {
+        let empty = match &d.seasons { None => true, Some(Load::Ready(list)) => list.is_empty(), _ => false };
+        if empty {
+            return col().w_full().px(32.0).pt(28.0).gap(6.0)
+                .child(text("No downloaded episodes").font(H2).color(t.text))
+                .child(text("This show's episodes appear here when you download them; until then they're on the Downloads page.").font(SMALL).color(t.text_secondary).wrap());
+        }
+    }
     let track_h = season_track_height(&ui.k);
     let picker = el().key("detail/seasons").w_full().min_h(track_h).child(match &d.seasons {
         // A bar of the control's own height, centred in the track's reserved row.
         None | Some(Load::Loading) => swap("seasons/wait".into(), row().h(track_h).items_center()
             .child(bar(ui, 92.0, track_h - 2.0 * SEASON_TRACK_PAD))),
-        // Offline, what wasn't saved quietly says so: the downloads themselves are on their page.
-        Some(Load::Failed(_)) if s.offline => swap("seasons/offline".into(), row().h(track_h).items_center()
-            .child(text("Seasons aren't saved for offline.").font(SMALL).color(t.text_secondary))),
         Some(Load::Failed(e)) => swap("seasons/failed".into(), row().h(track_h).gap(10.0).items_center()
             .child(text(e.as_str()).font(SMALL).color(ui.danger()))
             .child(button(ui, "seasons-retry", "Retry", false).h(26.0).on_press(|s: &mut State| crate::retry_detail(s)))),
@@ -1062,8 +1073,6 @@ fn seasons(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
     let (shown, stale) = shown_episodes(d);
     let failed = match d.season.as_ref().and_then(|id| d.episodes.get(id)) { Some(Load::Failed(e)) => Some(e.clone()), _ => None };
     let eps = match (shown, failed) {
-        (_, Some(_)) if s.offline => swap("eps/offline".into(), col().w_full().h(EP_ROW_H).center()
-            .child(text("This season's episodes aren't saved for offline. Downloaded episodes play from the Downloads page.").font(SMALL).color(t.text_secondary))),
         (_, Some(e)) => swap("eps/failed".into(), col().w_full().h(EP_ROW_H).center().gap(10.0)
             .child(text(e).font(SMALL).color(ui.danger()))
             .child(button(ui, "eps-retry", "Retry", false).h(30.0).on_press(|s: &mut State| crate::retry_detail(s)))),
@@ -1079,9 +1088,12 @@ fn seasons(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
         }
         (None, None) => swap("eps/wait".into(), (0..3).fold(col().w_full().gap(18.0), |c, i| c.child(episode_placeholder(ui, i)))),
     };
-    let season_button = match (&d.info, d.season.as_ref().and_then(|id| d.episodes.get(id))) {
-        (Load::Ready(info), Some(Load::Ready(eps))) if !eps.is_empty() => crate::downloads_view::season_button(s, ui, info, d.season.clone(), eps),
-        _ => el(),
+    // Downloading seasons needs the server; offline the downloaded ones are already here.
+    let season_button = if s.offline { el() } else {
+        match (&d.info, d.season.as_ref().and_then(|id| d.episodes.get(id))) {
+            (Load::Ready(info), Some(Load::Ready(eps))) if !eps.is_empty() => crate::downloads_view::season_button(s, ui, info, d.season.clone(), eps),
+            _ => el(),
+        }
     };
     col().w_full().px(32.0).pt(28.0).gap(18.0)
         .child(row().w_full().items_center().gap(12.0)
