@@ -168,7 +168,6 @@ pub fn confirm(s: &State, ui: &Ui, layer: &mut Vec<El>) {
 pub fn page(s: &State, ui: &Ui) -> El {
     let t = &ui.t;
     let entries = &s.dl.entries;
-    let mut head = col().gap(4.0).child(text("Downloads").font(H1).color(t.text));
     let summary = if entries.is_empty() { String::new() } else {
         let n = entries.len();
         let active = entries.iter().filter(|e| e.status == Status::Downloading).count();
@@ -176,7 +175,15 @@ pub fn page(s: &State, ui: &Ui) -> El {
         if active > 0 { t.push_str(&format!(" · {active} downloading")); }
         t
     };
-    head = head.child(text(summary).font(SMALL).color(t.text_secondary));
+    let mut title = col().gap(4.0).child(text("Downloads").font(H1).color(t.text));
+    if !summary.is_empty() { title = title.child(text(summary).font(SMALL).color(t.text_secondary)); }
+    let mut head = row().w_full().items_center().gap(16.0).child(title.grow(1.0));
+    // Where the files are, for dragging them elsewhere or opening them by hand.
+    if !entries.is_empty() {
+        head = head.child(button_icon(ui, "downloads/finder", Some(&icons::FOLDER), "Open in Finder", false)
+            .help("Show downloads in Finder")
+            .on_press(|_: &mut State| dl::reveal_in_finder()));
+    }
     let mut c = col().gap(28.0).child(head);
     if entries.is_empty() {
         return c.child(status(ui, "Nothing downloaded yet. Movies and episodes you download play here without the server.", false, crate::retry));
