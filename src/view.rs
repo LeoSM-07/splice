@@ -873,7 +873,13 @@ fn hero(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
                 .pixels_fit(img.pixels(), SurfaceFit::Fill).transition(image_fade()));
         }
     }
-    let scrim = el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+    // The scrim and the poster/title row are keyed: the blurred, small and full backdrops mount
+    // between them over the first frames, and unkeyed children are matched by position, so the
+    // scrim would be handed an image layer's `image_fade()` transition (and an image layer the
+    // scrim's gradient) each time one arrives — the dark gradient then appears to fade and
+    // flicker a few times as the page opens. Keys keep every painting layer on its own node.
+    let scrim = el().key("hero/scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .transition(Transition::none())
         .linear_gradient(std::f32::consts::PI, [(0.0, t.card.alpha(0.0)), (0.55, t.card.alpha(0.55)), (1.0, t.card)]);
 
     // Title box: the logo once decoded, else the name, in a box of one height.
@@ -908,7 +914,7 @@ fn hero(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
     let poster = picture(s, ui, s.poster_url(info.poster.as_ref()), info.poster_hash.as_ref(), &info.title)
         .key("detail/poster").size(140.0, 210.0).radius(8.0).clip_rounded(8.0);
     let block = col().gap(10.0).shrink().grow(1.0).min_w(0.0).child(title_box).child(meta_line).child(genre_line);
-    let over = row().pin(Some(32.0), None, Some(32.0), Some(24.0)).gap(24.0).items_end().child(poster).child(block);
+    let over = row().key("hero/over").pin(Some(32.0), None, Some(32.0), Some(24.0)).gap(24.0).items_end().child(poster).child(block);
 
     col().w_full().gap(18.0)
         .child(stage.child(scrim).child(over))
