@@ -1,23 +1,19 @@
 # playa-rune
 
-A Rune desktop application.
+A minimal Jellyfin browser built with [Rune](https://github.com/anomalyco/rune) — a framework comparison experiment.
 
-## Develop
-
-```sh
-rune dev
-```
-
-Edit `src/view.rs` to see live updates. Struct/state or signature changes automatically trigger a rebuild and relaunch.
-
-## Verify
+- Server setup (`/System/Info/Public`), sign in (`/Users/AuthenticateByName`), sign out.
+- Home (Continue Watching, Next Up, Recently Added), Movies and Shows poster grids with paging.
+- The session is saved to `~/Library/Application Support/playa-rune/session.json`
+  (`PLAYA_RUNE_HOME` overrides the directory). `PLAYA_PAGE` overrides the grid page size.
 
 ```sh
-rune check
-cargo test
-cargo run -- --snap preview.png --scene on
+cargo run                         # open the window
+cargo run --release
+# headless (debug builds): scenes sign in to the test server inline
+cargo run -- --list-scenes
+cargo run -- --scene home --snap home.png --settle
+cargo run -- --realtime --script flow.json --snap out.png --at 5   # real async path
 ```
 
-## Rune pin
-
-Pinned to Rune `dev` revision `d81a070ccbb9`. Update `rune` and every `[patch.crates-io]` entry together, then run `rune check --pins-only`.
+Toolchain: Rust (via rustup; Rune pins 1.99.x upstream, stable 1.100 works).
