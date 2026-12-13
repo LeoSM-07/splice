@@ -249,8 +249,14 @@ fn entries(s: &State) -> Vec<Entry> {
     out
 }
 
+/// Picking a row is an ordinary animated commit, not an instant one: both rows replace the whole
+/// page, and an instant commit mounts the new page with no entrance (or, worse, forces one out of
+/// an element Rune never settled). The popover itself still vanishes in this frame because its
+/// surface and scrim both use `Transition::none`.
 fn pick(s: &mut State, e: Entry, tx: &mut Tx) {
-    popover::closing(tx);
+    // The trigger's pressed fill is a colour change: let it land at once, as closing did, while
+    // the page transition still runs on its spring.
+    tx.color_motion(Spring::NONE);
     s.account = None;
     match e {
         Entry::Switch(id) => switch(s, &id, Some(tx)),
@@ -360,11 +366,16 @@ pub fn menu(s: &State, ui: &Ui) -> Vec<El> {
 
 // ── Who's watching? ──────────────────────────────────────────────────────────────────
 
-/// The screen and its tiles fade and lift in. No scale: a scale needs a pivot, and a tile added
-/// to the grid — or a screen swapped while a tile is still arriving — can pick up the previous
-/// element's corner as that pivot and appear to grow out of the bottom right.
+/// The screen fades and lifts in a few points. No scale: a scale pivots on an anchor, and a
+/// keyed node can still carry the one belonging to the element it replaced, which is what made it
+/// appear to grow out of a corner. A fade and a straight vertical offset need no anchor.
 fn springs() -> SpringPair { SpringPair::new(Spring::new(0.22, 0.0), Spring::new(0.17, 0.0)) }
 fn who_transition() -> Transition { Transition::opacity().combined(Transition::offset(0.0, 6.0)).springs(springs()) }
+
+/// A tile leaving: it fades while sinking 12 pt, and does not scale. Its *parent* must not move
+/// either — the grid keeps a fixed width below, so removing a tile never re-centres the row and
+/// drags the departing tile sideways (that read as a slide to the bottom-right).
+fn tile_exit() -> Transition { Transition::opacity().combined(Transition::offset(0.0, 12.0)).springs(springs()) }
 
 pub fn who(s: &State, ui: &Ui) -> El {
     let t = &ui.t;
@@ -376,7 +387,10 @@ pub fn who(s: &State, ui: &Ui) -> El {
         .hover_fill(t.control_off).cursor(rune::Cursor::Pointer)
         .child(face)
         .child(text(label).font(TextStyle::new(14.5, 550.0)).color(t.text).truncate().max_w(112.0));
-    let mut grid = row().gap(12.0).flex_wrap().justify_center().max_w(720.0);
+    // A fixed width keeps the row's own box — and so the origin its children ride — still when a
+    // tile comes or goes. Without it the row re-centres on every add/remove and every child,
+    // including the one on its way out, slides sideways mid-fade.
+    let mut grid = row().w_full().gap(12.0).flex_wrap().justify_center().max_w(720.0);
     for p in &s.profiles.list {
         let id = p.user_id.clone();
         let mut t2 = tile(format!("who/{}", p.user_id), p.name.clone(), avatar(s, ui, p, 96.0))
@@ -388,7 +402,7 @@ pub fn who(s: &State, ui: &Ui) -> El {
             t2 = t2.child(text("Sign out").key(format!("who/{}/sign-out", p.user_id)).role("button").font(TextStyle::new(12.5, 500.0)).color(ui.danger())
                 .on_press(move |s: &mut State, tx: &mut Tx| sign_out(s, &out, Some(tx))));
         }
-        grid = grid.child(t2.transition(who_transition()));
+        grid = grid.child(t2.transition(tile_exit()));
     }
     let plus = el().size(96.0, 96.0).radius(48.0).border(1.5, t.card_border).center()
         .child(rune::icon(&PLUS, 30.0).color(t.text_secondary));
@@ -404,11 +418,8 @@ pub fn who(s: &State, ui: &Ui) -> El {
         c = c.child(text("Back").key("who/back").role("link").font(TextStyle::new(12.5, 400.0)).color(t.text_secondary)
             .on_press(|s: &mut State| { s.who_manage = false; s.screen = Screen::Main; }));
     }
-    // "Manage profiles" opens this screen from the account popover, whose close runs an instant
-    // commit; the screen keeps its own entrance there so it fades and lifts in rather than
-    // popping over the page it replaces.
     col().key("screen/who").w_full().h_full().center().window_drag()
-        .transition(who_transition()).enter_in_instant()
+        .transition(who_transition())
         .child(c)
 }
 
