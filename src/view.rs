@@ -404,7 +404,7 @@ fn nav_search(s: &State, ui: &Ui) -> El {
             .on_press(|s: &mut State, tx: &mut Tx| crate::focus_nav_search(s, tx, false))
             .build(&ui.k).key(crate::NAV_INPUT);
     }
-    row().key("titlebar/search-field").w(176.0).h(28.0).pl(9.0).pr(5.0).gap(6.0).items_center().radius(7.0)
+    row().key(crate::NAV_FIELD).w(176.0).h(28.0).pl(9.0).pr(5.0).gap(6.0).items_center().radius(7.0)
         .fill(t.control_track).border(1.0, t.card_border).hover_fill(t.control_off)
         .child(icon(&icons::SEARCH, 13.0).color(t.text_secondary).a11y_hidden())
         .child(text_input(&s.nav_search.search.query, SMALL).key(crate::NAV_INPUT).label("Search")
@@ -454,15 +454,23 @@ fn nav_search_popover(s: &State, ui: &Ui) -> El {
     });
 
     let body = col().w_full().px(6.0).py(6.0).max_h(ui.h * 0.55).scroll(ScrollSpec::default()).child(rows);
-    let card = popover::surface::<State>(&ui.k, t, "nav-search/card", "Search results", 440.0);
+    // The surface keeps the field focused on a press anywhere inside it, so a result's click
+    // reaches its release (`on_press`) instead of blurring the field and unmounting the popover
+    // first. The scrim under it still takes presses outside.
+    let card = popover::surface::<State>(&ui.k, t, "nav-search/card", "Search results", 440.0)
+        .preserve_focus_on_press(true);
     let card = match field {
         Some(field) => card.child(field).child(el().w_full().h(1.0).fill(t.separator)).child(body),
         None => card.child(body),
     };
+    // Align the popover's trailing edge with the field's (in narrow mode, the glyph's) trailing
+    // edge. Anchoring to the field's outer box rather than its text area puts the panel flush
+    // with the box the user sees.
+    let anchor = if nav_narrow() { crate::NAV_INPUT } else { crate::NAV_FIELD };
     if ui.reduced {
-        card.anchored_fit(crate::NAV_INPUT.to_owned(), Side::Bottom, Align::End, 6.0).anchored_round()
+        card.anchored_fit(anchor.to_owned(), Side::Bottom, Align::End, 6.0).anchored_round()
     } else {
-        popover::place(card, crate::NAV_INPUT, Side::Bottom, Align::End, 6.0)
+        popover::place(card, anchor, Side::Bottom, Align::End, 6.0)
     }
 }
 
