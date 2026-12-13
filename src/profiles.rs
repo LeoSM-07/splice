@@ -188,9 +188,12 @@ pub fn sign_out(s: &mut State, user_id: &str, tx: Option<&mut Tx>) {
     crate::playback::stop(s, tx);
     crate::clear(s);
     s.session = None;
-    // Nobody is signed in now, so "Who's watching?" must switch profiles, not offer Sign out.
-    s.who_manage = false;
+    // Signing out from "Who's watching?" must not drop its manage mode: the point of the screen
+    // is to sign several profiles out in a row. Manage mode is only meaningless once nobody is
+    // left, where the sign-in form takes over; elsewhere the caller's mode is kept (and a
+    // palette sign-out, which was never in manage mode, still lands on the switcher).
     if s.profiles.list.is_empty() {
+        s.who_manage = false;
         s.user_in = TextEdit::new(&name);
         s.screen = Screen::Login;
     } else {
@@ -214,7 +217,8 @@ pub fn manage(s: &mut State, tx: Option<&mut Tx>) {
 pub fn add(s: &mut State, tx: Option<&mut Tx>) {
     s.account = None;
     crate::playback::stop(s, tx);
-    s.who_manage = false;
+    // Leave `who_manage` alone: the sign-in screen ignores it, and Cancel returns to the mode the
+    // user left ("Who's watching?" is the only way in, in either mode).
     s.adding = true;
     s.error = None;
     s.user_in = TextEdit::new("");
@@ -223,11 +227,10 @@ pub fn add(s: &mut State, tx: Option<&mut Tx>) {
 }
 
 /// Cancel on the add-profile sign-in goes back to "Who's watching?" (the only place Add is
-/// offered), in manage mode when somebody is signed in, so it returns where it came from.
+/// offered), in whatever mode it was left in — `add` keeps `who_manage`, so no need to guess.
 pub fn cancel_add(s: &mut State) {
     s.adding = false;
     s.error = None;
-    s.who_manage = s.session.is_some();
     s.screen = Screen::Profiles;
 }
 
@@ -379,9 +382,10 @@ fn tile_exit() -> Transition { Transition::opacity().combined(Transition::offset
 
 pub fn who(s: &State, ui: &Ui) -> El {
     let t = &ui.t;
-    // Manage mode only makes sense while somebody is signed in: after signing out the active
-    // profile the tiles must switch, not offer "Sign out" for every other profile.
-    let manage = s.who_manage && s.session.is_some();
+    // Manage mode is whatever the caller asked for. It survives signing the active profile out
+    // (there is no session then, but the other tiles should still offer Sign out and Add), and is
+    // dropped only on Back or once no profile is left. The launcher opens this screen without it.
+    let manage = s.who_manage;
     let tile = |key: String, label: String, face: El| col().key(key).role("button").label(label.clone()).focusable(true)
         .w(132.0).gap(12.0).items_center().padding(10.0).radius(16.0)
         .hover_fill(t.control_off).cursor(rune::Cursor::Pointer)
