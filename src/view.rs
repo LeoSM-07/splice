@@ -11,19 +11,20 @@ use crate::{Detail, Grid, Load, Screen, State, Tab};
 use rune::tok::{self, TextStyle, Theme};
 use rune::{Color, Cx, El, Icon, ScrollSpec, Spring, SpringPair, SurfaceFit, Transition, Tx, col, el, icon, row, text, text_input};
 use rune_kit_core::{IconButton, Kit, SegmentedControl};
+use std::collections::HashMap;
 
-const BODY: TextStyle = TextStyle::new(14.0, 400.0);
-const SMALL: TextStyle = TextStyle::new(12.5, 400.0);
-const STRONG: TextStyle = TextStyle::new(14.0, 600.0);
-const H1: TextStyle = TextStyle::new(26.0, 700.0);
-const H2: TextStyle = TextStyle::new(18.0, 650.0);
+pub(crate) const BODY: TextStyle = TextStyle::new(14.0, 400.0);
+pub(crate) const SMALL: TextStyle = TextStyle::new(12.5, 400.0);
+pub(crate) const STRONG: TextStyle = TextStyle::new(14.0, 600.0);
+pub(crate) const H1: TextStyle = TextStyle::new(26.0, 700.0);
+pub(crate) const H2: TextStyle = TextStyle::new(18.0, 650.0);
 const HERO: TextStyle = TextStyle::new(38.0, 750.0);
 
 pub const BAR_H: f32 = 52.0;
 /// The inset panel's margin from the window and its corners.
 const INSET: f32 = 8.0;
 const PANEL_R: f32 = 12.0;
-const PAD: f32 = 24.0;
+pub(crate) const PAD: f32 = 24.0;
 const POSTER_W: f32 = 150.0;
 const GAP: f32 = 20.0;
 
@@ -34,18 +35,18 @@ fn sheet_transition() -> Transition { Transition::opacity().combined(Transition:
 fn pop_transition() -> Transition { Transition::opacity().combined(Transition::scale(0.98)).springs(springs()) }
 
 /// The theme plus what the view needs from the window.
-pub(crate) struct Ui { pub t: Theme, pub k: Kit, pub dark: bool, pub w: f32, pub h: f32 }
+pub(crate) struct Ui { pub t: Theme, pub k: Kit, pub dark: bool, pub w: f32, pub h: f32, pub reduced: bool }
 
 impl Ui {
     pub fn danger(&self) -> Color { if self.dark { Color::srgb(0xff6b6b) } else { Color::srgb(0xd92d20) } }
-    fn accent(&self) -> Color { tok::accent(0, self.dark) }
+    pub fn accent(&self) -> Color { tok::accent(0, self.dark) }
 }
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let dark = cx.system_dark();
     let (w, h) = cx.window_size();
     if crate::set_scale(cx.env().scale) { s.scale_changed(); }
-    let ui = Ui { t: tok::theme(dark), k: Kit::neutral(dark), dark, w, h };
+    let ui = Ui { t: tok::theme(dark), k: Kit::neutral(dark), dark, w, h, reduced: cx.is_reduced_motion() };
     let lead = cx.chrome_insets().leading;
     let page = match s.screen {
         Screen::Server | Screen::Login => setup(s, &ui),
@@ -55,13 +56,17 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     // The player covers the window; what's under it stays mounted (scroll positions survive).
     let mut root = el().w_full().h_full().fill(ui.t.bg).child(if s.playing.is_some() { page.inert() } else { page });
     if let Some(p) = &s.playing {
-        root = root.child(crate::player_view::player(p, lead).transition(pop_transition()));
+        root = root.child(crate::player_view::player(s, p, lead).transition(pop_transition()));
     }
+    let mut layer = Vec::new();
+    crate::downloads_view::confirm(s, &ui, &mut layer);
+    crate::card_menu::confirm(s, &ui.k, &mut layer);
+    for e in layer { root = root.child(e); }
     root
 }
 
 /// A label with an optional leading glyph, in `c`.
-fn labelled(glyph: Option<&'static Icon>, label: &str, font: TextStyle, c: Color) -> El {
+pub(crate) fn labelled(glyph: Option<&'static Icon>, label: &str, font: TextStyle, c: Color) -> El {
     let mut r = row().gap(7.0).items_center();
     if let Some(g) = glyph { r = r.child(icon(g, 14.0).color(c).a11y_hidden()); }
     r.child(text(label).font(font).color(c))
@@ -69,7 +74,7 @@ fn labelled(glyph: Option<&'static Icon>, label: &str, font: TextStyle, c: Color
 
 fn button(ui: &Ui, key: &str, label: &str, primary: bool) -> El { button_icon(ui, key, None, label, primary) }
 
-fn button_icon(ui: &Ui, key: &str, glyph: Option<&'static Icon>, label: &str, primary: bool) -> El {
+pub(crate) fn button_icon(ui: &Ui, key: &str, glyph: Option<&'static Icon>, label: &str, primary: bool) -> El {
     let t = &ui.t;
     el().key(key).role("button").label(label).focusable(true).h(38.0).px(18.0).center().radius(8.0)
         .fill(if primary { t.text } else { t.control_off })
@@ -92,14 +97,42 @@ fn input(ui: &Ui, key: &str, edit: &rune::TextEdit, placeholder: &str) -> El {
 }
 
 /// A picture from `images` once decoded, else `fallback` centred on a placeholder.
-fn picture(s: &State, ui: &Ui, url: Option<String>, fallback: &str) -> El {
-    let img = url.and_then(|u| s.images.get(&u));
-    let base = el().fill(ui.t.control_track).center();
-    match img {
-        Some(img) if img.is_ready() => base.pixels_fit(img.pixels(), SurfaceFit::Fill),
-        _ => base.child(text(fallback.chars().next().map(String::from).unwrap_or_default())
-            .font(H1).color(ui.t.text_secondary)),
+/// The BlurHash `hash` as a small decoded picture, made once per hash and kept: it's drawn the
+/// first frame a card shows, before (or without) the network.
+fn blur(s: &State, hash: Option<&String>) -> Option<rune::Image> {
+    thread_local! { static DECODED: std::cell::RefCell<HashMap<String, rune::Image>> = Default::default(); }
+    let hash = hash?;
+    DECODED.with(|m| {
+        if let Some(img) = m.borrow().get(hash) { return Some(img.clone()); }
+        let (w, h) = (24, 24);
+        let rgba = blurhash::decode(hash, w, h, 1.0).ok()?;
+        let img = s.decoder()?.rgba(w, h, rgba);
+        if m.borrow().len() > 4000 { m.borrow_mut().clear(); }
+        m.borrow_mut().insert(hash.clone(), img.clone());
+        Some(img)
+    })
+}
+
+/// How a decoded picture comes in over its placeholder: a fade, no movement.
+fn image_fade() -> Transition { Transition::opacity().springs(SpringPair::new(Spring::new(0.3, 0.0), Spring::new(0.25, 0.0))) }
+
+/// A picture: its BlurHash at once, the image fading in over it once decoded (a letter when
+/// there's neither).
+pub(crate) fn picture(s: &State, ui: &Ui, url: Option<String>, hash: Option<&String>, fallback: &str) -> El {
+    let img = url.as_ref().and_then(|u| s.images.get(u)).filter(|i| i.is_ready());
+    let placeholder = blur(s, hash);
+    let mut base = el().fill(ui.t.control_track).center();
+    match &placeholder {
+        Some(b) => base = base.child(el().key("pic/blur").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).pixels_fit(b.pixels(), SurfaceFit::Fill)),
+        None if img.is_none() => base = base.child(text(fallback.chars().next().map(String::from).unwrap_or_default())
+            .key("pic/letter").font(H1).color(ui.t.text_secondary)),
+        None => {}
     }
+    if let (Some(img), Some(url)) = (img, url) {
+        base = base.child(el().key(format!("pic/{url}")).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .pixels_fit(img.pixels(), SurfaceFit::Fill).transition(image_fade()));
+    }
+    base
 }
 
 // ── Setup ────────────────────────────────────────────────────────────────────────────
@@ -151,19 +184,20 @@ fn setup(s: &State, ui: &Ui) -> El {
 
 fn main(s: &State, ui: &Ui, lead: f32) -> El {
     let t = &ui.t;
-    let tab_index = match s.tab { Tab::Home => 0, Tab::Movies => 1, Tab::Shows => 2 };
-    let tabs = SegmentedControl::new(&["Home", "Movies", "Shows"], Some(tab_index))
-        .icons(&[Some(&icons::HOME), Some(&icons::FILM), Some(&icons::TV)])
+    let tab_index = match s.tab { Tab::Home => 0, Tab::Movies => 1, Tab::Shows => 2, Tab::Downloads => 3 };
+    let tabs = SegmentedControl::new(&["Home", "Movies", "Shows", "Downloads"], Some(tab_index))
+        .icons(&[Some(&icons::HOME), Some(&icons::FILM), Some(&icons::TV), Some(&icons::DOWNLOAD)])
         .label("Pages")
         .as_tabs()
         .fit()
-        .on_pick(|s: &mut State, i: usize, _: &mut Tx| crate::open_tab(s, [Tab::Home, Tab::Movies, Tab::Shows][i]))
+        .on_pick(|s: &mut State, i: usize, _: &mut Tx| crate::open_tab(s, [Tab::Home, Tab::Movies, Tab::Shows, Tab::Downloads][i]))
         .build(&ui.k);
 
     // The window's context: what's open, under the app's name.
     let context = match (&s.detail, s.tab) {
         (Some(d), _) => match &d.info { Load::Ready(i) => i.title.clone(), _ => String::new() },
         (None, Tab::Home) => "Home".into(),
+        (None, Tab::Downloads) => "Downloads".into(),
         (None, _) => crate::current_library(s).map(|l| l.name).unwrap_or_default(),
     };
     // The account button opens the profile switcher (`profiles::menu`).
@@ -172,14 +206,20 @@ fn main(s: &State, ui: &Ui, lead: f32) -> El {
     // The band is the titlebar: it all drags the window but its controls, and starts after the
     // traffic lights. The pages' control sits in its middle, whatever is either side.
     let band = el().key("titlebar").w_full().h(BAR_H).window_drag()
-        .child(row().w_full().h_full().pl(16f32.max(lead + 10.0)).pr(12.0).items_center().gap(10.0)
-            .children(s.detail.as_ref().map(|_| swap("titlebar/back".into(),
-                IconButton::new(&icons::CHEVRON_LEFT).label("Back").help("Back (⌘[)")
-                    .on_press(|s: &mut State| crate::close_detail(s)).build(&ui.k))))
-            .child(col().gap(1.0).shrink().min_w(0.0).max_w((ui.w / 2.0 - 140.0).max(80.0))
-                .child(text("Playa").font(STRONG).color(t.text))
-                .child(text(context).key("titlebar/context").font(SMALL).color(t.text_secondary).truncate()))
-            .child(el().grow(1.0))
+        // Every child keeps one key, so the chevron coming or going only slides the title over
+        // (its layout spring) and never re-creates it; only the subtitle's words crossfade.
+        .child(row().key("titlebar/row").w_full().h_full().pl(16f32.max(lead + 10.0)).pr(12.0).items_center().gap(10.0)
+            .children(s.detail.as_ref().map(|_| IconButton::new(&icons::CHEVRON_LEFT).label("Back").help("Back (⌘[)")
+                .on_press(|s: &mut State| crate::close_detail(s)).build(&ui.k)
+                .key("titlebar/back")
+                .transition(Transition::opacity().combined(Transition::offset(-6.0, 0.0)).springs(springs()))))
+            .child(col().key("titlebar/title").gap(1.0).shrink().min_w(0.0).max_w((ui.w / 2.0 - 140.0).max(80.0))
+                .motion(Spring::new(0.22, 0.0))
+                .child(text("Playa").key("titlebar/app").font(STRONG).color(t.text))
+                .child(el().key("titlebar/context").w_full().h(16.0)
+                    .child(swap(format!("titlebar/context/{context}"), text(context.as_str()).font(SMALL).color(t.text_secondary).truncate()))))
+            .child(el().key("titlebar/spacer").grow(1.0))
+            .child(crate::downloads_view::offline_badge(s, ui))
             .child(search_trigger(ui))
             .child(account))
         .child(row().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().child(tabs));
@@ -189,6 +229,8 @@ fn main(s: &State, ui: &Ui, lead: f32) -> El {
     let mut browse = match s.tab {
         Tab::Home => col().key("scroll/home").w_full().h_full().scroll(ScrollSpec::default())
             .child(home(s, ui).w_full().padding(PAD)),
+        Tab::Downloads => col().key("scroll/downloads").w_full().h_full().scroll(ScrollSpec::default())
+            .child(crate::downloads_view::page(s, ui).w_full().padding(PAD)),
         _ => library(s, ui),
     };
     if s.detail.is_some() { browse = browse.inert(); }
@@ -242,7 +284,8 @@ fn palette(s: &State, ui: &Ui) -> El {
         .placeholder("Search movies and shows, or jump to a page…", t.text_secondary).color(t.text)
         .single_line().grow(1.0).h(44.0).align_y(rune::Align::Center)
         .on_edit(|s: &mut State| &mut s.palette.as_mut().unwrap().query)
-        .on_input_change(|s: &mut State, _: &mut Tx| crate::palette_query_changed(s))
+        // Typing lands at once in Rune unless asked; the rows it adds and drops should move.
+        .on_input_change(|s: &mut State, tx: &mut Tx| { tx.animated(); crate::palette_query_changed(s) })
         .on_input_key(|s: &mut State, ev: &rune::KeyEvent, _: &mut Tx| match ev.key {
             rune::Key::Down => { crate::palette_move(s, 1); true }
             rune::Key::Up => { crate::palette_move(s, -1); true }
@@ -265,8 +308,8 @@ fn palette(s: &State, ui: &Ui) -> El {
         }
         if i == p.sel { hl_y = Some(y); }
         let thumb: El = match &r.pick {
-            crate::Pick::Item(_) => picture(s, ui, s.poster_url(r.image.as_ref()), &r.label).size(26.0, 39.0).radius(4.0).clip_rounded(4.0),
-            crate::Pick::Tab(tab) => el().size(26.0, 26.0).center().child(icon(match tab { Tab::Home => &icons::HOME, Tab::Movies => &icons::FILM, Tab::Shows => &icons::TV }, 15.0).color(t.text_secondary)),
+            crate::Pick::Item(_) => picture(s, ui, s.poster_url(r.image.as_ref()), r.hash.as_ref(), &r.label).size(26.0, 39.0).radius(4.0).clip_rounded(4.0),
+            crate::Pick::Tab(tab) => el().size(26.0, 26.0).center().child(icon(match tab { Tab::Home => &icons::HOME, Tab::Movies => &icons::FILM, Tab::Shows => &icons::TV, Tab::Downloads => &icons::DOWNLOAD }, 15.0).color(t.text_secondary)),
             _ => el().size(26.0, 26.0).center().child(icon(&icons::REFRESH, 15.0).color(t.text_secondary)),
         };
         list = list.child(swap(format!("palette/row/{}", r.key), row().role("option").label(r.label.as_str()).checked(i == p.sel)
@@ -281,13 +324,15 @@ fn palette(s: &State, ui: &Ui) -> El {
     }
     let searching = term.chars().count() >= 2;
     // Below the rows: placeholders on the first search, else what there is to say.
+    let has_items = results.iter().any(|r| matches!(r.pick, crate::Pick::Item(_)));
     let note = match (&p.hits, p.waiting) {
+        _ if has_items => None,
         (None, true) => Some(swap("palette/skeleton".into(), (0..3).fold(col().w_full(), |c, i| c.child(
             row().key(format!("palette/skeleton/{i}")).h(PALETTE_ROW_H).px(10.0).gap(11.0).items_center()
                 .child(bar(ui, 26.0, 39.0).radius(4.0))
                 .child(col().gap(7.0).child(bar(ui, if i == 1 { 150.0 } else { 210.0 }, 11.0)).child(bar(ui, 70.0, 9.0))))))),
         (Some(Err(_)), false) if searching => Some(swap("palette/error".into(), text("Couldn’t search right now.").font(SMALL).color(ui.danger()).px(10.0).py(10.0))),
-        (Some(Ok(items)), false) if searching && items.iter().all(|i| i.kind != "Movie" && i.kind != "Series") =>
+        (Some(Ok(_)), false) if searching =>
             Some(swap(format!("palette/none/{}", p.hits_term), text(format!("No results for “{}”", p.hits_term)).font(SMALL).color(t.text_secondary).px(10.0).py(10.0))),
         _ => None,
     };
@@ -297,7 +342,8 @@ fn palette(s: &State, ui: &Ui) -> El {
     }
     // Last results stay, dimmed, until the newer ones land.
     let mut list = list;
-    if p.waiting && p.hits.is_some() { list = list.opacity(0.5); }
+    // Local matches show at once; only a stale server answer with nothing local dims.
+    if p.waiting && p.hits.is_some() && !has_items { list = list.opacity(0.5); }
     rows = rows.child(col().w_full().child(list).children(note));
 
     let card = col().key("palette/card").w(560.0).radius(14.0).fill(t.card).border(1.0, t.card_border)
@@ -315,7 +361,12 @@ fn palette(s: &State, ui: &Ui) -> El {
         .child(row().w_full().pt(BAR_H + 30.0).justify_center().items_start().child(card.on_press(|_: &mut State| {})))
 }
 
-fn status(ui: &Ui, msg: &str, error: bool, retry: fn(&mut State)) -> El {
+/// A failed load; offline, a quiet note instead of an error.
+pub(crate) fn failed(s: &State, ui: &Ui, e: &str, retry: fn(&mut State)) -> El {
+    if s.offline { status(ui, "You're offline. This page will load when the server is back.", false, retry) } else { status(ui, e, true, retry) }
+}
+
+pub(crate) fn status(ui: &Ui, msg: &str, error: bool, retry: fn(&mut State)) -> El {
     let mut c = col().w_full().py(60.0).gap(14.0).center()
         .child(text(msg).font(BODY).color(if error { ui.danger() } else { ui.t.text_secondary }).wrap());
     if error {
@@ -327,7 +378,7 @@ fn status(ui: &Ui, msg: &str, error: bool, retry: fn(&mut State)) -> El {
 fn home(s: &State, ui: &Ui) -> El {
     let rows = match &s.home {
         None | Some(Load::Loading) => return status(ui, "Loading…", false, crate::retry),
-        Some(Load::Failed(e)) => return status(ui, e, true, crate::retry),
+        Some(Load::Failed(e)) => return failed(s, ui, e, crate::retry),
         Some(Load::Ready(rows)) => rows,
     };
     if rows.iter().all(|r| r.1.is_empty()) {
@@ -348,7 +399,7 @@ fn library(s: &State, ui: &Ui) -> El {
     let kind = crate::kind(s.tab);
     match &s.libs {
         None | Some(Load::Loading) => return shell(format!("scroll/{kind}"), status(ui, "Loading…", false, crate::retry)),
-        Some(Load::Failed(e)) => return shell(format!("scroll/{kind}"), status(ui, e, true, crate::retry)),
+        Some(Load::Failed(e)) => return shell(format!("scroll/{kind}"), failed(s, ui, e, crate::retry)),
         Some(Load::Ready(_)) => {}
     }
     let libs = crate::libraries_for(s, s.tab);
@@ -366,7 +417,7 @@ fn library(s: &State, ui: &Ui) -> El {
     }
     let body = match s.grids.get(&current.id) {
         None | Some(Load::Loading) => c.child(status(ui, "Loading…", false, crate::retry)),
-        Some(Load::Failed(e)) => c.child(status(ui, e, true, crate::retry)),
+        Some(Load::Failed(e)) => c.child(failed(s, ui, e, crate::retry)),
         Some(Load::Ready(g)) => c.child(grid(s, ui, &current, g)),
     };
     // One viewport per library, so each reports its own distance from the end. Within ~1.5
@@ -402,16 +453,32 @@ fn grid(s: &State, ui: &Ui, lib: &crate::api::Library, g: &Grid) -> El {
 
 fn poster(s: &State, ui: &Ui, scope: &str, it: &Item, w: f32) -> El {
     let url = s.poster_url(it.image.as_ref());
-    let (card, hover) = (it.clone(), it.clone());
+    let (card, hover, target) = (it.clone(), it.clone(), crate::card_menu::Target::item(it));
+    let place = crate::card_menu::Place::Card(scope == crate::card_menu::CONTINUE_WATCHING);
     col().key(format!("poster/{scope}/{}", it.id)).role("button").label(it.title.as_str()).focusable(true)
         .w(w).gap(6.0)
-        .child(picture(s, ui, url, &it.title).size(w, w * 1.5).radius(8.0).clip_rounded(8.0))
+        .child(marks(ui, picture(s, ui, url, it.image_hash.as_ref(), &it.title).size(w, w * 1.5).radius(8.0).clip_rounded(8.0), w, it.played, it.progress))
         .child(text(it.title.as_str()).font(BODY).color(ui.t.text).truncate())
         .child(text(it.sub.as_str()).font(SMALL).color(ui.t.text_secondary).truncate())
         .cursor(rune::Cursor::Pointer)
         // The detail page's backdrop starts loading while the pointer rests on the card.
         .on_hover(move |s: &mut State| crate::prefetch(s, &hover))
         .on_press(move |s: &mut State| crate::open_item(s, &card))
+        .on_secondary_press(move |s: &mut State, press: rune::PointerPress, tx: &mut Tx| crate::card_menu::open(s, target.clone(), place, press, tx))
+}
+
+/// A picture's progress bar (partly watched) or watched check, in its corner and foot.
+fn marks(ui: &Ui, mut pic: El, w: f32, played: bool, progress: Option<f64>) -> El {
+    if let Some(p) = progress.filter(|_| !played) {
+        pic = pic
+            .child(el().pin(Some(0.0), None, Some(0.0), Some(0.0)).h(4.0).fill(ui.t.edge))
+            .child(el().pin(Some(0.0), None, None, Some(0.0)).h(4.0).w(w * p as f32).fill(ui.accent()));
+    }
+    if played {
+        pic = pic.child(el().absolute(w - 30.0, 8.0).size(22.0, 22.0).radius(11.0).fill(ui.accent()).center()
+            .label("Watched").child(icon(&icons::CHECK, 13.0).color(Color::srgb(0xffffff))));
+    }
+    pic
 }
 
 // ── Detail ───────────────────────────────────────────────────────────────────────────
@@ -443,7 +510,7 @@ fn bar(ui: &Ui, w: f32, h: f32) -> El { el().w(w).h(h).radius(h / 2.0).fill(ui.t
 fn detail(s: &State, ui: &Ui, d: &Detail) -> El {
     let body = match &d.info {
         Load::Loading => status(ui, "Loading…", false, crate::retry_detail),
-        Load::Failed(e) => status(ui, e, true, crate::retry_detail),
+        Load::Failed(e) => failed(s, ui, e, crate::retry_detail),
         Load::Ready(info) => {
             let mut c = col().w_full().child(hero(s, ui, d, info));
             if info.kind == "Series" {
@@ -467,11 +534,15 @@ fn hero(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
     let full = s.backdrop_url(info.backdrop.as_ref());
     let low = s.backdrop_low_url(info.backdrop.as_ref());
     let mut stage = el().key("detail/hero").w_full().h(hero_h).fill(t.control_track);
+    // BlurHash, then the small backdrop, then the full one: each fades in over the last.
+    if let Some(b) = blur(s, info.backdrop_hash.as_ref()) {
+        stage = stage.child(el().key("hero/blur").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).pixels_fit(b.pixels(), SurfaceFit::Fill));
+    }
     let shown = ready(full.clone()).map(|i| (full.clone().unwrap_or_default(), i))
         .or_else(|| ready(low.clone()).map(|i| (low.clone().unwrap_or_default(), i)));
     if let Some((url, img)) = shown {
-        stage = stage.child(swap(format!("hero/{url}"), el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .pixels_fit(img.pixels(), SurfaceFit::Fill)));
+        stage = stage.child(el().key(format!("hero/{url}")).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .pixels_fit(img.pixels(), SurfaceFit::Fill).transition(image_fade()));
     }
     let scrim = el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .linear_gradient(std::f32::consts::PI, [(0.0, t.card.alpha(0.0)), (0.55, t.card.alpha(0.55)), (1.0, t.card)]);
@@ -505,14 +576,15 @@ fn hero(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
         swap(format!("genres/{genres}"), text(genres).font(SMALL).color(t.text_secondary).truncate())
     });
 
-    let poster = picture(s, ui, s.poster_url(info.poster.as_ref()), &info.title)
+    let poster = picture(s, ui, s.poster_url(info.poster.as_ref()), info.poster_hash.as_ref(), &info.title)
         .key("detail/poster").size(140.0, 210.0).radius(8.0).clip_rounded(8.0);
     let block = col().gap(10.0).shrink().grow(1.0).min_w(0.0).child(title_box).child(meta_line).child(genre_line);
     let over = row().pin(Some(32.0), None, Some(32.0), Some(24.0)).gap(24.0).items_end().child(poster).child(block);
 
     col().w_full().gap(18.0)
         .child(stage.child(scrim).child(over))
-        .child(row().px(32.0).child(play_button(s, ui, d, info)))
+        .child(row().px(32.0).gap(10.0).items_center().child(play_button(s, ui, d, info))
+            .children((info.kind != "Series" && !d.partial).then(|| crate::downloads_view::movie_button(s, ui, info))))
         .child(overview(ui, d, info))
 }
 
@@ -591,34 +663,59 @@ fn seasons(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
         Some(Load::Failed(e)) => swap("seasons/failed".into(), row().h(CHIP_ROW_H).gap(10.0).items_center()
             .child(text(e.as_str()).font(SMALL).color(ui.danger()))
             .child(button(ui, "seasons-retry", "Retry", false).h(26.0).on_press(|s: &mut State| crate::retry_detail(s)))),
-        Some(Load::Ready(list)) => swap("seasons/list".into(), list.iter().fold(row().gap(8.0).flex_wrap(), |r, season| {
-            let id = season.id.clone();
-            r.child(chip(ui, format!("season/{}", season.id), &season.name, d.season.as_ref() == Some(&season.id))
-                .on_press(move |s: &mut State| crate::pick_season(s, id.clone())))
-        })),
+        // The kit's segmented control: its raised pill slides to the picked season, and the row
+        // scrolls sideways to keep it in sight when there are many.
+        Some(Load::Ready(list)) => {
+            let names: Vec<&str> = list.iter().map(|x| x.name.as_str()).collect();
+            let ids: Vec<String> = list.iter().map(|x| x.id.clone()).collect();
+            let at = d.season.as_ref().and_then(|id| ids.iter().position(|x| x == id));
+            swap("seasons/list".into(), el().max_w_full().child(SegmentedControl::new(&names, at).label("Seasons").fit().scrolls(true)
+                .on_pick(move |s: &mut State, i: usize, _: &mut Tx| if let Some(id) = ids.get(i) { crate::pick_season(s, id.clone()) })
+                .build(&ui.k)))
+        }
     });
-    let series = info.title.clone();
     let (shown, stale) = shown_episodes(d);
     let failed = match d.season.as_ref().and_then(|id| d.episodes.get(id)) { Some(Load::Failed(e)) => Some(e.clone()), _ => None };
     let eps = match (shown, failed) {
         (_, Some(e)) => swap("eps/failed".into(), col().w_full().h(EP_ROW_H).center().gap(10.0)
             .child(text(e).font(SMALL).color(ui.danger()))
             .child(button(ui, "eps-retry", "Retry", false).h(30.0).on_press(|s: &mut State| crate::retry_detail(s)))),
-        (Some(list), None) if list.is_empty() => swap("eps/empty".into(), el().w_full().h(EP_ROW_H).center()
+        (Some(list), None) if list.is_empty() => swap(format!("eps/empty/{}", d.season.clone().unwrap_or_default()), el().w_full().h(EP_ROW_H).center()
             .child(text("No episodes.").font(SMALL).color(t.text_secondary))),
         (Some(list), None) => {
             // The season before stays, dimmed and still, until the picked one arrives.
             let key = if stale { d.prev_season.clone() } else { d.season.clone() }.unwrap_or_default();
-            let mut c = list.iter().fold(col().w_full().gap(18.0), |c, e| c.child(episode(s, ui, e, &series)));
+            let season = if stale { d.prev_season.clone() } else { d.season.clone() };
+            let mut c = list.iter().fold(col().w_full().gap(18.0), |c, e| c.child(episode(s, ui, e, info, season.clone())));
             if stale { c = c.opacity(0.45).inert(); }
-            swap(format!("eps/{key}"), c)
+            c.key(format!("eps/{key}"))
         }
         (None, None) => swap("eps/wait".into(), (0..3).fold(col().w_full().gap(18.0), |c, i| c.child(episode_placeholder(ui, i)))),
     };
+    let season_button = match (&d.info, d.season.as_ref().and_then(|id| d.episodes.get(id))) {
+        (Load::Ready(info), Some(Load::Ready(eps))) if !eps.is_empty() => crate::downloads_view::season_button(s, ui, info, d.season.clone(), eps),
+        _ => el(),
+    };
     col().w_full().px(32.0).pt(28.0).gap(18.0)
-        .child(text("Episodes").font(H2).color(t.text))
+        .child(row().w_full().items_center().gap(12.0)
+            .child(text("Episodes").font(H2).color(t.text).grow(1.0))
+            .child(season_button))
         .child(picker)
-        .child(el().key("detail/episodes").w_full().child(eps))
+        .child(season_slide(ui, d, eps))
+}
+
+/// Seasons turn like pages: a later one slides in from the right as the old list leaves to the
+/// left (an earlier one the other way), on the pages' spring. The parent sets the exit, so the
+/// leaving list goes the way of the switch that removed it. Reduce Motion: at once.
+fn season_slide(ui: &Ui, d: &Detail, eps: El) -> El {
+    let by = 48.0 * d.season_dir;
+    let (enter, exit) = if ui.reduced {
+        (Transition::none(), Transition::none())
+    } else {
+        (Transition::offset(by, 0.0).combined(Transition::opacity()).springs(springs()),
+         Transition::offset(-by, 0.0).combined(Transition::opacity()).springs(springs()))
+    };
+    el().key("detail/episodes").w_full().clip_rounded(0.0).child_exit(exit).child(eps.transition(enter))
 }
 
 /// An episode row's shape, with grey where its picture and words will be.
@@ -628,20 +725,12 @@ fn episode_placeholder(ui: &Ui, i: usize) -> El {
         .child(col().gap(10.0).pt(4.0).child(bar(ui, 220.0, 12.0)).child(bar(ui, 90.0, 9.0)).child(bar(ui, 380.0, 9.0)))
 }
 
-fn episode(s: &State, ui: &Ui, e: &Episode, series: &str) -> El {
+fn episode(s: &State, ui: &Ui, e: &Episode, info: &Info, season_id: Option<String>) -> El {
+    let series = info.title.as_str();
     let t = &ui.t;
     let (w, h) = (STILL_W, STILL_H);
-    let mut still = picture(s, ui, s.still_url(e.still.as_ref()), &e.title)
-        .size(w, h).radius(6.0).clip_rounded(6.0);
-    if let Some(p) = e.progress.filter(|_| !e.played) {
-        still = still
-            .child(el().pin(Some(0.0), None, Some(0.0), Some(0.0)).h(4.0).fill(t.edge))
-            .child(el().pin(Some(0.0), None, None, Some(0.0)).h(4.0).w(w * p as f32).fill(ui.accent()));
-    }
-    if e.played {
-        still = still.child(el().absolute(w - 30.0, 8.0).size(22.0, 22.0).radius(11.0).fill(ui.accent()).center()
-            .label("Watched").child(icon(&icons::CHECK, 13.0).color(Color::srgb(0xffffff))));
-    }
+    let still = marks(ui, picture(s, ui, s.still_url(e.still.as_ref()), e.still_hash.as_ref(), &e.title)
+        .size(w, h).radius(6.0).clip_rounded(6.0), w, e.played, e.progress);
     let title = match e.number {
         Some(n) => format!("{n}. {}", e.title),
         None => e.title.clone(),
@@ -650,13 +739,16 @@ fn episode(s: &State, ui: &Ui, e: &Episode, series: &str) -> El {
     if e.played { meta = if meta.is_empty() { "Watched".into() } else { format!("{meta} · Watched") }; }
     else if let Some(p) = e.progress { meta = format!("{meta} · {}% watched", (p * 100.0).round()); }
     let (id, series, name, resume) = (e.id.clone(), series.to_string(), e.title.clone(), if e.played { 0.0 } else { e.resume });
+    let target = crate::card_menu::Target::episode(e, info, season_id.clone());
     row().key(format!("episode/{}", e.id)).role("button").label(e.title.as_str()).focusable(true).w_full().h(EP_ROW_H).gap(16.0)
         .padding(6.0).radius(10.0).hover_fill(t.hover)
         .cursor(rune::Cursor::Pointer)
         .on_press(move |s: &mut State| crate::playback::play(s, id.clone(), series.clone(), name.clone(), resume))
+        .on_secondary_press(move |s: &mut State, press: rune::PointerPress, tx: &mut Tx| crate::card_menu::open(s, target.clone(), crate::card_menu::Place::Episode, press, tx))
         .child(still)
         .child(col().gap(4.0).grow(1.0).shrink().min_w(0.0)
             .child(text(title).font(STRONG).color(t.text).truncate())
             .child(text(meta).font(SMALL).color(t.text_secondary))
             .child(text(e.overview.as_str()).font(SMALL.lh(18.0)).color(t.text_secondary).wrap().max_lines(3)))
+        .child(crate::downloads_view::episode_button(s, ui, info, season_id, e))
 }

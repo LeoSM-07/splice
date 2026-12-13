@@ -3,6 +3,7 @@
 
 use crate::api::{self, Playback};
 use crate::mpv::{self, Event, Snapshot};
+use crate::player_api::{self as papi, Meta, QueueEp};
 use crate::State;
 use rune::{Key, KeyEvent, NativeSurface, Tx};
 use serde_json::json;
@@ -10,6 +11,7 @@ use std::time::{Duration, Instant};
 
 pub struct Playing {
     instance: u64,
+    pub item_id: String,
     pub title: String,
     pub subtitle: String,
     resume: f64,
@@ -24,15 +26,31 @@ pub struct Playing {
     /// Last pointer move or key: the controls hide 3 s after it while playing.
     pub active: Instant,
     pub full_screen: bool,
+    /// Favourite flag, chapters and trickplay, once fetched.
+    pub meta: Option<Meta>,
+    pub favorite: bool,
+    /// The series' episodes (empty for a movie, or until they arrive).
+    pub queue: Vec<QueueEp>,
+    pub queue_open: bool,
+    /// Pointer over the seek bar: (x, bar width) in points.
+    pub hover: Option<(f32, f32)>,
+    /// Where a drag on the seek bar is: (x, bar width).
+    pub drag: Option<(f32, f32)>,
+    last_scrub_seek: Instant,
+    /// Trickplay sheets asked for, oldest first (a few are kept decoded).
+    sheets: Vec<String>,
     started: bool,
     last_report: Instant,
     last_paused: bool,
+    /// Playing a downloaded file: positions are kept with the download, and reported later
+    /// when the server can't be reached.
+    local: bool,
 }
 
 impl Playing {
     pub fn controls_visible(&self) -> bool {
         self.snap.paused || self.player.is_none() || self.error.is_some() || self.scrub.is_some()
-            || self.active.elapsed() < Duration::from_secs(3)
+            || self.queue_open || self.hover.is_some() || self.active.elapsed() < Duration::from_secs(3)
     }
 
     pub fn position(&self) -> f64 { self.scrub.unwrap_or(self.snap.time) }
@@ -40,50 +58,246 @@ impl Playing {
     fn cmd(&self, args: &[&str]) {
         if let Some(p) = &self.player { p.command(args); }
     }
+
+    /// Where the current item sits in `queue`.
+    pub fn queue_index(&self) -> Option<usize> { self.queue.iter().position(|e| e.id == self.item_id) }
+    pub fn prev(&self) -> Option<&QueueEp> { self.queue_index().and_then(|i| i.checked_sub(1)).and_then(|i| self.queue.get(i)) }
+    pub fn next(&self) -> Option<&QueueEp> { self.queue_index().and_then(|i| self.queue.get(i + 1)) }
+
+    /// The chapter playing at `secs`, if the item has chapters.
+    pub fn chapter_at(&self, secs: f64) -> Option<&str> {
+        let ch = &self.meta.as_ref()?.chapters;
+        ch.iter().rev().find(|c| c.0 <= secs + 0.01).map(|c| c.1.as_str()).filter(|n| !n.is_empty())
+    }
+}
+
+// ── Preferences: skip lengths and subtitle look, kept across launches ───────────────
+
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Prefs {
+    pub skip_back: u32,
+    pub skip_forward: u32,
+    /// mpv's `sub-scale`.
+    pub sub_scale: f64,
+    /// mpv's `sub-pos` (100 is the bottom).
+    pub sub_pos: u32,
+}
+
+impl Default for Prefs {
+    fn default() -> Self { Prefs { skip_back: 10, skip_forward: 30, sub_scale: 1.0, sub_pos: 100 } }
+}
+
+pub const SKIPS: [u32; 6] = [5, 10, 15, 20, 30, 60];
+
+static PREFS: std::sync::OnceLock<std::sync::Mutex<Prefs>> = std::sync::OnceLock::new();
+
+fn prefs_path() -> std::path::PathBuf { api::support_dir().join("player.json") }
+
+pub fn prefs() -> Prefs {
+    *PREFS.get_or_init(|| {
+        let p = std::fs::read(prefs_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        std::sync::Mutex::new(p)
+    }).lock().unwrap()
+}
+
+pub fn set_prefs(s: &mut State, f: impl FnOnce(&mut Prefs)) {
+    prefs();
+    let p = {
+        let mut g = PREFS.get().unwrap().lock().unwrap();
+        f(&mut g);
+        *g
+    };
+    with(s, |pl| apply_sub_prefs(pl, &p));
+    std::thread::spawn(move || {
+        let path = prefs_path();
+        let _ = std::fs::create_dir_all(path.parent().unwrap());
+        let _ = std::fs::write(path, serde_json::to_vec_pretty(&p).unwrap_or_default());
+    });
+}
+
+fn apply_sub_prefs(p: &Playing, prefs: &Prefs) {
+    if let Some(m) = &p.player {
+        m.set("sub-scale", &format!("{}", prefs.sub_scale));
+        m.set("sub-pos", &prefs.sub_pos.to_string());
+    }
 }
 
 static INSTANCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-/// Plays `item_id` from `resume` seconds.
+/// Plays `item_id` from `resume` seconds: from its download when there is one.
 pub fn play(s: &mut State, item_id: String, title: String, subtitle: String, resume: f64) {
     if s.playing.is_some() { stop(s, None); }
     let Some(session) = s.session.clone() else { return };
+    let local = crate::downloads::local(s, &item_id);
+    let resume = crate::downloads::resume_for(s, &item_id).unwrap_or(resume);
     let surface = NativeSurface::new();
     if let Some(w) = &s.waker { surface.set_waker(w.clone()); }
     let instance = INSTANCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     s.playing = Some(Playing {
-        instance, title, subtitle, resume, surface, player: None, pb: None,
+        instance, item_id: item_id.clone(), title, subtitle, resume, surface, player: None, pb: None,
         snap: Snapshot { paused: false, speed: 1.0, volume: 100.0, ..Default::default() },
         error: None, scrub: None, vol_scrub: None, active: Instant::now(), full_screen: false,
-        started: false, last_report: Instant::now(), last_paused: false,
+        meta: None, favorite: false, queue: Vec::new(), queue_open: false, hover: None, drag: None,
+        last_scrub_seek: Instant::now(), sheets: Vec::new(),
+        started: false, last_report: Instant::now(), last_paused: false, local: local.is_some(),
     });
+    load_meta(s, instance, item_id.clone());
+    if let Some((path, media_source_id, subs)) = local {
+        if std::env::var_os("PLAYA_DEBUG").is_some() { eprintln!("playa: playing from disk {path}"); }
+        let pb = Playback { item_id, url: path, media_source_id, play_session_id: format!("playa-{instance}-{}", std::process::id()) };
+        begin(s, instance, Ok(pb), subs);
+        return;
+    }
     let handle = s.handle.clone();
     std::thread::spawn(move || {
         let r = api::playback(&session, &item_id);
         let Some(h) = handle else { return };
-        h.clone().update(move |s, _| {
-            let Some(p) = s.playing.as_mut().filter(|p| p.instance == instance) else { return };
-            match r {
-                Err(e) => p.error = Some(e),
-                Ok(pb) => {
-                    let opts = mpv::Options {
-                        url: pb.url.clone(),
-                        start: p.resume,
-                        title: p.title.clone(),
-                        silent: std::env::var_os("PLAYA_TEST_SILENT").is_some(),
-                    };
-                    let events = h.clone();
-                    let started = mpv::Player::start(opts, p.surface.clone(), move |ev| {
-                        events.update(move |s, tx| on_event(s, instance, ev, tx));
-                    });
-                    match started {
-                        Ok(player) => { p.player = Some(player); p.pb = Some(pb); }
-                        Err(e) => p.error = Some(e),
-                    }
-                }
-            }
-        });
+        h.update(move |s, _| begin(s, instance, r, vec![]));
     });
+}
+
+/// Starts mpv on what `play` found to play.
+fn begin(s: &mut State, instance: u64, r: Result<Playback, String>, sub_files: Vec<String>) {
+    let Some(h) = s.handle.clone() else { return };
+    let Some(p) = s.playing.as_mut().filter(|p| p.instance == instance) else { return };
+    match r {
+        Err(e) => p.error = Some(e),
+        Ok(pb) => {
+            let opts = mpv::Options {
+                url: pb.url.clone(),
+                start: p.resume,
+                title: p.title.clone(),
+                silent: std::env::var_os("PLAYA_TEST_SILENT").is_some(),
+                sub_files,
+            };
+            let started = mpv::Player::start(opts, p.surface.clone(), move |ev| {
+                h.update(move |s, tx| on_event(s, instance, ev, tx));
+            });
+            match started {
+                Ok(player) => {
+                    p.player = Some(player);
+                    p.pb = Some(pb);
+                    apply_sub_prefs(p, &prefs());
+                }
+                Err(e) => p.error = Some(e),
+            }
+        }
+    }
+}
+
+
+/// Fetches the item's favourite flag, chapters and trickplay, then the series' episodes.
+fn load_meta(s: &mut State, instance: u64, item_id: String) {
+    let (Some(session), Some(h)) = (s.session.clone(), s.handle.clone()) else { return };
+    std::thread::spawn(move || {
+        let meta = match papi::meta(&session, &item_id) {
+            Ok(m) => m,
+            Err(e) => { eprintln!("playa: item meta: {e}"); return; }
+        };
+        let series = meta.series_id.clone();
+        h.update(move |s, _| {
+            let Some(p) = s.playing.as_mut().filter(|p| p.instance == instance) else { return };
+            p.favorite = meta.favorite;
+            p.meta = Some(meta);
+        });
+        let Some(series) = series else { return };
+        match papi::series_episodes(&session, &series) {
+            Ok(eps) => h.update(move |s, _| {
+                let urls = eps.iter().filter_map(|e| s.still_url(e.still.as_ref())).collect();
+                s.want_urls(urls, false);
+                let Some(p) = s.playing.as_mut().filter(|p| p.instance == instance) else { return };
+                if p.queue != eps { p.queue = eps; }
+            }),
+            Err(e) => eprintln!("playa: series episodes: {e}"),
+        }
+    });
+}
+
+/// Plays another episode of the queue, keeping the queue, its panel and full screen.
+pub fn jump(s: &mut State, id: &str) {
+    let Some(p) = s.playing.as_ref() else { return };
+    let Some(ep) = p.queue.iter().find(|e| e.id == id).cloned() else { return };
+    if ep.id == p.item_id { return; }
+    let (queue, open, full, title) = (p.queue.clone(), p.queue_open, p.full_screen, p.title.clone());
+    let resume = if ep.played { 0.0 } else { ep.resume };
+    play(s, ep.id.clone(), title, ep.title.clone(), resume);
+    if let Some(n) = s.playing.as_mut() {
+        n.queue = queue;
+        n.queue_open = open;
+        n.full_screen = full;
+    }
+}
+
+pub fn play_prev(s: &mut State) {
+    if let Some(id) = s.playing.as_ref().and_then(|p| p.prev()).map(|e| e.id.clone()) { jump(s, &id); }
+}
+pub fn play_next(s: &mut State) {
+    if let Some(id) = s.playing.as_ref().and_then(|p| p.next()).map(|e| e.id.clone()) { jump(s, &id); }
+}
+
+pub fn toggle_queue(s: &mut State) { with(s, |p| p.queue_open = !p.queue_open) }
+
+/// Flips the favourite flag at once and on the server; a failure puts it back.
+pub fn toggle_favorite(s: &mut State) {
+    let (Some(p), Some(session), Some(h)) = (s.playing.as_mut(), s.session.clone(), s.handle.clone()) else { return };
+    p.favorite = !p.favorite;
+    let (id, on, instance) = (p.item_id.clone(), p.favorite, p.instance);
+    std::thread::spawn(move || {
+        if let Err(e) = papi::set_favorite(&session, &id, on) {
+            eprintln!("playa: favourite: {e}");
+            h.update(move |s, _| if let Some(p) = s.playing.as_mut().filter(|p| p.instance == instance) { p.favorite = !on });
+        }
+    });
+}
+
+/// The pointer over the seek bar (`None` when it leaves); asks for the trickplay sheet under it.
+pub fn hover_seek(s: &mut State, at: Option<(f32, f32)>) {
+    let Some(p) = s.playing.as_mut() else { return };
+    p.hover = at;
+    p.active = Instant::now();
+    let Some((x, w)) = p.drag.or(at) else { return };
+    let secs = (x / w.max(1.0)).clamp(0.0, 1.0) as f64 * p.snap.duration;
+    want_sheet(s, secs);
+}
+
+/// The trickplay sheet for `secs`, keeping the three most recently used decoded.
+fn want_sheet(s: &mut State, secs: f64) {
+    let Some(url) = sheet_url(s, secs) else { return };
+    let Some(p) = s.playing.as_mut() else { return };
+    if p.sheets.last() == Some(&url) { return; }
+    p.sheets.retain(|u| *u != url);
+    p.sheets.push(url.clone());
+    let old: Vec<String> = if p.sheets.len() > 3 { p.sheets.drain(..p.sheets.len() - 3).collect() } else { vec![] };
+    for u in old { s.images.remove(&u); s.requested.remove(&u); }
+    s.want_urls(vec![url], true);
+}
+
+pub fn sheet_url(s: &State, secs: f64) -> Option<String> {
+    let p = s.playing.as_ref()?;
+    let tp = p.meta.as_ref()?.trickplay.as_ref()?;
+    Some(papi::trickplay_url(s.session.as_ref()?, &p.item_id, tp, tp.locate(secs).0))
+}
+
+/// A drag on the seek bar: previews where it is (seeking to keyframes every ~120 ms so the
+/// picture follows), and seeks exactly on release.
+pub fn drag_seek(s: &mut State, x: f32, w: f32, up: bool, cancelled: bool) {
+    let Some(p) = s.playing.as_mut() else { return };
+    let at = (x / w.max(1.0)).clamp(0.0, 1.0) as f64 * p.snap.duration;
+    p.active = Instant::now();
+    if up {
+        p.scrub = None;
+        p.drag = None;
+        if !cancelled { seek_to(s, at); }
+        return;
+    }
+    p.scrub = Some(at);
+    p.drag = Some((x, w));
+    if p.last_scrub_seek.elapsed() >= Duration::from_millis(120) {
+        p.last_scrub_seek = Instant::now();
+        p.cmd(&["seek", &format!("{at:.3}"), "absolute+keyframes"]);
+    }
+    want_sheet(s, at);
 }
 
 fn on_event(s: &mut State, instance: u64, ev: Event, tx: &mut Tx) {
@@ -148,8 +362,11 @@ fn report(s: &mut State, path: &'static str, event: Option<&str>) {
 /// Leaves the player: reports where it stopped and refreshes resume points.
 pub fn stop(s: &mut State, tx: Option<&mut Tx>) {
     let Some(mut p) = s.playing.take() else { return };
+    for u in p.sheets.drain(..) { s.images.remove(&u); s.requested.remove(&u); }
     if p.full_screen && let Some(tx) = tx { tx.set_full_screen(false); }
     let (session, player) = (s.session.clone(), p.player.take());
+    if p.local && let Some(pb) = &p.pb { crate::downloads::played(s, &pb.item_id.clone(), p.snap.time, p.snap.duration); }
+    let local = p.local;
     let stopped = match (&p.pb, p.started) {
         (Some(pb), true) => Some(json!({
             "ItemId": pb.item_id,
@@ -164,8 +381,19 @@ pub fn stop(s: &mut State, tx: Option<&mut Tx>) {
     std::thread::spawn(move || {
         drop(player);
         if let (Some(session), Some(body)) = (session, stopped) {
-            if let Err(e) = api::report(&session, "Playing/Stopped", body) { eprintln!("playa: report stopped: {e}"); }
-            if let Some(h) = handle { h.update(|s, _| crate::refresh_after_playback(s)); }
+            let r = api::report(&session, "Playing/Stopped", body.clone());
+            if let Err(e) = &r { eprintln!("playa: report stopped: {e}"); }
+            let Some(h) = handle else { return };
+            let item = body["ItemId"].as_str().unwrap_or_default().to_string();
+            match r {
+                Ok(()) => h.update(move |s, _| { crate::downloads::reported(s, &item); crate::refresh_after_playback(s) }),
+                // Watched offline: report it when the server is back.
+                Err(e) if local && api::unreachable(&e) => h.update(move |s, _| {
+                    let ms = body["MediaSourceId"].as_str().unwrap_or_default().to_string();
+                    crate::downloads::queue_report(s, item, ms, body["PositionTicks"].as_i64().unwrap_or(0));
+                }),
+                Err(_) => {}
+            }
         }
     });
 }
@@ -212,7 +440,7 @@ pub fn toggle_full_screen(s: &mut State, tx: &mut Tx) {
 /// Speeds step by 0.5× (menu, S and D); R goes back to 1×.
 pub const SPEEDS: [f64; 6] = [0.5, 1.0, 1.5, 2.0, 2.5, 3.0];
 
-/// Player keys: Space, ←/→ (±10 s), ↑/↓ (volume), F, M, S/D (speed ∓0.5×), R (1×), Escape.
+/// Player keys: Space, ←/→ (the skip lengths), ↑/↓ (volume), F, M, S/D (speed ∓0.5×), R (1×), Escape.
 pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if std::env::var_os("PLAYA_DEBUG").is_some() { eprintln!("playa: key {:?}", ev.key); }
     if s.playing.is_none() || ev.mods.cmd || ev.mods.ctrl { return false; }
@@ -220,10 +448,11 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let volume = s.playing.as_ref().map_or(100.0, |p| p.snap.volume);
     match &ev.key {
         Key::Text(t) if t == " " => toggle_pause(s),
-        Key::Left => seek_by(s, -10.0),
-        Key::Right => seek_by(s, if ev.mods.shift { 30.0 } else { 10.0 }),
+        Key::Left => seek_by(s, -(prefs().skip_back as f64)),
+        Key::Right => seek_by(s, prefs().skip_forward as f64),
         Key::Up => set_volume(s, volume + 5.0),
         Key::Down => set_volume(s, volume - 5.0),
+        Key::Escape if s.playing.as_ref().is_some_and(|p| p.queue_open) => toggle_queue(s),
         Key::Escape => {
             if s.playing.as_ref().is_some_and(|p| p.full_screen) { toggle_full_screen(s, tx); } else { stop(s, Some(tx)); }
         }
@@ -233,6 +462,9 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             "s" => set_speed(s, speed - 0.5),
             "d" => set_speed(s, speed + 0.5),
             "r" => set_speed(s, 1.0),
+            "q" => toggle_queue(s),
+            "n" if ev.mods.shift => play_next(s),
+            "p" if ev.mods.shift => play_prev(s),
             _ => return false,
         },
         _ => return false,
@@ -245,3 +477,28 @@ pub fn clock(secs: f64) -> String {
     let t = secs.max(0.0) as u64;
     if t >= 3600 { format!("{}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60) } else { format!("{}:{:02}", t / 60, t % 60) }
 }
+
+/// The local wall-clock time `secs` from now, as "11:39 PM".
+pub fn ends_at(secs: f64) -> String {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64();
+    let (h, m) = local_hm((now + secs.max(0.0)) as i64);
+    format!("{}:{m:02} {}", if h % 12 == 0 { 12 } else { h % 12 }, if h < 12 { "AM" } else { "PM" })
+}
+
+#[cfg(unix)]
+fn local_hm(t: i64) -> (i32, i32) {
+    // `struct tm` as Darwin and glibc lay it out.
+    #[repr(C)]
+    struct Tm {
+        sec: i32, min: i32, hour: i32, mday: i32, mon: i32, year: i32, wday: i32, yday: i32, isdst: i32,
+        gmtoff: std::ffi::c_long, zone: *const std::ffi::c_char,
+    }
+    unsafe extern "C" { fn localtime_r(t: *const i64, out: *mut Tm) -> *mut Tm; }
+    let mut tm = Tm { sec: 0, min: 0, hour: 0, mday: 0, mon: 0, year: 0, wday: 0, yday: 0, isdst: 0, gmtoff: 0, zone: std::ptr::null() };
+    // SAFETY: both pointers are valid for the call; localtime_r only writes `tm`.
+    if unsafe { localtime_r(&t, &mut tm) }.is_null() { return ((t / 3600 % 24) as i32, (t / 60 % 60) as i32); }
+    (tm.hour, tm.min)
+}
+
+#[cfg(not(unix))]
+fn local_hm(t: i64) -> (i32, i32) { ((t / 3600 % 24) as i32, (t / 60 % 60) as i32) }

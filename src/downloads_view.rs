@@ -1,0 +1,272 @@
+//! The Downloads page, the download controls on the detail page and episode rows, the delete
+//! confirmation and the titlebar's offline badge.
+//!
+//! One press on a control that hasn't started downloads; once something is downloading, paused
+//! or done, a press opens a native menu (Pause / Resume / Cancel Download…, or Delete
+//! Download…), and deleting asks first.
+
+use crate::api::{Episode, Info, Item};
+use crate::downloads::{self as dl, Entry, Status};
+use crate::icons;
+use crate::view::{BODY, H1, H2, SMALL, STRONG, Ui, button_icon, picture, status};
+use crate::State;
+use rune::{Cursor, El, Icon, PopupItem, PopupMenu, Tx, col, el, icon, row, text};
+use rune_kit_core::{Button, ButtonVariant, Dialog, ProgressCircle};
+
+/// "42% · 1.2 of 2.8 GB · 3.1 MB/s", "Paused · 42%", "Downloaded · 2.8 GB"…
+pub fn state_text(s: &State, e: &Entry) -> String {
+    let pct = (e.fraction() * 100.0).floor() as u32;
+    match e.status {
+        Status::Done => format!("Downloaded · {}", dl::size(e.total)),
+        Status::Downloading => {
+            let mut t = format!("{pct}%");
+            if e.total > 0 { t.push_str(&format!(" · {} of {}", dl::size(e.done), dl::size(e.total))); }
+            if let Some(v) = s.dl.speed.get(&e.id).filter(|v| **v > 0.0) { t.push_str(&format!(" · {}/s", dl::size(*v as u64))); }
+            t
+        }
+        Status::Queued if s.offline => if e.done > 0 { format!("Waiting for the server · {pct}%") } else { "Waiting for the server".into() },
+        Status::Queued => if e.done > 0 { format!("Queued · {pct}%") } else { "Queued".into() },
+        Status::Paused => format!("Paused · {pct}%"),
+        Status::Failed => format!("Failed · {}", e.error.as_deref().unwrap_or("Something went wrong.")),
+    }
+}
+
+/// The menu for something already downloading, paused, failed or done.
+fn menu(tx: &mut Tx, anchor: &str, e: &Entry, name: String) {
+    let id = e.id.clone();
+    let m = match e.status {
+        Status::Done => PopupMenu::new().item(PopupItem::new("delete", "Delete Download…")),
+        Status::Queued | Status::Downloading => PopupMenu::new().item(PopupItem::new("pause", "Pause")).separator()
+            .item(PopupItem::new("delete", "Cancel Download…")),
+        Status::Paused | Status::Failed => PopupMenu::new().item(PopupItem::new("resume", if e.status == Status::Failed { "Try Again" } else { "Resume" }))
+            .separator().item(PopupItem::new("delete", "Cancel Download…")),
+    };
+    tx.popup_menu(m, anchor, move |s: &mut State, picked, _| match picked {
+        Some("pause") => dl::pause(s, &id),
+        Some("resume") => dl::resume(s, &id),
+        Some("delete") => dl::ask_delete(s, vec![id.clone()], name.clone()),
+        _ => {}
+    });
+}
+
+fn ring(ui: &Ui, e: &Entry, size: f32) -> El {
+    let c = if e.status == Status::Downloading { ui.t.text } else { ui.t.text_secondary };
+    ProgressCircle::new(e.fraction() as f32).size(size).color(c).label("Download").build(&ui.k).a11y_hidden()
+}
+
+/// The movie's download button, beside Play.
+pub fn movie_button(s: &State, ui: &Ui, info: &Info) -> El {
+    let key = "detail/download";
+    let Some(e) = s.dl.get(&info.id) else {
+        let info = info.clone();
+        return button_icon(ui, key, Some(&icons::DOWNLOAD), "Download", false).h(40.0)
+            .on_press(move |s: &mut State| dl::add(s, vec![dl::movie(&info)]));
+    };
+    let pct = (e.fraction() * 100.0).floor() as u32;
+    let (lead, label): (El, String) = match e.status {
+        Status::Done => (icon(&icons::DOWNLOADED, 14.0).color(ui.t.text), "Downloaded".into()),
+        Status::Downloading => (ring(ui, e, 14.0), format!("{pct}%")),
+        Status::Queued => (ring(ui, e, 14.0), if s.offline { "Waiting".into() } else { "Queued".into() }),
+        Status::Paused => (icon(&icons::PAUSE, 12.0).color(ui.t.text), format!("Paused · {pct}%")),
+        Status::Failed => (icon(&icons::DOWNLOAD, 14.0).color(ui.danger()), "Download Failed".into()),
+    };
+    let (entry, name) = (e.clone(), info.title.clone());
+    el().key(key).role("button").label(format!("Download: {label}")).help(state_text(s, e)).focusable(true)
+        .h(40.0).px(18.0).center().radius(8.0).fill(ui.t.control_off).hover_fill(ui.t.control_track).cursor(Cursor::Pointer)
+        .child(row().gap(8.0).items_center().child(lead).child(text(label).font(STRONG).color(ui.t.text)))
+        .on_press(move |_: &mut State, tx: &mut Tx| menu(tx, key, &entry, name.clone()))
+}
+
+/// An episode row's download control: a glyph, a progress ring, or a check once downloaded.
+pub fn episode_button(s: &State, ui: &Ui, info: &Info, season: Option<String>, ep: &Episode) -> El {
+    let key = format!("episode/{}/download", ep.id);
+    let base = |label: &str| el().key(key.clone()).role("button").label(label).help(label).focusable(true)
+        .size(34.0, 34.0).center().radius(8.0).hover_fill(ui.t.control_track).cursor(Cursor::Pointer).self_center();
+    let Some(e) = s.dl.get(&ep.id) else {
+        let (info, ep) = (info.clone(), ep.clone());
+        return base("Download Episode").child(icon(&icons::DOWNLOAD, 16.0).color(ui.t.text_secondary))
+            .on_press(move |s: &mut State| dl::add(s, vec![dl::episode(&info, season.clone(), &ep)]));
+    };
+    let inner = match e.status {
+        Status::Done => icon(&icons::DOWNLOADED, 16.0).color(ui.accent()),
+        Status::Downloading | Status::Queued => ring(ui, e, 16.0),
+        Status::Paused => el().size(18.0, 18.0).center().child(ring(ui, e, 18.0)).child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center()
+            .child(icon(&icons::PAUSE, 8.0).color(ui.t.text_secondary))),
+        Status::Failed => icon(&icons::DOWNLOAD, 16.0).color(ui.danger()),
+    };
+    let (entry, name, anchor) = (e.clone(), ep.title.clone(), key.clone());
+    base(&state_text(s, e)).child(inner)
+        .on_press(move |_: &mut State, tx: &mut Tx| menu(tx, &anchor, &entry, name.clone()))
+}
+
+/// "Download Season" for the picked season's episodes not downloaded yet.
+pub fn season_button(s: &State, ui: &Ui, info: &Info, season: Option<String>, eps: &[Episode]) -> El {
+    let missing: Vec<&Episode> = eps.iter().filter(|e| s.dl.get(&e.id).is_none()).collect();
+    let entries: Vec<&Entry> = eps.iter().filter_map(|e| s.dl.get(&e.id)).collect();
+    if !missing.is_empty() {
+        let label = if entries.is_empty() { "Download Season".to_string() } else { format!("Download {} More", missing.len()) };
+        let new: Vec<Entry> = missing.iter().map(|e| dl::episode(info, season.clone(), e)).collect();
+        return button_icon(ui, "season/download", Some(&icons::DOWNLOAD), &label, false).h(32.0).px(14.0)
+            .on_press(move |s: &mut State| dl::add(s, new.clone()));
+    }
+    let done = entries.iter().filter(|e| e.status == Status::Done).count();
+    let label = if done == entries.len() { "Season Downloaded".to_string() } else { format!("{done} of {} Downloaded", entries.len()) };
+    let ids: Vec<String> = entries.iter().map(|e| e.id.clone()).collect();
+    let name = format!("{} episodes of {}", ids.len(), info.title);
+    button_icon(ui, "season/download", Some(&icons::DOWNLOADED), &label, false).h(32.0).px(14.0)
+        .on_press(move |_: &mut State, tx: &mut Tx| {
+            let (ids, name) = (ids.clone(), name.clone());
+            tx.popup_menu(PopupMenu::new().item(PopupItem::new("delete", "Delete Season Downloads…")), "season/download",
+                move |s: &mut State, picked, _| if picked == Some("delete") { dl::ask_delete(s, ids.clone(), name.clone()) });
+        })
+}
+
+/// The titlebar's small "Offline" badge, while the server doesn't answer.
+pub fn offline_badge(s: &State, ui: &Ui) -> El {
+    if !s.offline { return el(); }
+    row().key("titlebar/offline").label("Offline: showing saved content").help("The server can't be reached. Saved pages and downloads still work.")
+        .h(24.0).px(9.0).gap(6.0).items_center().radius(12.0).fill(ui.t.control_off)
+        .child(icon(&icons::OFFLINE, 13.0).color(ui.t.text_secondary))
+        .child(text("Offline").font(SMALL).color(ui.t.text_secondary))
+}
+
+/// The delete confirmation.
+pub fn confirm(s: &State, ui: &Ui, layer: &mut Vec<El>) {
+    let Some(c) = &s.dl.confirm else { return };
+    let ids = c.ids.clone();
+    let done = ids.iter().all(|id| s.dl.get(id).is_some_and(|e| e.status == Status::Done));
+    let actions = row().w_full().padding(16.0).gap(8.0).justify_end()
+        .child(Button::new("Cancel").variant(ButtonVariant::Ghost).on_press(|s: &mut State| s.dl.confirm = None).build(&ui.k).key("confirm/cancel"))
+        .child(Button::new(if done { "Delete" } else { "Cancel Download" }).variant(ButtonVariant::Danger)
+            .on_press(move |s: &mut State| dl::delete(s, &ids)).build(&ui.k).key("confirm/delete"));
+    let title = if done { format!("Delete “{}”?", c.title) } else { format!("Cancel downloading “{}”?", c.title) };
+    Dialog::new("downloads/confirm", title).description(c.detail.clone()).width(420.0).fit().open(true)
+        .on_close(|s: &mut State| s.dl.confirm = None).child(actions).build(&ui.k, layer);
+}
+
+// ── The page ────────────────────────────────────────────────────────────────────────────
+
+pub fn page(s: &State, ui: &Ui) -> El {
+    let t = &ui.t;
+    let entries = &s.dl.entries;
+    let mut head = col().gap(4.0).child(text("Downloads").font(H1).color(t.text));
+    let summary = if entries.is_empty() { String::new() } else {
+        let n = entries.len();
+        let active = entries.iter().filter(|e| e.status == Status::Downloading).count();
+        let mut t = format!("{n} {} · {} on this Mac", if n == 1 { "item" } else { "items" }, dl::size(s.dl.disk_bytes()));
+        if active > 0 { t.push_str(&format!(" · {active} downloading")); }
+        t
+    };
+    head = head.child(text(summary).font(SMALL).color(t.text_secondary));
+    let mut c = col().gap(28.0).child(head);
+    if entries.is_empty() {
+        return c.child(status(ui, "Nothing downloaded yet. Movies and episodes you download play here without the server.", false, crate::retry));
+    }
+    let mut movies: Vec<&Entry> = entries.iter().filter(|e| e.kind != "Episode").collect();
+    movies.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
+    if !movies.is_empty() {
+        c = c.child(movies.iter().fold(col().w_full().gap(6.0).child(text("Movies").font(H2).color(t.text).pb(6.0)),
+            |col, e| col.child(entry_row(s, ui, e))));
+    }
+    let mut shows: Vec<(String, String)> = Vec::new();
+    for e in entries.iter().filter(|e| e.kind == "Episode") {
+        let id = e.series_id.clone().unwrap_or_default();
+        if !shows.iter().any(|x| x.0 == id) { shows.push((id, e.series.clone())); }
+    }
+    shows.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
+    for (series_id, name) in shows {
+        let mut eps: Vec<&Entry> = entries.iter().filter(|e| e.kind == "Episode" && e.series_id.as_deref().unwrap_or_default() == series_id).collect();
+        eps.sort_by_key(|e| (e.season.unwrap_or(0), e.number.unwrap_or(0)));
+        let first = eps[0];
+        let item = Item {
+            id: series_id.clone(), kind: "Series".into(), series_id: None, season_id: None, title: name.clone(), sub: String::new(),
+            image: first.poster.clone(), backdrop: first.backdrop.clone(), logo: first.logo.clone(), year: first.year.clone(),
+            image_hash: None, backdrop_hash: None, original: String::new(), ..Default::default()
+        };
+        let count = format!("{} {}", eps.len(), if eps.len() == 1 { "episode" } else { "episodes" });
+        let header = row().key(format!("downloads/show/{series_id}")).role("link").label(name.as_str()).focusable(true)
+            .gap(12.0).items_center().pb(6.0).cursor(Cursor::Pointer)
+            .child(picture(s, ui, s.poster_url(first.poster.as_ref()), None, &name).size(36.0, 54.0).radius(4.0).clip_rounded(4.0))
+            .child(col().gap(2.0).child(text(name.as_str()).font(H2).color(t.text)).child(text(count).font(SMALL).color(t.text_secondary)))
+            .on_press(move |s: &mut State| crate::open_item(s, &item));
+        c = c.child(eps.iter().fold(col().w_full().gap(6.0).child(header), |col, e| col.child(entry_row(s, ui, e))));
+    }
+    c
+}
+
+fn action(ui: &Ui, key: String, glyph: &'static Icon, label: &str) -> El {
+    el().key(key).role("button").label(label).help(label).focusable(true).size(32.0, 32.0).center().radius(8.0)
+        .hover_fill(ui.t.control_track).cursor(Cursor::Pointer)
+        .child(icon(glyph, 15.0).color(ui.t.text_secondary))
+}
+
+fn entry_row(s: &State, ui: &Ui, e: &Entry) -> El {
+    let t = &ui.t;
+    let episode = e.kind == "Episode";
+    let thumb = if episode {
+        picture(s, ui, s.still_url(e.still.as_ref()), None, &e.title).size(128.0, 72.0)
+    } else {
+        picture(s, ui, s.poster_url(e.poster.as_ref()), None, &e.title).size(48.0, 72.0)
+    }.radius(6.0).clip_rounded(6.0);
+    let title = if episode {
+        match e.code() { c if c.is_empty() => e.title.clone(), c => format!("{c} · {}", e.title) }
+    } else if e.year.is_empty() || e.title.contains(&e.year) { e.title.clone() } else { format!("{} ({})", e.title, e.year) };
+    let state = text(state_text(s, e)).font(SMALL)
+        .color(if e.status == Status::Failed { ui.danger() } else { t.text_secondary }).truncate();
+    let mut info = col().gap(5.0).grow(1.0).shrink().min_w(0.0)
+        .child(text(title.as_str()).font(BODY).color(t.text).truncate())
+        .child(state);
+    if e.status != Status::Done {
+        let fill = if e.status == Status::Downloading { ui.accent() } else { t.text_secondary };
+        info = info.child(el().w_full().max_w(360.0).h(4.0).radius(2.0).fill(t.edge)
+            .child(el().h_full().w_frac(e.fraction() as f32).radius(2.0).fill(fill)));
+    }
+    let id = e.id.clone();
+    let mut actions = row().gap(2.0).items_center();
+    match e.status {
+        Status::Done => {
+            let (id, title, sub, resume) = (e.id.clone(), if episode { e.series.clone() } else { e.title.clone() },
+                if episode { e.title.clone() } else { e.year.clone() }, e.resume);
+            actions = actions.child(action(ui, format!("downloads/{}/play", e.id), &icons::PLAY, "Play")
+                .on_press(move |s: &mut State| crate::playback::play(s, id.clone(), title.clone(), sub.clone(), resume)));
+        }
+        Status::Queued | Status::Downloading => {
+            let id = id.clone();
+            actions = actions.child(action(ui, format!("downloads/{}/pause", e.id), &icons::PAUSE, "Pause").on_press(move |s: &mut State| dl::pause(s, &id)));
+        }
+        Status::Paused | Status::Failed => {
+            let id = id.clone();
+            let label = if e.status == Status::Failed { "Try Again" } else { "Resume" };
+            actions = actions.child(action(ui, format!("downloads/{}/resume", e.id), &icons::DOWNLOAD, label).on_press(move |s: &mut State| dl::resume(s, &id)));
+        }
+    }
+    let (del_id, name) = (id.clone(), e.title.clone());
+    let delete_label = if e.status == Status::Done { "Delete Download" } else { "Cancel Download" };
+    actions = actions.child(action(ui, format!("downloads/{}/delete", e.id), if e.status == Status::Done { &icons::TRASH } else { &icons::CLOSE }, delete_label)
+        .on_press(move |s: &mut State| dl::ask_delete(s, vec![del_id.clone()], name.clone())));
+
+    // A press on the row plays what's downloaded, and opens the page of what isn't yet.
+    let entry = e.clone();
+    row().key(format!("downloads/{}", e.id)).role("button").label(title.as_str()).focusable(true)
+        .w_full().gap(14.0).padding(6.0).items_center().radius(10.0).hover_fill(t.hover).cursor(Cursor::Pointer)
+        .child(thumb).child(info).child(actions)
+        .on_press(move |s: &mut State| open(s, &entry))
+}
+
+fn open(s: &mut State, e: &Entry) {
+    if e.status == Status::Done {
+        let (title, sub) = if e.kind == "Episode" { (e.series.clone(), e.title.clone()) } else { (e.title.clone(), e.year.clone()) };
+        crate::playback::play(s, e.id.clone(), title, sub, e.resume);
+        return;
+    }
+    let item = if e.kind == "Episode" {
+        Item { id: e.id.clone(), kind: "Episode".into(), series_id: e.series_id.clone(), season_id: e.season_id.clone(), title: e.series.clone(),
+            sub: e.title.clone(), image: e.poster.clone(), backdrop: e.backdrop.clone(), logo: e.logo.clone(), year: e.year.clone(),
+            image_hash: None, backdrop_hash: None, original: String::new(), ..Default::default() }
+    } else {
+        Item { id: e.id.clone(), kind: e.kind.clone(), series_id: None, season_id: None, title: e.title.clone(), sub: e.year.clone(),
+            image: e.poster.clone(), backdrop: e.backdrop.clone(), logo: e.logo.clone(), year: e.year.clone(),
+            image_hash: None, backdrop_hash: None, original: String::new(), ..Default::default() }
+    };
+    crate::open_item(s, &item);
+}

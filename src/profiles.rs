@@ -139,6 +139,7 @@ fn activate(s: &mut State, session: Session) {
     s.set_session(session);
     let tab = s.tab;
     open_tab(s, tab);
+    crate::load_index(s);
     refresh_me(s);
 }
 
