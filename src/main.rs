@@ -118,6 +118,8 @@ pub struct State {
     search: rune::Latest<(String, Result<Vec<Item>, String>)>,
     /// The card menu's Delete from server, waiting for its confirmation.
     pub confirm_delete: Option<card_menu::Target>,
+    /// The open in-app card/episode context menu (a themed popover, not a native menu).
+    pub card_menu: Option<card_menu::Open>,
     pub dl: downloads::Downloads,
     /// The server didn't answer the last request: cached pages show, with a small indicator.
     pub offline: bool,
@@ -174,6 +176,7 @@ impl State {
             index: Vec::new(),
             search: rune::Latest::default().debounce(Duration::from_millis(200)),
             confirm_delete: None,
+            card_menu: None,
             dl: downloads::Downloads::default(),
             offline: false,
             waker: None,
@@ -474,6 +477,7 @@ pub(crate) fn clear(s: &mut State) {
     s.detail = None;
     s.palette = None;
     s.confirm_delete = None;
+    s.card_menu = None;
     s.picked.clear();
     s.requested.clear();
     s.account = None;
