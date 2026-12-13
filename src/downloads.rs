@@ -143,6 +143,13 @@ fn now() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EP
 
 fn root() -> PathBuf { api::support_dir().join("downloads") }
 
+/// Shows the downloads folder in Finder, creating it first so there's always something to show.
+pub fn reveal_in_finder() {
+    let dir = root();
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::process::Command::new("open").arg(dir).spawn();
+}
+
 fn user_dir(s: &Session) -> PathBuf {
     let id = blake3::hash(format!("{}\n{}", s.server, s.user_id).as_bytes()).to_hex();
     root().join(&id[..16])
