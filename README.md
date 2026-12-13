@@ -1,6 +1,7 @@
 # playa-rune
 
-A minimal Jellyfin browser built with [Rune](https://github.com/anomalyco/rune) — a framework comparison experiment.
+A minimal Jellyfin browser built with [Rune](https://github.com/anomalyco/rune), a Rust-native UI
+framework.
 
 - Server setup (`/System/Info/Public`), sign in (`/Users/AuthenticateByName`), sign out.
 - Home (Continue Watching, Next Up, Recently Added), Movies and Shows poster grids with paging.
