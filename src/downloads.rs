@@ -98,6 +98,8 @@ pub struct Downloads {
     running: HashMap<String, (u64, Arc<AtomicBool>)>,
     pub pending: Vec<Pending>,
     pub confirm: Option<Confirm>,
+    /// The manual Refresh (offline) is waiting for the server's answer.
+    pub checking: bool,
     last_save: Option<Instant>,
     flushing: bool,
 }
@@ -156,20 +158,80 @@ pub fn art_get(url: &str) -> Option<Vec<u8>> { std::fs::read(art_path(url)).ok()
 // ── Offline ───────────────────────────────────────────────────────────────────────────
 
 static OFFLINE: AtomicBool = AtomicBool::new(false);
+/// One probe at a time: the retry loop and the manual Refresh never overlap.
+static PROBING: AtomicBool = AtomicBool::new(false);
 static SERVER: Mutex<String> = Mutex::new(String::new());
 
-/// Notes whether the server answers. Coming back online reports what was watched offline,
-/// restarts queued downloads and refreshes the page.
+/// Notes whether the server answers. Going offline swaps the app to its offline shell (Downloads
+/// only, where the person was kept for coming back); coming back online restores the full app,
+/// reports what was watched offline, restarts queued downloads and refreshes the page.
 pub fn set_offline(s: &mut State, offline: bool) {
+    // Only the signed-in main screen has a shell to swap; a failed sign-in on the login screen
+    // must not arm offline mode for a later, successful one.
+    if offline && s.screen != crate::Screen::Main { return; }
     if s.offline == offline { return; }
     s.offline = offline;
     OFFLINE.store(offline, Ordering::Relaxed);
     if std::env::var_os("PLAYA_DEBUG").is_some() { eprintln!("playa: offline={offline}"); }
-    if !offline {
+    if offline {
+        // The offline shell: Downloads is the only page. Remember where to return to, and fold
+        // whatever overlay was open (a detail page, a search) so no server-backed page shows.
+        s.offline_return = (s.tab != crate::Tab::Downloads).then_some(s.tab);
+        s.tab = crate::Tab::Downloads;
+        s.detail = None;
+        s.palette = None;
+        s.nav_search.open = false;
+        s.nav_search.search.waiting = false;
+        s.nav_search.search.hits = None;
+        s.nav_search.search.hits_term.clear();
+        s.search.cancel();
+        // Card and download menus act on the server; the shell starts them closed.
+        s.menu = None;
+        s.confirm_delete = None;
+        s.dl.confirm = None;
+    } else {
+        s.dl.checking = false;
+        // Restore the page the person was on when the connection dropped (Downloads if that was
+        // already the page), with the full tab set back.
+        s.tab = s.offline_return.take().unwrap_or(crate::Tab::Downloads);
+        // A detail page opened while offline (from a download) picks its saved sections back up.
+        if s.detail.is_some() { crate::retry_detail(s); }
         flush(s);
         pump(s);
         crate::refresh(s);
     }
+}
+
+/// True while a probe is in flight (`check_now` and the retry loop share it).
+fn probing() -> bool { PROBING.swap(true, Ordering::SeqCst) }
+
+/// Asks the server right now (the manual Refresh, or the window regaining focus), showing the
+/// badge's checking state until the answer lands. One check at a time; the answer always clears
+/// the one-check gate, even if the profile changed while it was on its way.
+pub fn check_now(s: &mut State) {
+    if !s.offline || s.dl.checking { return; }
+    let Some(session) = s.session.clone() else { return };
+    if probing() { return; }
+    s.dl.checking = true;
+    let Some(h) = s.handle.clone() else {
+        // Headless: ask inline.
+        let back = api::check_server(&session.server).is_ok();
+        PROBING.store(false, Ordering::SeqCst);
+        s.dl.checking = false;
+        if back { set_offline(s, false); }
+        return;
+    };
+    std::thread::spawn(move || {
+        let back = api::check_server(&session.server).is_ok();
+        h.update(move |s, tx| {
+            PROBING.store(false, Ordering::SeqCst);
+            s.dl.checking = false;
+            if back && s.offline {
+                tx.animated();
+                set_offline(s, false);
+            }
+        });
+    });
 }
 
 /// While offline, asks the server every few seconds whether it's back.
@@ -177,9 +239,14 @@ pub fn start_probe(h: rune::AppHandle<State>) {
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(4));
         if !OFFLINE.load(Ordering::Relaxed) { continue; }
+        if probing() { continue; }
         let server = SERVER.lock().unwrap().clone();
-        if !server.is_empty() && api::check_server(&server).is_ok() {
-            h.update(|s, _| set_offline(s, false));
+        let back = !server.is_empty() && api::check_server(&server).is_ok();
+        PROBING.store(false, Ordering::SeqCst);
+        if back {
+            // Animated, like any other background answer: Downloads gives way to the page the
+            // person was on without a flash.
+            h.update(|s, tx| { tx.animated(); set_offline(s, false); });
         }
     });
 }
@@ -247,6 +314,7 @@ pub fn close(s: &mut State) {
     for (_, (_, flag)) in s.dl.running.drain() { flag.store(true, Ordering::Relaxed); }
     s.dl = Downloads::default();
     s.offline = false;
+    s.offline_return = None;
     OFFLINE.store(false, Ordering::Relaxed);
 }
 
@@ -380,14 +448,14 @@ fn start(s: &mut State, id: &str) {
     s.dl.running.insert(id.to_string(), (token, flag.clone()));
     let id = id.to_string();
     std::thread::Builder::new().name("download".into()).spawn(move || {
-        let send = |m: Msg| { let id = id.clone(); h.update(move |s, _| on_msg(s, &id, token, m)); };
+        let send = |m: Msg| { let id = id.clone(); h.update(move |s, tx| on_msg(s, tx, &id, token, m)); };
         if let Err((error, offline)) = work(&session, &dir, entry, &flag, &send) {
             if !flag.load(Ordering::Relaxed) { send(Msg::Failed { error, offline }); }
         }
     }).ok();
 }
 
-fn on_msg(s: &mut State, id: &str, token: u64, m: Msg) {
+fn on_msg(s: &mut State, tx: &mut rune::Tx, id: &str, token: u64, m: Msg) {
     if s.dl.running.get(id).is_none_or(|(t, _)| *t != token) { return; }
     let Some(e) = s.dl.get_mut(id) else { return };
     match m {
@@ -417,7 +485,7 @@ fn on_msg(s: &mut State, id: &str, token: u64, m: Msg) {
             s.dl.running.remove(id);
             s.dl.speed.remove(id);
             s.dl.save();
-            if offline { set_offline(s, true); } else { pump(s); }
+            if offline { tx.animated(); set_offline(s, true); } else { pump(s); }
         }
     }
 }

@@ -123,13 +123,32 @@ pub fn season_button(s: &State, ui: &Ui, info: &Info, season: Option<String>, ep
         })
 }
 
-/// The titlebar's small "Offline" badge, while the server doesn't answer.
+/// The titlebar's small "Offline" badge, while the server doesn't answer, with the manual
+/// Refresh that asks the server whether it's back.
 pub fn offline_badge(s: &State, ui: &Ui) -> El {
     if !s.offline { return el(); }
     row().key("titlebar/offline").label("Offline: showing saved content").help("The server can't be reached. Saved pages and downloads still work.")
-        .h(24.0).px(9.0).gap(6.0).items_center().radius(12.0).fill(ui.t.control_off)
+        .h(26.0).px(8.0).gap(6.0).items_center().radius(13.0).fill(ui.t.control_off)
         .child(icon(&icons::OFFLINE, 13.0).color(ui.t.text_secondary))
         .child(text("Offline").font(SMALL).color(ui.t.text_secondary))
+        .child(el().w(1.0).h(12.0).fill(ui.t.separator))
+        .child(refresh_button(ui, "titlebar/offline/refresh", s.dl.checking))
+}
+
+/// The offline "Refresh": one press asks the server now (the retry probe's turn comes anyway),
+/// with a brief checking state until the answer lands.
+fn refresh_button(ui: &Ui, key: &str, checking: bool) -> El {
+    let ink = if checking { ui.t.text_secondary } else { ui.t.text };
+    let label = if checking { "Checking…" } else { "Refresh" };
+    let b = el().key(key).role("button").label(label).help("Check whether the server is back")
+        .focusable(true).h(20.0).px(7.0).gap(4.0).items_center().radius(6.0).fill(ui.t.control_track)
+        .child(icon(&icons::REFRESH, 11.0).color(ink))
+        .child(text(label).font(SMALL).color(ink));
+    if checking {
+        b.disabled(true).cursor(Cursor::Default)
+    } else {
+        b.hover_fill(ui.t.control_off).cursor(Cursor::Pointer).on_press(|s: &mut State| dl::check_now(s))
+    }
 }
 
 /// The delete confirmation.
@@ -160,6 +179,12 @@ pub fn page(s: &State, ui: &Ui) -> El {
         t
     };
     head = head.child(text(summary).font(SMALL).color(t.text_secondary));
+    if s.offline {
+        head = head.child(row().key("downloads/offline").gap(8.0).items_center().pt(6.0)
+            .child(icon(&icons::OFFLINE, 13.0).color(t.text_secondary))
+            .child(text("Offline: showing downloads. New videos play when the server is back.").font(SMALL).color(t.text_secondary).wrap().grow(1.0))
+            .child(refresh_button(ui, "downloads/offline/refresh", s.dl.checking)));
+    }
     let mut c = col().gap(28.0).child(head);
     if entries.is_empty() {
         return c.child(status(ui, "Nothing downloaded yet. Movies and episodes you download play here without the server.", false, crate::retry));

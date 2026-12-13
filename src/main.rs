@@ -191,6 +191,9 @@ pub struct State {
     pub dl: downloads::Downloads,
     /// The server didn't answer the last request: cached pages show, with a small indicator.
     pub offline: bool,
+    /// Where to return when the server answers again: the page the person was on when the
+    /// connection dropped (None when that was Downloads).
+    offline_return: Option<Tab>,
     waker: Option<Waker>,
     /// Decoded images by URL, kept for the session: going back never re-decodes.
     pub images: HashMap<String, Image>,
@@ -252,6 +255,7 @@ impl State {
             menu: None,
             dl: downloads::Downloads::default(),
             offline: false,
+            offline_return: None,
             waker: None,
             images: HashMap::new(),
             fresh: HashMap::new(),
@@ -310,13 +314,19 @@ impl State {
                     let r = work();
                     // Background answers swap in on their springs (Rune lands commits no input
                     // caused at once unless asked).
-                    h.update(move |s, tx| { tx.animated(); if s.generation == generation { done(s, r) } });
+                    h.update(move |s, tx| {
+                        tx.animated();
+                        if s.generation == generation {
+                            note_reach(s, &r);
+                            done(s, r)
+                        }
+                    });
                 });
             }
             // Headless without a handle and not inline (the switch scene): the work runs, its
             // answer is dropped, so only what the cache had shows.
             (None, false) => { std::thread::spawn(move || { let _ = work(); }); }
-            _ => done(self, work()),
+            _ => { let r = work(); note_reach(self, &r); done(self, r) }
         }
     }
 
@@ -332,6 +342,9 @@ impl State {
         fetch: impl FnOnce(&Session) -> Result<T, String> + Send + 'static,
         apply: impl FnOnce(&mut State, Result<T, String>) + Send + 'static,
     ) -> bool {
+        // Offline, everything server-backed comes from what's already here; the shell holds
+        // Downloads, and coming back online refreshes the page.
+        if self.offline { return false; }
         if !force && self.fresh.get(&key).is_some_and(|t| t.elapsed() < FRESH) { return false; }
         let (Some(session), Some(store)) = (self.session.clone(), self.store.clone()) else { return false };
         self.fresh.insert(key.clone(), Instant::now());
@@ -449,7 +462,18 @@ impl State {
                         Some(b) => { debug_count(true); b }
                         None => match api::bytes(&url) {
                             Ok(b) => { debug_count(false); cache::image_put(&url, &b); b }
-                            Err(_) => continue,
+                            // A picture that couldn't reach the server is an outage signal too.
+                            Err(e) => {
+                                if api::unreachable(&e) {
+                                    h.update(|s, tx| {
+                                        if !s.offline && s.screen == Screen::Main && s.session.is_some() {
+                                            tx.animated();
+                                            downloads::set_offline(s, true);
+                                        }
+                                    });
+                                }
+                                continue;
+                            }
                         },
                     };
                     h.update(move |s, tx| {
@@ -464,6 +488,14 @@ impl State {
         };
         self.image_jobs = Some(pool(8));
         self.hero_jobs = Some(pool(3));
+    }
+}
+
+/// Every answer from the server is a connection report: one that couldn't reach it drops the
+/// app into the offline shell at once, rather than waiting for the retry probe's next turn.
+fn note_reach<T>(s: &mut State, r: &Result<T, String>) {
+    if let Err(e) = r && api::unreachable(e) && s.screen == Screen::Main && s.session.is_some() {
+        downloads::set_offline(s, true);
     }
 }
 
@@ -574,6 +606,8 @@ pub fn change_server(s: &mut State) {
 // ── Browsing ─────────────────────────────────────────────────────────────────────────
 
 pub fn open_tab(s: &mut State, tab: Tab) {
+    // Offline, Downloads is the whole app: a tab shortcut or a stray pick can't leave the shell.
+    let tab = if s.offline { Tab::Downloads } else { tab };
     s.tab = tab;
     s.detail = None;
     s.palette = None;
@@ -596,6 +630,7 @@ pub fn open_tab(s: &mut State, tab: Tab) {
 /// One fetch at a time: a call while one is in flight queues a single follow-up instead of piling
 /// up when the user bounces between pages quickly.
 pub fn refresh_home(s: &mut State) {
+    if s.offline { return; }
     if s.screen != Screen::Main || s.tab != Tab::Home || s.detail.is_some() || s.playing.is_some() { return; }
     if s.session.is_none() || s.store.is_none() { return; }
     s.fresh.remove("home");
@@ -603,6 +638,7 @@ pub fn refresh_home(s: &mut State) {
 }
 
 fn load_home(s: &mut State, force: bool) {
+    if s.offline { return; }
     if !matches!(s.home, Some(Load::Ready(_))) {
         s.home = Some(match s.cached::<Rows>("home") { Some(rows) => Load::Ready(rows), None => Load::Loading });
     }
@@ -638,6 +674,7 @@ fn load_home(s: &mut State, force: bool) {
 }
 
 fn load_libs(s: &mut State, force: bool) {
+    if s.offline { return; }
     if !matches!(s.libs, Some(Load::Ready(_))) {
         s.libs = Some(match s.cached::<Vec<Library>>("views") { Some(l) => Load::Ready(l), None => Load::Loading });
     }
@@ -665,8 +702,13 @@ pub fn retry(s: &mut State) {
     }
 }
 
-/// Refetches what's on screen now (the menu's Refresh).
+/// Refetches what's on screen now (the menu's Refresh). Offline, that means asking the server
+/// whether it's back — the same probe the titlebar's Refresh runs.
 pub fn refresh(s: &mut State) {
+    if s.offline {
+        downloads::check_now(s);
+        return;
+    }
     match s.tab {
         Tab::Home => load_home(s, true),
         Tab::Downloads => {}
@@ -699,6 +741,7 @@ pub fn pick_library(s: &mut State, id: String) {
 
 /// The current library's grid: memory, else disk, then refreshed as far as it was scrolled.
 fn load_grid(s: &mut State, force: bool) {
+    if s.offline { return; }
     let Some(lib) = current_library(s) else { return };
     let id = lib.id.clone();
     let key = format!("grid-{id}");
@@ -758,6 +801,7 @@ fn keep_filling(s: &mut State, lib: &str) {
 }
 
 pub fn load_more(s: &mut State) {
+    if s.offline { return; }
     let (Some(lib), Some(session)) = (current_library(s), s.session.clone()) else { return };
     let Some(Load::Ready(g)) = s.grids.get_mut(&lib.id) else { return };
     // A failed page waits for its Retry press instead of refetching on every report.
@@ -870,8 +914,11 @@ fn load_seasons(s: &mut State, force: bool) {
     let id = d.id.clone();
     let key = format!("seasons-{id}");
     let known = s.seasons.get(&id).cloned().or_else(|| s.cached::<Vec<Season>>(&key));
+    let offline = s.offline;
     if let Some(list) = known { set_seasons(s, &id, list); }
-    else if let Some(d) = s.detail.as_mut() { d.seasons = Some(Load::Loading); }
+    else if let Some(d) = s.detail.as_mut() {
+        d.seasons = Some(if offline { Load::Failed("Seasons aren't saved for offline.".into()) } else { Load::Loading });
+    }
     let fetch = id.clone();
     s.revalidate(key, force, move |ss| api::seasons(ss, &fetch), move |s, r| match r {
         Ok(list) => set_seasons(s, &id, list),
@@ -904,10 +951,11 @@ pub fn pick_season(s: &mut State, season: String) {
     let id = d.id.clone();
     let key = format!("episodes-{season}");
     let known = s.episodes.get(&season).cloned().or_else(|| s.cached::<Vec<Episode>>(&key));
+    let offline = s.offline;
     match known {
         Some(eps) => set_episodes(s, &id, &season, eps),
         None => if let Some(d) = s.detail.as_mut() && !matches!(d.episodes.get(&season), Some(Load::Ready(_))) {
-            d.episodes.insert(season.clone(), Load::Loading);
+            d.episodes.insert(season.clone(), if offline { Load::Failed("This season's episodes aren't saved for offline.".into()) } else { Load::Loading });
         },
     }
     let (fetch_id, fetch_season) = (id.clone(), season.clone());
@@ -935,8 +983,9 @@ fn load_similar(s: &mut State, force: bool) {
     let id = d.id.clone();
     let key = format!("similar-{id}");
     let known = s.similar.get(&id).cloned().or_else(|| s.cached::<Vec<Item>>(&key));
+    let offline = s.offline;
     if let Some(list) = known { set_similar(s, &id, list); }
-    else if let Some(d) = s.detail.as_mut() { d.similar = Load::Loading; }
+    else if let Some(d) = s.detail.as_mut() { d.similar = if offline { Load::Failed("Recommendations aren't saved for offline.".into()) } else { Load::Loading }; }
     let fetch = id.clone();
     s.revalidate(key, force, move |ss| api::similar(ss, &fetch), move |s, r| match r {
         Ok(list) => set_similar(s, &id, list),
@@ -1009,6 +1058,7 @@ pub fn close_detail(s: &mut State) {
 
 /// The library index the palette searches locally: from disk at once, refreshed in the background.
 fn load_index(s: &mut State) {
+    if s.offline { return; }
     if s.index.is_empty() && let Some(ix) = s.cached::<Vec<Item>>("index") { s.index = ix; }
     s.revalidate("index".into(), false, api::index, |s, r| if let Ok(ix) = r { s.index = ix; });
 }
@@ -1058,7 +1108,7 @@ pub fn focus_nav_search(s: &mut State, tx: &mut rune::Tx, select: bool) {
 /// The titlebar query changed: keep the popover open while there is a query (or while the
 /// popover holds the field), then ask the shared search pipeline.
 pub fn nav_query_changed(s: &mut State) {
-    let session = s.session.clone();
+    let session = if s.offline { None } else { s.session.clone() };
     let empty = s.nav_search.search.term().is_empty();
     s.nav_search.sel = 0;
     s.nav_search.open = !empty || crate::view::nav_narrow();
@@ -1102,7 +1152,7 @@ pub fn nav_on_input_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx) -
 
 /// The palette's query changed: same pipeline, same optimistic rows.
 pub fn palette_query_changed(s: &mut State) {
-    let session = s.session.clone();
+    let session = if s.offline { None } else { s.session.clone() };
     let Some(p) = s.palette.as_mut() else { return };
     p.sel = 0;
     p.search.changed(session, &mut s.search);
@@ -1111,6 +1161,14 @@ pub fn palette_query_changed(s: &mut State) {
 /// `poll`: a search answer landed.
 fn poll(s: &mut State, _: f64, tx: &mut rune::Tx) -> bool {
     let Some((term, result)) = s.search.take() else { return false };
+    // A search that couldn't reach the server is an outage noticed immediately: the shell swaps
+    // to Downloads (and either search closes) on the same animated commit.
+    if matches!(&result, Err(e) if api::unreachable(e)) {
+        tx.animated();
+        downloads::set_offline(s, true);
+        // Offline mode changed what the view shows (tabs, page, badge): let it rebuild.
+        return true;
+    }
     tx.animated();
     let images = if let Some(p) = s.palette.as_mut() {
         if p.search.term() != term { return false; }
@@ -1162,11 +1220,66 @@ fn local_matches(s: &State, q: &str) -> Vec<Item> {
     found.into_iter().map(|f| f.1).collect()
 }
 
+/// The downloaded items the offline searches look through: each movie, and one show per series
+/// with downloaded episodes (matching how Downloads groups them).
+fn downloaded_items(s: &State) -> Vec<Item> {
+    let mut out: Vec<Item> = Vec::new();
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for e in &s.dl.entries {
+        if e.kind == "Episode" {
+            let id = e.series_id.clone().unwrap_or_else(|| e.id.clone());
+            let title = if e.series.is_empty() { e.title.clone() } else { e.series.clone() };
+            match seen.get(&id) {
+                // One row per show: later episodes' titles join its match text, so searching an
+                // episode's name still finds the show it's downloaded from.
+                Some(&at) => {
+                    let it = &mut out[at];
+                    if !it.original.is_empty() { it.original.push(' '); }
+                    it.original.push_str(&e.title);
+                }
+                None => {
+                    seen.insert(id.clone(), out.len());
+                    out.push(Item { id, kind: "Series".into(), title, sub: String::new(), year: e.year.clone(),
+                        image: e.poster.clone(), backdrop: e.backdrop.clone(), logo: e.logo.clone(),
+                        original: e.title.clone(), ..Default::default() });
+                }
+            }
+        } else {
+            if seen.contains_key(&e.id) { continue; }
+            seen.insert(e.id.clone(), out.len());
+            out.push(Item { id: e.id.clone(), kind: "Movie".into(), title: e.title.clone(), sub: e.year.clone(),
+                year: e.year.clone(), image: e.poster.clone(), backdrop: e.backdrop.clone(), logo: e.logo.clone(),
+                ..Default::default() });
+        }
+    }
+    out
+}
+
+/// How well a downloaded item matches `q` (lowercase): the title (as `rank`), else its year or
+/// its kind ("movie", "show"), so "2019" and "movies" both find something.
+fn offline_rank(it: &Item, q: &str) -> Option<u8> {
+    if let Some(r) = rank(it, q) { return Some(r); }
+    if !it.year.is_empty() && it.year.to_lowercase().starts_with(q) { return Some(3); }
+    let kind = match it.kind.as_str() { "Movie" => "movie", "Series" => "show", _ => "" };
+    (!kind.is_empty() && kind.starts_with(q)).then_some(4)
+}
+
+/// What's downloaded matching `q`, best matches first. Offline, this is the whole search index:
+/// no server request is made.
+fn downloaded_matches(s: &State, q: &str) -> Vec<Item> {
+    let mut found: Vec<(u8, Item)> = downloaded_items(s).into_iter()
+        .filter_map(|it| Some((offline_rank(&it, q)?, it)))
+        .collect();
+    found.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.title.to_lowercase().cmp(&b.1.title.to_lowercase())));
+    found.into_iter().map(|f| f.1).collect()
+}
+
 /// The movies and shows matching `q`: local matches at once, the server's extra answers after
 /// them when they land, so what's shown keeps its place. The same rows feed both searches.
+/// Offline, only downloaded titles are asked (`downloaded_matches`), never the server.
 fn item_rows(s: &State, q: &str, hits: &Option<Result<Vec<Item>, String>>) -> Vec<Row> {
-    let mut items = local_matches(s, q);
-    if let Some(Ok(hits)) = hits {
+    let mut items = if s.offline { downloaded_matches(s, q) } else { local_matches(s, q) };
+    if !s.offline && let Some(Ok(hits)) = hits {
         let have: HashSet<String> = items.iter().map(|i| i.id.clone()).collect();
         items.extend(hits.iter().filter(|h| !have.contains(&h.id) && rank(h, q).is_some()).cloned());
     }
@@ -1187,14 +1300,17 @@ pub fn palette_results(s: &State) -> Vec<Row> {
     let Some(p) = &s.palette else { return vec![] };
     let q = p.search.term().to_lowercase();
     let mut out: Vec<Row> = Vec::new();
-    for (label, pick) in [
-        ("Home", Pick::Tab(Tab::Home)),
-        ("Movies", Pick::Tab(Tab::Movies)),
-        ("Shows", Pick::Tab(Tab::Shows)),
-        ("Downloads", Pick::Tab(Tab::Downloads)),
-        ("Refresh", Pick::Refresh),
-        ("Sign Out", Pick::SignOut),
-    ] {
+    // Offline, only Downloads is a page (Refresh checks the server, Sign Out still works).
+    let mut commands: Vec<(&'static str, Pick)> = Vec::new();
+    if !s.offline {
+        commands.extend([
+            ("Home", Pick::Tab(Tab::Home)),
+            ("Movies", Pick::Tab(Tab::Movies)),
+            ("Shows", Pick::Tab(Tab::Shows)),
+        ]);
+    }
+    commands.extend([("Downloads", Pick::Tab(Tab::Downloads)), ("Refresh", Pick::Refresh), ("Sign Out", Pick::SignOut)]);
+    for (label, pick) in commands {
         if q.is_empty() || label.to_lowercase().starts_with(&q) {
             let info = if matches!(pick, Pick::Tab(_)) { "Page" } else { "Command" };
             out.push(Row { key: format!("cmd/{label}"), group: "Go to", label: label.into(), info: info.into(), image: None, hash: None, pick });
@@ -1447,9 +1563,12 @@ fn main() {
                 load_index(s);
             }
         }))
-        // Coming back to the window from another app: Home may have changed underneath (resume
-        // points, newly added titles). Coalesced by `refresh_home`, and ignored while a detail
-        // page or the player covers Home.
-        .on_focus(|s, focused, _| if focused { refresh_home(s) })
+        // Coming back to the window from another app: offline, ask at once whether the server is
+        // back; online, Home may have changed underneath (resume points, newly added titles).
+        // Coalesced by `refresh_home`, and ignored while a detail page or the player covers Home.
+        .on_focus(|s, focused, tx| {
+            if !focused { return; }
+            if s.offline { tx.animated(); downloads::check_now(s); } else { refresh_home(s) }
+        })
         .run();
 }
