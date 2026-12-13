@@ -14,6 +14,7 @@ mod popover;
 mod profiles;
 mod servers;
 mod toast;
+mod update;
 mod view;
 
 use api::{Episode, Info, Item, Library, Season, Session};
@@ -195,6 +196,8 @@ pub struct State {
     pub offline: bool,
     /// The foot of the window's one notice (offline, back online).
     pub toast: toast::Notices,
+    /// The last manual update check, shown in the ⌘K palette.
+    pub updates: update::Updates,
     /// Where to return when the server answers again: the page the person was on when the
     /// connection dropped (None when that was Downloads).
     offline_return: Option<Tab>,
@@ -264,6 +267,7 @@ impl State {
             dl: downloads::Downloads::default(),
             offline: false,
             toast: toast::Notices::default(),
+            updates: update::Updates::default(),
             offline_return: None,
             waker: None,
             images: HashMap::new(),
@@ -1242,10 +1246,10 @@ fn poll(s: &mut State, _: f64, tx: &mut rune::Tx) -> bool {
     true
 }
 
-pub enum Pick { Tab(Tab), Item(Item), Refresh, SignOut, Profile(String) }
+pub enum Pick { Tab(Tab), Item(Item), Refresh, SignOut, Profile(String), CheckUpdates }
 
 /// One row of the palette.
-pub struct Row { pub key: String, pub group: &'static str, pub label: String, pub info: String, pub image: Option<(String, String)>, pub hash: Option<String>, pub pick: Pick }
+pub struct Row { pub key: String, pub group: &'static str, pub label: String, pub info: String, pub image: Option<(String, String)>, pub hash: Option<String>, pub pick: Pick, pub enabled: bool }
 
 /// How well a name matches `q` (lowercase): it starts with it, a word in it does, or it's inside;
 /// `None` otherwise.
@@ -1345,7 +1349,7 @@ fn item_rows(s: &State, q: &str, hits: &Option<Result<Vec<Item>, String>>) -> Ve
         for it in items.iter().filter(|i| i.kind == kind).take(6) {
             let info = if it.year.is_empty() { what.to_string() } else { format!("{} · {what}", it.year) };
             out.push(Row { key: format!("item/{}", it.id), group, label: it.title.clone(), info, image: it.image.clone(),
-                hash: it.image_hash.clone(), pick: Pick::Item(it.clone()) });
+                hash: it.image_hash.clone(), pick: Pick::Item(it.clone()), enabled: true });
         }
     }
     out
@@ -1366,11 +1370,24 @@ pub fn palette_results(s: &State) -> Vec<Row> {
             ("Shows", Pick::Tab(Tab::Shows)),
         ]);
     }
-    commands.extend([("Downloads", Pick::Tab(Tab::Downloads)), ("Refresh", Pick::Refresh), ("Sign Out", Pick::SignOut)]);
+    commands.extend([
+        ("Downloads", Pick::Tab(Tab::Downloads)),
+        ("Refresh", Pick::Refresh),
+        ("Check for Updates…", Pick::CheckUpdates),
+        ("Sign Out", Pick::SignOut),
+    ]);
+    let updates = update::enabled();
     for (label, pick) in commands {
         if q.is_empty() || label.to_lowercase().starts_with(&q) {
-            let info = if matches!(pick, Pick::Tab(_)) { "Page" } else { "Command" };
-            out.push(Row { key: format!("cmd/{label}"), group: "Go to", label: label.into(), info: info.into(), image: None, hash: None, pick });
+            let info = match &pick {
+                Pick::Tab(_) => "Page".to_owned(),
+                Pick::CheckUpdates if updates => s.updates.info(),
+                Pick::CheckUpdates => "No update feed".to_owned(),
+                _ => "Command".to_owned(),
+            };
+            // The update row still says what it would do, dimmed, when no feed is configured.
+            let enabled = !matches!(pick, Pick::CheckUpdates) || updates;
+            out.push(Row { key: format!("cmd/{label}"), group: "Go to", label: label.into(), info, image: None, hash: None, pick, enabled });
         }
     }
     // The signed-in profiles: local, so they are listed at once (empty query too) and never wait
@@ -1386,7 +1403,7 @@ pub fn palette_results(s: &State) -> Vec<Row> {
         out.push(Row {
             key: format!("profile/{}", p.user_id), group: "Profiles", label: p.name.clone(),
             info: if current { "Current profile" } else { "Profile" }.into(),
-            image: None, hash: None, pick: Pick::Profile(p.user_id.clone()),
+            image: None, hash: None, pick: Pick::Profile(p.user_id.clone()), enabled: true,
         });
     }
     if q.chars().count() < MIN_QUERY { return out; }
@@ -1425,6 +1442,11 @@ pub fn nav_hover(s: &mut State, i: usize) {
 
 /// Closes whichever search is open and runs a picked row.
 fn choose(s: &mut State, pick: Pick, tx: &mut rune::Tx) {
+    // A check keeps the palette open, so its row can show Checking…, then the answer.
+    if matches!(pick, Pick::CheckUpdates) {
+        update::check(s, tx);
+        return;
+    }
     s.palette = None;
     s.nav_search.open = false;
     s.nav_search.search.cancel(&mut s.search);
@@ -1435,13 +1457,15 @@ fn choose(s: &mut State, pick: Pick, tx: &mut rune::Tx) {
         Pick::SignOut => sign_out(s),
         // The same path the account menu takes, so the palette closes over a normal switch.
         Pick::Profile(id) => profiles::switch(s, &id, Some(tx)),
+        Pick::CheckUpdates => {}
     }
     let _ = tx;
 }
 
 pub fn palette_pick(s: &mut State, index: usize, tx: &mut rune::Tx) {
-    let Some(pick) = palette_results(s).into_iter().nth(index).map(|r| r.pick) else { return };
-    choose(s, pick, tx);
+    let Some(row) = palette_results(s).into_iter().nth(index) else { return };
+    if !row.enabled { return; }
+    choose(s, row.pick, tx);
 }
 
 pub fn nav_pick(s: &mut State, index: usize, tx: &mut rune::Tx) {

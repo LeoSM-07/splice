@@ -561,14 +561,22 @@ fn result_rows(
                 |p| crate::profiles::avatar(s, ui, p, 26.0)),
             _ => el().size(26.0, 26.0).center().child(icon(&icons::REFRESH, 15.0).color(t.text_secondary)),
         };
-        list = list.child(swap(format!("{prefix}/row/{}", r.key), row().role("option").label(r.label.as_str()).checked(i == sel)
-            .w_full().h(PALETTE_ROW_H).px(10.0).gap(11.0).items_center().cursor(rune::Cursor::Pointer)
+        let mut row_el = row().role("option").label(r.label.as_str()).checked(i == sel)
+            .w_full().h(PALETTE_ROW_H).px(10.0).gap(11.0).items_center()
             .child(thumb)
             .child(col().gap(2.0).grow(1.0).shrink().min_w(0.0)
                 .child(text(r.label.as_str()).font(BODY).color(t.text).truncate())
-                .child(text(r.info.as_str()).font(SMALL).color(t.text_secondary).truncate()))
-            .on_hover(move |s: &mut State| hover(s, i))
-            .on_press(move |s: &mut State, tx: &mut Tx| pick(s, i, tx))));
+                .child(text(r.info.as_str()).font(SMALL).color(t.text_secondary).truncate()));
+        // A command that can't run here ("Check for Updates…" with no feed) still explains
+        // itself, dimmed, but neither hovers nor picks.
+        if r.enabled {
+            row_el = row_el.cursor(rune::Cursor::Pointer)
+                .on_hover(move |s: &mut State| hover(s, i))
+                .on_press(move |s: &mut State, tx: &mut Tx| pick(s, i, tx));
+        } else {
+            row_el = row_el.opacity(0.45);
+        }
+        list = list.child(swap(format!("{prefix}/row/{}", r.key), row_el));
         y += PALETTE_ROW_H;
     }
     // Last results stay, dimmed, until the newer ones land.
