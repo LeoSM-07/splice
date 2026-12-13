@@ -930,20 +930,23 @@ fn hero(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
     if let Some(Load::Ready(list)) = &d.seasons {
         meta.push(if list.len() == 1 { "1 season".into() } else { format!("{} seasons", list.len()) });
     }
-    // The community rating ends the line in gold, the rest stays secondary: one text, so it
-    // still truncates as a whole, with a coloured span over the "★ 8.2".
+    // The community rating ends the line: only its "★" is gold, the digits and the rest stay
+    // secondary. One text, so it still truncates as a whole, with the gold span over the glyph
+    // alone (never the score); the space after it is the text's own, so no gap is added.
     let mut meta = meta.join("  ·  ");
-    let score_span = info.score.map(|score| {
+    let star_span = info.score.map(|score| {
         if !meta.is_empty() { meta.push_str("  ·  "); }
         let at = meta.len();
-        meta.push_str(&format!("★ {score:.1}"));
-        Span::new(at, meta.len()).color(gold())
+        meta.push('★');
+        let span = Span::new(at, meta.len()).color(gold());
+        meta.push_str(&format!(" {score:.1}"));
+        span
     });
     let meta_line = el().key("detail/meta").w_full().h(META_H).items_center().child(if d.partial && meta.is_empty() {
         swap("meta/wait".into(), bar(ui, 160.0, 10.0))
     } else {
         let mut line = text(meta.as_str()).font(BODY).color(t.text_secondary).truncate();
-        if let Some(span) = score_span { line = line.spans([span]); }
+        if let Some(span) = star_span { line = line.spans([span]); }
         swap(format!("meta/{meta}"), line)
     });
     let genres = info.genres.join(", ");
