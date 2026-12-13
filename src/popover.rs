@@ -3,10 +3,13 @@
 //! concentric with a row's highlight), anchored to its trigger's key on a side, flipped and
 //! kept inside the window (`anchored_fit`) at whole points (`anchored_round`); it grows out of
 //! the trigger in 0.12 s with no bounce and is gone in the frame it closes. A window-sized
-//! scrim under it closes it on a press outside; Escape closes it wherever focus is. The lit
-//! row follows the pointer at once and the arrow keys; Return picks it; Tab leaves.
+//! scrim under it closes it on a press outside; Escape closes it wherever focus is. A row's
+//! highlight in the pointer's wake is its own hover fill — a paint-only track, so crossing rows
+//! never rebuilds the menu — and the arrow keys light the row they chose; Return picks it; Tab
+//! leaves.
 //!
-//! The host keeps which row is lit and passes it in; this module only draws and maps keys.
+//! The host keeps which row the keys chose and the open-submenu path, and passes them in; this
+//! module only draws and maps keys.
 
 use rune::tok::{TextStyle, Theme};
 use rune::{Align, Color, El, Icon, Key, KeyEvent, Side, Spring, SpringPair, Transition, Tx, Vec2, col, el, icon, row, text};
@@ -83,9 +86,8 @@ pub fn opening(tx: &mut Tx) { tx.color_motion(Spring::NONE); }
 /// in that frame while the page moves on its springs).
 pub fn closing(tx: &mut Tx) { tx.instant(); }
 
-/// One action row: an optional lead (an icon or a small avatar), the label, lit when the
-/// pointer or the keys chose it. `hover` hears the pointer coming in (`true`) and leaving.
-#[allow(clippy::too_many_arguments)]
+/// One action row: an optional lead (an icon or a small avatar), the label, lit when the keys or
+/// an open submenu chose it. The pointer's highlight is the row's own hover track (see [`line`]).
 pub fn option<S: 'static>(
     t: &Theme,
     key: String,
@@ -93,12 +95,11 @@ pub fn option<S: 'static>(
     lead: Option<El>,
     lit: bool,
     danger: Option<Color>,
-    hover: impl Fn(&mut S, bool) + 'static,
     pick: impl Fn(&mut S, &mut Tx) + 'static,
 ) -> El {
     let mut row = Line::new(label);
     if let Some(lead) = lead { row = row.lead(lead); }
-    line(t, key, row, lit, danger, hover, pick)
+    line(t, key, row, lit, danger, pick)
 }
 
 /// A row's 16 pt glyph, muted (or in the row's danger ink).
@@ -111,25 +112,33 @@ pub struct Line<'a> {
     pub lead: Option<El>,
     pub checked: bool,
     pub submenu: bool,
+    /// The curve the pointer's highlight moves on. `None` keeps the framework's default: it
+    /// lights at once and fades out over 0.1 s (Reduce Motion's cut).
+    pub hover_spring: Option<Spring>,
 }
 
 impl<'a> Line<'a> {
-    pub fn new(label: &'a str) -> Self { Line { label, lead: None, checked: false, submenu: false } }
+    pub fn new(label: &'a str) -> Self {
+        Line { label, lead: None, checked: false, submenu: false, hover_spring: None }
+    }
     pub fn lead(mut self, lead: El) -> Self { self.lead = Some(lead); self }
     pub fn checked(mut self, on: bool) -> Self { self.checked = on; self }
     pub fn submenu(mut self, on: bool) -> Self { self.submenu = on; self }
+    pub fn hover_spring(mut self, spring: Spring) -> Self { self.hover_spring = Some(spring); self }
 }
 
-/// One action row with the generic menu's decorations. `hover` hears the pointer coming in
-/// (`true`) and leaving; `pick` runs on a press.
-#[allow(clippy::too_many_arguments)]
+/// One action row with the generic menu's decorations, picked on a press.
+///
+/// The pointer's highlight is the row's own hover fill, a paint-only track: moving over rows
+/// moves paint, never a view commit, so a menu answers the pointer without rebuilding itself.
+/// `lit` is the row the keys chose (or the parent of an open submenu); the two fills are the same
+/// colour, so whichever is showing reads as one highlight.
 pub fn line<S: 'static>(
     t: &Theme,
     key: String,
     line: Line,
     lit: bool,
     danger: Option<Color>,
-    hover: impl Fn(&mut S, bool) + 'static,
     pick: impl Fn(&mut S, &mut Tx) + 'static,
 ) -> El {
     let ink = danger.unwrap_or(t.text);
@@ -137,12 +146,13 @@ pub fn line<S: 'static>(
     // the row stretches to the remaining width in the menu's column.
     let mut r = row().key(key).role("menuitem").label(line.label.to_owned()).h(ROW_H).mx(INSET).px(ROW_PX).gap(10.0).items_center()
         .radius(ROW_R).fill(if lit { hover_bg(t) } else { Color::TRANSPARENT })
+        .hover_fill(hover_bg(t))
         .transition(Transition::none())
         .cursor(rune::Cursor::Pointer)
-        .on_hover_change(move |s: &mut S, inside, tx: &mut Tx| { tx.instant(); hover(s, inside); })
         .on_press(pick)
         .children(line.lead)
         .child(text(line.label.to_owned()).font(LABEL).color(ink).grow(1.0).shrink().min_w(0.0).truncate());
+    if let Some(spring) = line.hover_spring { r = r.hover_motion(spring, spring); }
     if line.checked { r = r.child(icon(&CHECK, 15.0).color(if lit { t.text } else { t.text_secondary }).a11y_hidden()); }
     if line.submenu { r = r.child(icon(&CHEVRON_RIGHT, 13.0).color(t.text_secondary).a11y_hidden()); }
     r

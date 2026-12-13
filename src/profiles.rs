@@ -350,11 +350,22 @@ pub fn menu(s: &State, ui: &Ui) -> Vec<El> {
             Entry::Who => ("Manage profiles".into(), popover::glyph(&PEOPLE, muted)),
         };
         let e = e.clone();
-        body = body.child(popover::option(t, format!("account/row/{i}"), &label, Some(lead), m.lit == Some(i), None,
-            move |s: &mut State, inside| if let Some(m) = s.account.as_mut() {
-                if inside { m.lit = Some(i) } else if m.lit == Some(i) { m.lit = None }
-            },
-            move |s: &mut State, tx: &mut Tx| pick(s, e.clone(), tx)));
+        let mut row = popover::option(t, format!("account/row/{i}"), &label, Some(lead), m.lit == Some(i), None,
+            move |s: &mut State, tx: &mut Tx| pick(s, e.clone(), tx));
+        // The pointer's highlight is the row's own hover fill; this only retires a keyboard
+        // choice so the two never show at once.
+        if m.lit.is_some() {
+            row = row.on_hover_change(move |s: &mut State, inside, tx: &mut Tx| {
+                let Some(m) = s.account.as_mut() else { return };
+                if inside && m.lit.is_some() {
+                    m.lit = None;
+                    tx.instant();
+                } else {
+                    tx.live_only();
+                }
+            });
+        }
+        body = body.child(row);
     }
 
     let surface = popover::surface::<State>(&ui.k, t, MENU, "Account", 272.0).focusable(true)
