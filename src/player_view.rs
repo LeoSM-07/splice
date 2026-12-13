@@ -8,7 +8,8 @@ use crate::State;
 use crate::player_icons as ic;
 use crate::playback::{self as pb, Playing, SKIPS, SPEEDS, clock};
 use rune::tok::TextStyle;
-use rune::{Color, Cursor, Cycle, DotCycle, DotCycleDot, Drag, El, Icon, Phase, PopupItem, PopupMenu, ScrollSpec, Spring, SpringPair, SurfaceFit, Transition, Tx, col, el, icon, row, text};
+use crate::popover;
+use rune::{Align, Color, Cursor, Cycle, DotCycle, DotCycleDot, Drag, El, Icon, Phase, ScrollSpec, Side, Spring, SpringPair, SurfaceFit, Transition, Tx, col, el, icon, row, text};
 
 const LABEL: TextStyle = TextStyle::new(13.0, 600.0);
 const SMALL: TextStyle = TextStyle::new(12.5, 500.0);
@@ -70,7 +71,8 @@ fn round(key: &str, glyph: &'static Icon, label: &str, size: f32) -> El {
 fn dimmed(e: El) -> El { e.disabled(true).opacity(0.35).cursor(Cursor::Default).hover_fill(black(0.0)).press_fill(black(0.0)) }
 
 pub fn player(s: &State, p: &Playing, lead: f32) -> El {
-    let visible = p.controls_visible();
+    // A menu holding the subtitle or settings buttons keeps the bar up: its anchor must stay.
+    let visible = p.controls_visible() || s.menu.is_some();
     let mut stage = el().key("player/stage").h_full().grow(1.0).min_w(0.0)
         .on_pointer_move(|s: &mut State, _| pb::poke(s))
         .child(el().key("player/video").w_full().h_full().native_surface(&p.surface, SurfaceFit::Fit)
@@ -308,55 +310,58 @@ fn scrub_volume(s: &mut State, d: &mut Drag, tx: &mut Tx) {
     }
 }
 
-/// Subtitles: Off and mpv's subtitle tracks.
+/// Subtitles: Off and mpv's subtitle tracks, as one themed in-app menu.
 fn subs_menu(s: &mut State, tx: &mut Tx) {
     let Some(p) = s.playing.as_ref() else { return };
-    let mut items: Vec<(String, String)> = vec![("no".into(), "Off".into())];
-    let mut selected = "no".to_string();
+    let mut rows = vec![popover::Item::new("no", "Off").checked(!p.snap.tracks.iter().any(|t| t.kind == "sub" && t.selected))];
     for t in p.snap.tracks.iter().filter(|t| t.kind == "sub") {
-        if t.selected { selected = t.id.to_string(); }
-        items.push((t.id.to_string(), t.label()));
+        rows.push(popover::Item::new(t.id.to_string(), t.label()).checked(t.selected));
     }
-    let menu = PopupMenu::picker(items.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect::<Vec<_>>(), selected.as_str());
-    tx.popup_menu(menu, "player/subs", |s: &mut State, picked, _| {
-        if let Some(id) = picked { pb::set_track(s, "sid", id); }
-    });
+    let menu = popover::Menu::new("Subtitles", 240.0,
+        popover::Anchor::Element { key: "player/subs".into(), side: Side::Top, align: Align::End }, rows);
+    crate::menu::open(s, menu, crate::menu::Action::Subs, tx);
 }
 
 /// Settings: speed, audio track, skip lengths, subtitle size and position, as submenus.
 fn settings_menu(s: &mut State, tx: &mut Tx) {
     let Some(p) = s.playing.as_ref() else { return };
     let prefs = pb::prefs();
-    let item = |id: String, title: String, on: bool| PopupItem::new(id, title).checked(on);
-    let speed = PopupMenu::new().items(SPEEDS.iter().map(|v| item(format!("speed:{v}"), format!("{}×", trim(*v)), (v - p.snap.speed).abs() < 0.01)));
-    let audio: Vec<PopupItem> = p.snap.tracks.iter().filter(|t| t.kind == "audio")
+    let item = |id: String, title: String, on: bool| popover::Item::new(id, title).checked(on);
+    let speed = SPEEDS.iter().map(|v| item(format!("speed:{v}"), format!("{}×", trim(*v)), (v - p.snap.speed).abs() < 0.01)).collect();
+    let audio: Vec<popover::Item> = p.snap.tracks.iter().filter(|t| t.kind == "audio")
         .map(|t| item(format!("aid:{}", t.id), t.label(), t.selected)).collect();
-    let back = PopupMenu::new().items(SKIPS.iter().map(|n| item(format!("back:{n}"), format!("{n} seconds"), *n == prefs.skip_back)));
-    let fwd = PopupMenu::new().items(SKIPS.iter().map(|n| item(format!("fwd:{n}"), format!("{n} seconds"), *n == prefs.skip_forward)));
+    let back = SKIPS.iter().map(|n| item(format!("back:{n}"), format!("{n} seconds"), *n == prefs.skip_back)).collect();
+    let fwd = SKIPS.iter().map(|n| item(format!("fwd:{n}"), format!("{n} seconds"), *n == prefs.skip_forward)).collect();
     let sizes = [(0.75, "Small"), (1.0, "Normal"), (1.25, "Large"), (1.5, "Extra Large")];
-    let size = PopupMenu::new().items(sizes.iter().map(|(v, n)| item(format!("subscale:{v}"), n.to_string(), (v - prefs.sub_scale).abs() < 0.01)));
+    let size = sizes.iter().map(|(v, n)| item(format!("subscale:{v}"), n.to_string(), (v - prefs.sub_scale).abs() < 0.01)).collect();
     let places = [(100, "Bottom"), (92, "Raised"), (84, "Higher")];
-    let place = PopupMenu::new().items(places.iter().map(|(v, n)| item(format!("subpos:{v}"), n.to_string(), *v == prefs.sub_pos)));
-    let has_audio = !audio.is_empty();
-    let menu = PopupMenu::new()
-        .submenu(format!("Speed: {}×", trim(p.snap.speed)), speed)
-        .submenu_enabled("Audio", PopupMenu::new().items(audio), has_audio)
-        .separator()
-        .submenu(format!("Skip Back: {} s", prefs.skip_back), back)
-        .submenu(format!("Skip Forward: {} s", prefs.skip_forward), fwd)
-        .separator()
-        .submenu("Subtitle Size", size)
-        .submenu("Subtitle Position", place);
-    tx.popup_menu(menu, "player/settings", |s: &mut State, picked, _| {
-        let Some((k, v)) = picked.and_then(|p| p.split_once(':')) else { return };
-        match k {
-            "speed" => if let Ok(v) = v.parse() { pb::set_speed(s, v) },
-            "aid" => pb::set_track(s, "aid", v),
-            "back" => if let Ok(n) = v.parse() { pb::set_prefs(s, |p| p.skip_back = n) },
-            "fwd" => if let Ok(n) = v.parse() { pb::set_prefs(s, |p| p.skip_forward = n) },
-            "subscale" => if let Ok(x) = v.parse() { pb::set_prefs(s, |p| p.sub_scale = x) },
-            "subpos" => if let Ok(n) = v.parse() { pb::set_prefs(s, |p| p.sub_pos = n) },
-            _ => {}
-        }
-    });
+    let place = places.iter().map(|(v, n)| item(format!("subpos:{v}"), n.to_string(), *v == prefs.sub_pos)).collect();
+
+    let mut rows = vec![
+        popover::Item::new("sub:speed", format!("Speed: {}×", trim(p.snap.speed))).submenu(speed),
+    ];
+    if !audio.is_empty() { rows.push(popover::Item::new("sub:audio", "Audio").submenu(audio)); }
+    rows.extend([
+        popover::Item::new("sub:back", format!("Skip Back: {} s", prefs.skip_back)).group(1).submenu(back),
+        popover::Item::new("sub:fwd", format!("Skip Forward: {} s", prefs.skip_forward)).group(1).submenu(fwd),
+        popover::Item::new("sub:size", "Subtitle Size").group(2).submenu(size),
+        popover::Item::new("sub:place", "Subtitle Position").group(2).submenu(place),
+    ]);
+    let menu = popover::Menu::new("Settings", 260.0,
+        popover::Anchor::Element { key: "player/settings".into(), side: Side::Top, align: Align::End }, rows);
+    crate::menu::open(s, menu, crate::menu::Action::Settings, tx);
+}
+
+/// A settings row (`speed:1.5`, `aid:<id>`, `back:30`, …) applied to the player.
+pub fn settings_pick(s: &mut State, id: &str) {
+    let Some((k, v)) = id.split_once(':') else { return };
+    match k {
+        "speed" => if let Ok(v) = v.parse() { pb::set_speed(s, v) },
+        "aid" => pb::set_track(s, "aid", v),
+        "back" => if let Ok(n) = v.parse() { pb::set_prefs(s, |p| p.skip_back = n) },
+        "fwd" => if let Ok(n) = v.parse() { pb::set_prefs(s, |p| p.skip_forward = n) },
+        "subscale" => if let Ok(x) = v.parse() { pb::set_prefs(s, |p| p.sub_scale = x) },
+        "subpos" => if let Ok(n) = v.parse() { pb::set_prefs(s, |p| p.sub_pos = n) },
+        _ => {}
+    }
 }

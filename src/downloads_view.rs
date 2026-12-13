@@ -2,15 +2,16 @@
 //! confirmation and the titlebar's offline badge.
 //!
 //! One press on a control that hasn't started downloads; once something is downloading, paused
-//! or done, a press opens a native menu (Pause / Resume / Cancel Download…, or Delete
-//! Download…), and deleting asks first.
+//! or done, a press opens the app's in-app popover menu (Pause / Resume / Cancel Download…, or
+//! Delete Download…), and deleting asks first.
 
 use crate::api::{Episode, Info, Item};
 use crate::downloads::{self as dl, Entry, Status};
 use crate::icons;
+use crate::popover;
 use crate::view::{BODY, H1, H2, SMALL, STRONG, Ui, button_icon, picture, status};
 use crate::State;
-use rune::{Cursor, El, Icon, PopupItem, PopupMenu, Tx, col, el, icon, row, text};
+use rune::{Align, Cursor, El, Icon, Side, Tx, col, el, icon, row, text};
 use rune_kit_core::{Button, ButtonVariant, Dialog, ProgressCircle};
 
 /// "42% · 1.2 of 2.8 GB · 3.1 MB/s", "Paused · 42%", "Downloaded · 2.8 GB"…
@@ -31,22 +32,22 @@ pub fn state_text(s: &State, e: &Entry) -> String {
     }
 }
 
-/// The menu for something already downloading, paused, failed or done.
-fn menu(tx: &mut Tx, anchor: &str, e: &Entry, name: String) {
-    let id = e.id.clone();
-    let m = match e.status {
-        Status::Done => PopupMenu::new().item(PopupItem::new("delete", "Delete Download…")),
-        Status::Queued | Status::Downloading => PopupMenu::new().item(PopupItem::new("pause", "Pause")).separator()
-            .item(PopupItem::new("delete", "Cancel Download…")),
-        Status::Paused | Status::Failed => PopupMenu::new().item(PopupItem::new("resume", if e.status == Status::Failed { "Try Again" } else { "Resume" }))
-            .separator().item(PopupItem::new("delete", "Cancel Download…")),
+/// The menu for something already downloading, paused, failed or done, as the shared in-app
+/// popover anchored under its control.
+fn menu(s: &mut State, tx: &mut Tx, anchor: &str, e: &Entry, name: String) {
+    let trash = || popover::Item::new("delete", "Cancel Download…").glyph(&icons::TRASH).danger();
+    let rows = match e.status {
+        Status::Done => vec![popover::Item::new("delete", "Delete Download…").glyph(&icons::TRASH).danger()],
+        Status::Queued | Status::Downloading => vec![popover::Item::new("pause", "Pause").glyph(&icons::PAUSE), trash().group(1)],
+        Status::Paused | Status::Failed => vec![
+            popover::Item::new("resume", if e.status == Status::Failed { "Try Again" } else { "Resume" })
+                .glyph(if e.status == Status::Failed { &icons::REFRESH } else { &icons::DOWNLOAD }),
+            trash().group(1),
+        ],
     };
-    tx.popup_menu(m, anchor, move |s: &mut State, picked, _| match picked {
-        Some("pause") => dl::pause(s, &id),
-        Some("resume") => dl::resume(s, &id),
-        Some("delete") => dl::ask_delete(s, vec![id.clone()], name.clone()),
-        _ => {}
-    });
+    let menu = popover::Menu::new(name.clone(), 220.0,
+        popover::Anchor::Element { key: anchor.to_owned(), side: Side::Bottom, align: Align::Start }, rows);
+    crate::menu::open(s, menu, crate::menu::Action::Download { id: e.id.clone(), name }, tx);
 }
 
 fn ring(ui: &Ui, e: &Entry, size: f32) -> El {
@@ -74,7 +75,7 @@ pub fn movie_button(s: &State, ui: &Ui, info: &Info) -> El {
     el().key(key).role("button").label(format!("Download: {label}")).help(state_text(s, e)).focusable(true)
         .h(40.0).px(18.0).center().radius(8.0).fill(ui.t.control_off).hover_fill(ui.t.control_track).cursor(Cursor::Pointer)
         .child(row().gap(8.0).items_center().child(lead).child(text(label).font(STRONG).color(ui.t.text)))
-        .on_press(move |_: &mut State, tx: &mut Tx| menu(tx, key, &entry, name.clone()))
+        .on_press(move |s: &mut State, tx: &mut Tx| menu(s, tx, key, &entry, name.clone()))
 }
 
 /// An episode row's download control: a glyph, a progress ring, or a check once downloaded.
@@ -96,7 +97,7 @@ pub fn episode_button(s: &State, ui: &Ui, info: &Info, season: Option<String>, e
     };
     let (entry, name, anchor) = (e.clone(), ep.title.clone(), key.clone());
     base(&state_text(s, e)).child(inner)
-        .on_press(move |_: &mut State, tx: &mut Tx| menu(tx, &anchor, &entry, name.clone()))
+        .on_press(move |s: &mut State, tx: &mut Tx| menu(s, tx, &anchor, &entry, name.clone()))
 }
 
 /// "Download Season" for the picked season's episodes not downloaded yet.
@@ -114,10 +115,11 @@ pub fn season_button(s: &State, ui: &Ui, info: &Info, season: Option<String>, ep
     let ids: Vec<String> = entries.iter().map(|e| e.id.clone()).collect();
     let name = format!("{} episodes of {}", ids.len(), info.title);
     button_icon(ui, "season/download", Some(&icons::DOWNLOADED), &label, false).h(32.0).px(14.0)
-        .on_press(move |_: &mut State, tx: &mut Tx| {
-            let (ids, name) = (ids.clone(), name.clone());
-            tx.popup_menu(PopupMenu::new().item(PopupItem::new("delete", "Delete Season Downloads…")), "season/download",
-                move |s: &mut State, picked, _| if picked == Some("delete") { dl::ask_delete(s, ids.clone(), name.clone()) });
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            let rows = vec![popover::Item::new("delete", "Delete Season Downloads…").glyph(&icons::TRASH).danger()];
+            let menu = popover::Menu::new(name.clone(), 240.0,
+                popover::Anchor::Element { key: "season/download".into(), side: Side::Bottom, align: Align::Start }, rows);
+            crate::menu::open(s, menu, crate::menu::Action::Season { ids: ids.clone(), name: name.clone() }, tx);
         })
 }
 
