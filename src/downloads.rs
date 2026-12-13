@@ -181,6 +181,7 @@ pub fn set_offline(s: &mut State, offline: bool) {
     OFFLINE.store(offline, Ordering::Relaxed);
     if std::env::var_os("PLAYA_DEBUG").is_some() { eprintln!("playa: offline={offline}"); }
     if offline {
+        crate::toast::dropped(s);
         // The offline shell: Downloads is the only page. Remember where to return to, and fold
         // whatever overlay was open (a detail page, a search) so no server-backed page shows.
         s.offline_return = (s.tab != crate::Tab::Downloads).then_some(s.tab);
@@ -197,6 +198,7 @@ pub fn set_offline(s: &mut State, offline: bool) {
         s.confirm_delete = None;
         s.dl.confirm = None;
     } else {
+        crate::toast::restored(s);
         s.dl.checking = false;
         // Restore the page the person was on when the connection dropped (Downloads if that was
         // already the page), with the full tab set back.
@@ -323,6 +325,7 @@ pub fn close(s: &mut State) {
     s.dl = Downloads::default();
     s.offline = false;
     s.offline_return = None;
+    crate::toast::clear(s);
     OFFLINE.store(false, Ordering::Relaxed);
     SERVER.lock().unwrap().clear();
 }

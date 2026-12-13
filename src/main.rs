@@ -13,6 +13,7 @@ mod player_view;
 mod popover;
 mod profiles;
 mod servers;
+mod toast;
 mod view;
 
 use api::{Episode, Info, Item, Library, Season, Session};
@@ -192,6 +193,8 @@ pub struct State {
     pub dl: downloads::Downloads,
     /// The server didn't answer the last request: cached pages show, with a small indicator.
     pub offline: bool,
+    /// The foot of the window's one notice (offline, back online).
+    pub toast: toast::Notices,
     /// Where to return when the server answers again: the page the person was on when the
     /// connection dropped (None when that was Downloads).
     offline_return: Option<Tab>,
@@ -260,6 +263,7 @@ impl State {
             menu: None,
             dl: downloads::Downloads::default(),
             offline: false,
+            toast: toast::Notices::default(),
             offline_return: None,
             waker: None,
             images: HashMap::new(),
@@ -1208,9 +1212,10 @@ pub fn palette_query_changed(s: &mut State) {
     p.search.changed(session, &mut s.search);
 }
 
-/// `poll`: a search answer landed.
+/// `poll`: a search answer landed, or a notice's timer came due.
 fn poll(s: &mut State, _: f64, tx: &mut rune::Tx) -> bool {
-    let Some((term, result)) = s.search.take() else { return false };
+    let changed = toast::tick(s, tx);
+    let Some((term, result)) = s.search.take() else { return changed };
     // A search that couldn't reach the server is an outage noticed immediately: the shell swaps
     // to Downloads (and either search closes) on the same animated commit.
     if matches!(&result, Err(e) if api::unreachable(e)) {
@@ -1221,17 +1226,17 @@ fn poll(s: &mut State, _: f64, tx: &mut rune::Tx) -> bool {
     }
     tx.animated();
     let images = if let Some(p) = s.palette.as_mut() {
-        if p.search.term() != term { return false; }
+        if p.search.term() != term { return changed; }
         let items = p.search.landed(term, result);
         p.sel = 0;
         items
     } else if s.nav_search.open {
-        if s.nav_search.search.term() != term { return false; }
+        if s.nav_search.search.term() != term { return changed; }
         let items = s.nav_search.search.landed(term, result);
         s.nav_search.sel = 0;
         items
     } else {
-        return false;
+        return changed;
     };
     if let Some(items) = images { s.want_images(&items); }
     true

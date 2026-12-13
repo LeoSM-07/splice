@@ -45,6 +45,10 @@ pub struct Playing {
     /// Playing a downloaded file: positions are kept with the download, and reported later
     /// when the server can't be reached.
     local: bool,
+    /// The server is transcoding to HLS rather than sending the original file.
+    pub transcode: bool,
+    /// The streaming cap this playback asked for, in bits/s (0 for Auto).
+    pub quality: u32,
 }
 
 impl Playing {
@@ -82,13 +86,45 @@ pub struct Prefs {
     pub sub_scale: f64,
     /// mpv's `sub-pos` (100 is the bottom).
     pub sub_pos: u32,
+    /// The streaming cap, in bits/s (0 is Auto: the original, uncapped).
+    pub quality: u32,
 }
 
 impl Default for Prefs {
-    fn default() -> Self { Prefs { skip_back: 10, skip_forward: 30, sub_scale: 1.0, sub_pos: 100 } }
+    fn default() -> Self { Prefs { skip_back: 10, skip_forward: 30, sub_scale: 1.0, sub_pos: 100, quality: 0 } }
 }
 
 pub const SKIPS: [u32; 6] = [5, 10, 15, 20, 30, 60];
+
+// ── Streaming quality ────────────────────────────────────────────────────────────────
+
+/// One row of the player's quality menu: a bitrate cap and, for the capped ones, the height the
+/// server scales the transcode to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Quality {
+    /// Bits per second; 0 is Auto (the original, no cap).
+    pub bits: u32,
+    /// The output height a cap asks the server to fit.
+    pub height: Option<u32>,
+    /// The menu's row.
+    pub name: &'static str,
+    /// The player bar's badge for this cap.
+    pub short: &'static str,
+}
+
+pub const QUALITIES: [Quality; 6] = [
+    Quality { bits: 0, height: None, name: "Auto (original)", short: "Auto" },
+    Quality { bits: 20_000_000, height: None, name: "20 Mbps", short: "20 Mbps" },
+    Quality { bits: 10_000_000, height: Some(1080), name: "10 Mbps 1080p", short: "1080p" },
+    Quality { bits: 6_000_000, height: Some(720), name: "6 Mbps 720p", short: "720p" },
+    Quality { bits: 3_000_000, height: Some(720), name: "3 Mbps 720p", short: "720p" },
+    Quality { bits: 1_500_000, height: Some(480), name: "1.5 Mbps 480p", short: "480p" },
+];
+
+/// The quality whose cap is `bits`; Auto when it isn't one of [`QUALITIES`].
+pub fn quality(bits: u32) -> Quality {
+    QUALITIES.into_iter().find(|q| q.bits == bits).unwrap_or(QUALITIES[0])
+}
 
 static PREFS: std::sync::OnceLock<std::sync::Mutex<Prefs>> = std::sync::OnceLock::new();
 
@@ -127,10 +163,26 @@ static INSTANCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 
 /// Plays `item_id` from `resume` seconds: from its download when there is one.
 pub fn play(s: &mut State, item_id: String, title: String, subtitle: String, resume: f64) {
+    start(s, item_id, title, subtitle, resume, None, None, None);
+}
+
+/// [`play`], carrying what the player already knew — the selected audio/subtitle stream indices
+/// and the media source — across a restart (a quality change).
+fn start(
+    s: &mut State,
+    item_id: String,
+    title: String,
+    subtitle: String,
+    resume: f64,
+    audio: Option<i64>,
+    sub: Option<i64>,
+    source: Option<String>,
+) {
     if s.playing.is_some() { stop(s, None); }
     let Some(session) = s.session.clone() else { return };
     let local = crate::downloads::local(s, &item_id);
     let resume = crate::downloads::resume_for(s, &item_id).unwrap_or(resume);
+    let cap = quality(prefs().quality);
     let surface = NativeSurface::new();
     if let Some(w) = &s.waker { surface.set_waker(w.clone()); }
     let instance = INSTANCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -141,20 +193,107 @@ pub fn play(s: &mut State, item_id: String, title: String, subtitle: String, res
         meta: None, favorite: false, queue: Vec::new(), queue_open: false, hover: None, drag: None,
         last_scrub_seek: Instant::now(), sheets: Vec::new(),
         started: false, last_report: Instant::now(), last_paused: false, local: local.is_some(),
+        transcode: false, quality: cap.bits,
     });
     load_meta(s, instance, item_id.clone());
     if let Some((path, media_source_id, subs)) = local {
         if std::env::var_os("PLAYA_DEBUG").is_some() { eprintln!("playa: playing from disk {path}"); }
-        let pb = Playback { item_id, url: path, media_source_id, play_session_id: format!("playa-{instance}-{}", std::process::id()) };
+        let pb = Playback {
+            item_id, url: path, media_source_id,
+            play_session_id: format!("playa-{instance}-{}", std::process::id()),
+            transcode: false, streams: Vec::new(),
+        };
         begin(s, instance, Ok(pb), subs);
         return;
     }
+    let opts = api::StreamOpts {
+        max_bitrate: cap.bits as u64,
+        max_height: cap.height,
+        start: resume,
+        audio_index: audio,
+        subtitle_index: sub,
+        source_id: source,
+    };
     let handle = s.handle.clone();
     std::thread::spawn(move || {
-        let r = api::playback(&session, &item_id);
+        if std::env::var_os("PLAYA_DEBUG").is_some() {
+            eprintln!("playa: playback info {item_id} cap={} start={resume:.1}", opts.max_bitrate);
+        }
+        let r = api::playback(&session, &item_id, &opts);
         let Some(h) = handle else { return };
         h.update(move |s, _| begin(s, instance, r, vec![]));
     });
+}
+
+/// Changes the streaming cap; a stream that is already playing restarts at the same position
+/// with the new cap (the queue, its panel and full screen stay, as when the queue jumps). A
+/// downloaded file is played as is, so only the preference changes for it.
+pub fn set_quality(s: &mut State, bits: u32) {
+    if prefs().quality == bits { return; }
+    set_prefs(s, |p| p.quality = bits);
+    let Some(p) = s.playing.as_ref() else { return };
+    // Downloads are the files themselves, and a server that isn't answering can't start a
+    // stream: only the preference changes for those.
+    if p.local || s.offline { return; }
+    let (item_id, title, subtitle) = (p.item_id.clone(), p.title.clone(), p.subtitle.clone());
+    let at = if p.snap.loaded { p.snap.time } else { p.resume };
+    let (queue, open, full) = (p.queue.clone(), p.queue_open, p.full_screen);
+    let (audio, sub) = picks(p);
+    let source = p.pb.as_ref().map(|pb| pb.media_source_id.clone());
+    if std::env::var_os("PLAYA_DEBUG").is_some() { eprintln!("playa: quality {} at {at:.1}s", quality(bits).name); }
+    start(s, item_id, title, subtitle, at, audio, sub, source);
+    if let Some(n) = s.playing.as_mut() {
+        n.queue = queue;
+        n.queue_open = open;
+        n.full_screen = full;
+    }
+}
+
+/// The Jellyfin indices of the audio and subtitle mpv has selected, matched against the media
+/// source's streams (best-effort by language, title and codec). Only a text subtitle is carried
+/// over: the server can burn that into the transcode, while bitmap subtitles would be dropped.
+fn picks(p: &Playing) -> (Option<i64>, Option<i64>) {
+    let Some(pb) = &p.pb else { return (None, None) };
+    let audio = p.snap.tracks.iter().find(|t| t.kind == "audio" && t.selected)
+        .and_then(|t| track_index(&pb.streams, "audio", t));
+    let sub = p.snap.tracks.iter().find(|t| t.kind == "sub" && t.selected)
+        .and_then(|t| track_index(&pb.streams, "subtitle", t))
+        .filter(|i| pb.streams.iter().any(|s| s.index == *i && s.text));
+    (audio, sub)
+}
+
+/// mpv's selected track as a Jellyfin stream index. The two only share language, title and
+/// codec, so a unique best match is required when a source has several streams of a kind.
+fn track_index(streams: &[api::MediaStream], kind: &str, track: &mpv::Track) -> Option<i64> {
+    let same: Vec<&api::MediaStream> = streams.iter().filter(|s| s.kind.eq_ignore_ascii_case(kind)).collect();
+    if let [only] = same[..] { return Some(only.index); }
+    let norm = |s: &str| s.trim().to_lowercase();
+    let lang = track.lang.as_deref().map(norm).filter(|s| !s.is_empty());
+    let title = track.title.as_deref().map(norm).filter(|s| !s.is_empty());
+    let codec = track.codec.as_deref().map(norm);
+    let score = |s: &api::MediaStream| {
+        let mut n = 0;
+        let sl = s.language.as_deref().map(norm).unwrap_or_default();
+        if let Some(l) = &lang && !sl.is_empty() && (sl == *l || sl.starts_with(l.as_str()) || l.starts_with(&sl)) { n += 3; }
+        let st = s.title.as_deref().map(norm).unwrap_or_default();
+        if let Some(t) = &title && !st.is_empty() && (st == *t || st.contains(t.as_str()) || t.contains(&st)) { n += 2; }
+        if let Some(c) = &codec && s.codec.as_deref().is_some_and(|sc| norm(sc) == *c) { n += 1; }
+        n
+    };
+    let mut best: Option<(i32, i64)> = None;
+    let mut tied = false;
+    for s in same {
+        let n = score(s);
+        match best {
+            Some((b, _)) if n == b => tied = true,
+            Some((b, _)) if n < b => continue,
+            _ => { best = Some((n, s.index)); tied = false; }
+        }
+    }
+    match best {
+        Some((n, i)) if n > 0 && !tied => Some(i),
+        _ => None,
+    }
 }
 
 /// Starts mpv on what `play` found to play.
@@ -179,6 +318,7 @@ fn begin(s: &mut State, instance: u64, r: Result<Playback, String>, sub_files: V
             match started {
                 Ok(player) => {
                     p.player = Some(player);
+                    p.transcode = pb.transcode;
                     p.pb = Some(pb);
                     apply_sub_prefs(p, &prefs());
                 }
@@ -238,7 +378,15 @@ pub fn play_next(s: &mut State) {
     if let Some(id) = s.playing.as_ref().and_then(|p| p.next()).map(|e| e.id.clone()) { jump(s, &id); }
 }
 
-pub fn toggle_queue(s: &mut State) { with(s, |p| p.queue_open = !p.queue_open) }
+pub fn toggle_queue(s: &mut State, tx: &mut Tx) {
+    with(s, |p| p.queue_open = !p.queue_open);
+    // Opening lands on the current episode, with the earlier ones above the viewport.
+    if let Some(p) = s.playing.as_ref().filter(|p| p.queue_open)
+        && let Some(i) = p.queue_index()
+    {
+        tx.scroll_key_to(format!("player/queue/{}", p.queue[i].id), 0.0);
+    }
+}
 
 /// Flips the favourite flag at once and on the server; a failure puts it back.
 pub fn toggle_favorite(s: &mut State) {
@@ -351,7 +499,7 @@ fn report(s: &mut State, path: &'static str, event: Option<&str>) {
         "IsMuted": p.snap.muted,
         "VolumeLevel": p.snap.volume.round() as i64,
         "PlaybackRate": p.snap.speed,
-        "PlayMethod": "DirectPlay",
+        "PlayMethod": if pb.transcode { "Transcode" } else { "DirectPlay" },
         "CanSeek": true,
     });
     if let Some(e) = event { body["EventName"] = json!(e); }
@@ -375,6 +523,8 @@ pub fn stop(s: &mut State, tx: Option<&mut Tx>) {
     for u in p.sheets.drain(..) { s.images.remove(&u); s.requested.remove(&u); }
     if p.full_screen && let Some(tx) = tx { tx.set_full_screen(false); }
     let (session, player) = (s.session.clone(), p.player.take());
+    // A transcoded stream leaves an HLS job on the server: stop it, best-effort.
+    let encoding = p.pb.as_ref().filter(|pb| pb.transcode).map(|pb| pb.play_session_id.clone());
     if p.local && let Some(pb) = &p.pb { crate::downloads::played(s, &pb.item_id.clone(), p.snap.time, p.snap.duration); }
     let local = p.local;
     let stopped = match (&p.pb, p.started) {
@@ -390,6 +540,7 @@ pub fn stop(s: &mut State, tx: Option<&mut Tx>) {
     // Tearing mpv down joins its threads; keep that off the UI thread.
     std::thread::spawn(move || {
         drop(player);
+        if let (Some(session), Some(ps)) = (&session, encoding) { api::stop_transcode(session, &ps); }
         if let (Some(session), Some(body)) = (session, stopped) {
             let r = api::report(&session, "Playing/Stopped", body.clone());
             if let Err(e) = &r { eprintln!("playa: report stopped: {e}"); }
@@ -468,7 +619,7 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Right => seek_by(s, prefs().skip_forward as f64),
         Key::Up => set_volume(s, volume + 5.0),
         Key::Down => set_volume(s, volume - 5.0),
-        Key::Escape if s.playing.as_ref().is_some_and(|p| p.queue_open) => toggle_queue(s),
+        Key::Escape if s.playing.as_ref().is_some_and(|p| p.queue_open) => toggle_queue(s, tx),
         Key::Escape => {
             if s.playing.as_ref().is_some_and(|p| p.full_screen) { toggle_full_screen(s, tx); } else { stop(s, Some(tx)); }
         }
@@ -478,7 +629,7 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             "s" => set_speed(s, speed - 0.5),
             "d" => set_speed(s, speed + 0.5),
             "r" => set_speed(s, 1.0),
-            "q" => toggle_queue(s),
+            "q" => toggle_queue(s, tx),
             "n" if ev.mods.shift => play_next(s),
             "p" if ev.mods.shift => play_prev(s),
             _ => return false,

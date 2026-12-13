@@ -221,12 +221,23 @@ pub fn menu(s: &State, ui: &Ui) -> Vec<El> {
     // "Manage servers…" sits on its own under the list, the way the account menu sets its one
     // management row apart.
     let manage_lit = m.lit == Some(n);
-    body = body.child(popover::option(t, format!("server/row/{n}"), "Manage servers…",
+    let mut manage = popover::option(t, format!("server/row/{n}"), "Manage servers…",
         Some(popover::glyph(&icons::SERVER, t.text_secondary)), manage_lit, None,
-        move |s: &mut State, inside| if let Some(m) = s.servers.menu.as_mut() {
-            if inside { m.lit = Some(n) } else if m.lit == Some(n) { m.lit = None }
-        },
-        move |s: &mut State, _: &mut Tx| open_manage(s)));
+        move |s: &mut State, _: &mut Tx| open_manage(s));
+    // The pointer's highlight is the row's own hover fill; this only retires a keyboard choice
+    // so the two never show on different rows.
+    if m.lit.is_some() {
+        manage = manage.on_hover_change(move |s: &mut State, inside, tx: &mut Tx| {
+            let Some(m) = s.servers.menu.as_mut() else { return };
+            if inside && m.lit.is_some() {
+                m.lit = None;
+                tx.instant();
+            } else {
+                tx.live_only();
+            }
+        });
+    }
+    body = body.child(manage);
 
     let surface = popover::surface::<State>(&ui.k, t, MENU, "Servers", 280.0).focusable(true)
         .on_key(on_key)
@@ -252,11 +263,17 @@ fn server_row(ui: &Ui, key: String, i: usize, name: &str, sub: Option<&str>, rea
     let mut r = row().key(key).role("menuitem").label(format!("Server {name}")).h(if sub.is_some() { ROW_H_SUB } else { ROW_H })
         .mx(popover::INSET).px(popover::ROW_PX).gap(10.0).items_center().radius(popover::ROW_R)
         .fill(if lit { popover::hover_bg(t) } else { Color::TRANSPARENT })
+        .hover_fill(popover::hover_bg(t))
         .transition(Transition::none()).cursor(rune::Cursor::Pointer)
         .on_hover_change(move |s: &mut State, inside, tx: &mut Tx| {
-            tx.instant();
-            if let Some(m) = s.servers.menu.as_mut() {
-                if inside { m.lit = Some(i) } else if m.lit == Some(i) { m.lit = None }
+            let Some(m) = s.servers.menu.as_mut() else { return };
+            if inside && m.lit.is_some() {
+                // The pointer's highlight is the row's own hover fill; this only retires a
+                // keyboard choice so the two never show on different rows.
+                m.lit = None;
+                tx.instant();
+            } else {
+                tx.live_only();
             }
         })
         .on_press(move |s: &mut State, tx: &mut Tx| pick(s, i, tx))

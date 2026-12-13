@@ -4,6 +4,10 @@
 //! the app's popup spring, follows the pointer and the arrow keys, opens submenus beside their
 //! row, picks with Return, and closes on Escape or a press outside.
 //!
+//! Rows highlight in the pointer's wake on a paint-only hover track (a short colour move, no view
+//! commit), and a submenu opens in the same frame the pointer reaches its row: one commit, no
+//! hover-intent wait, so the panels are instant and the interaction stays light.
+//!
 //! State holds the menu's rows and which action set they belong to; this module draws them and
 //! maps a picked id back to that action (in `choose`).
 
@@ -11,10 +15,13 @@ use crate::card_menu::Target;
 use crate::popover::{self, Anchor, Item, Menu};
 use crate::view::Ui;
 use crate::State;
-use rune::{Align, El, Key, KeyEvent, Side, Transition, Tx, Vec2, col};
+use rune::{Align, El, Key, KeyEvent, Side, Spring, Transition, Tx, Vec2, col};
 
 const ROOT: &str = "menu/0";
 const SCRIM: &str = "menu/scrim";
+/// The row highlight's curve: a short, bounce-free colour move, set by paint only. Menus
+/// themselves stay instant.
+const HOVER: Spring = Spring::new(0.12, 0.0);
 
 /// What the open menu's rows act on. Picking an id dispatches through this.
 pub enum Action {
@@ -69,6 +76,21 @@ fn panel(menu: &Menu, depth: usize) -> &[Item] {
     rows
 }
 
+/// The open panels' rows, the root first, borrowed from the menu model: drawing a menu never
+/// copies its rows (or their submenus) into fresh allocations.
+fn panels(menu: &Menu) -> Vec<&[Item]> {
+    let mut out: Vec<&[Item]> = Vec::with_capacity(menu.path.len() + 1);
+    out.push(&menu.rows);
+    for &i in &menu.path {
+        let next = out.last().and_then(|rows| rows.get(i)).filter(|r| !r.submenu.is_empty()).map(|r| &r.submenu[..]);
+        match next {
+            Some(rows) => out.push(rows),
+            None => break,
+        }
+    }
+    out
+}
+
 /// A panel's height: its rows and the hairlines between groups, inside the surface's inset.
 fn height(rows: &[Item]) -> f32 {
     let breaks = rows.windows(2).filter(|w| w[0].group != w[1].group).count();
@@ -80,9 +102,12 @@ enum Act { Step(i64), Open(usize), Back, Choose, Close }
 pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let Some(st) = s.menu.as_ref() else { return false };
     let depth = st.menu.path.len();
-    let rows = panel(&st.menu, depth).to_vec();
+    let rows = panel(&st.menu, depth);
     let len = rows.len();
-    let lit = st.menu.lit.filter(|i| *i < len);
+    // The keys' own choice, else the row the pointer rests on: a hover never has to set `lit`
+    // (and rebuild the menu) for Return to pick the row under the pointer.
+    let lit = st.menu.lit.filter(|i| *i < len)
+        .or_else(|| (0..len).find(|&i| tx.is_hovered(&format!("menu/{depth}/row/{i}"))));
     let plain = !ev.mods.alt && !ev.mods.cmd && !ev.mods.shift;
     let submenu_at = |i: Option<usize>| i.filter(|i| *i < len && !rows[*i].submenu.is_empty());
 
@@ -103,6 +128,13 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         // still pass through.
         return plain;
     };
+    // The actions below change the menu, so the borrowed rows give up the one id a pick needs.
+    let picked = if matches!(act, Act::Choose) {
+        let Some(id) = lit.and_then(|i| rows.get(i)).map(|r| r.id.clone()) else { return false };
+        Some(id)
+    } else {
+        None
+    };
 
     match act {
         Act::Step(step) => {
@@ -121,11 +153,7 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             tx.instant();
             if let Some(st) = s.menu.as_mut() { st.menu.lit = st.menu.path.pop(); }
         }
-        Act::Choose => {
-            let Some(i) = lit else { return false };
-            let Some(id) = rows.get(i).map(|r| r.id.clone()) else { return false };
-            choose(s, &id, tx);
-        }
+        Act::Choose => if let Some(id) = picked { choose(s, &id, tx); },
         Act::Close => close(s, tx),
     }
     true
@@ -160,18 +188,14 @@ pub fn render(s: &State, ui: &Ui, layer: &mut Vec<El>) {
     if menu.rows.is_empty() { return; }
 
     // The root, then each submenu the path opened.
-    let mut panels: Vec<Vec<Item>> = vec![menu.rows.clone()];
-    for &i in &menu.path {
-        let next = panels.last().and_then(|p| p.get(i)).filter(|r| !r.submenu.is_empty()).map(|r| r.submenu.clone());
-        match next { Some(rows) => panels.push(rows), None => break }
-    }
+    let panels = panels(menu);
     let depth = panels.len() - 1;
 
     // Where the root opens: clamped to the window at a pointer point, or against a trigger.
     let point = match &menu.anchor {
         Anchor::Point(at) => {
             let w = menu.width;
-            let h = height(&panels[0]);
+            let h = height(panels[0]);
             Some(Vec2::new(at.x.clamp(8.0, (ui.w - w - 8.0).max(8.0)), at.y.clamp(8.0, (ui.h - h - 8.0).max(8.0))))
         }
         Anchor::Element { .. } => None,
@@ -180,6 +204,11 @@ pub fn render(s: &State, ui: &Ui, layer: &mut Vec<El>) {
     layer.push(popover::scrim(SCRIM, close));
 
     for (p, rows) in panels.iter().enumerate() {
+        // A row needs a hover handler only when entering it changes what the menu shows: it opens
+        // a submenu, or an older panel is showing and it must fold back to this one (or drop a
+        // keyboard choice). A leaf row of the deepest panel is highlighted entirely by its own
+        // paint-only hover track, so the pointer crossing it never commits.
+        let folds = p < depth;
         let mut body = col().w_full();
         for (i, item) in rows.iter().enumerate() {
             if i > 0 && rows[i - 1].group != item.group { body = body.child(popover::divider(t)); }
@@ -189,26 +218,13 @@ pub fn render(s: &State, ui: &Ui, layer: &mut Vec<El>) {
             let key = format!("menu/{p}/row/{i}");
             let mut line = popover::Line::new(&item.label).checked(item.checked).submenu(has_sub);
             if let Some(g) = item.glyph { line = line.lead(popover::glyph(g, item.tint.unwrap_or(ink))); }
+            if !ui.reduced { line = line.hover_spring(HOVER); }
             // Lit: the pointer/keyboard choice in the deepest panel, or a row on the open-submenu
-            // path (so the parent stays highlighted while its submenu shows).
+            // path (so the parent stays highlighted while its submenu shows). The pointer's own
+            // highlight is the row's hover fill, so it needs no state at all.
             let lit = (p == depth && menu.lit == Some(i)) || menu.path.get(p) == Some(&i);
             let mut row = popover::line(t, key, line, lit,
                 item.danger.then_some(ui.danger()),
-                move |s: &mut State, inside| {
-                    let Some(st) = s.menu.as_mut() else { return };
-                    if st.menu.path.len() < p { return; }
-                    if inside {
-                        st.menu.path.truncate(p);
-                        if has_sub {
-                            st.menu.path.push(i);
-                            st.menu.lit = None;
-                        } else {
-                            st.menu.lit = Some(i);
-                        }
-                    } else if st.menu.lit == Some(i) && st.menu.path.len() <= p {
-                        st.menu.lit = None;
-                    }
-                },
                 move |s: &mut State, tx: &mut Tx| {
                     if has_sub {
                         if let Some(st) = s.menu.as_mut() {
@@ -221,8 +237,40 @@ pub fn render(s: &State, ui: &Ui, layer: &mut Vec<El>) {
                         choose(s, &id, tx);
                     }
                 });
-            // A submenu opens as the pointer rests on its row, not while passing over it.
-            if has_sub { row = row.hover_delays(std::time::Duration::from_millis(120), std::time::Duration::ZERO); }
+            // A submenu opens as soon as the pointer is on its row: one commit, no hover-intent
+            // wait, so the row lights and the panel appears together.
+            if has_sub || folds || menu.lit.is_some() {
+                row = row.on_hover_change(move |s: &mut State, inside, tx: &mut Tx| {
+                    let Some(st) = s.menu.as_mut() else { return };
+                    let mut changed = false;
+                    if inside {
+                        if st.menu.path.len() > p {
+                            st.menu.path.truncate(p);
+                            changed = true;
+                        }
+                        if has_sub {
+                            if st.menu.path.get(p) != Some(&i) {
+                                st.menu.path.push(i);
+                                changed = true;
+                            }
+                            if st.menu.lit.take().is_some() { changed = true; }
+                        } else if st.menu.lit.is_some() && st.menu.lit != Some(i) {
+                            // A key choice follows the pointer once there is one to move, so the
+                            // two never show on different rows; without one the row's hover fill
+                            // is the only highlight and nothing here has to run.
+                            st.menu.lit = Some(i);
+                            changed = true;
+                        }
+                    } else if st.menu.lit == Some(i) {
+                        // Leaving keeps an open submenu open; it only drops a stale key choice.
+                        st.menu.lit = None;
+                        changed = true;
+                    }
+                    // A structural change lands at once (menus are instant); a hover that changes
+                    // nothing stays paint-only, so the row's fill still animates without a rebuild.
+                    if changed { tx.instant(); } else { tx.live_only(); }
+                });
+            }
             body = body.child(row);
         }
 

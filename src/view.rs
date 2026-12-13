@@ -155,6 +155,8 @@ pub(crate) fn gold() -> Color { Color::srgb(0xF2B01D) }
 /// The warm, slightly desaturated red of a filled favourite heart (#E5484D): the gold's
 /// counterpart, readable on the player's dark controls and in the light theme's menus.
 pub(crate) fn heart_red() -> Color { Color::srgb(0xE5484D) }
+/// The green of a fresh connection (#6AD586): the back-online glyph's ink, beside the gold.
+pub(crate) fn online_green() -> Color { Color::srgb(0x6AD586) }
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let dark = cx.system_dark();
@@ -312,8 +314,13 @@ fn setup(s: &State, ui: &Ui) -> El {
     if let Some(e) = &s.error {
         card = card.child(text(e.as_str()).key("error").font(SMALL).color(ui.danger()).wrap());
     }
-    // The whole backdrop moves the window; the card's controls keep their presses.
-    col().w_full().h_full().center().window_drag().child(card)
+    // The whole backdrop moves the window; the card's controls keep their presses. Keyed as its
+    // own screen: signing in replaces it with Main's shell, and two unkeyed full-window columns
+    // would be the same node to Rune — it would then animate that box from this small centred
+    // card to the whole window, which is exactly the "page streams in from the bottom right"
+    // that the keyed pages exist to avoid. Server and sign-in share the key, so connecting still
+    // swaps the card's contents in place.
+    col().key("screen/setup").w_full().h_full().center().window_drag().child(card)
 }
 
 // ── Main ─────────────────────────────────────────────────────────────────────────────
@@ -402,8 +409,13 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
     // The shell appears at once and only the keyed page animates. Left on the default fade, a
     // shell that mounts (coming back from "Who's watching?" or sign-in) faded the whole window —
     // titlebar, tabs and all — which read as the entire page animating in rather than its content.
-    let mut shell = el().w_full().h_full().transition(Transition::none())
+    // Its own key keeps it a distinct node from the sign-in card it replaces, so it mounts at its
+    // full rect instead of riding that card's box out to the window's edges.
+    let mut shell = el().key("screen/main").w_full().h_full().transition(Transition::none())
         .child(col().w_full().h_full().child(band).child(panel));
+    // The foot-of-window notice sits over the page, under the palette, the search popover and
+    // the account menu (each added below).
+    shell = shell.child(crate::toast::layer(s, ui));
     if s.palette.is_some() {
         shell = shell.child(palette(s, ui));
     }

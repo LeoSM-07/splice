@@ -2,7 +2,7 @@
 //! Every call here runs off the UI thread (or inline in headless scenes).
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::path::PathBuf;
 
 const CLIENT: &str = "Playa Rune";
@@ -414,29 +414,180 @@ pub fn image_url(s: &Session, kind: &str, (id, tag): &(String, String), width: u
 
 pub(crate) fn ticks(v: &Value) -> f64 { v.as_f64().unwrap_or(0.0) / 10_000_000.0 }
 
-/// What playing an item needs: the direct-play URL and the ids reports name.
+/// A media source's streams, enough to map mpv's selected tracks back to Jellyfin's indices.
+#[derive(Clone, Debug)]
+pub struct MediaStream {
+    pub index: i64,
+    /// "Video", "Audio" or "Subtitle", as Jellyfin spells them.
+    pub kind: String,
+    pub language: Option<String>,
+    pub title: Option<String>,
+    pub codec: Option<String>,
+    /// A text subtitle (mpv's own tracks, and the ones the server can burn in).
+    pub text: bool,
+}
+
+/// How to ask for an item's stream: the quality cap, where to start and the tracks known to be
+/// selected (Jellyfin stream indices).
+#[derive(Clone, Debug, Default)]
+pub struct StreamOpts {
+    /// Max bits/s (0 for Auto: no cap).
+    pub max_bitrate: u64,
+    /// An output height cap, for the capped qualities.
+    pub max_height: Option<u32>,
+    /// Seconds to start at (the resume point).
+    pub start: f64,
+    pub audio_index: Option<i64>,
+    pub subtitle_index: Option<i64>,
+    /// The source to keep: a quality change shouldn't switch to a sibling version.
+    pub source_id: Option<String>,
+}
+
+/// What playing an item needs: the URL to hand mpv and the ids reports name.
 #[derive(Clone, Debug)]
 pub struct Playback {
     pub item_id: String,
     pub url: String,
     pub media_source_id: String,
     pub play_session_id: String,
+    /// The server is transcoding to HLS rather than sending the original file.
+    pub transcode: bool,
+    pub streams: Vec<MediaStream>,
 }
 
-/// `PlaybackInfo` picks the media source; mpv plays the original file as is (`static=true`).
-pub fn playback(s: &Session, item: &str) -> Result<Playback, String> {
+/// Jellyfin's "no limit": high enough that Auto never caps a stream.
+const NO_BITRATE_LIMIT: u64 = 1_000_000_000;
+
+/// What mpv plays itself, so the original file goes straight through (`DirectPlay`). A superset
+/// of the common cases: an unlisted codec here would make Auto transcode a file mpv plays fine.
+const DIRECT_CONTAINERS: &str = "mkv,mp4,m4v,mov,ts,m2ts,webm,avi,flv,wmv,mpg,mpeg,ogv,3gp";
+const DIRECT_VIDEO: &str = "h264,hevc,av1,vp8,vp9,mpeg1video,mpeg2video,mpeg4,vc1,wmv2,wmv3,h263";
+const DIRECT_AUDIO: &str = "aac,ac3,eac3,dts,truehd,mlp,flac,alac,mp1,mp2,mp3,opus,vorbis,pcm,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le";
+
+/// The device profile a native Jellyfin client would send: mpv direct plays nearly everything,
+/// and the server transcodes to HLS (h264/aac stereo) only when a quality cap needs it.
+fn device_profile(o: &StreamOpts) -> Value {
+    let cap = if o.max_bitrate == 0 { NO_BITRATE_LIMIT } else { o.max_bitrate };
+    let mut profile = json!({
+        "Name": "Playa Rune",
+        "MaxStreamingBitrate": cap,
+        "MaxStaticBitrate": cap,
+        "MusicStreamingTranscodingBitrate": 320_000,
+        "MaxStaticMusicBitrate": cap,
+        "DirectPlayProfiles": [{
+            "Container": DIRECT_CONTAINERS,
+            "VideoCodec": DIRECT_VIDEO,
+            "AudioCodec": DIRECT_AUDIO,
+            "Type": "Video"
+        }],
+        "TranscodingProfiles": [{
+            "Container": "ts",
+            "Type": "Video",
+            "VideoCodec": "h264",
+            "AudioCodec": "aac",
+            "Protocol": "hls",
+            "Context": "Streaming",
+            "MaxAudioChannels": "2",
+            "MinSegments": 1,
+            "BreakOnNonKeyFrames": true
+        }]
+    });
+    // A resolution cap rides on the h264 codec profile; the server scales the transcode output
+    // to fit it (`IsRequired` false, so it never blocks a direct play on its own).
+    if let Some(height) = o.max_height {
+        let width = (height * 16 / 9 + 1) & !1;
+        profile["CodecProfiles"] = json!([{
+            "Type": "Video",
+            "Codec": "h264",
+            "Container": "ts",
+            "Conditions": [
+                { "Condition": "LessThanEqual", "Property": "Width", "Value": width.to_string(), "IsRequired": false },
+                { "Condition": "LessThanEqual", "Property": "Height", "Value": height.to_string(), "IsRequired": false }
+            ]
+        }]);
+    }
+    profile
+}
+
+/// `PlaybackInfo` picks the media source and the play method. A direct play keeps today's
+/// `static=true` URL (mpv plays the original file); otherwise mpv gets the server's HLS stream.
+pub fn playback(s: &Session, item: &str, o: &StreamOpts) -> Result<Playback, String> {
+    let mut body = json!({
+        "UserId": s.user_id,
+        "MaxStreamingBitrate": if o.max_bitrate == 0 { NO_BITRATE_LIMIT } else { o.max_bitrate },
+        "DeviceProfile": device_profile(o),
+        "EnableDirectPlay": true,
+        "EnableDirectStream": true,
+        "EnableTranscoding": true,
+        "AllowVideoStreamCopy": true,
+        "AllowAudioStreamCopy": true,
+        "AutoOpenLiveStream": true,
+    });
+    if o.start > 0.5 { body["StartTimeTicks"] = json!((o.start * 10_000_000.0).round() as i64); }
+    if let Some(i) = o.audio_index { body["AudioStreamIndex"] = json!(i); }
+    if let Some(i) = o.subtitle_index { body["SubtitleStreamIndex"] = json!(i); }
+    if let Some(id) = &o.source_id { body["MediaSourceId"] = json!(id); }
     let v: Value = agent().post(&format!("{}/Items/{item}/PlaybackInfo?userId={}", s.server, s.user_id))
         .set("Authorization", &auth(&s.device_id, s.token.as_deref()))
-        .send_json(serde_json::json!({ "UserId": s.user_id })).map_err(describe)?
+        .send_json(body).map_err(describe)?
         .into_json().map_err(|e| e.to_string())?;
     let source = &v["MediaSources"][0];
     let ms = source["Id"].as_str().ok_or("This item has nothing to play.")?.to_string();
     let session = v["PlaySessionId"].as_str().unwrap_or_default().to_string();
-    let url = format!(
-        "{}/Videos/{item}/stream?static=true&mediaSourceId={ms}&PlaySessionId={session}&DeviceId={}&api_key={}",
-        s.server, s.device_id, s.token.as_deref().unwrap_or_default()
-    );
-    Ok(Playback { item_id: item.into(), url, media_source_id: ms, play_session_id: session })
+    let streams = source["MediaStreams"].as_array().cloned().unwrap_or_default().iter().filter_map(|x| Some(MediaStream {
+        index: x["Index"].as_i64()?,
+        kind: x["Type"].as_str().unwrap_or_default().to_string(),
+        language: x["Language"].as_str().filter(|l| !l.is_empty()).map(String::from),
+        title: x["Title"].as_str().filter(|t| !t.is_empty()).map(String::from),
+        codec: x["Codec"].as_str().map(String::from),
+        text: x["IsTextSubtitleStream"].as_bool().unwrap_or(false),
+    })).collect();
+    let direct = source["SupportsDirectPlay"].as_bool().unwrap_or(false);
+    let transcode_url = source["TranscodingUrl"].as_str().filter(|u| !u.is_empty())
+        .map(|u| with_auth(s, absolute(s, u)));
+    let transcode = !direct && transcode_url.is_some();
+    let url = match transcode_url {
+        Some(u) if transcode => u,
+        // Direct play, or a server with transcoding off: the original as is.
+        _ => format!(
+            "{}/Videos/{item}/stream?static=true&mediaSourceId={ms}&PlaySessionId={session}&DeviceId={}&api_key={}",
+            s.server, s.device_id, s.token.as_deref().unwrap_or_default()
+        ),
+    };
+    Ok(Playback { item_id: item.into(), url, media_source_id: ms, play_session_id: session, transcode, streams })
+}
+
+/// A server-relative transcoding URL against the server's base URL.
+fn absolute(s: &Session, url: &str) -> String {
+    if url.starts_with("http://") || url.starts_with("https://") { url.into() }
+    else if url.starts_with('/') { format!("{}{url}", s.server) }
+    else { format!("{}/{url}", s.server) }
+}
+
+/// Appends the query parameters the web client adds to a transcoding URL, when the server
+/// didn't already put them there (`ApiKey` is the same parameter spelled differently).
+fn with_auth(s: &Session, mut url: String) -> String {
+    let lower = url.to_ascii_lowercase();
+    if !lower.contains("api_key=") && !lower.contains("apikey=") {
+        push_param(&mut url, "api_key", s.token.as_deref().unwrap_or_default());
+    }
+    if !lower.contains("deviceid=") { push_param(&mut url, "DeviceId", &s.device_id); }
+    url
+}
+
+fn push_param(url: &mut String, key: &str, value: &str) {
+    if !url.contains('?') { url.push('?'); } else if !url.ends_with('&') { url.push('&'); }
+    url.push_str(key);
+    url.push('=');
+    url.push_str(value);
+}
+
+/// Best-effort: asks the server to stop an HLS job a stopped (or superseded) playback left
+/// running. Failures are ignored: a job also dies on its own when its client goes quiet.
+pub fn stop_transcode(s: &Session, play_session_id: &str) {
+    if play_session_id.is_empty() { return; }
+    let path = format!("/Videos/ActiveEncodings?deviceId={}&playSessionId={}", s.device_id, play_session_id);
+    let _ = send(s, "DELETE", &path, None);
 }
 
 /// `Playing`, `Playing/Progress` or `Playing/Stopped`, as the web client sends them.
