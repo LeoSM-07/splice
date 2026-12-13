@@ -62,8 +62,11 @@ pub fn place(surface: El, anchor: &str, side: Side, align: Align, gap: f32) -> E
 }
 
 /// A window-sized layer under the popover (mount it just before): a press outside closes it.
+/// It carries no transition, so it is gone the frame its popover closes however that commit runs
+/// (`Transition::none`, not the default 0.24 s fade a bare scrim would leave over the page).
 pub fn scrim<S: 'static>(key: &str, close: impl Fn(&mut S, &mut Tx) + 'static) -> El {
     el().key(key.to_owned()).absolute(0.0, 0.0).w_full().h_full().focusable(false)
+        .transition(Transition::none())
         .on_press(move |s: &mut S, tx: &mut Tx| { tx.instant(); close(s, tx); })
 }
 

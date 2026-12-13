@@ -334,9 +334,8 @@ fn main(s: &State, ui: &Ui, lead: f32) -> El {
     if s.detail.is_some() { browse = browse.inert(); }
     // Key the page by the signed-in user too. Switching profiles keeps the tab, so with only the
     // tab in the key Rune treats it as the same page and just swaps its contents: no entrance.
-    // A new key makes the old page leave and the new Home play its transition again. That switch
-    // runs in an instant commit (the popover closes in the same frame), which would land the new
-    // page with no entrance, so the page keeps its entrance in instant commits as well.
+    // A new key makes the old page leave and the new Home play its transition again. `page_transition`
+    // is scale-free (a fade and a 6 pt lift), so nothing here pivots on an element's corner.
     let page = el().key(format!("page/{:?}/{}", s.tab, s.session.as_ref().map(|x| x.user_id.as_str()).unwrap_or_default()))
         .w_full().h_full().transition(page_transition()).enter_in_instant().child(browse);
     let mut panel = el().key("panel").grow(1.0).min_h(0.0).mx(INSET).mb(INSET).radius(PANEL_R).clip_rounded(PANEL_R)
@@ -345,7 +344,11 @@ fn main(s: &State, ui: &Ui, lead: f32) -> El {
     if let Some(d) = &s.detail {
         panel = panel.child(detail(s, ui, d));
     }
-    let mut shell = el().w_full().h_full().child(col().w_full().h_full().child(band).child(panel));
+    // The shell appears at once and only the keyed page animates. Left on the default fade, a
+    // shell that mounts (coming back from "Who's watching?" or sign-in) faded the whole window —
+    // titlebar, tabs and all — which read as the entire page animating in rather than its content.
+    let mut shell = el().w_full().h_full().transition(Transition::none())
+        .child(col().w_full().h_full().child(band).child(panel));
     if s.palette.is_some() {
         shell = shell.child(palette(s, ui));
     }
