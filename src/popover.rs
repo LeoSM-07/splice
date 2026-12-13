@@ -160,6 +160,8 @@ pub struct Item {
     pub glyph: Option<&'static Icon>,
     pub checked: bool,
     pub danger: bool,
+    /// The glyph's own ink, over the row's text colour (a favourited heart's red).
+    pub tint: Option<Color>,
     /// Rows with a different `group` than the one before get a hairline between them.
     pub group: usize,
     pub submenu: Vec<Item>,
@@ -167,9 +169,10 @@ pub struct Item {
 
 impl Item {
     pub fn new(id: impl Into<String>, label: impl Into<String>) -> Self {
-        Item { id: id.into(), label: label.into(), glyph: None, checked: false, danger: false, group: 0, submenu: Vec::new() }
+        Item { id: id.into(), label: label.into(), glyph: None, checked: false, danger: false, tint: None, group: 0, submenu: Vec::new() }
     }
     pub fn glyph(mut self, g: &'static Icon) -> Self { self.glyph = Some(g); self }
+    pub fn tint(mut self, c: Color) -> Self { self.tint = Some(c); self }
     pub fn checked(mut self, on: bool) -> Self { self.checked = on; self }
     pub fn danger(mut self) -> Self { self.danger = true; self }
     pub fn group(mut self, group: usize) -> Self { self.group = group; self }

@@ -186,7 +186,7 @@ pub fn render(s: &State, ui: &Ui, layer: &mut Vec<El>) {
             let id = item.id.clone();
             let key = format!("menu/{p}/row/{i}");
             let mut line = popover::Line::new(&item.label).checked(item.checked).submenu(has_sub);
-            if let Some(g) = item.glyph { line = line.lead(popover::glyph(g, ink)); }
+            if let Some(g) = item.glyph { line = line.lead(popover::glyph(g, item.tint.unwrap_or(ink))); }
             // Lit: the pointer/keyboard choice in the deepest panel, or a row on the open-submenu
             // path (so the parent stays highlighted while its submenu shows).
             let lit = (p == depth && menu.lit == Some(i)) || menu.path.get(p) == Some(&i);

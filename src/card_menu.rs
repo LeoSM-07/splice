@@ -101,7 +101,8 @@ fn items(t: &Target, place: Place, download: Option<Status>) -> Vec<popover::Ite
     let mut marks = vec![
         if t.played { popover::Item::new("unwatched", "Mark as unwatched").glyph(&EYE_OFF) }
         else { popover::Item::new("watched", "Mark as watched").glyph(&CIRCLE_CHECK) },
-        if t.favorite { popover::Item::new("unfavorite", "Remove from favorites").glyph(&STAR) }
+        // Favourited: the star in the heart's red, the same "on" mark as the player's.
+        if t.favorite { popover::Item::new("unfavorite", "Remove from favorites").glyph(&STAR).tint(crate::view::heart_red()) }
         else { popover::Item::new("favorite", "Add to favorites").glyph(&STAR_FILLED) },
     ];
     if place == Place::Card(true) {

@@ -11,7 +11,7 @@ use crate::icons;
 use crate::popover;
 use crate::{Detail, Grid, Load, Screen, State, Tab};
 use rune::tok::{self, TextStyle, Theme};
-use rune::{Align, Color, Cx, El, Icon, ScrollSpec, Side, Spring, SpringPair, SurfaceFit, Transition, Tx, col, el, icon, row, text, text_input};
+use rune::{Align, Color, Cx, El, Icon, ScrollSpec, Side, Span, Spring, SpringPair, SurfaceFit, Transition, Tx, col, el, icon, row, text, text_input};
 use rune_kit_core::{IconButton, Kit, Palette, ScrollBar, ScrollBarStyle, SegmentedControl, SegmentedMetrics};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -149,6 +149,12 @@ impl Ui {
     pub fn danger(&self) -> Color { if self.dark { Color::srgb(0xff6b6b) } else { Color::srgb(0xd92d20) } }
     pub fn accent(&self) -> Color { tok::accent(0, self.dark) }
 }
+
+/// The gold of a rating star (#F2B01D), the same ink in both themes.
+pub(crate) fn gold() -> Color { Color::srgb(0xF2B01D) }
+/// The warm, slightly desaturated red of a filled favourite heart (#E5484D): the gold's
+/// counterpart, readable on the player's dark controls and in the light theme's menus.
+pub(crate) fn heart_red() -> Color { Color::srgb(0xE5484D) }
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let dark = cx.system_dark();
@@ -918,12 +924,21 @@ fn hero(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
     if let Some(Load::Ready(list)) = &d.seasons {
         meta.push(if list.len() == 1 { "1 season".into() } else { format!("{} seasons", list.len()) });
     }
-    if let Some(score) = info.score { meta.push(format!("★ {score:.1}")); }
-    let meta = meta.join("  ·  ");
+    // The community rating ends the line in gold, the rest stays secondary: one text, so it
+    // still truncates as a whole, with a coloured span over the "★ 8.2".
+    let mut meta = meta.join("  ·  ");
+    let score_span = info.score.map(|score| {
+        if !meta.is_empty() { meta.push_str("  ·  "); }
+        let at = meta.len();
+        meta.push_str(&format!("★ {score:.1}"));
+        Span::new(at, meta.len()).color(gold())
+    });
     let meta_line = el().key("detail/meta").w_full().h(META_H).items_center().child(if d.partial && meta.is_empty() {
         swap("meta/wait".into(), bar(ui, 160.0, 10.0))
     } else {
-        swap(format!("meta/{meta}"), text(meta).font(BODY).color(t.text_secondary).truncate())
+        let mut line = text(meta.as_str()).font(BODY).color(t.text_secondary).truncate();
+        if let Some(span) = score_span { line = line.spans([span]); }
+        swap(format!("meta/{meta}"), line)
     });
     let genres = info.genres.join(", ");
     let genre_line = el().key("detail/genres").w_full().h(GENRES_H).items_center().child(if d.partial {
