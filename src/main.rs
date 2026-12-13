@@ -3,6 +3,8 @@ mod cache;
 mod icons;
 mod mpv;
 mod playback;
+mod player_api;
+mod player_icons;
 mod player_view;
 mod view;
 

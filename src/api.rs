@@ -85,11 +85,11 @@ pub struct Library {
     pub kind: String,
 }
 
-fn agent() -> ureq::Agent {
+pub(crate) fn agent() -> ureq::Agent {
     ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(15)).build()
 }
 
-fn auth(device_id: &str, token: Option<&str>) -> String {
+pub(crate) fn auth(device_id: &str, token: Option<&str>) -> String {
     let mut h = format!(
         r#"MediaBrowser Client="{CLIENT}", Device="{}", DeviceId="{device_id}", Version="{VERSION}""#,
         std::env::consts::OS
@@ -100,7 +100,7 @@ fn auth(device_id: &str, token: Option<&str>) -> String {
     h
 }
 
-fn describe(e: ureq::Error) -> String {
+pub(crate) fn describe(e: ureq::Error) -> String {
     match e {
         ureq::Error::Status(401, _) => "Wrong username or password.".into(),
         ureq::Error::Status(code, _) => format!("The server answered {code}."),
@@ -143,7 +143,7 @@ pub fn sign_out(s: &Session) {
         .set("Authorization", &auth(&s.device_id, s.token.as_deref())).call();
 }
 
-fn get(s: &Session, path: &str) -> Result<Value, String> {
+pub(crate) fn get(s: &Session, path: &str) -> Result<Value, String> {
     agent().get(&format!("{}{path}", s.server))
         .set("Authorization", &auth(&s.device_id, s.token.as_deref()))
         .call().map_err(describe)?.into_json().map_err(|e| e.to_string())
@@ -184,7 +184,7 @@ fn runtime(v: &Value) -> Option<String> {
     Some(if min >= 60 { format!("{}h {}m", min / 60, min % 60) } else { format!("{min}m") })
 }
 
-fn tag(v: &Value, id: &str, kind: &str) -> Option<(String, String)> {
+pub(crate) fn tag(v: &Value, id: &str, kind: &str) -> Option<(String, String)> {
     v["ImageTags"][kind].as_str().map(|t| (id.to_string(), t.to_string()))
 }
 
@@ -283,7 +283,7 @@ pub fn image_url(s: &Session, kind: &str, (id, tag): &(String, String), width: u
     format!("{}/Items/{id}/Images/{kind}?fillWidth={width}&quality=90&tag={tag}", s.server)
 }
 
-fn ticks(v: &Value) -> f64 { v.as_f64().unwrap_or(0.0) / 10_000_000.0 }
+pub(crate) fn ticks(v: &Value) -> f64 { v.as_f64().unwrap_or(0.0) / 10_000_000.0 }
 
 /// What playing an item needs: the direct-play URL and the ids reports name.
 #[derive(Clone, Debug)]
