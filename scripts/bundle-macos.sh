@@ -34,6 +34,10 @@ for lib in "$APP"/Contents/Frameworks/*.dylib; do
   codesign --force -s - "$lib"
 done
 sed "s/@VERSION@/$VERSION/g" macos/Info.plist > "$APP/Contents/Info.plist"
+# CFBundleVersion names the exact build: the short commit, "-dirty" with uncommitted changes.
+COMMIT=$(git rev-parse --short HEAD)
+if [ -n "$(git status --porcelain)" ]; then COMMIT="$COMMIT-dirty"; fi
+plutil -replace CFBundleVersion -string "$COMMIT" "$APP/Contents/Info.plist"
 plutil -lint "$APP/Contents/Info.plist"
 
 codesign --force --deep -s - "$APP"

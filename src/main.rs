@@ -12,7 +12,7 @@ use api::{Episode, Info, Item, Library, Season, Session};
 use rune::{App, AppHandle, AppSpec, Image, ImageCache, TextEdit, Waker};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub enum Load<T> { Loading, Ready(T), Failed(String) }
@@ -39,13 +39,32 @@ pub struct Detail {
     pub partial: bool,
     pub seasons: Option<Load<Vec<Season>>>,
     pub season: Option<String>,
+    /// The season shown before the picked one, kept (dimmed) until the picked one arrives.
+    pub prev_season: Option<String>,
+    /// The overview opened past its four lines.
+    pub overview_open: bool,
+    /// +1 when the picked season comes after the one before it, -1 before: the side the new
+    /// list slides in from.
+    pub season_dir: f32,
     /// Season to pick once seasons arrive (an episode opened from Home).
     want_season: Option<String>,
     pub episodes: HashMap<String, Load<Vec<Episode>>>,
 }
 
-/// The ⌘K palette: jump to a page or a title already loaded.
-pub struct Palette { pub query: TextEdit }
+/// The ⌘K palette: pages and commands, and the server's movies and shows matching the query.
+pub struct Palette {
+    pub query: TextEdit,
+    /// The highlighted row.
+    pub sel: usize,
+    /// The last answer that landed, and the term it was for; kept (dimmed) while a newer one
+    /// is on its way so the list never jumps.
+    pub hits: Option<Result<Vec<Item>, String>>,
+    pub hits_term: String,
+    pub waiting: bool,
+}
+
+/// Searches start at two characters: one matches half the library.
+const MIN_QUERY: usize = 2;
 
 /// How long a fetched answer counts as fresh: revisiting within it fetches nothing.
 const FRESH: Duration = Duration::from_secs(300);
@@ -85,6 +104,10 @@ pub struct State {
     pub detail: Option<Detail>,
     pub playing: Option<playback::Playing>,
     pub palette: Option<Palette>,
+    /// Every movie and series, lightly: the palette's local search.
+    pub index: Vec<Item>,
+    /// The palette's server search: debounced, latest wins.
+    search: rune::Latest<(String, Result<Vec<Item>, String>)>,
     waker: Option<Waker>,
     /// Decoded images by URL, kept for the session: going back never re-decodes.
     pub images: HashMap<String, Image>,
@@ -96,8 +119,8 @@ pub struct State {
     sync: bool,
     handle: Option<AppHandle<State>>,
     cache: Option<ImageCache>,
-    image_jobs: Option<mpsc::Sender<(u64, String, String)>>,
-    hero_jobs: Option<mpsc::Sender<(u64, String, String)>>,
+    image_jobs: Option<Arc<Jobs>>,
+    hero_jobs: Option<Arc<Jobs>>,
     requested: HashSet<String>,
 }
 
@@ -126,6 +149,8 @@ impl State {
             detail: None,
             playing: None,
             palette: None,
+            index: Vec::new(),
+            search: rune::Latest::default().debounce(Duration::from_millis(200)),
             waker: None,
             images: HashMap::new(),
             fresh: HashMap::new(),
@@ -172,7 +197,9 @@ impl State {
                 let h = h.clone();
                 std::thread::spawn(move || {
                     let r = work();
-                    h.update(move |s, _| if s.generation == generation { done(s, r) });
+                    // Background answers swap in on their springs (Rune lands commits no input
+                    // caused at once unless asked).
+                    h.update(move |s, tx| { tx.animated(); if s.generation == generation { done(s, r) } });
                 });
             }
             _ => done(self, work()),
@@ -220,6 +247,9 @@ impl State {
         });
     }
 
+    /// The decoder pictures go through (BlurHash placeholders too, from the view).
+    pub fn decoder(&self) -> Option<&ImageCache> { self.cache.as_ref() }
+
     fn image_cache(&mut self, waker: Option<Waker>) -> &ImageCache {
         self.cache.get_or_insert_with(|| ImageCache::new(waker.unwrap_or_else(|| Arc::new(|| {}))))
     }
@@ -247,6 +277,7 @@ impl State {
 
     /// `hero` images (backdrops, logos) skip the poster queue.
     fn want_urls(&mut self, urls: Vec<String>, hero: bool) {
+        let mut batch = Vec::new();
         for url in urls {
             if !self.requested.insert(url.clone()) { continue; }
             if self.sync {
@@ -260,21 +291,23 @@ impl State {
                     let _ = img.wait();
                     self.images.insert(url, img);
                 }
-            } else if let Some(tx) = if hero { &self.hero_jobs } else { &self.image_jobs } {
-                let _ = tx.send((self.generation, url.clone(), url));
+            } else {
+                batch.push(url);
             }
+        }
+        if let Some(q) = if hero { &self.hero_jobs } else { &self.image_jobs } && !batch.is_empty() {
+            q.push(self.generation, batch);
         }
     }
 
     fn start_image_pool(&mut self) {
         let Some(h) = self.handle.clone() else { return };
         let pool = |threads: usize| {
-            let (tx, rx) = mpsc::channel::<(u64, String, String)>();
-            let rx = Arc::new(Mutex::new(rx));
+            let jobs = Arc::new(Jobs::default());
             for _ in 0..threads {
-                let (rx, h) = (rx.clone(), h.clone());
+                let (jobs, h) = (jobs.clone(), h.clone());
                 std::thread::spawn(move || loop {
-                    let Ok((generation, key, url)) = rx.lock().unwrap().recv() else { return };
+                    let (generation, url) = jobs.pop();
                     // Disk first; the network only for what was never fetched.
                     let bytes = match cache::image_get(&url) {
                         Some(b) => { debug_count(true); b }
@@ -283,17 +316,40 @@ impl State {
                             Err(_) => continue,
                         },
                     };
-                    h.update(move |s, _| {
+                    h.update(move |s, tx| {
                         if s.generation != generation { return; }
+                        tx.animated();
                         let img = s.image_cache(None).load(bytes);
-                        s.images.insert(key, img);
+                        s.images.insert(url, img);
                     });
                 });
             }
-            tx
+            jobs
         };
-        self.image_jobs = Some(pool(6));
-        self.hero_jobs = Some(pool(2));
+        self.image_jobs = Some(pool(8));
+        self.hero_jobs = Some(pool(3));
+    }
+}
+
+/// Image downloads, newest request first: what the person just opened (its batch) is fetched
+/// before what earlier pages asked for, in the order it asked.
+#[derive(Default)]
+pub struct Jobs { batches: Mutex<Vec<(u64, std::collections::VecDeque<String>)>>, ready: std::sync::Condvar }
+
+impl Jobs {
+    fn push(&self, generation: u64, urls: Vec<String>) {
+        self.batches.lock().unwrap().push((generation, urls.into()));
+        self.ready.notify_all();
+    }
+    fn pop(&self) -> (u64, String) {
+        let mut b = self.batches.lock().unwrap();
+        loop {
+            while let Some((generation, last)) = b.last_mut() {
+                if let Some(url) = last.pop_front() { return (*generation, url); }
+                b.pop();
+            }
+            b = self.ready.wait(b).unwrap();
+        }
     }
 }
 
@@ -580,6 +636,7 @@ fn seed(it: &Item, id: &str) -> Info {
         year: if it.kind == "Episode" { String::new() } else { it.year.clone() },
         rating: None, score: None, runtime: None, genres: vec![], overview: String::new(),
         poster: it.image.clone(), backdrop: it.backdrop.clone(), logo: it.logo.clone(), resume: 0.0,
+        poster_hash: it.image_hash.clone(), backdrop_hash: it.backdrop_hash.clone(),
     }
 }
 
@@ -601,7 +658,7 @@ pub fn open_item(s: &mut State, it: &Item) {
     };
     let series = info.kind == "Series";
     if !partial { s.infos.insert(id.clone(), info.clone()); want_hero(s, &info); }
-    s.detail = Some(Detail { id: id.clone(), info: Load::Ready(info), partial, seasons: None, season: None, want_season, episodes: HashMap::new() });
+    s.detail = Some(Detail { id: id.clone(), info: Load::Ready(info), partial, seasons: None, season: None, prev_season: None, overview_open: false, season_dir: 1.0, want_season, episodes: HashMap::new() });
     if series { load_seasons(s, false); }
     let fetch = id.clone();
     s.revalidate(key, false, move |ss| api::info(ss, &fetch), move |s, r| {
@@ -654,6 +711,13 @@ fn set_seasons(s: &mut State, series: &str, list: Vec<Season>) {
 
 pub fn pick_season(s: &mut State, season: String) {
     let Some(d) = s.detail.as_mut() else { return };
+    if let (Some(old), Some(Load::Ready(list))) = (d.season.as_ref(), d.seasons.as_ref()) && *old != season {
+        let at = |id: &str| list.iter().position(|x| x.id == id);
+        d.season_dir = if at(&season) >= at(old) { 1.0 } else { -1.0 };
+    }
+    if d.season.as_ref() != Some(&season) && d.season.as_ref().is_some_and(|old| matches!(d.episodes.get(old), Some(Load::Ready(_)))) {
+        d.prev_season = d.season.clone();
+    }
     d.season = Some(season.clone());
     let id = d.id.clone();
     let key = format!("episodes-{season}");
@@ -689,8 +753,7 @@ pub fn retry_detail(s: &mut State) {
         (matches!(d.info, Load::Failed(_)), matches!(d.seasons, Some(Load::Failed(_))), d.id.clone(), d.season.clone());
     if info_failed {
         s.fresh.remove(&format!("info-{id}"));
-        let it = Item { id, kind: String::new(), series_id: None, season_id: None, title: String::new(), sub: String::new(),
-            image: None, backdrop: None, logo: None, year: String::new() };
+        let it = Item { id, ..Default::default() };
         open_item(s, &it);
     } else if seasons_failed {
         load_seasons(s, true);
@@ -721,8 +784,18 @@ pub fn refresh_after_playback(s: &mut State) {
     }
 }
 
+pub fn toggle_overview(s: &mut State) {
+    if let Some(d) = s.detail.as_mut() { d.overview_open = !d.overview_open; }
+}
+
 pub fn close_detail(s: &mut State) {
     s.detail = None;
+}
+
+/// The library index the palette searches locally: from disk at once, refreshed in the background.
+fn load_index(s: &mut State) {
+    if s.index.is_empty() && let Some(ix) = s.cached::<Vec<Item>>("index") { s.index = ix; }
+    s.revalidate("index".into(), false, api::index, |s, r| if let Ok(ix) = r { s.index = ix; });
 }
 
 // ── ⌘K palette ───────────────────────────────────────────────────────────────────────
@@ -730,44 +803,134 @@ pub fn close_detail(s: &mut State) {
 pub fn toggle_palette(s: &mut State, tx: &mut rune::Tx) {
     if s.screen != Screen::Main || s.playing.is_some() { return; }
     if s.palette.take().is_none() {
-        s.palette = Some(Palette { query: TextEdit::new("") });
+        s.palette = Some(Palette { query: TextEdit::new(""), sel: 0, hits: None, hits_term: String::new(), waiting: false });
         tx.focus_when_shown("palette/input", false);
+    } else {
+        s.search.cancel();
     }
+}
+
+/// The query changed: ask the server (after a pause in typing), keeping what's shown meanwhile.
+pub fn palette_query_changed(s: &mut State) {
+    let Some(session) = s.session.clone() else { return };
+    let Some(p) = s.palette.as_mut() else { return };
+    p.sel = 0;
+    let term = p.query.text.trim().to_string();
+    if term.chars().count() < MIN_QUERY {
+        p.waiting = false;
+        p.hits = None;
+        s.search.cancel();
+        return;
+    }
+    p.waiting = true;
+    s.search.request(term, move |t: String| { let r = api::search(&session, &t); (t, r) });
+}
+
+/// `poll`: a search answer landed.
+fn poll(s: &mut State, _: f64, tx: &mut rune::Tx) -> bool {
+    let Some((term, result)) = s.search.take() else { return false };
+    tx.animated();
+    let Some(p) = s.palette.as_mut() else { return false };
+    if p.query.text.trim() != term { return false; }
+    if let Ok(items) = &result {
+        let items = items.clone();
+        p.hits = Some(result);
+        p.hits_term = term;
+        p.waiting = false;
+        p.sel = 0;
+        s.want_images(&items);
+    } else {
+        p.hits = Some(result);
+        p.hits_term = term;
+        p.waiting = false;
+    }
+    true
 }
 
 pub enum Pick { Tab(Tab), Item(Item), Refresh, SignOut }
 
-/// Pages and commands, then loaded titles matching the query.
-pub fn palette_results(s: &State) -> Vec<(String, String, Pick)> {
-    let q = s.palette.as_ref().map(|p| p.query.text.trim().to_lowercase()).unwrap_or_default();
-    let mut out: Vec<(String, String, Pick)> = Vec::new();
-    for (label, hint, pick) in [
-        ("Home", "Page", Pick::Tab(Tab::Home)),
-        ("Movies", "Page", Pick::Tab(Tab::Movies)),
-        ("Shows", "Page", Pick::Tab(Tab::Shows)),
-        ("Refresh", "Command", Pick::Refresh),
-        ("Sign Out", "Command", Pick::SignOut),
-    ] {
-        if q.is_empty() || label.to_lowercase().contains(&q) { out.push((label.into(), hint.into(), pick)); }
-    }
-    if q.is_empty() { return out; }
+/// One row of the palette.
+pub struct Row { pub key: String, pub group: &'static str, pub label: String, pub info: String, pub image: Option<(String, String)>, pub hash: Option<String>, pub pick: Pick }
+
+/// How well `it` matches `q` (lowercase): its name starts with it, a word in it does, or it's
+/// inside; `None` otherwise.
+fn rank(it: &Item, q: &str) -> Option<u8> {
+    let best = |name: &str| {
+        let n = name.to_lowercase();
+        if n.starts_with(q) { Some(0) }
+        else if n.split(|c: char| !c.is_alphanumeric()).any(|w| w.starts_with(q)) { Some(1) }
+        else if n.contains(q) { Some(2) }
+        else { None }
+    };
+    match (best(&it.title), best(&it.original)) { (Some(a), Some(b)) => Some(a.min(b)), (a, b) => a.or(b) }
+}
+
+/// What's already known locally matching `q`: the library index, then anything loaded (Home
+/// rows, grids, opened items), best matches first.
+fn local_matches(s: &State, q: &str) -> Vec<Item> {
     let mut seen = HashSet::new();
     let home = match &s.home { Some(Load::Ready(rows)) => rows.iter().flat_map(|r| r.1.iter()).collect::<Vec<_>>(), _ => vec![] };
     let grids = s.grids.values().filter_map(|g| match g { Load::Ready(g) => Some(g.items.iter()), _ => None }).flatten();
-    for it in home.into_iter().chain(grids) {
-        let id = if it.kind == "Episode" { it.series_id.clone().unwrap_or_default() } else { it.id.clone() };
-        if it.title.to_lowercase().contains(&q) && seen.insert(id) {
-            let hint = match it.kind.as_str() { "Movie" => "Movie", "Episode" | "Series" => "Show", other => other };
-            out.push((it.title.clone(), hint.to_string(), Pick::Item(it.clone())));
-            if out.len() >= 12 { break; }
+    let mut found: Vec<(u8, Item)> = s.index.iter().chain(grids).chain(home)
+        .filter(|it| it.kind == "Movie" || it.kind == "Series")
+        .filter_map(|it| Some((rank(it, q)?, it.clone())))
+        .filter(|(_, it)| seen.insert(it.id.clone()))
+        .collect();
+    found.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.title.to_lowercase().cmp(&b.1.title.to_lowercase())));
+    found.into_iter().map(|f| f.1).collect()
+}
+
+/// Commands first when the query names them (all of them when it's empty), then movies and
+/// shows: local matches at once, the server's extra answers after them when they land, so
+/// what's shown keeps its place.
+pub fn palette_results(s: &State) -> Vec<Row> {
+    let Some(p) = &s.palette else { return vec![] };
+    let q = p.query.text.trim().to_lowercase();
+    let mut out: Vec<Row> = Vec::new();
+    for (label, pick) in [
+        ("Home", Pick::Tab(Tab::Home)),
+        ("Movies", Pick::Tab(Tab::Movies)),
+        ("Shows", Pick::Tab(Tab::Shows)),
+        ("Refresh", Pick::Refresh),
+        ("Sign Out", Pick::SignOut),
+    ] {
+        if q.is_empty() || label.to_lowercase().starts_with(&q) {
+            let info = if matches!(pick, Pick::Tab(_)) { "Page" } else { "Command" };
+            out.push(Row { key: format!("cmd/{label}"), group: "Go to", label: label.into(), info: info.into(), image: None, hash: None, pick });
+        }
+    }
+    if q.chars().count() < MIN_QUERY { return out; }
+    let mut items = local_matches(s, &q);
+    // The server's answer (still matching what's typed) after what was found locally.
+    if let Some(Ok(hits)) = &p.hits {
+        let have: HashSet<String> = items.iter().map(|i| i.id.clone()).collect();
+        items.extend(hits.iter().filter(|h| !have.contains(&h.id) && rank(h, &q).is_some()).cloned());
+    }
+    for (group, kind, what) in [("Movies", "Movie", "Movie"), ("Shows", "Series", "Show")] {
+        for it in items.iter().filter(|i| i.kind == kind).take(6) {
+            let info = if it.year.is_empty() { what.to_string() } else { format!("{} · {what}", it.year) };
+            out.push(Row { key: format!("item/{}", it.id), group, label: it.title.clone(), info, image: it.image.clone(),
+                hash: it.image_hash.clone(), pick: Pick::Item(it.clone()) });
         }
     }
     out
 }
 
+pub fn palette_move(s: &mut State, by: i32) {
+    let n = palette_results(s).len();
+    if let Some(p) = s.palette.as_mut() && n > 0 {
+        p.sel = (p.sel as i32 + by).rem_euclid(n as i32) as usize;
+    }
+}
+
+pub fn palette_hover(s: &mut State, i: usize) {
+    if let Some(p) = s.palette.as_mut() { p.sel = i; }
+}
+
 pub fn palette_pick(s: &mut State, index: usize, tx: &mut rune::Tx) {
-    let Some(pick) = palette_results(s).into_iter().nth(index).map(|r| r.2) else { return };
+    let Some(pick) = palette_results(s).into_iter().nth(index).map(|r| r.pick) else { return };
     s.palette = None;
+    s.search.cancel();
     match pick {
         Pick::Tab(t) => open_tab(s, t),
         Pick::Item(it) => open_item(s, &it),
@@ -781,6 +944,9 @@ pub fn palette_pick(s: &mut State, index: usize, tx: &mut rune::Tx) {
 fn on_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
     match ev.key {
         rune::Key::Command('k') => { toggle_palette(s, tx); return true; }
+        // ⌘[ goes back: out of the player, else off the detail page.
+        rune::Key::Command('[') if s.playing.is_some() => { playback::stop(s, Some(tx)); return true; }
+        rune::Key::Command('[') if s.detail.is_some() => { close_detail(s); return true; }
         rune::Key::Command(c @ '1'..='3') if s.screen == Screen::Main && s.playing.is_none() => {
             open_tab(s, [Tab::Home, Tab::Movies, Tab::Shows][(c as u8 - b'1') as usize]);
             return true;
@@ -806,8 +972,10 @@ fn main() {
     let spec = AppSpec::<State> {
         min_size: Some((520.0, 400.0)),
         on_key: Some(on_key),
+        poll: Some(poll),
         setup: Some(|s, waker| {
             s.waker = Some(waker.clone());
+            s.search.set_waker(waker.clone());
             s.image_cache(Some(waker));
             s.start_image_pool();
             std::thread::spawn(cache::trim_images);
@@ -835,7 +1003,7 @@ fn main() {
             ("cached", |s| { s.sync = true; if s.session.is_some() { s.home = s.cached::<Rows>("home").map(Load::Ready); } }),
             ("palette", |s| {
                 scene_session(s);
-                s.palette = Some(Palette { query: TextEdit::new("sp") });
+                s.palette = Some(Palette { query: TextEdit::new(""), sel: 0, hits: None, hits_term: String::new(), waiting: false });
             }),
             ("movies", |s| { scene_session(s); open_tab(s, Tab::Movies); }),
             ("shows", |s| { scene_session(s); open_tab(s, Tab::Shows); }),
@@ -844,6 +1012,21 @@ fn main() {
                 open_tab(s, Tab::Movies);
                 let f9 = match s.grids.values().next() { Some(Load::Ready(g)) => g.items.iter().find(|i| i.title == "F9").cloned(), _ => None };
                 if let Some(it) = f9 { open_item(s, &it); }
+            }),
+            // The series of the first Next Up episode, loading for real (run with --realtime).
+            ("detail-async", |s| {
+                scene_session(s);
+                s.sync = false;
+                let ep = match &s.home { Some(Load::Ready(rows)) => rows.iter().flat_map(|r| r.1.iter()).find(|i| i.kind == "Episode").cloned(), _ => None };
+                if let Some(it) = ep { open_item(s, &it); }
+            }),
+            // PLAYA_TEST_ITEM's series with its first season loaded (pick another from a script).
+            ("detail-season-switch", |s| {
+                scene_session(s);
+                let id = std::env::var("PLAYA_TEST_ITEM").unwrap_or_default();
+                let it = Item { id, kind: "Series".into(), title: "Test".into(), ..Default::default() };
+                open_item(s, &it);
+                s.sync = false;
             }),
             ("detail-episode", |s| {
                 scene_session(s);
@@ -877,6 +1060,10 @@ fn main() {
     let handle = app.handle();
     let ready = handle.clone();
     app.init(move || State::new(Some(handle)))
-        .on_ready(move |_| ready.update(|s, _| if s.screen == Screen::Main { open_tab(s, s.tab) }))
+        // After the first frame: load (or revalidate) the current page, leaving open overlays be.
+        .on_ready(move |_| ready.update(|s, _| if s.screen == Screen::Main {
+            match s.tab { Tab::Home => load_home(s, false), _ => load_libs(s, false) }
+            load_index(s);
+        }))
         .run();
 }

@@ -22,7 +22,7 @@ pub struct Session {
     pub user_name: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Item {
     pub id: String,
     pub kind: String,
@@ -39,10 +39,17 @@ pub struct Item {
     pub logo: Option<(String, String)>,
     #[serde(default)]
     pub year: String,
+    /// BlurHashes for `image` and `backdrop`, drawn until the pictures arrive.
+    #[serde(default)]
+    pub image_hash: Option<String>,
+    #[serde(default)]
+    pub backdrop_hash: Option<String>,
+    #[serde(default)]
+    pub original: String,
 }
 
 /// One movie or series, for the detail page.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Info {
     pub id: String,
     pub kind: String,
@@ -58,6 +65,10 @@ pub struct Info {
     pub logo: Option<(String, String)>,
     /// Seconds to resume from (0 when not started).
     pub resume: f64,
+    #[serde(default)]
+    pub poster_hash: Option<String>,
+    #[serde(default)]
+    pub backdrop_hash: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -76,6 +87,8 @@ pub struct Episode {
     pub progress: Option<f64>,
     pub resume: f64,
     pub season: Option<u64>,
+    #[serde(default)]
+    pub still_hash: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -175,8 +188,25 @@ fn item(v: &Value) -> Item {
         .or_else(|| Some((v["ParentBackdropItemId"].as_str()?.to_string(), v["ParentBackdropImageTags"][0].as_str()?.to_string())));
     let logo = v["ImageTags"]["Logo"].as_str().map(|t| (s("Id"), t.to_string()))
         .or_else(|| Some((v["ParentLogoItemId"].as_str()?.to_string(), v["ParentLogoImageTag"].as_str()?.to_string())));
-    let year = v["ProductionYear"].as_u64().map(|y| y.to_string()).unwrap_or_default();
-    Item { id: s("Id"), kind: s("Type"), series_id: opt("SeriesId"), season_id: opt("SeasonId"), title, sub, image, backdrop, logo, year }
+    let year = match (v["ProductionYear"].as_u64(), s("Type").as_str()) {
+        (Some(y), "Series") => match (v["Status"].as_str(), v["EndDate"].as_str()) {
+            (Some("Continuing"), _) => format!("{y}–"),
+            (_, Some(end)) if end.len() >= 4 && !end.starts_with(&y.to_string()) => format!("{y}–{}", &end[..4]),
+            _ => y.to_string(),
+        },
+        (Some(y), _) => y.to_string(),
+        _ => String::new(),
+    };
+    let image_hash = image.as_ref().and_then(|(_, t)| blur(v, "Primary", t));
+    let backdrop_hash = backdrop.as_ref().and_then(|(_, t)| blur(v, "Backdrop", t));
+    Item { id: s("Id"), kind: s("Type"), series_id: opt("SeriesId"), season_id: opt("SeasonId"), title, sub, image, backdrop, logo, year,
+        image_hash, backdrop_hash, original: s("OriginalTitle") }
+}
+
+/// The BlurHash Jellyfin sent for an image of `kind` with `tag` (related items' images, a
+/// series' poster for its episode, sit in the same map).
+fn blur(v: &Value, kind: &str, tag: &str) -> Option<String> {
+    v["ImageBlurHashes"][kind][tag].as_str().map(String::from)
 }
 
 fn runtime(v: &Value) -> Option<String> {
@@ -213,6 +243,8 @@ pub fn info(s: &Session, id: &str) -> Result<Info, String> {
         logo: tag(&v, id, "Logo"),
         backdrop,
         resume: ticks(&v["UserData"]["PlaybackPositionTicks"]),
+        poster_hash: v["ImageTags"]["Primary"].as_str().and_then(|t| blur(&v, "Primary", t)),
+        backdrop_hash: v["BackdropImageTags"][0].as_str().or(v["ParentBackdropImageTags"][0].as_str()).and_then(|t| blur(&v, "Backdrop", t)),
         kind,
     })
 }
@@ -240,6 +272,7 @@ pub fn episodes(s: &Session, series: &str, season: &str) -> Result<Vec<Episode>,
             progress: ud["PlayedPercentage"].as_f64().filter(|p| *p > 0.0).map(|p| p / 100.0),
             resume: ticks(&ud["PlaybackPositionTicks"]),
             season: x["ParentIndexNumber"].as_u64(),
+            still_hash: x["ImageTags"]["Primary"].as_str().and_then(|t| blur(x, "Primary", t)),
             id,
         }
     }).collect())
@@ -254,6 +287,29 @@ pub fn home(s: &Session) -> Result<Vec<(String, Vec<Item>)>, String> {
         ("Next Up".into(), items(&get(s, &format!("/Shows/NextUp?userId={u}&Limit=24&{FIELDS}"))?)),
         ("Recently Added".into(), items(&get(s, &format!("/Items/Latest?userId={u}&Limit=24&{FIELDS}"))?)),
     ])
+}
+
+/// Every movie and series the user can see, lightly (names, years, poster tags and hashes):
+/// the palette searches it locally while the server answers.
+pub fn index(s: &Session) -> Result<Vec<Item>, String> {
+    let v = get(s, &format!(
+        "/Items?userId={}&IncludeItemTypes=Movie,Series&Recursive=true&SortBy=SortName&Fields=OriginalTitle,Status,EndDate&EnableImageTypes=Primary&ImageTypeLimit=1&EnableUserData=false",
+        s.user_id
+    ))?;
+    Ok(items(&v))
+}
+
+/// Movies and series whose names match `term` (the ⌘K palette).
+pub fn search(s: &Session, term: &str) -> Result<Vec<Item>, String> {
+    let q: String = term.bytes().map(|b| match b {
+        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+        _ => format!("%{b:02X}"),
+    }).collect();
+    let v = get(s, &format!(
+        "/Items?userId={}&searchTerm={q}&IncludeItemTypes=Movie,Series&Recursive=true&Limit=24&Fields=PrimaryImageAspectRatio,Status,EndDate&EnableImageTypes=Primary,Backdrop,Logo&ImageTypeLimit=1",
+        s.user_id
+    ))?;
+    Ok(items(&v))
 }
 
 pub fn libraries(s: &Session) -> Result<Vec<Library>, String> {
