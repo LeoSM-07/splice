@@ -406,8 +406,13 @@ fn settings_menu(s: &mut State, tx: &mut Tx) {
     let prefs = pb::prefs();
     let item = |id: String, title: String, on: bool| popover::Item::new(id, title).checked(on);
     let quality = pb::quality(prefs.quality);
-    let qualities = pb::QUALITIES.iter()
-        .map(|q| item(format!("quality:{}", q.bits), q.name.to_string(), q.bits == prefs.quality)).collect();
+    // A downloaded file is only ever itself: one option, and picking it does nothing.
+    let (quality_name, qualities): (String, Vec<popover::Item>) = if p.local() {
+        ("Original (downloaded)".into(), vec![item("quality:local".into(), "Original (downloaded)".into(), true)])
+    } else {
+        (quality.name.to_string(), pb::QUALITIES.iter()
+            .map(|q| item(format!("quality:{}", q.bits), q.name.to_string(), q.bits == prefs.quality)).collect())
+    };
     let speed = SPEEDS.iter().map(|v| item(format!("speed:{v}"), format!("{}×", trim(*v)), (v - p.snap.speed).abs() < 0.01)).collect();
     let audio: Vec<popover::Item> = p.snap.tracks.iter().filter(|t| t.kind == "audio")
         .map(|t| item(format!("aid:{}", t.id), t.label(), t.selected)).collect();
@@ -419,7 +424,7 @@ fn settings_menu(s: &mut State, tx: &mut Tx) {
     let place = places.iter().map(|(v, n)| item(format!("subpos:{v}"), n.to_string(), *v == prefs.sub_pos)).collect();
 
     let mut rows = vec![
-        popover::Item::new("sub:quality", format!("Quality: {}", quality.name)).submenu(qualities),
+        popover::Item::new("sub:quality", format!("Quality: {quality_name}")).submenu(qualities),
         popover::Item::new("sub:speed", format!("Speed: {}×", trim(p.snap.speed))).submenu(speed),
     ];
     if !audio.is_empty() { rows.push(popover::Item::new("sub:audio", "Audio").submenu(audio)); }
