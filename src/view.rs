@@ -5,7 +5,7 @@
 //! rune-kit's `Kit`, following the system appearance. Pages, the detail page, the palette and
 //! the player come and go on short critically damped springs (no bounce).
 
-use crate::api::{Episode, Info, Item};
+use crate::api::{Episode, Info, Item, Person};
 use crate::icons;
 use crate::{Detail, Grid, Load, Screen, State, Tab};
 use rune::tok::{self, TextStyle, Theme};
@@ -498,6 +498,13 @@ const CHIP_ROW_H: f32 = 28.0;
 const STILL_W: f32 = 240.0;
 const STILL_H: f32 = 135.0;
 const EP_ROW_H: f32 = STILL_H + 12.0;
+/// Recommended posters and cast cards keep their size from the first frame, so the rows below
+/// the episodes never shift while they load.
+const REC_W: f32 = 132.0;
+const REC_H: f32 = 246.0;
+const CAST_W: f32 = 108.0;
+const CAST_D: f32 = 76.0;
+const CAST_H: f32 = 158.0;
 
 /// A crossfade between whatever `key` names: a new key fades in where the old one fades out.
 fn swap(key: String, e: El) -> El {
@@ -516,13 +523,71 @@ fn detail(s: &State, ui: &Ui, d: &Detail) -> El {
             if info.kind == "Series" {
                 c = c.child(seasons(s, ui, d, info));
             }
-            c
+            c.child(recommendations(s, ui, d)).child(cast(s, ui, info))
         }
     };
     el().key(format!("detail/{}", d.id)).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(ui.t.card)
         .transition(sheet_transition())
         .on_escape(|s: &mut State, _: &mut Tx| crate::close_detail(s))
         .child(col().key("detail/scroll").w_full().h_full().scroll(ScrollSpec::default()).child(body.pb(40.0)))
+}
+
+/// A labelled, horizontally scrolling shelf. `height` is reserved from the first frame, so
+/// whatever sits below it doesn't move while its cards arrive.
+fn shelf(ui: &Ui, key: &str, label: &str, height: f32, body: El) -> El {
+    col().w_full().px(32.0).pt(28.0).gap(12.0)
+        .child(text(label).font(H2).color(ui.t.text))
+        .child(el().key(format!("detail/{key}/row")).w_full().h(height).scroll_x().child(body))
+}
+
+/// The bottom "More Like This" row: the same poster cards as Home, with their hover prefetch
+/// and right-click menu. Grey stand-ins hold the row's height until the server answers.
+fn recommendations(s: &State, ui: &Ui, d: &Detail) -> El {
+    let t = &ui.t;
+    let (key, strip) = match &d.similar {
+        Load::Loading => ("wait".to_string(), (0..6).fold(row().gap(16.0), |r, i| {
+            r.child(col().key(format!("similar/wait/{i}")).w(REC_W).gap(6.0)
+                .child(el().size(REC_W, REC_W * 1.5).radius(8.0).fill(t.control_track))
+                .child(bar(ui, REC_W * 0.85, 10.0))
+                .child(bar(ui, REC_W * 0.5, 9.0)))
+        })),
+        Load::Failed(e) => ("failed".to_string(), row().w_full().h(REC_H).gap(10.0).items_center()
+            .child(text(format!("Couldn't load recommendations: {e}")).font(SMALL).color(ui.danger()))
+            .child(button(ui, "similar-retry", "Retry", false).h(30.0).on_press(|s: &mut State| crate::retry_similar(s)))),
+        Load::Ready(list) if list.is_empty() => return el(),
+        Load::Ready(list) => (
+            format!("list-{}-{}", list.len(), list.first().map(|i| i.id.as_str()).unwrap_or_default()),
+            list.iter().fold(row().gap(16.0), |r, it| r.child(poster(s, ui, "similar", it, REC_W))),
+        ),
+    };
+    shelf(ui, "similar", "More Like This", REC_H, swap(format!("similar/{key}"), strip))
+}
+
+/// The bottom "Cast & Crew" row, from the item's `People`: actors first, then directors,
+/// writers and the rest, in Jellyfin's order, like the desktop app.
+fn cast(s: &State, ui: &Ui, info: &Info) -> El {
+    let rank = |p: &Person| match p.kind.as_str() { "Actor" => 0, "Director" => 1, "Writer" => 2, _ => 3 };
+    let mut people: Vec<&Person> = info.people.iter().collect();
+    people.sort_by_key(|p| rank(p));
+    people.truncate(24);
+    if people.is_empty() { return el(); }
+    let strip = people.iter().fold(row().gap(14.0), |r, p| r.child(person_card(s, ui, p)));
+    shelf(ui, "cast", "Cast & Crew", CAST_H, swap("cast/list".into(), strip))
+}
+
+/// A round avatar with the person's initial when Jellyfin has no picture, their name and role.
+fn person_card(s: &State, ui: &Ui, p: &Person) -> El {
+    let mut c = col().key(format!("cast/{}:{}", p.id, p.role.as_deref().unwrap_or_default()))
+        .w(CAST_W).gap(6.0).items_center();
+    c = c.child(picture(s, ui, s.avatar_url(p.image.as_ref()), None, &p.name)
+        .size(CAST_D, CAST_D).radius(CAST_D / 2.0).clip_rounded(CAST_D / 2.0));
+    c = c.child(text(p.name.as_str()).font(SMALL).color(ui.t.text).wrap().max_lines(2).center());
+    let sub = p.role.as_deref().filter(|r| !r.is_empty())
+        .or_else(|| (!p.kind.is_empty()).then_some(p.kind.as_str()));
+    if let Some(sub) = sub {
+        c = c.child(text(sub).font(SMALL).color(ui.t.text_secondary).wrap().max_lines(2).center());
+    }
+    c
 }
 
 fn hero(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {

@@ -85,6 +85,25 @@ pub struct Info {
     pub poster_hash: Option<String>,
     #[serde(default)]
     pub backdrop_hash: Option<String>,
+    /// Cast and crew from the item's `People` field (actors first, Jellyfin's order).
+    #[serde(default)]
+    pub people: Vec<Person>,
+}
+
+/// A person on an item's `People` list, for the detail page's Cast & Crew row.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct Person {
+    pub id: String,
+    pub name: String,
+    /// The character or job, e.g. "Actor" or "Director".
+    #[serde(default)]
+    pub role: Option<String>,
+    /// Jellyfin's `Type` on the person ("Actor", "Director", …).
+    #[serde(default)]
+    pub kind: String,
+    /// (person id, primary image tag), for the round avatar.
+    #[serde(default)]
+    pub image: Option<(String, String)>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -239,6 +258,21 @@ fn blur(v: &Value, kind: &str, tag: &str) -> Option<String> {
     v["ImageBlurHashes"][kind][tag].as_str().map(String::from)
 }
 
+/// The people Jellyfin returns with an item's `Fields=People`.
+fn people(v: &Value) -> Vec<Person> {
+    v["People"].as_array().cloned().unwrap_or_default().iter().map(|p| {
+        let id = p["Id"].as_str().unwrap_or_default().to_string();
+        let tag = p["PrimaryImageTag"].as_str().or_else(|| p["ImageTags"]["Primary"].as_str());
+        Person {
+            image: tag.map(|t| (id.clone(), t.to_string())),
+            id,
+            name: p["Name"].as_str().unwrap_or_default().to_string(),
+            role: p["Role"].as_str().filter(|r| !r.is_empty()).map(String::from),
+            kind: p["Type"].as_str().unwrap_or_default().to_string(),
+        }
+    }).collect()
+}
+
 fn runtime(v: &Value) -> Option<String> {
     let min = v["RunTimeTicks"].as_u64()? / 600_000_000;
     Some(if min >= 60 { format!("{}h {}m", min / 60, min % 60) } else { format!("{min}m") })
@@ -249,7 +283,7 @@ pub(crate) fn tag(v: &Value, id: &str, kind: &str) -> Option<(String, String)> {
 }
 
 pub fn info(s: &Session, id: &str) -> Result<Info, String> {
-    let v = get(s, &format!("/Items/{id}?userId={}&Fields=Genres,Overview,ChildCount", s.user_id))?;
+    let v = get(s, &format!("/Items/{id}?userId={}&Fields=Genres,Overview,ChildCount,People", s.user_id))?;
     let str_ = |k: &str| v[k].as_str().unwrap_or_default().to_string();
     let kind = str_("Type");
     let year = match (v["ProductionYear"].as_u64(), v["EndDate"].as_str(), v["Status"].as_str()) {
@@ -275,8 +309,15 @@ pub fn info(s: &Session, id: &str) -> Result<Info, String> {
         resume: ticks(&v["UserData"]["PlaybackPositionTicks"]),
         poster_hash: v["ImageTags"]["Primary"].as_str().and_then(|t| blur(&v, "Primary", t)),
         backdrop_hash: v["BackdropImageTags"][0].as_str().or(v["ParentBackdropImageTags"][0].as_str()).and_then(|t| blur(&v, "Backdrop", t)),
+        people: people(&v),
         kind,
     })
+}
+
+/// "More Like This" for a movie or series, as portrait cards on the detail page.
+pub fn similar(s: &Session, id: &str) -> Result<Vec<Item>, String> {
+    let v = get(s, &format!("/Items/{id}/Similar?userId={}&Limit=24&{FIELDS}", s.user_id))?;
+    Ok(items(&v))
 }
 
 pub fn seasons(s: &Session, series: &str) -> Result<Vec<Season>, String> {
