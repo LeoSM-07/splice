@@ -50,9 +50,21 @@ fn menu(s: &mut State, tx: &mut Tx, anchor: &str, e: &Entry, name: String) {
     crate::menu::open(s, menu, crate::menu::Action::Download { id: e.id.clone(), name }, tx);
 }
 
+/// The ring's tooltip: its percentage, and the bytes when the server reported them
+/// ("42% · 590 MB of 1.4 GB").
+fn ring_text(e: &Entry) -> String {
+    let pct = (e.fraction() * 100.0).floor() as u32;
+    match e.status {
+        Status::Done => dl::size(e.total),
+        _ if e.total > 0 => format!("{pct}% · {} of {}", dl::size(e.done), dl::size(e.total)),
+        _ => format!("{pct}%"),
+    }
+}
+
 fn ring(ui: &Ui, e: &Entry, size: f32) -> El {
     let c = if e.status == Status::Downloading { ui.t.text } else { ui.t.text_secondary };
-    ProgressCircle::new(e.fraction() as f32).size(size).color(c).label("Download").build(&ui.k).a11y_hidden()
+    ProgressCircle::new(e.fraction() as f32).size(size).color(c).label("Download").build(&ui.k)
+        .help(ring_text(e)).a11y_hidden()
 }
 
 /// The movie's download button, beside Play.
@@ -60,7 +72,8 @@ pub fn movie_button(s: &State, ui: &Ui, info: &Info) -> El {
     let key = "detail/download";
     let Some(e) = s.dl.get(&info.id) else {
         let info = info.clone();
-        return button_icon(ui, key, Some(&icons::DOWNLOAD), "Download", false).h(40.0)
+        // The size isn't known until the server answers PlaybackInfo (once downloading starts).
+        return button_icon(ui, key, Some(&icons::DOWNLOAD), "Download", false).h(40.0).help("Download")
             .on_press(move |s: &mut State| dl::add(s, vec![dl::movie(&info)]));
     };
     let pct = (e.fraction() * 100.0).floor() as u32;
@@ -108,13 +121,17 @@ pub fn season_button(s: &State, ui: &Ui, info: &Info, season: Option<String>, ep
         let label = if entries.is_empty() { "Download Season".to_string() } else { format!("Download {} More", missing.len()) };
         let new: Vec<Entry> = missing.iter().map(|e| dl::episode(info, season.clone(), e)).collect();
         return button_icon(ui, "season/download", Some(&icons::DOWNLOAD), &label, false).h(32.0).px(14.0)
+            .help(label.clone())
             .on_press(move |s: &mut State| dl::add(s, new.clone()));
     }
     let done = entries.iter().filter(|e| e.status == Status::Done).count();
     let label = if done == entries.len() { "Season Downloaded".to_string() } else { format!("{done} of {} Downloaded", entries.len()) };
+    // The whole season's size, once the server has reported all of it.
+    let known: u64 = entries.iter().map(|e| e.total).sum();
+    let help = if done == entries.len() && known > 0 { format!("{label} · {}", dl::size(known)) } else { label.clone() };
     let ids: Vec<String> = entries.iter().map(|e| e.id.clone()).collect();
     let name = format!("{} episodes of {}", ids.len(), info.title);
-    button_icon(ui, "season/download", Some(&icons::DOWNLOADED), &label, false).h(32.0).px(14.0)
+    button_icon(ui, "season/download", Some(&icons::DOWNLOADED), &label, false).h(32.0).px(14.0).help(help)
         .on_press(move |s: &mut State, tx: &mut Tx| {
             let rows = vec![popover::Item::new("delete", "Delete Season Downloads…").glyph(&icons::TRASH).danger()];
             let menu = popover::Menu::new(name.clone(), 240.0,
