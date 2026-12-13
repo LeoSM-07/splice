@@ -1321,11 +1321,12 @@ pub fn palette_results(s: &State) -> Vec<Row> {
     // The signed-in profiles: local, so they are listed at once (empty query too) and never wait
     // on the server. The one in use is marked; picking another is the account menu's switch.
     let me = s.session.as_ref().map(|x| x.user_id.as_str());
-    let mut found: Vec<(u8, &profiles::Profile)> = s.profiles.list.iter()
-        .filter_map(|p| Some((if q.is_empty() { 0 } else { name_rank(&p.name, &q)? }, p)))
+    // Stored order (the one dragged on "Who's watching?") decides ties and the empty query.
+    let mut found: Vec<(u8, usize, &profiles::Profile)> = s.profiles.list.iter().enumerate()
+        .filter_map(|(at, p)| Some((if q.is_empty() { 0 } else { name_rank(&p.name, &q)? }, at, p)))
         .collect();
-    found.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.name.to_lowercase().cmp(&b.1.name.to_lowercase())));
-    for (_, p) in found {
+    found.sort_by_key(|(rank, at, _)| (*rank, *at));
+    for (_, _, p) in found {
         let current = me == Some(p.user_id.as_str()) || (me.is_none() && s.profiles.active.as_deref() == Some(p.user_id.as_str()));
         out.push(Row {
             key: format!("profile/{}", p.user_id), group: "Profiles", label: p.name.clone(),
