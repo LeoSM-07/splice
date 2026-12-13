@@ -29,10 +29,11 @@ const POSTER_W: f32 = 150.0;
 const GAP: f32 = 20.0;
 
 /// Fast, no bounce: enters in 0.22 s, leaves a little quicker.
-fn springs() -> SpringPair { SpringPair::new(Spring::new(0.22, 0.0), Spring::new(0.17, 0.0)) }
+pub(crate) fn springs() -> SpringPair { SpringPair::new(Spring::new(0.22, 0.0), Spring::new(0.17, 0.0)) }
 fn page_transition() -> Transition { Transition::opacity().combined(Transition::offset(0.0, 6.0)).springs(springs()) }
 fn sheet_transition() -> Transition { Transition::opacity().combined(Transition::offset(28.0, 0.0)).springs(springs()) }
-fn pop_transition() -> Transition { Transition::opacity().combined(Transition::scale(0.98)).springs(springs()) }
+/// The entrance for in-app popups: a crossfade and a small scale, on the shared spring.
+pub(crate) fn pop_transition() -> Transition { Transition::opacity().combined(Transition::scale(0.98)).springs(springs()) }
 
 /// The theme plus what the view needs from the window.
 pub(crate) struct Ui { pub t: Theme, pub k: Kit, pub dark: bool, pub w: f32, pub h: f32, pub reduced: bool }
@@ -59,6 +60,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         root = root.child(crate::player_view::player(s, p, lead).transition(pop_transition()));
     }
     let mut layer = Vec::new();
+    // The card's context menu is an in-app popover, not a native one: its scrim and surface
+    // sit above the page (and below any confirmation the menu asks for).
+    crate::card_menu::render(s, &ui, &mut layer);
     crate::downloads_view::confirm(s, &ui, &mut layer);
     crate::card_menu::confirm(s, &ui.k, &mut layer);
     for e in layer { root = root.child(e); }
@@ -91,27 +95,45 @@ fn chip(ui: &Ui, key: String, label: &str, on: bool) -> El {
         .child(text(label).font(SMALL).color(if on { t.bg } else { t.text }))
 }
 
+/// The season picker's chip: a tab button, not a segmented control. The picked one is a solid
+/// accent pill; the others are outlined, so the row reads clearly against the panel behind it.
+fn season_chip(ui: &Ui, key: String, label: &str, on: bool) -> El {
+    let t = &ui.t;
+    el().key(key).role("tab").label(label).checked(on).focusable(true)
+        .h(30.0).px(14.0).center().radius(15.0)
+        .fill(if on { ui.accent() } else { t.card })
+        .border(if on { 0.0 } else { 1.0 }, if on { Color::TRANSPARENT } else { t.text.alpha(0.45) })
+        .hover_fill(if on { ui.accent() } else { t.control_track })
+        .cursor(rune::Cursor::Pointer)
+        .child(text(label).font(STRONG).color(if on { Color::WHITE } else { t.text }))
+}
+
 fn input(ui: &Ui, key: &str, edit: &rune::TextEdit, placeholder: &str) -> El {
     text_input(edit, BODY).key(key).label(placeholder).placeholder(placeholder, ui.t.text_secondary).color(ui.t.text)
         .single_line().w_full().h(40.0).px(12.0).align_y(rune::Align::Center).radius(8.0).fill(ui.t.control_off)
 }
 
 /// A picture from `images` once decoded, else `fallback` centred on a placeholder.
-/// The BlurHash `hash` as a small decoded picture, made once per hash and kept: it's drawn the
-/// first frame a card shows, before (or without) the network.
-fn blur(s: &State, hash: Option<&String>) -> Option<rune::Image> {
+/// The BlurHash `hash` as a small decoded picture, made once per hash and size and kept: it's
+/// drawn the first frame a card shows, before (or without) the network. The size matters: a
+/// square blur stretched to fill a wide hero crops to a thin band and appears to zoom out when
+/// the real (wide) backdrop fades in, so the hero decodes at the hero's own aspect instead.
+fn blur_sized(s: &State, hash: Option<&String>, w: u32, h: u32) -> Option<rune::Image> {
     thread_local! { static DECODED: std::cell::RefCell<HashMap<String, rune::Image>> = Default::default(); }
     let hash = hash?;
+    let key = format!("{hash}:{w}x{h}");
     DECODED.with(|m| {
-        if let Some(img) = m.borrow().get(hash) { return Some(img.clone()); }
-        let (w, h) = (24, 24);
+        if let Some(img) = m.borrow().get(&key) { return Some(img.clone()); }
         let rgba = blurhash::decode(hash, w, h, 1.0).ok()?;
         let img = s.decoder()?.rgba(w, h, rgba);
         if m.borrow().len() > 4000 { m.borrow_mut().clear(); }
-        m.borrow_mut().insert(hash.clone(), img.clone());
+        m.borrow_mut().insert(key, img.clone());
         Some(img)
     })
 }
+
+/// A square BlurHash for cards, posters and stills.
+fn blur(s: &State, hash: Option<&String>) -> Option<rune::Image> { blur_sized(s, hash, 24, 24) }
 
 /// How a decoded picture comes in over its placeholder: a fade, no movement.
 fn image_fade() -> Transition { Transition::opacity().springs(SpringPair::new(Spring::new(0.3, 0.0), Spring::new(0.25, 0.0))) }
@@ -534,8 +556,12 @@ fn hero(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
     let full = s.backdrop_url(info.backdrop.as_ref());
     let low = s.backdrop_low_url(info.backdrop.as_ref());
     let mut stage = el().key("detail/hero").w_full().h(hero_h).fill(t.control_track);
-    // BlurHash, then the small backdrop, then the full one: each fades in over the last.
-    if let Some(b) = blur(s, info.backdrop_hash.as_ref()) {
+    // BlurHash, then the small backdrop, then the full one: each fades in over the last. Decode
+    // the blur at this stage's aspect so its Fill framing matches the arriving image exactly:
+    // the crossfade stays a crossfade, with no apparent zoom from a stretched square blur.
+    let bw = 24u32;
+    let bh = (bw as f32 * hero_h / ui.w).round().max(4.0) as u32;
+    if let Some(b) = blur_sized(s, info.backdrop_hash.as_ref(), bw, bh) {
         stage = stage.child(el().key("hero/blur").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).pixels_fit(b.pixels(), SurfaceFit::Fill));
     }
     let shown = ready(full.clone()).map(|i| (full.clone().unwrap_or_default(), i))
@@ -663,15 +689,18 @@ fn seasons(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
         Some(Load::Failed(e)) => swap("seasons/failed".into(), row().h(CHIP_ROW_H).gap(10.0).items_center()
             .child(text(e.as_str()).font(SMALL).color(ui.danger()))
             .child(button(ui, "seasons-retry", "Retry", false).h(26.0).on_press(|s: &mut State| crate::retry_detail(s)))),
-        // The kit's segmented control: its raised pill slides to the picked season, and the row
-        // scrolls sideways to keep it in sight when there are many.
+        // A row of chip tabs: the picked season is a solid accent pill. The episodes below still
+        // slide the way the season switch did — that transition lives in `season_slide`.
         Some(Load::Ready(list)) => {
-            let names: Vec<&str> = list.iter().map(|x| x.name.as_str()).collect();
-            let ids: Vec<String> = list.iter().map(|x| x.id.clone()).collect();
-            let at = d.season.as_ref().and_then(|id| ids.iter().position(|x| x == id));
-            swap("seasons/list".into(), el().max_w_full().child(SegmentedControl::new(&names, at).label("Seasons").fit().scrolls(true)
-                .on_pick(move |s: &mut State, i: usize, _: &mut Tx| if let Some(id) = ids.get(i) { crate::pick_season(s, id.clone()) })
-                .build(&ui.k)))
+            // One fixed-height row, scrolling sideways when there are many seasons, so the rows
+            // below never move as it loads (as with the old control).
+            let chips = list.iter().fold(row().gap(8.0), |r, x| {
+                let id = x.id.clone();
+                let on = d.season.as_deref() == Some(x.id.as_str());
+                r.child(season_chip(ui, format!("seasons/{}", x.id), &x.name, on)
+                    .on_press(move |s: &mut State| crate::pick_season(s, id.clone())))
+            });
+            swap("seasons/list".into(), el().w_full().h(CHIP_ROW_H).scroll_x().child(chips))
         }
     });
     let (shown, stale) = shown_episodes(d);
