@@ -338,12 +338,12 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
     };
 
     // The window's context: only a detail page's title, since the pages carry their own big
-    // titles and needn't repeat them here. The line stays reserved either way, so the app's
-    // name never moves as a detail page opens or closes.
+    // titles and needn't repeat them here.
     let context = match &s.detail {
         Some(d) => match &d.info { Load::Ready(i) => i.title.clone(), _ => String::new() },
         None => String::new(),
     };
+    let has_context = !context.is_empty();
     // The account button opens the profile switcher (`profiles::menu`).
     let account = crate::profiles::trigger(s, ui);
 
@@ -357,11 +357,17 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
                 .on_press(|s: &mut State| crate::close_detail(s)).build(&ui.k)
                 .key("titlebar/back")
                 .transition(Transition::opacity().combined(Transition::offset(-6.0, 0.0)).springs(springs()))))
+            // Alone, the app's name centres in the bar; with a detail page's title under it the
+            // column is centred as a block, so the name rises. The context line comes and goes
+            // as a child, and the column's layout spring glides the change.
             .child(col().key("titlebar/title").gap(1.0).shrink().min_w(0.0).max_w(title_room)
+                .justify_center()
                 .motion(Spring::new(0.22, 0.0))
+                .child_exit(Transition::opacity().springs(springs()))
                 .child(text("Playa").key("titlebar/app").font(STRONG).color(t.text))
-                .child(el().key("titlebar/context").w_full().h(16.0)
-                    .child(swap(format!("titlebar/context/{context}"), text(context.as_str()).font(SMALL).color(t.text_secondary).truncate()))))
+                .children(has_context.then(|| el().key("titlebar/context").w_full().h(16.0)
+                    .transition(Transition::opacity().springs(springs()))
+                    .child(swap(format!("titlebar/context/{context}"), text(context.as_str()).font(SMALL).color(t.text_secondary).truncate())))))
             .child(el().key("titlebar/spacer").grow(1.0))
             .child(crate::downloads_view::offline_badge(s, ui))
             .child(nav_search(s, ui))
