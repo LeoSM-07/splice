@@ -10,7 +10,7 @@ use crate::icons;
 use crate::{Detail, Grid, Load, Screen, State, Tab};
 use rune::tok::{self, TextStyle, Theme};
 use rune::{Color, Cx, El, Icon, ScrollSpec, Spring, SpringPair, SurfaceFit, Transition, Tx, col, el, icon, row, text, text_input};
-use rune_kit_core::{IconButton, Kit, SegmentedControl};
+use rune_kit_core::{IconButton, Kit, Palette, SegmentedControl};
 use std::collections::HashMap;
 
 pub(crate) const BODY: TextStyle = TextStyle::new(14.0, 400.0);
@@ -35,6 +35,89 @@ fn sheet_transition() -> Transition { Transition::opacity().combined(Transition:
 /// The entrance for in-app popups: a crossfade and a small scale, on the shared spring.
 pub(crate) fn pop_transition() -> Transition { Transition::opacity().combined(Transition::scale(0.98)).springs(springs()) }
 
+/// Rune's `tok::theme` is a blue-grey (chroma 0.004–0.008). Keep every lightness and alpha but
+/// drop the chroma, so the app reads as the neutral gray of the OpenCode / Crypt theme instead.
+/// Accents are made separately with `tok::accent`, so progress and watched marks keep their hue.
+fn neutral(c: Color) -> Color {
+    let [l, _, _, a] = c.to_oklab();
+    Color::from_oklab([l, 0.0, 0.0, a])
+}
+
+fn theme(dark: bool) -> Theme {
+    let t = tok::theme(dark);
+    Theme {
+        bg: neutral(t.bg), card: neutral(t.card), card_border: neutral(t.card_border),
+        text: neutral(t.text), text_secondary: neutral(t.text_secondary),
+        separator: neutral(t.separator), control_track: neutral(t.control_track),
+        control_off: neutral(t.control_off), indicator: neutral(t.indicator),
+        knob: neutral(t.knob), hover: neutral(t.hover), press: neutral(t.press),
+        // These are already achromatic; just carry them over.
+        shadow: t.shadow, shadow_soft: t.shadow_soft, edge: t.edge, knob_shadow: t.knob_shadow,
+    }
+}
+
+/// `Kit::neutral` is built from the same tinted `tok::theme`, so point its greys at the neutral
+/// theme above as well. Accent, focus, danger and the state colours stay exactly as the kit set
+/// them; only the backgrounds, inks and borders are de-tinted.
+fn kit(dark: bool, t: &Theme) -> Kit {
+    let mut k = Kit::neutral(dark);
+    let Palette { page, bg_base, bg_deep, layer_01, layer_02, layer_03, layer_04,
+        bg_inverse, bg_contrast, bg_button_neutral, bg_icon_button_contrast,
+        text_base, text_muted, text_faint, text_inverse, text_contrast,
+        icon_base, icon_muted, icon_faint, icon_inverse, icon_contrast,
+        border_muted, border_base, border_strong, hover, pressed,
+        surface_base, surface_weak, surface_hover, surface_raised, surface_raised_base,
+        surface_raised_hover, surface_float, surface_disabled, border_weak, border_hover,
+        text_strong, text_weak, text_invert_strong, icon_weaker,
+        std_border, std_icon, std_icon_invert, std_icon_strong, std_text, .. } = &mut k.c;
+    *page = t.bg;
+    *bg_base = t.card;
+    *bg_deep = t.bg;
+    *layer_01 = t.bg;
+    *layer_02 = t.control_track;
+    *layer_03 = t.control_off;
+    *layer_04 = t.indicator;
+    *bg_inverse = t.text;
+    *bg_contrast = t.text;
+    *bg_button_neutral = t.card;
+    *bg_icon_button_contrast = t.text;
+    *text_base = t.text;
+    *text_muted = t.text_secondary;
+    *text_faint = t.text_secondary.alpha(0.8);
+    *text_inverse = t.card;
+    *text_contrast = t.card;
+    *icon_base = t.text;
+    *icon_muted = t.text_secondary;
+    *icon_faint = t.text_secondary.alpha(0.7);
+    *icon_inverse = t.card;
+    *icon_contrast = t.card;
+    *border_muted = t.separator;
+    *border_base = t.card_border;
+    *border_strong = t.separator;
+    *hover = t.hover;
+    *pressed = t.press;
+    *surface_base = t.control_track;
+    *surface_weak = t.control_track;
+    *surface_hover = t.hover;
+    *surface_raised = t.card;
+    *surface_raised_base = t.card;
+    *surface_raised_hover = t.hover;
+    *surface_float = t.text;
+    *surface_disabled = t.control_track;
+    *border_weak = t.separator;
+    *border_hover = t.card_border;
+    *text_strong = t.text;
+    *text_weak = t.text_secondary;
+    *text_invert_strong = t.card;
+    *icon_weaker = t.text_secondary;
+    *std_border = t.card_border;
+    *std_icon = t.text_secondary;
+    *std_icon_invert = t.card;
+    *std_icon_strong = t.text;
+    *std_text = t.text;
+    k
+}
+
 /// The theme plus what the view needs from the window.
 pub(crate) struct Ui { pub t: Theme, pub k: Kit, pub dark: bool, pub w: f32, pub h: f32, pub reduced: bool }
 
@@ -47,7 +130,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let dark = cx.system_dark();
     let (w, h) = cx.window_size();
     if crate::set_scale(cx.env().scale) { s.scale_changed(); }
-    let ui = Ui { t: tok::theme(dark), k: Kit::neutral(dark), dark, w, h, reduced: cx.is_reduced_motion() };
+    let t = theme(dark);
+    let ui = Ui { k: kit(dark, &t), t, dark, w, h, reduced: cx.is_reduced_motion() };
     let lead = cx.chrome_insets().leading;
     let page = match s.screen {
         Screen::Server | Screen::Login => setup(s, &ui),
