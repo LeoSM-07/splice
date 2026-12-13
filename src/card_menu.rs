@@ -140,7 +140,14 @@ pub fn open(s: &mut State, t: Target, place: Place, press: PointerPress, tx: &mu
     crate::menu::open(s, menu, crate::menu::Action::Card(t), tx);
 }
 
-pub fn pick(s: &mut State, t: &Target, id: &str) {
+/// Runs the picked row's action. The menu dismisses itself in an instant commit (`menu::choose`),
+/// so an action that edits the cards on screen asks for an animated commit of its own *after*
+/// that: Rune matches keyed cards to their new rows and springs layouts only in an animated
+/// commit, and the optimistic edit below is usually the only commit the change ever gets (the
+/// server's answer normally equals it, so `load_home` leaves the rows alone). The menu's own
+/// surface carries no exit transition, so it still disappears in this frame.
+pub fn pick(s: &mut State, t: &Target, id: &str, tx: &mut Tx) {
+    if matches!(id, "watched" | "unwatched" | "favorite" | "unfavorite" | "remove-resume") { tx.animated(); }
     match id {
         "play" => crate::playback::play(s, t.id.clone(), t.title.clone(), t.sub.clone(), if t.played { 0.0 } else { t.position }),
         "restart" => crate::playback::play(s, t.id.clone(), t.title.clone(), t.sub.clone(), 0.0),

@@ -78,7 +78,9 @@ pub fn scrim<S: 'static>(key: &str, close: impl Fn(&mut S, &mut Tx) + 'static) -
 /// fill) change at once.
 pub fn opening(tx: &mut Tx) { tx.color_motion(Spring::NONE); }
 
-/// A commit that closes one: gone in this frame.
+/// A commit that closes one: gone in this frame. A pick that edits the page behind the menu asks
+/// for [`Tx::animated`] *after* this (the menu's surface carries no transition, so it still goes
+/// in that frame while the page moves on its springs).
 pub fn closing(tx: &mut Tx) { tx.instant(); }
 
 /// One action row: an optional lead (an icon or a small avatar), the label, lit when the
