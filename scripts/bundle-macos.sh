@@ -12,6 +12,27 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS"
 cp target/release/playa-rune "$APP/Contents/MacOS/playa-rune"
 strip -x "$APP/Contents/MacOS/playa-rune"
+
+# libmpv and everything it links from Homebrew go into Contents/Frameworks, with install names
+# rewritten to @executable_path/../Frameworks so the app runs without Homebrew.
+mkdir -p "$APP/Contents/Frameworks"
+dylibbundler -of -b -cd -ns -x "$APP/Contents/MacOS/playa-rune" \
+  -d "$APP/Contents/Frameworks" -p @executable_path/../Frameworks/ >/dev/null
+if otool -L "$APP/Contents/MacOS/playa-rune" "$APP"/Contents/Frameworks/*.dylib | grep -E '/(opt/homebrew|usr/local)/'; then
+  echo "error: a Homebrew path is still linked" >&2
+  exit 1
+fi
+# dylibbundler adds its rpath even where the library already had one; dyld refuses duplicates.
+for f in "$APP/Contents/MacOS/playa-rune" "$APP"/Contents/Frameworks/*.dylib; do
+  otool -l "$f" | awk '/cmd LC_RPATH/{getline; getline; print $2}' | sort | uniq -d | while read -r rp; do
+    while [ "$(otool -l "$f" | awk '/cmd LC_RPATH/{getline; getline; print $2}' | grep -cx "$rp")" -gt 1 ]; do
+      install_name_tool -delete_rpath "$rp" "$f" 2>/dev/null
+    done
+  done
+done
+for lib in "$APP"/Contents/Frameworks/*.dylib; do
+  codesign --force -s - "$lib"
+done
 sed "s/@VERSION@/$VERSION/g" macos/Info.plist > "$APP/Contents/Info.plist"
 plutil -lint "$APP/Contents/Info.plist"
 

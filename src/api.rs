@@ -49,6 +49,8 @@ pub struct Info {
     pub poster: Option<(String, String)>,
     pub backdrop: Option<(String, String)>,
     pub logo: Option<(String, String)>,
+    /// Seconds to resume from (0 when not started).
+    pub resume: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -65,6 +67,8 @@ pub struct Episode {
     pub played: bool,
     /// 0..1 when partly watched.
     pub progress: Option<f64>,
+    pub resume: f64,
+    pub season: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -196,6 +200,7 @@ pub fn info(s: &Session, id: &str) -> Result<Info, String> {
         poster: tag(&v, id, "Primary"),
         logo: tag(&v, id, "Logo"),
         backdrop,
+        resume: ticks(&v["UserData"]["PlaybackPositionTicks"]),
         kind,
     })
 }
@@ -221,6 +226,8 @@ pub fn episodes(s: &Session, series: &str, season: &str) -> Result<Vec<Episode>,
             still: tag(x, &id, "Primary"),
             played: ud["Played"].as_bool().unwrap_or(false),
             progress: ud["PlayedPercentage"].as_f64().filter(|p| *p > 0.0).map(|p| p / 100.0),
+            resume: ticks(&ud["PlaybackPositionTicks"]),
+            season: x["ParentIndexNumber"].as_u64(),
             id,
         }
     }).collect())
@@ -262,6 +269,41 @@ pub fn library_page(s: &Session, lib: &Library, start: usize) -> Result<(Vec<Ite
 /// `kind` is Primary, Backdrop or Logo; `width` in pixels.
 pub fn image_url(s: &Session, kind: &str, (id, tag): &(String, String), width: u32) -> String {
     format!("{}/Items/{id}/Images/{kind}?fillWidth={width}&quality=90&tag={tag}", s.server)
+}
+
+fn ticks(v: &Value) -> f64 { v.as_f64().unwrap_or(0.0) / 10_000_000.0 }
+
+/// What playing an item needs: the direct-play URL and the ids reports name.
+#[derive(Clone, Debug)]
+pub struct Playback {
+    pub item_id: String,
+    pub url: String,
+    pub media_source_id: String,
+    pub play_session_id: String,
+}
+
+/// `PlaybackInfo` picks the media source; mpv plays the original file as is (`static=true`).
+pub fn playback(s: &Session, item: &str) -> Result<Playback, String> {
+    let v: Value = agent().post(&format!("{}/Items/{item}/PlaybackInfo?userId={}", s.server, s.user_id))
+        .set("Authorization", &auth(&s.device_id, s.token.as_deref()))
+        .send_json(serde_json::json!({ "UserId": s.user_id })).map_err(describe)?
+        .into_json().map_err(|e| e.to_string())?;
+    let source = &v["MediaSources"][0];
+    let ms = source["Id"].as_str().ok_or("This item has nothing to play.")?.to_string();
+    let session = v["PlaySessionId"].as_str().unwrap_or_default().to_string();
+    let url = format!(
+        "{}/Videos/{item}/stream?static=true&mediaSourceId={ms}&PlaySessionId={session}&DeviceId={}&api_key={}",
+        s.server, s.device_id, s.token.as_deref().unwrap_or_default()
+    );
+    Ok(Playback { item_id: item.into(), url, media_source_id: ms, play_session_id: session })
+}
+
+/// `Playing`, `Playing/Progress` or `Playing/Stopped`, as the web client sends them.
+pub fn report(s: &Session, path: &str, body: Value) -> Result<(), String> {
+    agent().post(&format!("{}/Sessions/{path}", s.server))
+        .set("Authorization", &auth(&s.device_id, s.token.as_deref()))
+        .send_json(body).map_err(describe)?;
+    Ok(())
 }
 
 pub fn bytes(url: &str) -> Result<Vec<u8>, String> {

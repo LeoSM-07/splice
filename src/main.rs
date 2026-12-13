@@ -1,6 +1,7 @@
-#![forbid(unsafe_code)]
-
 mod api;
+mod mpv;
+mod playback;
+mod player_view;
 mod view;
 
 use api::{Episode, Info, Item, Library, Season, Session};
@@ -48,6 +49,8 @@ pub struct State {
     /// Per library: whether its grid's scroll viewport is within ~1.5 screens of the end.
     near_end: HashMap<String, bool>,
     pub detail: Option<Detail>,
+    pub playing: Option<playback::Playing>,
+    waker: Option<Waker>,
     pub images: HashMap<String, Image>,
     /// Bumped on sign-out so late answers from the old session are dropped.
     generation: u64,
@@ -78,6 +81,8 @@ impl State {
             grids: HashMap::new(),
             near_end: HashMap::new(),
             detail: None,
+            playing: None,
+            waker: None,
             images: HashMap::new(),
             generation: 0,
             sync: handle.is_none(),
@@ -208,6 +213,7 @@ pub fn sign_in(s: &mut State) {
 }
 
 pub fn sign_out(s: &mut State) {
+    playback::stop(s, None);
     let Some(mut session) = s.session.take() else { return };
     let old = session.clone();
     std::thread::spawn(move || api::sign_out(&old));
@@ -431,6 +437,26 @@ pub fn retry_detail(s: &mut State) {
     }
 }
 
+/// After the player closes: Continue Watching, Next Up and resume points have moved.
+pub fn refresh_after_playback(s: &mut State) {
+    s.home = None;
+    let Some(d) = s.detail.as_ref() else {
+        if s.tab == Tab::Home && s.playing.is_none() { open_tab(s, Tab::Home); }
+        return;
+    };
+    let (id, season) = (d.id.clone(), d.season.clone());
+    if let Some(session) = s.session.clone() {
+        let fetch = id.clone();
+        s.run(move || api::info(&session, &fetch), move |s, r| {
+            if let (Some(d), Ok(info)) = (s.detail.as_mut().filter(|d| d.id == id), r) { d.info = Load::Ready(info); }
+        });
+    }
+    if let Some(season) = season {
+        if let Some(d) = s.detail.as_mut() { d.episodes.remove(&season); }
+        pick_season(s, season);
+    }
+}
+
 pub fn close_detail(s: &mut State) {
     s.detail = None;
 }
@@ -450,7 +476,9 @@ fn scene_session(s: &mut State) {
 fn main() {
     let spec = AppSpec::<State> {
         min_size: Some((520.0, 400.0)),
+        on_key: Some(playback::on_key),
         setup: Some(|s, waker| {
+            s.waker = Some(waker.clone());
             s.image_cache(Some(waker));
             s.start_image_pool();
         }),
@@ -485,6 +513,16 @@ fn main() {
                 scene_session(s);
                 let ep = match &s.home { Some(Load::Ready(rows)) => rows[1].1.first().cloned(), _ => None };
                 if let Some(it) = ep { open_item(s, &it); }
+            }),
+            // Plays the first Continue Watching item: run with --realtime and PLAYA_TEST_SILENT=1.
+            ("play", |s| {
+                scene_session(s);
+                s.sync = false;
+                // PLAYA_TEST_ITEM / PLAYA_TEST_START pick the item and start point.
+                let first = match &s.home { Some(Load::Ready(rows)) => rows.iter().find_map(|r| r.1.first().cloned()), _ => None };
+                let id = std::env::var("PLAYA_TEST_ITEM").ok().or(first.map(|i| i.id));
+                let start = std::env::var("PLAYA_TEST_START").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
+                if let Some(id) = id { playback::play(s, id, "Test".into(), String::new(), start); }
             }),
             ("paged", |s| {
                 scene_session(s);

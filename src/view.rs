@@ -36,7 +36,12 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         Screen::Server | Screen::Login => setup(s, &ui),
         Screen::Main => main(s, &ui, lead),
     };
-    col().w_full().h_full().fill(ui.t.bg).child(page)
+    // The player covers the window; what's under it stays mounted (scroll positions survive).
+    let mut root = el().w_full().h_full().fill(ui.t.bg).child(if s.playing.is_some() { page.inert() } else { page });
+    if let Some(p) = &s.playing {
+        root = root.child(crate::player_view::player(p, lead));
+    }
+    root
 }
 
 fn button(ui: &Ui, key: &str, label: &str, primary: bool) -> El {
@@ -308,10 +313,37 @@ fn hero(s: &State, ui: &Ui, info: &Info) -> El {
     let over = row().pin(Some(32.0), None, Some(32.0), Some(24.0)).gap(24.0).items_end().child(poster).child(block);
 
     let mut c = col().w_full().gap(18.0).child(stage.child(scrim).child(over));
+    if let Some(play) = play_button(s, ui, info) {
+        c = c.child(row().px(32.0).child(play));
+    }
     if !info.overview.is_empty() {
         c = c.child(text(info.overview.as_str()).font(BODY.lh(21.0)).color(t.text).wrap().max_w(820.0).px(32.0));
     }
     c
+}
+
+/// Play / Resume for a movie, or the episode to watch next in the picked season of a series.
+fn play_button(s: &State, ui: &Ui, info: &Info) -> Option<El> {
+    let (id, title, sub, resume, what) = if info.kind == "Series" {
+        let d = s.detail.as_ref()?;
+        let Some(Load::Ready(eps)) = d.season.as_ref().and_then(|id| d.episodes.get(id)) else { return None };
+        let e = eps.iter().find(|e| !e.played && e.resume > 0.0)
+            .or_else(|| eps.iter().find(|e| !e.played)).or(eps.first())?;
+        let se = match (e.season, e.number) { (Some(a), Some(b)) => format!(" S{a}:E{b}"), (_, Some(b)) => format!(" E{b}"), _ => String::new() };
+        (e.id.clone(), info.title.clone(), e.title.clone(), if e.played { 0.0 } else { e.resume }, se)
+    } else {
+        (info.id.clone(), info.title.clone(), info.year.clone(), info.resume, String::new())
+    };
+    let label = if resume > 0.0 {
+        format!("▶  Resume{what} from {}", crate::playback::clock(resume))
+    } else {
+        format!("▶  Play{what}")
+    };
+    Some(button(ui, "play", &label, true).h(40.0).px(22.0)
+        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+            tx.instant();
+            crate::playback::play(s, id.clone(), title.clone(), sub.clone(), resume)
+        }))
 }
 
 fn seasons(s: &State, ui: &Ui, d: &Detail) -> El {
@@ -333,7 +365,10 @@ fn seasons(s: &State, ui: &Ui, d: &Detail) -> El {
         None | Some(Load::Loading) => status(ui, "Loading episodes…", false, crate::retry_detail),
         Some(Load::Failed(e)) => status(ui, e, true, crate::retry_detail),
         Some(Load::Ready(eps)) if eps.is_empty() => status(ui, "No episodes.", false, crate::retry_detail),
-        Some(Load::Ready(eps)) => eps.iter().fold(col().w_full().gap(18.0), |c, e| c.child(episode(s, ui, e))),
+        Some(Load::Ready(eps)) => {
+            let series = match &d.info { Load::Ready(i) => i.title.clone(), _ => String::new() };
+            eps.iter().fold(col().w_full().gap(18.0), |c, e| c.child(episode(s, ui, e, &series)))
+        }
     };
     col().w_full().px(32.0).pt(28.0).gap(18.0)
         .child(text("Episodes").font(H2).color(t.text))
@@ -341,7 +376,7 @@ fn seasons(s: &State, ui: &Ui, d: &Detail) -> El {
         .child(eps)
 }
 
-fn episode(s: &State, ui: &Ui, e: &Episode) -> El {
+fn episode(s: &State, ui: &Ui, e: &Episode, series: &str) -> El {
     let t = &ui.t;
     let (w, h) = (240.0, 135.0);
     let mut still = picture(s, ui, s.image_url("Primary", e.still.as_ref(), 480), &e.title)
@@ -362,7 +397,13 @@ fn episode(s: &State, ui: &Ui, e: &Episode) -> El {
     let mut meta = e.runtime.clone().unwrap_or_default();
     if e.played { meta = if meta.is_empty() { "Watched".into() } else { format!("{meta} · Watched") }; }
     else if let Some(p) = e.progress { meta = format!("{meta} · {}% watched", (p * 100.0).round()); }
-    row().key(format!("episode/{}", e.id)).w_full().gap(16.0)
+    let (id, series, name, resume) = (e.id.clone(), series.to_string(), e.title.clone(), if e.played { 0.0 } else { e.resume });
+    row().key(format!("episode/{}", e.id)).role("button").label(e.title.as_str()).focusable(true).w_full().gap(16.0)
+        .padding(6.0).radius(10.0).hover_fill(t.hover)
+        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+            tx.instant();
+            crate::playback::play(s, id.clone(), series.clone(), name.clone(), resume)
+        })
         .child(still)
         .child(col().gap(4.0).grow(1.0).shrink().min_w(0.0)
             .child(text(title).font(STRONG).color(t.text).truncate())
