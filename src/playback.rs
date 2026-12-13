@@ -392,7 +392,9 @@ pub fn stop(s: &mut State, tx: Option<&mut Tx>) {
                     let ms = body["MediaSourceId"].as_str().unwrap_or_default().to_string();
                     crate::downloads::queue_report(s, item, ms, body["PositionTicks"].as_i64().unwrap_or(0));
                 }),
-                Err(_) => {}
+                // The report didn't land (a busy server, an error): the player still closed and
+                // Home reappeared, so refetch it instead of leaving it stale.
+                Err(_) => h.update(move |s, _| crate::refresh_after_playback(s)),
             }
         }
     });
