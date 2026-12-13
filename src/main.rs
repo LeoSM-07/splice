@@ -1129,22 +1129,24 @@ fn poll(s: &mut State, _: f64, tx: &mut rune::Tx) -> bool {
     true
 }
 
-pub enum Pick { Tab(Tab), Item(Item), Refresh, SignOut }
+pub enum Pick { Tab(Tab), Item(Item), Refresh, SignOut, Profile(String) }
 
 /// One row of the palette.
 pub struct Row { pub key: String, pub group: &'static str, pub label: String, pub info: String, pub image: Option<(String, String)>, pub hash: Option<String>, pub pick: Pick }
 
-/// How well `it` matches `q` (lowercase): its name starts with it, a word in it does, or it's
-/// inside; `None` otherwise.
+/// How well a name matches `q` (lowercase): it starts with it, a word in it does, or it's inside;
+/// `None` otherwise.
+fn name_rank(name: &str, q: &str) -> Option<u8> {
+    let n = name.to_lowercase();
+    if n.starts_with(q) { Some(0) }
+    else if n.split(|c: char| !c.is_alphanumeric()).any(|w| w.starts_with(q)) { Some(1) }
+    else if n.contains(q) { Some(2) }
+    else { None }
+}
+
+/// How well `it` matches `q` (lowercase), by title and original title.
 fn rank(it: &Item, q: &str) -> Option<u8> {
-    let best = |name: &str| {
-        let n = name.to_lowercase();
-        if n.starts_with(q) { Some(0) }
-        else if n.split(|c: char| !c.is_alphanumeric()).any(|w| w.starts_with(q)) { Some(1) }
-        else if n.contains(q) { Some(2) }
-        else { None }
-    };
-    match (best(&it.title), best(&it.original)) { (Some(a), Some(b)) => Some(a.min(b)), (a, b) => a.or(b) }
+    match (name_rank(&it.title, q), name_rank(&it.original, q)) { (Some(a), Some(b)) => Some(a.min(b)), (a, b) => a.or(b) }
 }
 
 /// What's already known locally matching `q`: the library index, then anything loaded (Home
@@ -1200,6 +1202,21 @@ pub fn palette_results(s: &State) -> Vec<Row> {
             out.push(Row { key: format!("cmd/{label}"), group: "Go to", label: label.into(), info: info.into(), image: None, hash: None, pick });
         }
     }
+    // The signed-in profiles: local, so they are listed at once (empty query too) and never wait
+    // on the server. The one in use is marked; picking another is the account menu's switch.
+    let me = s.session.as_ref().map(|x| x.user_id.as_str());
+    let mut found: Vec<(u8, &profiles::Profile)> = s.profiles.list.iter()
+        .filter_map(|p| Some((if q.is_empty() { 0 } else { name_rank(&p.name, &q)? }, p)))
+        .collect();
+    found.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.name.to_lowercase().cmp(&b.1.name.to_lowercase())));
+    for (_, p) in found {
+        let current = me == Some(p.user_id.as_str()) || (me.is_none() && s.profiles.active.as_deref() == Some(p.user_id.as_str()));
+        out.push(Row {
+            key: format!("profile/{}", p.user_id), group: "Profiles", label: p.name.clone(),
+            info: if current { "Current profile" } else { "Profile" }.into(),
+            image: None, hash: None, pick: Pick::Profile(p.user_id.clone()),
+        });
+    }
     if q.chars().count() < MIN_QUERY { return out; }
     out.extend(item_rows(s, &q, &p.search.hits));
     out
@@ -1244,6 +1261,8 @@ fn choose(s: &mut State, pick: Pick, tx: &mut rune::Tx) {
         Pick::Item(it) => open_item(s, &it),
         Pick::Refresh => refresh(s),
         Pick::SignOut => sign_out(s),
+        // The same path the account menu takes, so the palette closes over a normal switch.
+        Pick::Profile(id) => profiles::switch(s, &id, Some(tx)),
     }
     let _ = tx;
 }
