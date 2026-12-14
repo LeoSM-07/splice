@@ -98,11 +98,19 @@ ALL_EPISODES = {s["Id"]: episodes(s["Id"]) for s in SERIES}
 def series_item(series_id):
     return next((s for s in SERIES if s["Id"] == series_id), None)
 
-def home():
+def home(enable_resumable=True):
+    """The three Home rows, shaped like a real server's.
+
+    NextUp follows Jellyfin's `enableResumable` (default true): a show whose episode is in
+    progress has that episode as its next-up episode, so it lands in both rows unless the
+    client asks for `enableResumable=false` as jellyfin-web does.
+    """
     resume = [dict(ALL_EPISODES["s1"][0]), dict(ALL_EPISODES["s2"][1])]
     for e, pos, pct in ((resume[0], 1_200_000_000, 40.0), (resume[1], 2_400_000_000, 80.0)):
         e["UserData"] = {"Played": False, "IsFavorite": False, "PlaybackPositionTicks": pos, "PlayedPercentage": pct}
-    next_up = [dict(ALL_EPISODES["s1"][1]), dict(ALL_EPISODES["s3"][0])]
+    next_up = [dict(ALL_EPISODES["s3"][0])]
+    if enable_resumable:
+        next_up.insert(0, resume[0])
     latest = [{"Items": MOVIES[:6] + SERIES[:2]}]
     return resume, next_up, latest
 
@@ -164,7 +172,9 @@ class Handler(BaseHTTPRequestHandler):
             resume, _, _ = home()
             return self.send_json({"Items": resume, "TotalRecordCount": len(resume)})
         if path == "/Shows/NextUp":
-            _, next_up, _ = home()
+            # Jellyfin binds query names case-insensitively; so does this.
+            flag = next((v[0] for k, v in query.items() if k.lower() == "enableresumable"), "true")
+            _, next_up, _ = home(flag.lower() != "false")
             return self.send_json({"Items": next_up, "TotalRecordCount": len(next_up)})
         if path == "/Items/Latest":
             return self.send_json(MOVIES[:6] + SERIES[:2])
