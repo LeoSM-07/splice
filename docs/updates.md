@@ -336,7 +336,7 @@ The spike makes the script release-ready without changing local behaviour:
 - `SpliceGitCommit`, `SpliceUpdateFeed`, `SpliceUpdatePublicKey`, and `SpliceUpdateChannel` are added
   to `Info.plist` when set, overriding the defaults checked into `macos/Info.plist`. The checked-in
   defaults point at this repository's latest release, so any bundle made by the script can check
-  for updates; a bare `cargo run` has no bundle and stays off unless the `SPLICE_RUNE_UPDATE_*`
+  for updates; a bare `cargo run` has no bundle and stays off unless the `SPLICE_UPDATE_*`
   environment variables are set.
 - `CODESIGN_IDENTITY` switches from ad-hoc to a Developer ID: nested dylibs are signed first with
   the identity and a timestamp, then the executable and the bundle with `--options runtime` and
@@ -405,7 +405,7 @@ rm update-key.pem                                                          # kee
 
 The public key is also checked into `macos/Info.plist` (`SpliceUpdatePublicKey`) so the app embeds
 it, and the feed (`SpliceUpdateFeed`) points at `releases/latest/download/latest.json`; both can be
-overridden at runtime with `SPLICE_RUNE_UPDATE_*` for testing.
+overridden at runtime with `SPLICE_UPDATE_*` for testing.
 
 The workflow uses OpenSSL 3 (`brew --prefix openssl@3`) for `pkeyutl -sign -rawin`; macOS's
 LibreSSL cannot sign Ed25519. In a hardened pipeline, install/pin that tool before secrets are in

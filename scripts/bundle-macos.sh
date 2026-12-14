@@ -62,9 +62,9 @@ set_plist() {
 set_plist SpliceGitCommit "$COMMIT"
 # The updater's feed and its Ed25519 public key are part of the bundle, not the binary, so a
 # release can rotate them without rebuilding every commit. Unset locally: updates stay off.
-FEED=${SPLICE_UPDATE_FEED:-${PLAYA_UPDATE_FEED:-}}
-PUBKEY=${SPLICE_UPDATE_PUBKEY:-${PLAYA_UPDATE_PUBKEY:-}}
-CHANNEL=${SPLICE_UPDATE_CHANNEL:-${PLAYA_UPDATE_CHANNEL:-}}
+FEED=${SPLICE_UPDATE_FEED:-}
+PUBKEY=${SPLICE_UPDATE_PUBKEY:-}
+CHANNEL=${SPLICE_UPDATE_CHANNEL:-}
 if [ -n "$FEED" ]; then set_plist SpliceUpdateFeed "$FEED"; fi
 if [ -n "$PUBKEY" ]; then set_plist SpliceUpdatePublicKey "$PUBKEY"; fi
 if [ -n "$CHANNEL" ]; then set_plist SpliceUpdateChannel "$CHANNEL"; fi

@@ -40,10 +40,6 @@ const MAX_ARCHIVE: u64 = 2 * 1024 * 1024 * 1024;
 pub const FEED_ENV: &str = "SPLICE_UPDATE_FEED";
 pub const KEY_ENV: &str = "SPLICE_UPDATE_PUBKEY";
 pub const CHANNEL_ENV: &str = "SPLICE_UPDATE_CHANNEL";
-/// Pre-rename names, still read so an existing development setup keeps working.
-const FEED_ENV_OLD: &str = "PLAYA_RUNE_UPDATE_FEED";
-const KEY_ENV_OLD: &str = "PLAYA_RUNE_UPDATE_PUBKEY";
-const CHANNEL_ENV_OLD: &str = "PLAYA_RUNE_UPDATE_CHANNEL";
 pub const CHANNEL: &str = "stable";
 
 /// What a configured feed needs: where the manifest lives, the key that signs it, and the
@@ -120,15 +116,15 @@ impl Updates {
 
 /// Whether the palette offers the check, and why not when it doesn't.
 pub fn config() -> Result<Config, &'static str> {
-    let feed = setting(FEED_ENV, FEED_ENV_OLD, "SpliceUpdateFeed", "PlayaUpdateFeed")
+    let feed = setting(FEED_ENV, "SpliceUpdateFeed")
         .ok_or("no update feed configured")?;
     if !(feed.starts_with("https://") || feed.starts_with("file://")) {
         return Err("the update feed must be HTTPS");
     }
-    let raw = setting(KEY_ENV, KEY_ENV_OLD, "SpliceUpdatePublicKey", "PlayaUpdatePublicKey")
+    let raw = setting(KEY_ENV, "SpliceUpdatePublicKey")
         .ok_or("no update public key configured")?;
     let key = decode_key(&raw).ok_or("the update public key is not a 32-byte Ed25519 key")?;
-    let channel = setting(CHANNEL_ENV, CHANNEL_ENV_OLD, "SpliceUpdateChannel", "PlayaUpdateChannel")
+    let channel = setting(CHANNEL_ENV, "SpliceUpdateChannel")
         .unwrap_or_else(|| CHANNEL.into());
     Ok(Config { feed, key, channel })
 }
@@ -137,15 +133,12 @@ pub fn config() -> Result<Config, &'static str> {
 pub fn enabled() -> bool { config().is_ok() }
 
 /// A runtime environment variable wins over the bundle's `Info.plist` and the compile-time value.
-/// Each lookup also accepts the pre-rename name.
-fn setting(env: &str, old_env: &str, plist_key: &str, old_plist_key: &str) -> Option<String> {
+fn setting(env: &str, plist_key: &str) -> Option<String> {
     std::env::var(env).ok().filter(|v| !v.trim().is_empty())
-        .or_else(|| std::env::var(old_env).ok().filter(|v| !v.trim().is_empty()))
         .or_else(|| plist_string(plist_key))
-        .or_else(|| plist_string(old_plist_key))
         .or_else(|| match env {
-            FEED_ENV => option_env!("SPLICE_UPDATE_FEED").or(option_env!("PLAYA_RUNE_UPDATE_FEED")).map(str::to_owned),
-            KEY_ENV => option_env!("SPLICE_UPDATE_PUBKEY").or(option_env!("PLAYA_RUNE_UPDATE_PUBKEY")).map(str::to_owned),
+            FEED_ENV => option_env!("SPLICE_UPDATE_FEED").map(str::to_owned),
+            KEY_ENV => option_env!("SPLICE_UPDATE_PUBKEY").map(str::to_owned),
             _ => None,
         })
         .map(|v| v.trim().to_owned())
@@ -163,8 +156,7 @@ pub fn running() -> Running {
         version,
         build: plist_string("CFBundleVersion").unwrap_or_default(),
         commit: plist_string("SpliceGitCommit")
-            .or_else(|| plist_string("PlayaGitCommit"))
-            .or_else(|| option_env!("SPLICE_GIT_COMMIT").or(option_env!("PLAYA_GIT_COMMIT")).map(str::to_owned))
+            .or_else(|| option_env!("SPLICE_GIT_COMMIT").map(str::to_owned))
             .unwrap_or_default(),
     }
 }
@@ -525,15 +517,15 @@ mod tests {
     /// End-to-end check against a live release, run only when pointed at one:
     ///
     /// ```sh
-    /// PLAYA_RUNE_UPDATE_TEST_FEED=https://example.com/latest.json \
-    /// PLAYA_RUNE_UPDATE_TEST_PUBKEY=<base64> \
-    ///   cargo test --bin playa-rune a_published_feed_verifies
+    /// SPLICE_UPDATE_TEST_FEED=https://example.com/latest.json \
+    /// SPLICE_UPDATE_TEST_PUBKEY=<base64> \
+    ///   cargo test --bin splice a_published_feed_verifies
     /// ```
     #[test]
     fn a_published_feed_verifies() {
         let (Ok(feed), Ok(key)) = (
-            std::env::var("PLAYA_RUNE_UPDATE_TEST_FEED"),
-            std::env::var("PLAYA_RUNE_UPDATE_TEST_PUBKEY"),
+            std::env::var("SPLICE_UPDATE_TEST_FEED"),
+            std::env::var("SPLICE_UPDATE_TEST_PUBKEY"),
         ) else {
             return;
         };
