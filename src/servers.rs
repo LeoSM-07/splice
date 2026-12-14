@@ -230,10 +230,9 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
 fn pick(s: &mut State, i: usize, tx: &mut Tx) {
     let Some(url) = s.profiles.servers.get(i).map(|v| v.url.clone()) else {
-        // "Manage servers…" is the Settings Servers section now.
+        // "Manage servers…" is the unified Accounts section now.
         s.servers.menu = None;
-        crate::settings::open_at(s, crate::settings::Section::Servers);
-        tx.instant();
+        crate::settings::open_on(s, crate::settings::Section::Accounts, Some(tx));
         tx.focus_when_shown(crate::view::TITLEBAR_BACK, false);
         return;
     };
@@ -265,8 +264,7 @@ pub fn menu(s: &State, ui: &Ui) -> Vec<El> {
         Some(popover::glyph(&icons::SERVER, t.text_secondary)), manage_lit, None,
         move |s: &mut State, tx: &mut Tx| {
             s.servers.menu = None;
-            crate::settings::open_at(s, crate::settings::Section::Servers);
-            tx.instant();
+            crate::settings::open_on(s, crate::settings::Section::Accounts, Some(tx));
             tx.focus_when_shown(crate::view::TITLEBAR_BACK, false);
         });
     // The pointer's highlight is the row's own hover fill; this only retires a keyboard choice
@@ -428,9 +426,9 @@ pub fn remove(s: &mut State, url: &str) {
     #[cfg(not(target_os = "ios"))]
     {
         if was_current && let Some(next) = next { profiles::switch_server(s, &next, None); }
-        // Removing a server is a Settings > Servers action, so Settings stays where it was.
+        // Removing a server is an Accounts action, so Settings stays where it was.
         s.screen = Screen::Settings;
-        crate::settings::open_at(s, crate::settings::Section::Servers);
+        crate::settings::open_at(s, crate::settings::Section::Accounts);
     }
 }
 
@@ -601,10 +599,9 @@ fn more(ui: &Ui, key: String, name: &str) -> El {
         .child(icon(&icons::MORE, 16.0).color(ui.t.text_secondary).a11y_hidden())
 }
 
-fn card(s: &State, ui: &Ui, i: usize, v: &profiles::Server) -> El {
+pub fn server_card(s: &State, ui: &Ui, i: usize, v: &profiles::Server) -> El {
     let t = &ui.t;
     let url = v.url.clone();
-    let current = s.profiles.current.as_deref() == Some(url.as_str());
 
     if s.servers.confirm_remove.as_deref() == Some(url.as_str()) {
         let u = url.clone();
@@ -674,17 +671,7 @@ fn card(s: &State, ui: &Ui, i: usize, v: &profiles::Server) -> El {
         return panel;
     }
 
-    let label = if current { format!("{} — current server", v.name) } else { format!("Switch to {}", v.name) };
-    let mut row = server_header(s, ui, i, v).role("button").label(label).focusable(true);
-    row = row.radius(12.0).fill(t.card).border(1.0, t.card_border);
-    if !current {
-        let u = url.clone();
-        row = row.hover_fill(t.hover).cursor(rune::Cursor::Pointer).on_press(move |s: &mut State, tx: &mut Tx| {
-            tx.color_motion(Spring::NONE);
-            profiles::switch_server(s, &u, Some(tx));
-        });
-    }
-    row
+    server_header(s, ui, i, v)
 }
 
 /// The "Add server" button the Servers page and its Settings section share. It opens the form
@@ -697,26 +684,4 @@ pub fn add_button(ui: &Ui) -> El {
             s.servers.error = None;
             tx.focus_when_shown("servers/add", false);
         })
-}
-
-/// One card per known server. Shared by the Servers page and its Settings section, so both show
-/// the same status dots, current badge and "…" menu.
-pub fn cards(s: &State, ui: &Ui) -> El {
-    let n = s.profiles.servers.len();
-    let mut list = col().w_full().gap(10.0);
-    for (i, v) in s.profiles.servers.iter().enumerate() { list = list.child(card(s, ui, i, v)); }
-    if n == 0 { list = list.child(text("No servers yet.").font(SMALL).color(ui.t.text_secondary)); }
-    list
-}
-
-/// The note under the cards: what removing a server does (and that downloads aren't affected on
-/// the desktop).
-pub fn note(ui: &Ui) -> El {
-    // Downloads are a native feature: the web build has none to keep.
-    let msg = if crate::DOWNLOADS {
-        "Each server keeps its own profiles. Downloads are saved on this Mac and stay if you remove a server."
-    } else {
-        "Each server keeps its own profiles."
-    };
-    text(msg).font(SMALL).color(ui.t.text_secondary).wrap()
 }

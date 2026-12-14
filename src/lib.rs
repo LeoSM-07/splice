@@ -96,7 +96,7 @@ pub enum Screen {
     Profiles,
     Settings,
     /// The iOS shell's phone-native server manager. The desktop's standalone screen is gone:
-    /// its content lives in Settings > Servers.
+    /// its content lives in Settings > Accounts.
     #[cfg(target_os = "ios")]
     Servers,
 }
@@ -1826,7 +1826,7 @@ pub fn palette_results(s: &State) -> Vec<Row> {
             Pick::CheckUpdates if updates => s.updates.info(),
             Pick::CheckUpdates => "No update feed".to_owned(),
             Pick::WhatsNew => "Release notes".to_owned(),
-            Pick::Settings => "Preferences".to_owned(),
+            Pick::Settings => "Accounts".to_owned(),
             Pick::Developer => "Refresh, clear cache".to_owned(),
             Pick::Refresh | Pick::ClearCache => "Developer Tools".to_owned(),
             _ => "Command".to_owned(),
@@ -1931,7 +1931,7 @@ fn choose(s: &mut State, pick: Pick, tx: &mut rune::Tx) {
         // The same path the account menu takes, so the palette closes over a normal switch.
         Pick::Profile(id) => profiles::switch(s, &id, Some(tx)),
         Pick::WhatsNew => changelog::open(s),
-        Pick::Settings => settings::open(s, Some(tx)),
+        Pick::Settings => settings::open_on(s, settings::Section::Accounts, Some(tx)),
         Pick::Developer | Pick::CheckUpdates => {}
     }
     let _ = tx;
@@ -1979,8 +1979,8 @@ fn on_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
     // first.
     if s.screen == Screen::Settings && s.menu.is_none()
         && matches!(ev.key, rune::Key::Escape | rune::Key::Command('[')) {
-        tx.instant();
         settings::close(s);
+        tx.animated();
         return true;
     }
     match ev.key {
@@ -2083,7 +2083,7 @@ fn run_desktop() {
                 eprintln!("splice: after {}", profiles::describe(s));
             }),
             ("who", |s| { s.sync = true; s.screen = Screen::Profiles; }),
-            // The server picker open. "Manage servers…" now opens Settings > Servers.
+            // The server picker open. "Manage servers…" now opens Settings > Accounts.
             ("server-menu", |s| {
                 s.sync = true;
                 s.screen = Screen::Profiles;
@@ -2210,7 +2210,7 @@ fn run_desktop() {
                 scene_session(s);
                 changelog::open(s);
             }),
-            // Settings: About, the Servers section (two servers), its "…" menu, and Accounts.
+            // Settings: About, the unified Accounts section (two servers), its "…" menu.
             ("settings-about", |s| {
                 scene_session(s);
                 settings::seed_demo(s);
@@ -2224,24 +2224,18 @@ fn run_desktop() {
                 s.session = None;
                 s.screen = Screen::Profiles;
             }),
-            ("settings-servers", |s| {
-                scene_session(s);
-                settings::seed_demo(s);
-                settings::open_at(s, settings::Section::Servers);
-                servers::refresh_reach(s);
-            }),
-            ("settings-servers-menu", |s| {
-                scene_session(s);
-                settings::seed_demo(s);
-                settings::open_at(s, settings::Section::Servers);
-                servers::refresh_reach(s);
-                settings::open_servers_menu(s, 0);
-            }),
             ("settings-accounts", |s| {
                 scene_session(s);
                 settings::seed_demo(s);
                 settings::open_at(s, settings::Section::Accounts);
                 profiles::want_all_avatars(s);
+            }),
+            ("settings-accounts-menu", |s| {
+                scene_session(s);
+                settings::seed_demo(s);
+                settings::open_at(s, settings::Section::Accounts);
+                servers::refresh_reach(s);
+                settings::open_servers_menu(s, 0);
             }),
         ],
         ..AppSpec::new(APP_NAME, (1100.0, 760.0), || unreachable!(), view::view)
