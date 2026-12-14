@@ -1281,34 +1281,170 @@ pub enum Pick { Tab(Tab), Item(Item), Refresh, SignOut, Profile(String), CheckUp
 /// One row of the palette.
 pub struct Row { pub key: String, pub group: &'static str, pub label: String, pub info: String, pub image: Option<(String, String)>, pub hash: Option<String>, pub pick: Pick, pub enabled: bool }
 
-/// How well a name matches `q` (lowercase): it starts with it, a word in it does, or it's inside;
-/// `None` otherwise.
-fn name_rank(name: &str, q: &str) -> Option<u8> {
-    let n = name.to_lowercase();
-    if n.starts_with(q) { Some(0) }
-    else if n.split(|c: char| !c.is_alphanumeric()).any(|w| w.starts_with(q)) { Some(1) }
-    else if n.contains(q) { Some(2) }
-    else { None }
+/// Fold one character to its plain lowercase form, so matching ignores case and the accents
+/// (é, ü, ł…) titles carry. Only the Latin ranges titles actually use are folded; anything else
+/// passes through.
+fn fold(c: char) -> char {
+    match c {
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' => 'a',
+        'ç' | 'ć' | 'č' => 'c',
+        'ď' | 'đ' => 'd',
+        'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => 'e',
+        'ğ' | 'ĝ' | 'ġ' | 'ģ' => 'g',
+        'ĥ' | 'ħ' => 'h',
+        'ì' | 'í' | 'î' | 'ï' | 'ī' | 'ĭ' | 'į' | 'ı' => 'i',
+        'ĵ' => 'j',
+        'ķ' => 'k',
+        'ĺ' | 'ļ' | 'ľ' | 'ł' => 'l',
+        'ñ' | 'ń' | 'ņ' | 'ň' => 'n',
+        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ŏ' | 'ő' => 'o',
+        'ŕ' | 'ŗ' | 'ř' => 'r',
+        'ś' | 'š' | 'ş' | 'ș' => 's',
+        'ţ' | 'ť' | 'ț' => 't',
+        'ù' | 'ú' | 'û' | 'ü' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => 'u',
+        'ŵ' => 'w',
+        'ý' | 'ÿ' | 'ŷ' => 'y',
+        'ź' | 'ż' | 'ž' => 'z',
+        'æ' => 'a',
+        'œ' => 'o',
+        'ß' => 's',
+        _ => c,
+    }
 }
 
-/// How well `it` matches `q` (lowercase), by title and original title.
-fn rank(it: &Item, q: &str) -> Option<u8> {
-    match (name_rank(&it.title, q), name_rank(&it.original, q)) { (Some(a), Some(b)) => Some(a.min(b)), (a, b) => a.or(b) }
+/// The form both sides of a match are compared in: lowercase, folded, combining marks dropped.
+fn normalize(s: &str) -> Vec<char> {
+    s.chars()
+        .flat_map(char::to_lowercase)
+        .map(fold)
+        .filter(|c| !matches!(*c as u32, 0x0300..=0x036F))
+        .collect()
+}
+
+/// One greedy subsequence pass over already-normalized text: the score of matching every `needle`
+/// character in order, or `None` if one is missing.
+fn score_subsequence(h: &[char], n: &[char]) -> Option<i32> {
+    if n.is_empty() { return Some(0); }
+    if n.len() > h.len() { return None; }
+
+    let (mut score, mut from, mut prev) = (0i32, 0usize, None::<usize>);
+    for &want in n {
+        let mut at = from;
+        while at < h.len() && h[at] != want { at += 1; }
+        if at == h.len() { return None; }
+        from = at + 1;
+
+        let boundary = at == 0 || !h[at - 1].is_alphanumeric();
+        let mut s = 8;
+        if at == 0 { s += 40; } else if boundary { s += 18; }
+        match prev {
+            Some(p) if p + 1 == at => s += 24,
+            Some(p) => s -= ((at - p - 1).min(8) as i32) * 3,
+            None if at > 0 => s -= (at.min(8) as i32) * 4,
+            None => {}
+        }
+        score += s;
+        prev = Some(at);
+    }
+
+    // Prefer an exact or contiguous match over one spread across the title, and a tighter title
+    // over a longer one that happens to contain the same letters.
+    if h.len() == n.len() && h == n { score += 60; }
+    else if h.starts_with(n) { score += 36; }
+    else if h.windows(n.len()).any(|w| w == n) { score += 18; }
+    score -= (h.len().saturating_sub(n.len()).min(40) / 4) as i32;
+    Some(score)
+}
+
+/// What one typo costs, in score: enough that a genuine match for the same query comes first.
+const TYPO_PENALTY: i32 = 150;
+
+/// The forgiving pass, tried only when the plain subsequence fails: one slip of the finger.
+/// Either two adjacent characters arrive swapped ("mdoern" for "modern"), or one character is
+/// wrong or extra ("moddern"), which dropping it repairs in both cases. Each candidate is scored
+/// like a normal match and then penalized, capped at zero so a repaired typo never outranks a
+/// plain one; the best repair wins.
+fn score_typo(h: &[char], n: &[char]) -> Option<i32> {
+    // A slip on a one- or two-letter query would erase most of it and match half the library.
+    if n.len() < 3 || h.len() + 1 < n.len() { return None; }
+    let mut best: Option<i32> = None;
+    let mut consider = |s: i32| {
+        let s = (s - TYPO_PENALTY).min(0);
+        best = Some(best.map_or(s, |b| b.max(s)));
+    };
+    for i in 0..n.len() - 1 {
+        if n[i] == n[i + 1] { continue; }
+        let mut swapped = n.to_vec();
+        swapped.swap(i, i + 1);
+        if let Some(s) = score_subsequence(h, &swapped).filter(|s| *s > 40) { consider(s); }
+    }
+    for i in 0..n.len() {
+        let mut dropped = n.to_vec();
+        dropped.remove(i);
+        if let Some(s) = score_subsequence(h, &dropped).filter(|s| *s > 40) { consider(s); }
+    }
+    best
+}
+
+/// How well `needle` matches `haystack`, higher is better, `None` when it doesn't. Case- and
+/// diacritic-insensitive, and a *subsequence*: characters in order with gaps allowed, so "leo"
+/// finds "Léo", "letitia" finds "Laetitia" and "mdfly" finds "Modern Family". Bonuses for a prefix
+/// match, matches at word boundaries and consecutive runs; penalties for gaps and leading skips.
+/// The greedy pass is linear in the haystack per needle character; only if it fails does the
+/// typo pass run, so ordinary matches stay cheap and rank ahead of repaired ones.
+pub(crate) fn fuzzy_score(haystack: &str, needle: &str) -> Option<i32> {
+    let h = normalize(haystack);
+    let n = normalize(needle);
+    if n.is_empty() { return Some(0); }
+    score_subsequence(&h, &n).or_else(|| score_typo(&h, &n))
+}
+
+/// Score tiers keep the ranking legible: a title match beats a year match, which beats a kind
+/// ("movie", "show") match, which beats a server-only suggestion.
+const TITLE_TIER: i32 = 10_000;
+const YEAR_TIER: i32 = 2_000;
+const KIND_TIER: i32 = 1_000;
+const SERVER_TIER: i32 = 100;
+
+fn kind_words(kind: &str) -> &'static str {
+    match kind { "Movie" => "movie film", "Series" => "show series tv", _ => "" }
+}
+
+/// How well a movie or show matches `q`: title (or original title), then year, then kind.
+fn item_score(it: &Item, q: &str) -> Option<i32> {
+    if let Some(s) = fuzzy_score(&it.title, q) { return Some(TITLE_TIER + s); }
+    if !it.original.is_empty() && let Some(s) = fuzzy_score(&it.original, q) { return Some(TITLE_TIER + s - 24); }
+    if !it.year.is_empty() && let Some(s) = fuzzy_score(&it.year, q) { return Some(YEAR_TIER + s.min(400)); }
+    let kinds = kind_words(&it.kind);
+    if !kinds.is_empty() && let Some(s) = fuzzy_score(kinds, q).filter(|s| *s >= 40) { return Some(KIND_TIER + s.min(400)); }
+    None
+}
+
+/// A hit only the server knows (Jellyfin matched an actor, say, or its index is wider): keep it,
+/// low, scored by how well its title fits or whether it plainly contains the query.
+fn server_score(it: &Item, q: &str) -> i32 {
+    let contains = !q.is_empty() && it.title.to_lowercase().contains(q);
+    SERVER_TIER + fuzzy_score(&it.title, q).map_or(0, |s| (s / 8).clamp(0, 80)) + i32::from(contains) * 30
+}
+
+/// Best first, then by title: the one order both search surfaces use.
+fn sort_matches(found: &mut [(i32, Item)]) {
+    found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.title.to_lowercase().cmp(&b.1.title.to_lowercase())));
 }
 
 /// What's already known locally matching `q`: the library index, then anything loaded (Home
 /// rows, grids, opened items), best matches first.
-fn local_matches(s: &State, q: &str) -> Vec<Item> {
+fn local_matches(s: &State, q: &str) -> Vec<(i32, Item)> {
     let mut seen = HashSet::new();
     let home = match &s.home { Some(Load::Ready(rows)) => rows.iter().flat_map(|r| r.1.iter()).collect::<Vec<_>>(), _ => vec![] };
     let grids = s.grids.values().filter_map(|g| match g { Load::Ready(g) => Some(g.items.iter()), _ => None }).flatten();
-    let mut found: Vec<(u8, Item)> = s.index.iter().chain(grids).chain(home)
+    let mut found: Vec<(i32, Item)> = s.index.iter().chain(grids).chain(home)
         .filter(|it| it.kind == "Movie" || it.kind == "Series")
-        .filter_map(|it| Some((rank(it, q)?, it.clone())))
+        .filter_map(|it| Some((item_score(it, q)?, it.clone())))
         .filter(|(_, it)| seen.insert(it.id.clone()))
         .collect();
-    found.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.title.to_lowercase().cmp(&b.1.title.to_lowercase())));
-    found.into_iter().map(|f| f.1).collect()
+    sort_matches(&mut found);
+    found
 }
 
 /// The downloaded items the offline searches look through: each movie, and one show per series
@@ -1346,23 +1482,14 @@ fn downloaded_items(s: &State) -> Vec<Item> {
     out
 }
 
-/// How well a downloaded item matches `q` (lowercase): the title (as `rank`), else its year or
-/// its kind ("movie", "show"), so "2019" and "movies" both find something.
-fn offline_rank(it: &Item, q: &str) -> Option<u8> {
-    if let Some(r) = rank(it, q) { return Some(r); }
-    if !it.year.is_empty() && it.year.to_lowercase().starts_with(q) { return Some(3); }
-    let kind = match it.kind.as_str() { "Movie" => "movie", "Series" => "show", _ => "" };
-    (!kind.is_empty() && kind.starts_with(q)).then_some(4)
-}
-
-/// What's downloaded matching `q`, best matches first. Offline, this is the whole search index:
-/// no server request is made.
-fn downloaded_matches(s: &State, q: &str) -> Vec<Item> {
-    let mut found: Vec<(u8, Item)> = downloaded_items(s).into_iter()
-        .filter_map(|it| Some((offline_rank(&it, q)?, it)))
+/// What's downloaded matching `q`, best matches first, fuzzily like the online index (title, year,
+/// kind). Offline, this is the whole search index: no server request is made.
+fn downloaded_matches(s: &State, q: &str) -> Vec<(i32, Item)> {
+    let mut found: Vec<(i32, Item)> = downloaded_items(s).into_iter()
+        .filter_map(|it| Some((item_score(&it, q)?, it)))
         .collect();
-    found.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.title.to_lowercase().cmp(&b.1.title.to_lowercase())));
-    found.into_iter().map(|f| f.1).collect()
+    sort_matches(&mut found);
+    found
 }
 
 /// The movies and shows matching `q`: local matches at once, the server's extra answers after
@@ -1371,12 +1498,16 @@ fn downloaded_matches(s: &State, q: &str) -> Vec<Item> {
 fn item_rows(s: &State, q: &str, hits: &Option<Result<Vec<Item>, String>>) -> Vec<Row> {
     let mut items = if s.offline { downloaded_matches(s, q) } else { local_matches(s, q) };
     if !s.offline && let Some(Ok(hits)) = hits {
-        let have: HashSet<String> = items.iter().map(|i| i.id.clone()).collect();
-        items.extend(hits.iter().filter(|h| !have.contains(&h.id) && rank(h, q).is_some()).cloned());
+        let have: HashSet<String> = items.iter().map(|(_, i)| i.id.clone()).collect();
+        for h in hits {
+            if have.contains(&h.id) || (h.kind != "Movie" && h.kind != "Series") { continue; }
+            items.push((server_score(h, q), h.clone()));
+        }
     }
+    sort_matches(&mut items);
     let mut out = Vec::new();
     for (group, kind, what) in [("Movies", "Movie", "Movie"), ("Shows", "Series", "Show")] {
-        for it in items.iter().filter(|i| i.kind == kind).take(6) {
+        for (_, it) in items.iter().filter(|(_, i)| i.kind == kind).take(6) {
             let info = if it.year.is_empty() { what.to_string() } else { format!("{} · {what}", it.year) };
             out.push(Row { key: format!("item/{}", it.id), group, label: it.title.clone(), info, image: it.image.clone(),
                 hash: it.image_hash.clone(), pick: Pick::Item(it.clone()), enabled: true });
@@ -1407,27 +1538,41 @@ pub fn palette_results(s: &State) -> Vec<Row> {
         ("Sign Out", Pick::SignOut),
     ]);
     let updates = update::enabled();
+    // Commands rank by the same fuzzy score as everything else; empty, they keep their order.
+    let mut ranked: Vec<(i32, &'static str, Pick)> = Vec::new();
     for (label, pick) in commands {
-        if q.is_empty() || label.to_lowercase().starts_with(&q) {
-            let info = match &pick {
-                Pick::Tab(_) => "Page".to_owned(),
-                Pick::CheckUpdates if updates => s.updates.info(),
-                Pick::CheckUpdates => "No update feed".to_owned(),
-                _ => "Command".to_owned(),
-            };
-            // The update row still says what it would do, dimmed, when no feed is configured.
-            let enabled = !matches!(pick, Pick::CheckUpdates) || updates;
-            out.push(Row { key: format!("cmd/{label}"), group: "Go to", label: label.into(), info, image: None, hash: None, pick, enabled });
-        }
+        let score = if q.is_empty() { Some(0) } else { fuzzy_score(label, &q) };
+        let Some(score) = score else { continue };
+        ranked.push((score, label, pick));
+    }
+    if !q.is_empty() {
+        ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+    }
+    for (_, label, pick) in ranked {
+        let info = match &pick {
+            Pick::Tab(_) => "Page".to_owned(),
+            Pick::CheckUpdates if updates => s.updates.info(),
+            Pick::CheckUpdates => "No update feed".to_owned(),
+            _ => "Command".to_owned(),
+        };
+        // The update row still says what it would do, dimmed, when no feed is configured.
+        let enabled = !matches!(pick, Pick::CheckUpdates) || updates;
+        out.push(Row { key: format!("cmd/{label}"), group: "Go to", label: label.into(), info, image: None, hash: None, pick, enabled });
     }
     // The signed-in profiles: local, so they are listed at once (empty query too) and never wait
     // on the server. The one in use is marked; picking another is the account menu's switch.
     let me = s.session.as_ref().map(|x| x.user_id.as_str());
     // Stored order (the one dragged on "Who's watching?") decides ties and the empty query.
-    let mut found: Vec<(u8, usize, &profiles::Profile)> = s.profiles.list().iter().enumerate()
-        .filter_map(|(at, p)| Some((if q.is_empty() { 0 } else { name_rank(&p.name, &q)? }, at, p)))
+    let mut found: Vec<(i32, usize, &profiles::Profile)> = s.profiles.list().iter().enumerate()
+        .filter_map(|(at, p)| Some((if q.is_empty() { 0 } else { fuzzy_score(&p.name, &q)? }, at, p)))
         .collect();
-    found.sort_by_key(|(rank, at, _)| (*rank, *at));
+    if q.is_empty() {
+        found.sort_by_key(|(_, at, _)| *at);
+    } else {
+        found.sort_by(|a, b| b.0.cmp(&a.0)
+            .then_with(|| a.2.name.to_lowercase().cmp(&b.2.name.to_lowercase()))
+            .then_with(|| a.1.cmp(&b.1)));
+    }
     for (_, _, p) in found {
         let current = me == Some(p.user_id.as_str()) || (me.is_none() && s.profiles.active() == Some(p.user_id.as_str()));
         out.push(Row {
@@ -1715,4 +1860,44 @@ fn main() {
             if s.offline { tx.animated(); downloads::check_now(s); } else { refresh_home(s) }
         })
         .run();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fuzzy_score;
+
+    #[test]
+    fn accents_fold() {
+        for (name, query) in [("Léo", "leo"), ("José", "jose"), ("Café", "cafe"), ("Amélie", "amelie"), ("Łukasz", "lukasz")] {
+            assert!(fuzzy_score(name, query).is_some(), "{query:?} should find {name:?}");
+        }
+    }
+
+    #[test]
+    fn subsequence_skips_letters() {
+        for (name, query) in [("Laetitia", "letitia"), ("Modern Family", "mdfly"), ("Gilmore Girls", "gg")] {
+            assert!(fuzzy_score(name, query).is_some(), "{query:?} should find {name:?}");
+        }
+    }
+
+    #[test]
+    fn one_typo_is_repaired() {
+        for (name, query) in [("Modern", "mdoern"), ("Modern Family", "moddern"), ("Laetitia", "aletitia")] {
+            assert!(fuzzy_score(name, query).is_some(), "{query:?} should still find {name:?}");
+        }
+    }
+
+    #[test]
+    fn genuine_matches_rank_above_typos() {
+        let exact = fuzzy_score("Modern", "modern").unwrap();
+        let typo = fuzzy_score("Modern", "mdoern").unwrap();
+        assert!(exact > typo, "exact {exact} should beat typo {typo}");
+    }
+
+    #[test]
+    fn no_typo_pass_on_short_or_absent() {
+        assert_eq!(fuzzy_score("Modern", "mz"), None);
+        assert_eq!(fuzzy_score("Modern Family", "zzz"), None);
+        assert_eq!(fuzzy_score("Modern", ""), Some(0));
+    }
 }
