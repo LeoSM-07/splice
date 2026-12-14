@@ -114,6 +114,11 @@ if [[ ! -f $hls_cache ]] || [[ $(sha256_file "$hls_cache") != "$hls_sha256" ]]; 
 fi
 cp "$hls_cache" "$out/hls.light.min.js"
 
+# Third-party notices, served at /THIRD-PARTY-NOTICES.txt; absent until the notices file is generated.
+if [[ -f THIRD-PARTY-NOTICES.txt ]]; then
+    cp THIRD-PARTY-NOTICES.txt "$out/THIRD-PARTY-NOTICES.txt"
+fi
+
 cat > "$out/index.html" <<'HTML'
 <!doctype html>
 <html lang="en">

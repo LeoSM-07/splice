@@ -5,6 +5,7 @@
 #   Splice-X.Y.Z-macos-arm64.dmg   the download people double-click
 #   latest.json / latest.json.sig  the update manifest and its Ed25519 signature
 #   appcast.xml                    the same release for Sparkle-compatible clients
+#   LICENSE, THIRD-PARTY-NOTICES.txt  licence texts (when present at the repo root)
 #   SHA256SUMS                     every asset above
 #
 # Nothing here hardcodes the bundle's name, executable, or identifier: the build job discovers
@@ -167,6 +168,12 @@ jobs:
           NAME="${ASSET}-${VERSION}-macos-arm64.zip"
           mkdir -p dist
           ditto -c -k --sequesterRsrc --keepParent "target/bundle/"*.app "dist/$NAME"
+          cp LICENSE "dist/LICENSE"
+          if [ -f THIRD-PARTY-NOTICES.txt ]; then
+            cp THIRD-PARTY-NOTICES.txt "dist/THIRD-PARTY-NOTICES.txt"
+          else
+            echo "::warning title=Missing notices::THIRD-PARTY-NOTICES.txt is not at the repository root; the release will omit it."
+          fi
 
       - uses: actions/upload-artifact@v7
         with:
@@ -486,7 +493,11 @@ jobs:
           set -eu
           cd dist
           rm -f SHA256SUMS
-          shasum -a 256 "${ASSET}"-* latest.json latest.json.sig appcast.xml > SHA256SUMS
+          extra=""
+          if [ -f LICENSE ]; then extra="$extra LICENSE"; fi
+          if [ -f THIRD-PARTY-NOTICES.txt ]; then extra="$extra THIRD-PARTY-NOTICES.txt"; fi
+          # shellcheck disable=SC2086 # known local file names
+          shasum -a 256 "${ASSET}"-* latest.json latest.json.sig appcast.xml $extra > SHA256SUMS
           cat SHA256SUMS
 
       - uses: actions/upload-artifact@v7
@@ -536,6 +547,9 @@ jobs:
             CHANGELOG.md > dist/release-notes.md
           cd dist
           ASSETS="${ASSET}-${VERSION}-macos-arm64.zip ${ASSET}-${VERSION}-macos-arm64.dmg latest.json latest.json.sig appcast.xml SHA256SUMS"
+          for f in LICENSE THIRD-PARTY-NOTICES.txt; do
+            if [ -f "$f" ]; then ASSETS="$ASSETS $f"; fi
+          done
           # Draft first: every asset exists before `latest` moves, so a half-uploaded release is
           # never what releases/latest/download/latest.json serves.
           if ! gh release view "$TAG" >/dev/null 2>&1; then
