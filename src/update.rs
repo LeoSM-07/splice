@@ -5,13 +5,13 @@
 //! notes, and one archive per target with the archive's size and SHA-256. The signature is
 //! Ed25519 over the exact bytes of `latest.json`, made by a key that exists only in the release
 //! workflow's protected environment; the public half is stamped into the app's `Info.plist`
-//! (`PlayaUpdatePublicKey`). A compromised release asset therefore cannot become an update:
+//! (`SpliceUpdatePublicKey`). A compromised release asset therefore cannot become an update:
 //! neither a swapped manifest nor a swapped archive passes both this check and the Developer ID
 //! check the downloader does before swapping the bundle in.
 //!
-//! Updates stay off until a feed is configured: `PLAYA_RUNE_UPDATE_FEED` at runtime (or
-//! `PlayaUpdateFeed` in `Info.plist`), plus `PLAYA_RUNE_UPDATE_PUBKEY`/`PlayaUpdatePublicKey`.
-//! `PLAYA_RUNE_UPDATE_CHANNEL` (default `stable`) must match the manifest's channel.
+//! Updates stay off until a feed is configured: `SPLICE_UPDATE_FEED` at runtime (or
+//! `SpliceUpdateFeed` in `Info.plist`), plus `SPLICE_UPDATE_PUBKEY`/`SpliceUpdatePublicKey`.
+//! `SPLICE_UPDATE_CHANNEL` (default `stable`) must match the manifest's channel.
 //!
 //! This module is the check half of the updater: fetch, verify, compare, and say what is newer.
 //! Downloading, verifying the bundle's code signature, staging beside the install, swapping with
@@ -29,7 +29,7 @@ use crate::State;
 use rune::Tx;
 
 /// The app this feed serves; a manifest for anything else is refused.
-const APP_ID: &str = "app.playa.rune";
+const APP_ID: &str = "app.splice.desktop";
 const SCHEMA: u32 = 1;
 /// A manifest is a few kilobytes; anything near this is a mistake or an attack.
 const MAX_MANIFEST: u64 = 128 * 1024;
@@ -37,9 +37,9 @@ const MAX_SIGNATURE: u64 = 4 * 1024;
 /// No archive of this app should approach this; a larger one fails closed.
 const MAX_ARCHIVE: u64 = 2 * 1024 * 1024 * 1024;
 
-pub const FEED_ENV: &str = "PLAYA_RUNE_UPDATE_FEED";
-pub const KEY_ENV: &str = "PLAYA_RUNE_UPDATE_PUBKEY";
-pub const CHANNEL_ENV: &str = "PLAYA_RUNE_UPDATE_CHANNEL";
+pub const FEED_ENV: &str = "SPLICE_UPDATE_FEED";
+pub const KEY_ENV: &str = "SPLICE_UPDATE_PUBKEY";
+pub const CHANNEL_ENV: &str = "SPLICE_UPDATE_CHANNEL";
 pub const CHANNEL: &str = "stable";
 
 /// What a configured feed needs: where the manifest lives, the key that signs it, and the
@@ -116,13 +116,16 @@ impl Updates {
 
 /// Whether the palette offers the check, and why not when it doesn't.
 pub fn config() -> Result<Config, &'static str> {
-    let feed = setting(FEED_ENV, "PlayaUpdateFeed").ok_or("no update feed configured")?;
+    let feed = setting(FEED_ENV, "SpliceUpdateFeed")
+        .ok_or("no update feed configured")?;
     if !(feed.starts_with("https://") || feed.starts_with("file://")) {
         return Err("the update feed must be HTTPS");
     }
-    let raw = setting(KEY_ENV, "PlayaUpdatePublicKey").ok_or("no update public key configured")?;
+    let raw = setting(KEY_ENV, "SpliceUpdatePublicKey")
+        .ok_or("no update public key configured")?;
     let key = decode_key(&raw).ok_or("the update public key is not a 32-byte Ed25519 key")?;
-    let channel = setting(CHANNEL_ENV, "PlayaUpdateChannel").unwrap_or_else(|| CHANNEL.into());
+    let channel = setting(CHANNEL_ENV, "SpliceUpdateChannel")
+        .unwrap_or_else(|| CHANNEL.into());
     Ok(Config { feed, key, channel })
 }
 
@@ -134,8 +137,8 @@ fn setting(env: &str, plist_key: &str) -> Option<String> {
     std::env::var(env).ok().filter(|v| !v.trim().is_empty())
         .or_else(|| plist_string(plist_key))
         .or_else(|| match env {
-            FEED_ENV => option_env!("PLAYA_RUNE_UPDATE_FEED").map(str::to_owned),
-            KEY_ENV => option_env!("PLAYA_RUNE_UPDATE_PUBKEY").map(str::to_owned),
+            FEED_ENV => option_env!("SPLICE_UPDATE_FEED").map(str::to_owned),
+            KEY_ENV => option_env!("SPLICE_UPDATE_PUBKEY").map(str::to_owned),
             _ => None,
         })
         .map(|v| v.trim().to_owned())
@@ -152,13 +155,13 @@ pub fn running() -> Running {
     Running {
         version,
         build: plist_string("CFBundleVersion").unwrap_or_default(),
-        commit: plist_string("PlayaGitCommit")
-            .or_else(|| option_env!("PLAYA_GIT_COMMIT").map(str::to_owned))
+        commit: plist_string("SpliceGitCommit")
+            .or_else(|| option_env!("SPLICE_GIT_COMMIT").map(str::to_owned))
             .unwrap_or_default(),
     }
 }
 
-/// `.../PlayaRune.app/Contents/Info.plist` for the running executable, when there is one.
+/// `.../Splice.app/Contents/Info.plist` for the running executable, when there is one.
 fn bundle_plist() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let contents = exe.parent()?.parent()?;
@@ -389,7 +392,7 @@ fn fetch(url: &str, cap: u64) -> Result<Vec<u8>, String> {
     }
     let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(20)).build();
     let response = agent.get(url)
-        .set("User-Agent", concat!("PlayaRune/", env!("CARGO_PKG_VERSION")))
+        .set("User-Agent", concat!("Splice/", env!("CARGO_PKG_VERSION")))
         .call()
         .map_err(|e| format!("couldn't reach the update feed ({e})"))?;
     let mut bytes = Vec::new();
@@ -495,9 +498,9 @@ mod tests {
     #[test]
     fn a_signed_manifest_offers_the_archive() {
         // Generated once with `openssl genpkey -algorithm ed25519`; signed with `pkeyutl -rawin`.
-        const KEY: &str = "prR11AAZ1N2fKDUGkE50IuI9NDwO7ir8d19OX2nazTg=";
-        const SIG: &str = "jZVjQySHP5VCvimBepUu56GEErMVQrVNcVQEi5/BzjgwizIgUfqjEwfrfAVxkdwf1CAQDl9TF0qatZ9s9cKLBg==";
-        const JSON: &[u8] = br#"{"schema":1,"app":"app.playa.rune","channel":"stable","version":"0.2.0","build":"42","notes_url":"https://example.com/notes","targets":{"macos-arm64":{"url":"https://example.com/PlayaRune-0.2.0-macos-arm64.zip","size":123,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}}"#;
+        const KEY: &str = "0ss3AiMYeFPXK4emtfFwUGxfWt4pbFOubbnTzCp/YGA=";
+        const SIG: &str = "4IlGLNghIkoc9tyvHOT40BsnqLdndwxfqftWZYjqktBV2/Aw22gX7IqkeN6HJlw/NK70Lk2bcp+4iaUv758PBA==";
+        const JSON: &[u8] = br#"{"schema":1,"app":"app.splice.desktop","channel":"stable","version":"0.2.0","build":"42","notes_url":"https://example.com/notes","targets":{"macos-arm64":{"url":"https://example.com/Splice-0.2.0-macos-arm64.zip","size":123,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}}"#;
         let config = Config { feed: "file:///unused".into(), key: decode_key(KEY).unwrap(), channel: "stable".into() };
         let Outcome::Available(update) = check_manifest(JSON, SIG.as_bytes(), &config).unwrap() else {
             panic!("expected an available update");
@@ -509,6 +512,32 @@ mod tests {
         let mut tampered = JSON.to_vec();
         tampered[20] ^= 1;
         assert!(check_manifest(&tampered, SIG.as_bytes(), &config).is_err());
+    }
+
+    /// End-to-end check against a live release, run only when pointed at one:
+    ///
+    /// ```sh
+    /// SPLICE_UPDATE_TEST_FEED=https://example.com/latest.json \
+    /// SPLICE_UPDATE_TEST_PUBKEY=<base64> \
+    ///   cargo test --bin splice a_published_feed_verifies
+    /// ```
+    #[test]
+    fn a_published_feed_verifies() {
+        let (Ok(feed), Ok(key)) = (
+            std::env::var("SPLICE_UPDATE_TEST_FEED"),
+            std::env::var("SPLICE_UPDATE_TEST_PUBKEY"),
+        ) else {
+            return;
+        };
+        let config = Config {
+            feed,
+            key: decode_key(&key).expect("the test key is 32-byte base64"),
+            channel: CHANNEL.into(),
+        };
+        match check_feed(&config).expect("the published feed verifies") {
+            Outcome::Current(version) => assert!(version.starts_with(env!("CARGO_PKG_VERSION")), "{version}"),
+            Outcome::Available(update) => panic!("a newer release than this build: {}", update.version),
+        }
     }
 
     fn hex(s: &str) -> Vec<u8> {

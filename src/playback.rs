@@ -200,10 +200,10 @@ fn start(
     });
     load_meta(s, instance, item_id.clone());
     if let Some((path, media_source_id, subs)) = local {
-        if std::env::var_os("PLAYA_DEBUG").is_some() { eprintln!("playa: playing from disk {path}"); }
+        if api::env_os("SPLICE_DEBUG").is_some() { eprintln!("splice: playing from disk {path}"); }
         let pb = Playback {
             item_id, url: path, media_source_id,
-            play_session_id: format!("playa-{instance}-{}", std::process::id()),
+            play_session_id: format!("splice-{instance}-{}", std::process::id()),
             transcode: false, streams: Vec::new(),
         };
         begin(s, instance, Ok(pb), subs);
@@ -219,8 +219,8 @@ fn start(
     };
     let handle = s.handle.clone();
     std::thread::spawn(move || {
-        if std::env::var_os("PLAYA_DEBUG").is_some() {
-            eprintln!("playa: playback info {item_id} cap={} start={resume:.1}", opts.max_bitrate);
+        if api::env_os("SPLICE_DEBUG").is_some() {
+            eprintln!("splice: playback info {item_id} cap={} start={resume:.1}", opts.max_bitrate);
         }
         let r = api::playback(&session, &item_id, &opts);
         let Some(h) = handle else { return };
@@ -243,7 +243,7 @@ pub fn set_quality(s: &mut State, bits: u32) {
     let (queue, open, full) = (p.queue.clone(), p.queue_open, p.full_screen);
     let (audio, sub) = picks(p);
     let source = p.pb.as_ref().map(|pb| pb.media_source_id.clone());
-    if std::env::var_os("PLAYA_DEBUG").is_some() { eprintln!("playa: quality {} at {at:.1}s", quality(bits).name); }
+    if api::env_os("SPLICE_DEBUG").is_some() { eprintln!("splice: quality {} at {at:.1}s", quality(bits).name); }
     start(s, item_id, title, subtitle, at, audio, sub, source);
     if let Some(n) = s.playing.as_mut() {
         n.queue = queue;
@@ -312,7 +312,7 @@ fn begin(s: &mut State, instance: u64, r: Result<Playback, String>, sub_files: V
                 url: pb.url.clone(),
                 start: p.resume,
                 title: p.title.clone(),
-                silent: std::env::var_os("PLAYA_TEST_SILENT").is_some(),
+                silent: api::env_os("SPLICE_TEST_SILENT").is_some(),
                 sub_files,
             };
             let started = mpv::Player::start(opts, p.surface.clone(), move |ev| {
@@ -338,7 +338,7 @@ fn load_meta(s: &mut State, instance: u64, item_id: String) {
     std::thread::spawn(move || {
         let meta = match papi::meta(&session, &item_id) {
             Ok(m) => m,
-            Err(e) => { eprintln!("playa: item meta: {e}"); return; }
+            Err(e) => { eprintln!("splice: item meta: {e}"); return; }
         };
         let series = meta.series_id.clone();
         h.update(move |s, _| {
@@ -354,7 +354,7 @@ fn load_meta(s: &mut State, instance: u64, item_id: String) {
                 let Some(p) = s.playing.as_mut().filter(|p| p.instance == instance) else { return };
                 if p.queue != eps { p.queue = eps; }
             }),
-            Err(e) => eprintln!("playa: series episodes: {e}"),
+            Err(e) => eprintln!("splice: series episodes: {e}"),
         }
     });
 }
@@ -398,7 +398,7 @@ pub fn toggle_favorite(s: &mut State) {
     let (id, on, instance) = (p.item_id.clone(), p.favorite, p.instance);
     std::thread::spawn(move || {
         if let Err(e) = papi::set_favorite(&session, &id, on) {
-            eprintln!("playa: favourite: {e}");
+            eprintln!("splice: favourite: {e}");
             h.update(move |s, _| if let Some(p) = s.playing.as_mut().filter(|p| p.instance == instance) { p.favorite = !on });
         }
     });
@@ -457,8 +457,8 @@ fn on_event(s: &mut State, instance: u64, ev: Event, tx: &mut Tx) {
     let Some(p) = s.playing.as_mut().filter(|p| p.instance == instance) else { return };
     match ev {
         Event::Changed(snap) => {
-            if std::env::var_os("PLAYA_DEBUG").is_some() {
-                eprintln!("playa: t={:.2}/{:.1} paused={} tracks={}", snap.time, snap.duration, snap.paused, snap.tracks.len());
+            if api::env_os("SPLICE_DEBUG").is_some() {
+                eprintln!("splice: t={:.2}/{:.1} paused={} tracks={}", snap.time, snap.duration, snap.paused, snap.tracks.len());
             }
             p.snap = snap;
             let what = if !p.started && p.snap.loaded {
@@ -508,9 +508,9 @@ fn report(s: &mut State, path: &'static str, event: Option<&str>) {
     if let Some(e) = event { body["EventName"] = json!(e); }
     let handle = s.handle.clone();
     std::thread::spawn(move || {
-        if std::env::var_os("PLAYA_DEBUG").is_some() { eprintln!("playa: report {path} {}", body["PositionTicks"]); }
+        if api::env_os("SPLICE_DEBUG").is_some() { eprintln!("splice: report {path} {}", body["PositionTicks"]); }
         if let Err(e) = api::report(&session, path, body) {
-            eprintln!("playa: report {path}: {e}");
+            eprintln!("splice: report {path}: {e}");
             // A report that couldn't reach the server is an outage signal too; the shell swaps
             // behind the player, which keeps playing what it already has.
             if api::unreachable(&e) && let Some(h) = handle {
@@ -546,7 +546,7 @@ pub fn stop(s: &mut State, tx: Option<&mut Tx>) {
         if let (Some(session), Some(ps)) = (&session, encoding) { api::stop_transcode(session, &ps); }
         if let (Some(session), Some(body)) = (session, stopped) {
             let r = api::report(&session, "Playing/Stopped", body.clone());
-            if let Err(e) = &r { eprintln!("playa: report stopped: {e}"); }
+            if let Err(e) = &r { eprintln!("splice: report stopped: {e}"); }
             let Some(h) = handle else { return };
             let item = body["ItemId"].as_str().unwrap_or_default().to_string();
             match r {
@@ -612,7 +612,7 @@ pub const SPEEDS: [f64; 6] = [0.5, 1.0, 1.5, 2.0, 2.5, 3.0];
 
 /// Player keys: Space, ←/→ (the skip lengths), ↑/↓ (volume), F, M, S/D (speed ∓0.5×), R (1×), Escape.
 pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if std::env::var_os("PLAYA_DEBUG").is_some() { eprintln!("playa: key {:?}", ev.key); }
+    if api::env_os("SPLICE_DEBUG").is_some() { eprintln!("splice: key {:?}", ev.key); }
     if s.playing.is_none() || ev.mods.cmd || ev.mods.ctrl { return false; }
     let speed = s.playing.as_ref().map_or(1.0, |p| p.snap.speed);
     let volume = s.playing.as_ref().map_or(100.0, |p| p.snap.volume);

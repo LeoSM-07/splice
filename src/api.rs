@@ -3,13 +3,25 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::path::PathBuf;
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::{Path, PathBuf};
 
-const CLIENT: &str = "Playa Rune";
+const CLIENT: &str = "Splice";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-/// Page size for library grids (`PLAYA_PAGE` overrides, for testing paging).
+
+/// An environment variable as a string.
+pub(crate) fn env_var(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
+
+/// An environment variable read as a flag/OS string.
+pub(crate) fn env_os(name: &str) -> Option<std::ffi::OsString> {
+    std::env::var_os(name)
+}
+
+/// Page size for library grids (`SPLICE_PAGE` overrides, for testing paging).
 pub fn page() -> usize {
-    std::env::var("PLAYA_PAGE").ok().and_then(|v| v.parse().ok()).unwrap_or(100)
+    env_var("SPLICE_PAGE").and_then(|v| v.parse().ok()).unwrap_or(100)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -466,7 +478,7 @@ const DIRECT_AUDIO: &str = "aac,ac3,eac3,dts,truehd,mlp,flac,alac,mp1,mp2,mp3,op
 fn device_profile(o: &StreamOpts) -> Value {
     let cap = if o.max_bitrate == 0 { NO_BITRATE_LIMIT } else { o.max_bitrate };
     let mut profile = json!({
-        "Name": "Playa Rune",
+        "Name": crate::APP_NAME,
         "MaxStreamingBitrate": cap,
         "MaxStaticBitrate": cap,
         "MusicStreamingTranscodingBitrate": 320_000,
@@ -681,17 +693,56 @@ fn new_device_id() -> String {
     // A page has no process id; a random suffix keeps two tabs from sharing a device id.
     #[cfg(target_arch = "wasm32")]
     let stamp = format!("{:x}{:x}", js_sys::Date::now() as u64, (js_sys::Math::random() * 1e12) as u64);
-    format!("playa-rune-{stamp}")
+    format!("splice-{stamp}")
 }
 
 // ── Saved session ──────────────────────────────────────────────────────────────────────
 
-/// The app's support directory (`PLAYA_RUNE_HOME` overrides it). Unused on the web, where
-/// `store` keeps the same blobs in `localStorage`.
+/// The pre-rename support directory, moved on first use so installs keep their data.
+#[cfg(not(target_arch = "wasm32"))]
+const LEGACY_SUPPORT_DIR: &str = "playa-rune";
+
+/// The app's support directory (`SPLICE_HOME` overrides it).
+/// An install from before the rename is moved into place on first use. Unused on the web,
+/// where `store` keeps the same blobs in `localStorage`.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn support_dir() -> PathBuf {
-    std::env::var_os("PLAYA_RUNE_HOME").map(PathBuf::from).unwrap_or_else(|| {
-        PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("Library/Application Support/playa-rune")
-    })
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        if let Some(dir) = std::env::var_os("SPLICE_HOME") {
+            return PathBuf::from(dir);
+        }
+        let support = PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+            .join("Library/Application Support");
+        let dir = support.join("Splice");
+        migrate_dir(&support.join(LEGACY_SUPPORT_DIR), &dir);
+        dir
+    }).clone()
+}
+
+/// Moves the pre-rename support directory into place, or copies what the new one doesn't have
+/// when a move isn't possible (or the new directory already exists).
+#[cfg(not(target_arch = "wasm32"))]
+fn migrate_dir(old: &Path, new: &Path) {
+    if !old.is_dir() { return; }
+    if let Some(parent) = new.parent() { let _ = std::fs::create_dir_all(parent); }
+    if std::fs::rename(old, new).is_ok() { return; }
+    copy_missing(old, new);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn copy_missing(from: &Path, to: &Path) {
+    let Ok(entries) = std::fs::read_dir(from) else { return };
+    let _ = std::fs::create_dir_all(to);
+    for entry in entries.flatten() {
+        let src = entry.path();
+        let dst = to.join(entry.file_name());
+        match entry.file_type() {
+            Ok(t) if t.is_dir() => copy_missing(&src, &dst),
+            Ok(t) if t.is_file() && !dst.exists() => { let _ = std::fs::copy(&src, &dst); }
+            _ => {}
+        }
+    }
 }
 
 pub fn load_session() -> Option<Session> {
@@ -709,4 +760,45 @@ pub fn me(s: &Session) -> Result<(String, Option<String>), String> {
 /// A user's avatar, square, `size` pixels.
 pub fn user_image_url(server: &str, user_id: &str, tag: &str, size: u32) -> String {
     format!("{server}/Users/{user_id}/Images/Primary?tag={tag}&fillWidth={size}&fillHeight={size}&quality=90")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("splice-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn the_old_support_directory_moves_or_merges() {
+        let root = scratch("migrate");
+        let old = root.join(LEGACY_SUPPORT_DIR);
+        let new = root.join("Splice");
+        std::fs::create_dir_all(old.join("cache")).unwrap();
+        std::fs::write(old.join("profiles.json"), b"old").unwrap();
+        std::fs::write(old.join("cache").join("entry"), b"cache").unwrap();
+
+        migrate_dir(&old, &new);
+        assert!(!old.exists());
+        assert_eq!(std::fs::read(new.join("profiles.json")).unwrap(), b"old");
+        assert_eq!(std::fs::read(new.join("cache").join("entry")).unwrap(), b"cache");
+
+        // A new directory that already exists keeps its files and gains the old ones it lacks.
+        let old = root.join(format!("{LEGACY_SUPPORT_DIR}-2"));
+        let new = root.join("Splice-2");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("profiles.json"), b"old").unwrap();
+        std::fs::write(old.join("downloads"), b"media").unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        std::fs::write(new.join("profiles.json"), b"new").unwrap();
+
+        migrate_dir(&old, &new);
+        assert_eq!(std::fs::read(new.join("profiles.json")).unwrap(), b"new");
+        assert_eq!(std::fs::read(new.join("downloads")).unwrap(), b"media");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

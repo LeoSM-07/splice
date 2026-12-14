@@ -206,7 +206,7 @@ fn download(s: &mut State, t: &Target) {
         Ok(dl::episode(&info, Some(season), e))
     }, |s, r| match r {
         Ok(entry) => dl::add(s, vec![entry]),
-        Err(e) => eprintln!("playa: download: {e}"),
+        Err(e) => eprintln!("splice: download: {e}"),
     });
 }
 
@@ -282,7 +282,7 @@ fn drop_from_resume(s: &mut State, id: &str) {
 fn write(s: &mut State, method: &'static str, path: String, body: Option<serde_json::Value>) {
     let Some(session) = s.session.clone() else { return };
     s.run(move || api::send(&session, method, &path, body), |s, r| {
-        if let Err(e) = r { eprintln!("playa: {e}"); }
+        if let Err(e) = r { eprintln!("splice: {e}"); }
         s.fresh.clear();
         crate::load_home(s, true);
         if s.tab != Tab::Home { crate::load_grid(s, true); }

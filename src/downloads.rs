@@ -179,7 +179,7 @@ pub fn set_offline(s: &mut State, offline: bool) {
     if s.offline == offline { return; }
     s.offline = offline;
     OFFLINE.store(offline, Ordering::Relaxed);
-    if std::env::var_os("PLAYA_DEBUG").is_some() { eprintln!("playa: offline={offline}"); }
+    if api::env_os("SPLICE_DEBUG").is_some() { eprintln!("splice: offline={offline}"); }
     if offline {
         crate::toast::dropped(s);
         // The offline shell: Downloads is the only page. Remember where to return to, and fold
@@ -273,10 +273,10 @@ fn flush(s: &mut State) {
         for p in list {
             let body = serde_json::json!({
                 "ItemId": p.item_id, "MediaSourceId": p.media_source_id, "PositionTicks": p.ticks,
-                "PlaySessionId": format!("playa-offline-{}", p.at), "PlayMethod": "DirectPlay", "CanSeek": true,
+                "PlaySessionId": format!("splice-offline-{}", p.at), "PlayMethod": "DirectPlay", "CanSeek": true,
             });
             let ok = api::report(&session, "Playing", body.clone()).and_then(|_| api::report(&session, "Playing/Stopped", body));
-            if std::env::var_os("PLAYA_DEBUG").is_some() { eprintln!("playa: offline report {} {} {:?}", p.item_id, p.ticks, ok); }
+            if api::env_os("SPLICE_DEBUG").is_some() { eprintln!("splice: offline report {} {} {:?}", p.item_id, p.ticks, ok); }
             match ok {
                 Ok(()) => sent.push((p.item_id, p.at)),
                 Err(e) if api::unreachable(&e) => { unreachable = true; break }
@@ -597,7 +597,7 @@ fn work(session: &Session, dir: &std::path::Path, entry: Entry, stop: &AtomicBoo
         Err(e) => return Err(fail(api::describe_error(e))),
     };
     let ranged = resp.status() == 206;
-    if std::env::var_os("PLAYA_DEBUG").is_some() { eprintln!("playa: download {} from byte {have}: {}", entry.id, resp.status()); }
+    if api::env_os("SPLICE_DEBUG").is_some() { eprintln!("splice: download {} from byte {have}: {}", entry.id, resp.status()); }
     if !ranged { have = 0; }
     let len: Option<u64> = resp.header("Content-Length").and_then(|v| v.parse().ok());
     if let Some(len) = len { total = have + len; }
@@ -627,7 +627,7 @@ fn work(session: &Session, dir: &std::path::Path, entry: Entry, stop: &AtomicBoo
     out.sync_all().ok();
     drop(out);
     if total > 0 && have < total { return Err(("The download stopped early; it will continue.".into(), true)); }
-    if std::env::var_os("PLAYA_DEBUG").is_some() { eprintln!("playa: download {} complete, {have} bytes", entry.id); }
+    if api::env_os("SPLICE_DEBUG").is_some() { eprintln!("splice: download {} complete, {have} bytes", entry.id); }
     finish(have)
 }
 

@@ -1,8 +1,8 @@
-# Shipping Playa on the web
+# Shipping Splice (Web)
 
-Investigation for a browser build of this app (Rust + Rune UI + libmpv local rendering).
-App pinned to Rune `d81a070` (`Cargo.toml`); Rune `dev` HEAD was `64fbbd4` (42 commits later)
-when this was written (2026-12-13).
+Investigation for Splice (Web), a browser build of the same app (Rust + Rune UI + libmpv local
+rendering). App pinned to Rune `d81a070` (`Cargo.toml`); Rune `dev` HEAD was `64fbbd4` (42 commits
+later) when this was written (2026-12-13).
 
 **Verdict:** the UI layer is essentially portable — the same view, layout, text, theme and
 in-app menus run in Rune's web target — but the *video path is a rewrite*, the HTTP/thread/file
@@ -89,7 +89,7 @@ Rune's own statement of scope is `WEB.md` (pinned:
 | HTTP | `ureq` blocking, called from OS threads (`src/api.rs:140`, 12 call sites) | No sockets. Needs a fetch-backed client (JSPI `wait` to keep the sync API, or async refactor). |
 | Threads | `std::thread::spawn` everywhere: scene work `src/main.rs:327`, image pool `:504`, probe `src/downloads.rs`, mpv threads | `std::thread::spawn` panics at runtime on wasm; `Condvar::wait` too. Use `rune::task::*`; delete the image pool (browser decodes asynchronously). |
 | Time | `std::time::Instant` (~30 uses) | Panics at runtime on wasm; `rune::time::Instant` is the page clock and is API-compatible. Mechanical swap. |
-| Session/profiles | JSON files in `~/Library/Application Support/playa-rune` (`src/api.rs:680`, `src/profiles.rs:83`), 0600 perms via `std::os::unix` | `std::fs` returns errors; `std::os::unix` doesn't compile. Move to `Prefs`/localStorage (tokens!) or IndexedDB. |
+| Session/profiles | JSON files in `~/Library/Application Support/Splice` (`src/api.rs:680`, `src/profiles.rs:83`), 0600 perms via `std::os::unix` | `std::fs` returns errors; `std::os::unix` doesn't compile. Move to `Prefs`/localStorage (tokens!) or IndexedDB. |
 | Cache | API JSON + image bytes on disk (`src/cache.rs`) | IndexedDB/OPFS, or drop the image disk cache and lean on HTTP cache + `ImageCache::url`. |
 | Downloads | Two threads, `ureq`, HTTP `Range` resume, `.part` files (`src/downloads.rs:9,30,516`) | Needs OPFS + streaming fetch + resume bookkeeping; playing an OPFS file needs a `blob:`/service-worker URL. Large. |
 | Images | Pool of 11 threads fetch bytes → `ImageCache::load` (`src/main.rs:472-504`) | Use `ImageCache::url` (browser fetch/decode off-thread, CORS required) or `El::web_image` (CORS-less, but the `<img>` sits above the canvas so blurhash crossfades can't composite). |
@@ -156,7 +156,7 @@ Jellyfin's CORS hosts. This is a support/docs problem as much as code.
   the `Jobs`/`Condvar` image queue with `ImageCache::url`; replace the 4 s download probe with
   `rune::task::spawn_after`; use `#[wasm_bindgen(jspi)]` on the app entry and call
   `rune::task::start_runners()`.
-- **Storage:** profiles/session/prefs are small JSON — `rune::prefs::Prefs::open("playa")` maps
+- **Storage:** profiles/session/prefs are small JSON — `rune::prefs::Prefs::open("splice")` maps
   to `localStorage` with corrupt-entry quarantine. Tokens in localStorage are the usual
   web trade-off (XSS-readable); no better option without a server-side session. API JSON cache:
   IndexedDB (or none for v1). Images: keep HTTP cache semantics instead of a disk LRU.
@@ -187,7 +187,7 @@ Jellyfin's CORS hosts. This is a support/docs problem as much as code.
   that only cost bytes on web (`pdf-preview`, `hunspell`, unused codecs) with
   `default-features = false` plus an explicit list (`media`, `web-video`, `png`, `jpeg`,
   `webp`, `svg`, `icc`, `embedded-fonts`, `accessibility`, `webgl`).
-- **Output:** `scripts/web-build.sh playa-rune --out dist --size` produces a static folder:
+- **Output:** `scripts/web-build.sh splice --out dist --size` produces a static folder:
   `index.html`, `app.js`, `app_bg.wasm`, Inter faces, and (with `--dual-gpu`) a second
   `app-webgl*` pair + `loader.js`. `.wasm` must be served as `application/wasm`; no COOP/COEP,
   no SharedArrayBuffer, no app server. `--size-report` prints raw/gzip/Brotli and per-crate

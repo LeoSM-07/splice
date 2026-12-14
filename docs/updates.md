@@ -1,4 +1,4 @@
-# Updates for Playa (Rune)
+# Updates for Splice (Desktop)
 
 How the app should keep itself current from GitHub Releases, what the neighbouring apps do, and
 what this branch implements. The spike is deliberately the check half of the updater: it fetches
@@ -8,12 +8,12 @@ here and left for the next change.
 
 ## Recommendation in one page
 
-- **Host**: GitHub Releases. Tag `vX.Y.Z`; assets `PlayaRune-X.Y.Z-macos-arm64.zip` (the updater
-  archive, and a fresh-install download), `PlayaRune-X.Y.Z-macos-arm64.dmg` (the human download),
+- **Host**: GitHub Releases. Tag `vX.Y.Z`; assets `Splice-X.Y.Z-macos-arm64.zip` (the updater
+  archive, and a fresh-install download), `Splice-X.Y.Z-macos-arm64.dmg` (the human download),
   `latest.json`, `latest.json.sig`, `appcast.xml`, and `SHA256SUMS`. The stable feed is
-  `https://github.com/<org>/<repo>/releases/latest/download/latest.json`.
+  `https://github.com/LeoSM-07/splice/releases/latest/download/latest.json`.
 - **Trust**: a detached **Ed25519 signature over the exact bytes of `latest.json`**, using the same
-  curve as Sparkle and Tauri. The public key ships in `Info.plist` (`PlayaUpdatePublicKey`); the
+  curve as Sparkle and Tauri. The public key ships in `Info.plist` (`SpliceUpdatePublicKey`); the
   private key exists only in the protected `release` GitHub environment and never reaches a build
   job. The signed manifest carries the archive's size and SHA-256. Before the swap, the downloaded
   bundle must additionally pass `codesign --verify --deep --strict`, a TeamIdentifier check, a
@@ -106,8 +106,8 @@ A normal (stable) release is a GitHub Release whose tag is `vX.Y.Z`, marked **la
 
 | Asset | Purpose |
 | --- | --- |
-| `PlayaRune-X.Y.Z-macos-arm64.zip` | The updater's archive. A `.app` at the zip root (no enclosing folder surprises), signed, notarized, stapled. |
-| `PlayaRune-X.Y.Z-macos-arm64.dmg` | The human download. Same `.app`, notarized and stapled; a drag-to-Applications layout. |
+| `Splice-X.Y.Z-macos-arm64.zip` | The updater's archive. A `.app` at the zip root (no enclosing folder surprises), signed, notarized, stapled. |
+| `Splice-X.Y.Z-macos-arm64.dmg` | The human download. Same `.app`, notarized and stapled; a drag-to-Applications layout. |
 | `latest.json` | The signed manifest (below). |
 | `latest.json.sig` | Base64 Ed25519 signature over the exact bytes of `latest.json`. |
 | `appcast.xml` | The same item in Sparkle's RSS format with `sparkle:edSignature` over the zip. |
@@ -124,19 +124,19 @@ excluded from "latest" by GitHub, which gives the beta channel for free.
 ```json
 {
   "schema": 1,
-  "app": "app.playa.rune",
+  "app": "app.splice.desktop",
   "channel": "stable",
   "version": "0.2.0",
   "build": "184",
   "minimum_system": "12.0",
-  "notes_url": "https://github.com/org/playa-rune/releases/tag/v0.2.0",
+  "notes_url": "https://github.com/LeoSM-07/splice/releases/tag/v0.2.0",
   "rollout": { "percent": 10 },
   "targets": {
     "macos-arm64": {
-      "url": "https://github.com/org/playa-rune/releases/download/v0.2.0/PlayaRune-0.2.0-macos-arm64.zip",
+      "url": "https://github.com/LeoSM-07/splice/releases/download/v0.2.0/Splice-0.2.0-macos-arm64.zip",
       "size": 73400320,
       "sha256": "…64 hex…",
-      "dmg_url": "https://github.com/.../PlayaRune-0.2.0-macos-arm64.dmg",
+      "dmg_url": "https://github.com/.../Splice-0.2.0-macos-arm64.dmg",
       "dmg_size": 74800000,
       "dmg_sha256": "…64 hex…"
     }
@@ -147,7 +147,7 @@ excluded from "latest" by GitHub, which gives the beta channel for free.
 Rules:
 
 - `schema` is bumped only for incompatible field changes; a client refuses unknown schemas.
-- `app` must be `app.playa.rune`; a manifest for another app is refused even if signed.
+- `app` must be `app.splice.desktop`; a manifest for another app is refused even if signed.
 - `channel` must match the build's channel (`stable`/`beta`). A beta build rejects a stable
   manifest pointing at an older version and vice versa; channels are not merged.
 - `version` is the display/comparison version (`X.Y.Z`, optional `-beta.N`). `build` is a numeric,
@@ -193,7 +193,7 @@ old public key is still accepted, so the array is worth doing before the first e
 ### Channels
 
 - **stable** — normal GitHub release marked latest. Feed:
-  `https://github.com/<org>/<repo>/releases/latest/download/latest.json`.
+  `https://github.com/LeoSM-07/splice/releases/latest/download/latest.json`.
 - **beta** — a pre-release (`vX.Y.Z-beta.N`) whose `latest.json` is also maintained at a stable
   URL. Two workable shapes:
   1. A rolling pre-release named `beta` whose `latest.json`/assets are replaced each build; beta
@@ -201,7 +201,7 @@ old public key is still accepted, so the array is worth doing before the first e
   2. A branch feed (`raw.githubusercontent.com/<org>/<repo>/beta/latest.json`) pointing at tagged
      assets. This adds a non-release host; prefer (1) if the release asset can be replaced
      atomically enough.
-  Beta clients are explicitly opted in (a build-time `PlayaUpdateChannel=beta`); stable clients
+  Beta clients are explicitly opted in (a build-time `SpliceUpdateChannel=beta`); stable clients
   must never see a beta manifest. The manifest's `channel` field is the enforcement point.
 - **dev/nightly** — not needed for this app. If added, use a separate rolling pre-release and a
   separate bundle identity or channel; never let a dev build update a stable install.
@@ -236,7 +236,7 @@ Today `CFBundleVersion` is the git short commit and `CFBundleShortVersionString`
 - `CFBundleVersion`: a **numeric, monotonically increasing** build stamp (`BUILD=$GITHUB_RUN_NUMBER`
   in the workflow; commit count is a local fallback). Sparkle compares this field, and even with a
   custom updater a stable numeric build helps support and crash reports.
-- `PlayaGitCommit`: the exact commit (the current stamp, kept as metadata). The bundle script
+- `SpliceGitCommit`: the exact commit (the current stamp, kept as metadata). The bundle script
   writes it; `cargo run` gets it from `build.rs`.
 - The app compares `version` (semver) by default. If two releases share a version, the numeric
   `build` breaks the tie; the manifest's `build` is the authority, not the GitHub tag.
@@ -264,20 +264,20 @@ The spike implements the manual trigger and the worker; the schedule belongs in 
 
 1. Re-read the signed manifest (do not trust an in-memory copy from hours ago), pick the target,
    and check `size` and SHA-256 are well-formed.
-2. Create `~/Library/Caches/app.playa.rune/Updates/<version>-<build>/` with mode `0700` on the
+2. Create `~/Library/Caches/app.splice.desktop/Updates/<version>-<build>/` with mode `0700` on the
    same volume as the install (APFS; the app and `~/Applications` normally are). Paths are
    derived from the manifest, never from a server-supplied filename.
 3. Stream the archive to a `.part` file, hashing as it goes, with a hard cap at the declared
    `size` (and an absolute cap). On any mismatch, truncate, delete, and fail closed.
 4. Unpack with `ditto -x -k` (preserves xattrs/resource forks and code signatures) into a private
-   staging directory. Refuse any bundle whose root is not exactly `PlayaRune.app` and whose bundle
-   id is not `app.playa.rune`.
+   staging directory. Refuse any bundle whose root is not exactly `Splice.app` and whose bundle
+   id is not `app.splice.desktop`.
 5. Verify:
-   - `codesign --verify --deep --strict --verbose=2 PlayaRune.app` (all nested code);
+   - `codesign --verify --deep --strict --verbose=2 Splice.app` (all nested code);
    - `codesign -dv --verbose=4` and match `TeamIdentifier` to the running app's team (or a
      compile-time expected team);
-   - `spctl --assess --type execute --verbose=4 PlayaRune.app` (Gatekeeper);
-   - `Info.plist` `CFBundleIdentifier == app.playa.rune` and
+   - `spctl --assess --type execute --verbose=4 Splice.app` (Gatekeeper);
+   - `Info.plist` `CFBundleIdentifier == app.splice.desktop` and
      `CFBundleShortVersionString == manifest.version`;
    - optionally re-hash the bundled executable.
    Ad-hoc/dev builds fail the team/Gatekeeper checks; the updater must be off for them, not
@@ -292,14 +292,14 @@ If any step fails, remove the staging directory, keep the running app, and surfa
 
 ### Permissions and the install location
 
-- `~/Applications/PlayaRune.app`: owned by the user; swap normally succeeds.
-- `/Applications/PlayaRune.app`: `/Applications` is usually group `admin` with group write; an
+- `~/Applications/Splice.app`: owned by the user; swap normally succeeds.
+- `/Applications/Splice.app`: `/Applications` is usually group `admin` with group write; an
   admin user can swap, a standard user cannot. Check `access(W_OK)` on the bundle and its parent;
   do not assume. There is no privilege escalation in v1: if the user cannot write, download and
   open the notarized DMG, and let Finder install it.
-- `~/Downloads/PlayaRune.app` opened from a quarantined DMG: Gatekeeper **app translocation** runs
+- `~/Downloads/Splice.app` opened from a quarantined DMG: Gatekeeper **app translocation** runs
   it from a random read-only path. It cannot and must not update itself. Detect a path containing
-  `AppTranslocation`, or a read-only parent, and show "Move Playa to Applications to enable
+  `AppTranslocation`, or a read-only parent, and show "Move Splice to Applications to enable
   updates" with a button that opens the DMG/Finder.
 - A DMG-mounted copy or a read-only volume: never update in place.
 - A sandboxed build cannot replace its own bundle without an XPC helper (Sparkle's model). This app
@@ -308,14 +308,14 @@ If any step fails, remove the staging directory, keep the running app, and surfa
 
 ### Relaunch, prompts, and rollback
 
-- **Prompt**: a small in-app banner/toast ("Playa 0.2.0 is ready — Restart"), the palette row
+- **Prompt**: a small in-app banner/toast ("Splice 0.2.0 is ready — Restart"), the palette row
   ("0.2.0 available"), and release notes. "Later" keeps the staged update for the next launch;
   "Restart" swaps and relaunches. Install-on-quit is a setting, off by default.
 - **While busy**: defer the restart while the player is open or a download is writing. The update
   stays staged; the banner says it will install on quit.
 - **Relaunch**: after the swap, spawn the new executable with a marker argument (or `open -n` the
   new bundle), wait for it to create a "launched" marker, then exit the old process. If the new
-  process fails before the marker, the helper/next launch restores `PlayaRune.app.previous`.
+  process fails before the marker, the helper/next launch restores `Splice.app.previous`.
 - **Rollback**: keep the previous bundle and a `last-good.json` (version/build/commit + timestamp)
   in Application Support. On startup, if the running build matches a failed/staged marker, offer
   "Revert to <previous>". A launch agent or a tiny helper is the only way to recover from a build
@@ -333,8 +333,11 @@ The spike makes the script release-ready without changing local behaviour:
 
 - `VERSION` can come from the environment (`VERSION=0.2.0 scripts/bundle-macos.sh`), defaulting to
   `Cargo.toml`. `BUILD` defaults to the short commit; the workflow passes a numeric run number.
-- `PlayaGitCommit`, `PlayaUpdateFeed`, `PlayaUpdatePublicKey`, and `PlayaUpdateChannel` are added
-  to `Info.plist` when set. They are absent locally, so updates are off in a `cargo`/ad-hoc build.
+- `SpliceGitCommit`, `SpliceUpdateFeed`, `SpliceUpdatePublicKey`, and `SpliceUpdateChannel` are added
+  to `Info.plist` when set, overriding the defaults checked into `macos/Info.plist`. The checked-in
+  defaults point at this repository's latest release, so any bundle made by the script can check
+  for updates; a bare `cargo run` has no bundle and stays off unless the `SPLICE_UPDATE_*`
+  environment variables are set.
 - `CODESIGN_IDENTITY` switches from ad-hoc to a Developer ID: nested dylibs are signed first with
   the identity and a timestamp, then the executable and the bundle with `--options runtime` and
   `--timestamp`. The default (`-`) preserves the current ad-hoc path. `--deep` is kept only for
@@ -350,46 +353,92 @@ libmpv/ffmpeg (and every transitive dylib) before `lipo`; until then the manifes
 
 ## The GitHub Actions workflow
 
-`.github/workflows/release.yml` is a working skeleton with three jobs:
+`.github/workflows/release.yml` publishes on a `v*` tag with three jobs:
 
 1. **build** (no secrets, `macos-15`): checkout the tag, install Rust 1.99.1, `brew install mpv
    dylibbundler`, run `scripts/bundle-macos.sh` with `VERSION`, `BUILD=$GITHUB_RUN_NUMBER`, the
-   feed URL, and the public key, then zip the ad-hoc bundle and upload it. The feed URL is
-   `https://github.com/<repo>/releases/latest/download/latest.json`; `UPDATE_PUBKEY` is a repository
-   variable. The build job fails if the variable is missing.
-2. **sign** (`environment: release`): download the artifact; import the Developer ID `.p12` into a
-   throwaway keychain; re-sign every nested dylib and the bundle inside-out with the Developer ID,
-   hardened runtime, and timestamps; `codesign --verify`; zip and submit to `notarytool` with an
-   App Store Connect `.p8`; staple the app; build the DMG, sign/notarize/staple it; write
-   `latest.json` with the zip's size/SHA-256; sign `latest.json` with the Ed25519 key and write
-   `latest.json.sig`; sign the zip for `appcast.xml`; write `SHA256SUMS`; upload. It checks out no
-   repository code: it only handles files produced by the build job and the workflow's own commands.
-3. **publish** (`contents: write`): download the signed artifact and `gh release create --draft`,
-   upload all assets, then `gh release edit --draft=false --latest`. Draft-then-publish keeps
-   `releases/latest/download/latest.json` from moving to an incomplete release. Beta would publish
-   with `--prerelease` and a rolling `beta` feed rather than `--latest` (not implemented here).
+   feed URL, and the public key, assert the bundle carries both, then zip the ad-hoc bundle and
+   upload it. The feed URL is
+   `https://github.com/LeoSM-07/splice/releases/latest/download/latest.json`; `UPDATE_PUBKEY` is
+   a repository variable, but the checked-in `Info.plist` value is the fallback, so a missing
+   variable cannot silently produce an unupdatable app. The bundle's name, executable and
+   identifier are discovered from the built `.app`, so renaming the product never touches the
+   release plumbing; `ASSET` only prefixes the published files (`Splice-…`).
+2. **sign** (`environment: release`): download the artifact and unpack it. If the Apple
+   Developer ID secrets are present, import the `.p12` into a throwaway keychain, re-sign every
+   nested dylib and the bundle inside-out with the Developer ID, hardened runtime, and timestamps,
+   then zip and submit to `notarytool`, staple the app, build the DMG, and sign/notarize/staple
+   it. If they are absent, the step logs an ad-hoc notice and the build job's signature is kept
+   as-is. Either way it writes `latest.json` with the zip/DMG size and SHA-256 (version and build
+   read back from the stamped bundle), signs `latest.json` with the Ed25519 key to
+   `latest.json.sig`, signs the zip for `appcast.xml`, writes `SHA256SUMS`, and verifies that the
+   signing key matches the key embedded in the app. It checks out no repository code: it only
+   handles files produced by the build job and the workflow's own commands.
+3. **publish** (`contents: write`): download the artifact and `gh release create --draft`, upload
+   all assets, then `gh release edit --draft=false --latest` (or `--prerelease` for a tag with a
+   `-tail`). Re-running is idempotent: an existing release is updated with `--clobber` instead of
+   failing. Draft-then-publish keeps `releases/latest/download/latest.json` from moving to an
+   incomplete release. A final step re-fetches `latest.json` and `latest.json.sig` from the
+   published feed, rebuilds the Ed25519 SPKI from the app's public key, and runs
+   `openssl pkeyutl -verify`, so a bad release fails the workflow instead of reaching clients.
 
 Required setup:
 
 | Kind | Name | Notes |
 | --- | --- | --- |
-| variable | `UPDATE_PUBKEY` | Base64 32-byte Ed25519 public key; also baked into `Info.plist`. |
-| secret | `APPLE_CERT_P12`, `APPLE_CERT_P12_PASSWORD`, `APPLE_SIGNING_IDENTITY` | Developer ID Application certificate + its password and exact identity string. |
-| secret | `APPLE_NOTARY_KEY_P8` (base64), `APPLE_NOTARY_KEY_ID`, `APPLE_NOTARY_ISSUER_ID` | App Store Connect API key; avoids an Apple ID password and 2FA in CI. |
-| secret | `UPDATE_SIGNING_KEY_PEM` | PKCS#8 Ed25519 private key. Generate offline; never commit. |
-| environment | `release` | Reviewers + branch/tag restriction; only this environment can see the signing secrets. |
+| variable | `UPDATE_PUBKEY` | Base64 32-byte Ed25519 public key; mirrors the value in `Info.plist`. |
+| secret | `UPDATE_SIGNING_KEY` | PKCS#8 Ed25519 private key. Generate offline; never commit. |
+| secret (optional) | `APPLE_CERT_P12`, `APPLE_CERT_P12_PASSWORD`, `APPLE_SIGNING_IDENTITY` | Developer ID Application certificate + its password and exact identity string. Omit for an ad-hoc release. |
+| secret (optional) | `APPLE_NOTARY_KEY_P8` (base64), `APPLE_NOTARY_KEY_ID`, `APPLE_NOTARY_ISSUER_ID` | App Store Connect API key; avoids an Apple ID password and 2FA in CI. Omit for an ad-hoc release. |
+| environment | `release` | Created with no protection rules; add reviewers/tag restrictions when Developer ID secrets are added. |
 
 Generate the key pair once (OpenSSL 3+):
 
 ```sh
 openssl genpkey -algorithm ed25519 -out update-key.pem
 openssl pkey -in update-key.pem -pubout -outform DER | tail -c 32 | base64   # UPDATE_PUBKEY
+openssl pkey -in update-key.pem -pubout -outform DER | shasum -a 256        # fingerprint
+gh secret set UPDATE_SIGNING_KEY --repo <owner>/<repo> < update-key.pem
+gh variable set UPDATE_PUBKEY --repo <owner>/<repo> --body "<base64 key>"
+rm update-key.pem                                                          # keep only the secret
 ```
+
+The public key is also checked into `macos/Info.plist` (`SpliceUpdatePublicKey`) so the app embeds
+it, and the feed (`SpliceUpdateFeed`) points at `releases/latest/download/latest.json`; both can be
+overridden at runtime with `SPLICE_UPDATE_*` for testing.
 
 The workflow uses OpenSSL 3 (`brew --prefix openssl@3`) for `pkeyutl -sign -rawin`; macOS's
 LibreSSL cannot sign Ed25519. In a hardened pipeline, install/pin that tool before secrets are in
 the environment, or replace it with a small statically linked signer. Actions should be pinned to
 commit SHAs rather than `@v4` in the real repository; the skeleton keeps tags for readability.
+
+Without a Developer ID certificate in the `release` environment the sign job still writes and signs
+`latest.json`, but it skips the keychain, the notarization submissions, and the DMG's signature; the
+journal carries a warning. That keeps a first public release possible before the certificate
+exists. Users of such a build see Gatekeeper's "unidentified developer" prompt, so treat it as a
+development release and add the Apple secrets before pointing anyone at the feed.
+
+### Verify a published feed
+
+After a tag has run, check the live feed the way a client would (the signature covers the exact
+bytes, so never re-format the file):
+
+```sh
+BASE=https://github.com/LeoSM-07/splice/releases/latest/download
+curl -fsSL "$BASE/latest.json" -o latest.json
+curl -fsSL "$BASE/latest.json.sig" | base64 -d > latest.sig
+URL=$(python3 -c 'import json;print(json.load(open("latest.json"))["targets"]["macos-arm64"]["url"])')
+curl -fsSL "$URL" -o "$(basename "$URL")"
+# UPDATE_PUBKEY is base64 of the raw 32-byte key; MCowBQYDK2VwAyEA is the SPKI header
+# (302a300506032b6570032100) in base64, so the pair is the public key as PEM.
+{ echo '-----BEGIN PUBLIC KEY-----'; printf 'MCowBQYDK2VwAyEA';
+  gh variable get UPDATE_PUBKEY --repo LeoSM-07/splice | tr -d '\n'; echo;
+  echo '-----END PUBLIC KEY-----'; } > update-key.pub
+openssl pkeyutl -verify -rawin -pubin -inkey update-key.pub -in latest.json -sigfile latest.sig
+shasum -a 256 "$(basename "$URL")"   # must equal .targets["macos-arm64"].sha256
+```
+
+The last hash must equal the manifest's `sha256`, and the download's byte length must equal `size`.
 
 ### What the workflow deliberately does not do (yet)
 
@@ -422,36 +471,41 @@ Files:
   `Checking…`, `Up to date`, `<version> available`, or `Couldn't check`.
 - `src/view.rs` — a disabled palette row dims and does not hover/pick.
 - `Cargo.toml` — direct `base64` and `ring` (both already in the dependency graph).
-- `build.rs` — bakes `PLAYA_GIT_COMMIT` for `cargo run`; a bundled app reads `PlayaGitCommit`.
+- `build.rs` — bakes `SPLICE_GIT_COMMIT` for `cargo run`; a bundled app reads `SpliceGitCommit`.
 - `scripts/bundle-macos.sh` — version/build env, update metadata, Developer ID signing path.
 - `.github/workflows/release.yml` — the skeleton above.
 
 Configuration:
 
 ```sh
-# Disabled by default: no feed, no key. The row is dimmed.
+# A normal bundle reads the feed and key from Info.plist and can update out of the box.
+scripts/bundle-macos.sh && open target/bundle/Splice.app
+
+# `cargo run` has no bundle to read, so it stays off unless told where the feed is.
 cargo run
 
 # A local, signed feed (file:// is accepted for development only).
-PLAYA_RUNE_UPDATE_FEED=file://$PWD/dist/latest.json \
-PLAYA_RUNE_UPDATE_PUBKEY=prR11AAZ1N2fKDUGkE50IuI9NDwO7ir8d19OX2nazTg= \
+SPLICE_UPDATE_FEED=file://$PWD/dist/latest.json \
+SPLICE_UPDATE_PUBKEY=prR11AAZ1N2fKDUGkE50IuI9NDwO7ir8d19OX2nazTg= \
 cargo run
 ```
 
 The signature asset is fetched from `<feed>.sig`; it may be base64 (with or without padding) or
-hex. `PLAYA_RUNE_UPDATE_CHANNEL` defaults to `stable`. In a release, the same values come from
-`PlayaUpdateFeed`, `PlayaUpdatePublicKey`, and `PlayaUpdateChannel` in `Info.plist`.
+hex. `SPLICE_UPDATE_CHANNEL` defaults to `stable`. In a release, the same values come from
+`SpliceUpdateFeed`, `SpliceUpdatePublicKey`, and `SpliceUpdateChannel` in `Info.plist`.
 
 Checks run:
 
 ```sh
 RUSTC=$HOME/.rustup/toolchains/1.99.1-aarch64-apple-darwin/bin/rustc cargo check
-RUSTC=$HOME/.rustup/toolchains/1.99.1-aarch64-apple-darwin/bin/rustc cargo test --bin playa-rune update::
+RUSTC=$HOME/.rustup/toolchains/1.99.1-aarch64-apple-darwin/bin/rustc cargo test --bin splice update::
 ```
 
 Tests cover semver ordering (including pre-releases), the RFC 8032 Ed25519 vector, target
 selection/validation, and a fixture manifest signed with an OpenSSL-generated key (including a
-tampered-bytes rejection). The spike does not download an archive, verify a bundle, swap, relaunch,
+tampered-bytes rejection). `a_published_feed_verifies` is a network-gated end-to-end check: point
+`SPLICE_UPDATE_TEST_FEED` and `SPLICE_UPDATE_TEST_PUBKEY` at a real release and it fetches
+`latest.json` + `.sig` and runs the same `ring` verification the app does. The spike does not download an archive, verify a bundle, swap, relaunch,
 or persist a rollout bucket; those are the next steps.
 
 ## Risks and open questions

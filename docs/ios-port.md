@@ -1,4 +1,4 @@
-# Bringing Playa to iOS
+# Bringing Splice (Mobile) to iOS
 
 *Investigation, 2026-12-13. Rune is pinned at `d81a070` (2026-12-14 +10:00), 42 commits behind `dev` HEAD `64fbbd4`. No app code was changed; this is a report only.*
 
@@ -35,7 +35,7 @@ Rune already has a first-class iOS backend **at the pinned rev**. The port is no
 
 ### Which of this app's APIs exist on iOS
 
-| API used by Playa | iOS at the pin | Notes |
+| API used by Splice (Desktop) | iOS at the pin | Notes |
 |---|---|---|
 | `NativeSurface` + `El::native_surface` | **Yes** | `rune-media`'s GPU pipeline compiles for iOS; `push_bytes(ByteFrame)` is the portable source |
 | `NativeSurface::push(macos::PixelBuffer)` | **No** | `native_surface/mod.rs:42` gates `pub mod macos` to macOS; `:400` gates `push`; `types.rs:7,259` gate `Source::PixelBuffer`. `rune-media/Cargo.toml:32` says the feature is "macOS **and iOS** … zero-copy CVPixelBuffer import", but the code is not compiled for iOS. This is the one real Rune gap for this app. |
@@ -136,7 +136,7 @@ mpv GL render API ──FBO──▶ IOSurface-backed CVPixelBuffer ──push(P
 2. **Static library + Xcode app** (recommended for shipping): add `[lib] crate-type = ["staticlib", "rlib"]` and a `src/lib.rs` exposing:
    ```rust
    #[unsafe(no_mangle)]
-   pub extern "C" fn playa_create_view() -> *mut std::ffi::c_void {
+   pub extern "C" fn splice_create_view() -> *mut std::ffi::c_void {
        rune::ios::view_app(app())
    }
    ```
@@ -178,7 +178,7 @@ rustup target add aarch64-apple-ios aarch64-apple-ios-sim
 
 ### 3.4 Storage, Keychain, background downloads
 
-**Paths.** `api::support_dir()` is `$HOME/Library/Application Support/playa-rune` (`src/api.rs:680`). On iOS `HOME` is the app container, so this happens to work, but use `NSApplicationSupportDirectory`/`NSFileManager` and create the directory. Two changes matter:
+**Paths.** `api::support_dir()` is `$HOME/Library/Application Support/Splice` (`src/api.rs:680`). On iOS `HOME` is the app container, so this happens to work, but use `NSApplicationSupportDirectory`/`NSFileManager` and create the directory. Two changes matter:
 
 - The image cache is up to **400 MB** under Application Support (`src/cache.rs:13-15`); move it to `NSCachesDirectory` so iOS can purge it and iCloud does not back it up.
 - `downloads/` (`src/downloads.rs:146`) holds full media files; set `NSURLIsExcludedFromBackupKey` on it. If users should see files, put them in Documents and enable file sharing.
@@ -221,7 +221,7 @@ Also replace “Reveal in Finder” with a share sheet/Files action (`src/downlo
 ### 3.6 App Store risk
 
 - **Category precedent:** Swiftfin, the official Jellyfin app, Infuse and Streamyfin are on the App Store. The official Jellyfin iOS **1.7.0 added downloads** ([Jellyfin blog](https://jellyfin.org/posts/ios-v1.7.0/)), so a downloads tab is not inherently disqualifying.
-- **Guideline 5.2.3** prohibits saving/downloading media from third-party sources without authorization. Playa downloads from the user's own Jellyfin server at the user's request. Put that in onboarding and App Review notes; do not bundle media; give reviewers a demo server/account.
+- **Guideline 5.2.3** prohibits saving/downloading media from third-party sources without authorization. Splice downloads from the user's own Jellyfin server at the user's request. Put that in onboarding and App Review notes; do not bundle media; give reviewers a demo server/account.
 - **GPL/LGPL:** avoid a GPL mpv build; use LGPL with §6(b) relinking materials (source, flags, object files) and acknowledgements. Apple's review does not usually inspect licenses, but the App Store's DRM/terms are widely held to conflict with GPL; LGPL is the practical route used by other players. MPVKit's LGPLv3 label vs media-kit's LGPL2.1 matters.
 - **2.5.2 public APIs:** OpenGL ES is public but deprecated; it still works, and media-kit/VLC rely on it, but it is a future risk. Option B (MoltenVK/Metal) is the escape hatch.
 - **Background audio:** declare `UIBackgroundModes: audio` only for real audio playback; pause video rendering in the background.
@@ -267,7 +267,7 @@ S ≈ 1–3 days, M ≈ 1–2 weeks, L ≈ 3–5 weeks (one experienced Rust/iOS
 | Time | Work | Done when |
 |---|---|---|
 | 0:00–1:00 | Install Xcode + iOS SDK, `rustup target add aarch64-apple-ios aarch64-apple-ios-sim`. From a Rune checkout at the pin, run `scripts/ios-app examples/ios-hello --target sim --install`. | `ios-hello` launches in the simulator. |
-| 1:00–3:00 | In Playa: add `src/lib.rs` + iOS factory, stub `mpv` behind `cfg(target_os="ios")`, bundle with `scripts/ios-app --binary` (or a minimal `bin`). Add `safe_area` padding to the titlebar/setup and `keyboard_inset` to the login card. | The app's Home/Login/Downloads screens run on the simulator; long-press opens a card menu; keyboard does not cover the fields. |
+| 1:00–3:00 | In Splice (Desktop): add `src/lib.rs` + iOS factory, stub `mpv` behind `cfg(target_os="ios")`, bundle with `scripts/ios-app --binary` (or a minimal `bin`). Add `safe_area` padding to the titlebar/setup and `keyboard_inset` to the login card. | The app's Home/Login/Downloads screens run on the simulator; long-press opens a card menu; keyboard does not cover the fields. |
 | 3:00–7:00 | Build one minimal iOS mpv player: EAGLContext + `CVOpenGLESTextureCache` + BGRA `CVPixelBuffer` + FBO (copy media-kit's `TextureHW`/`MPVKit` demo), then `NativeSurface::push_bytes(ByteFrame::Bgra)` into a Rune view. Test a 1080p H.264 and a 10-bit HEVC file, `hwdec=videotoolbox` vs `videotoolbox-copy`. | Video plays inside Rune at a stable frame rate on a physical iPhone; note CPU/GPU, thermal behavior, and whether 10-bit color is acceptable. |
 | 7:00–8:00 | Write up: measured frame rate/CPU, 10-bit verdict, whether `push_bytes` is enough or the `PixelBuffer` gate/option B is required. | Go/no-go on the render path. |
 

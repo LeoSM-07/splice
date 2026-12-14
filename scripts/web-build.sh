@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build Playa's web (wasm32) MVP into a static folder and say how to open it.
+# Build Splice (Web) — the wasm32 MVP — into a static folder and say how to open it.
 #
 #   scripts/web-build.sh                 release build into dist/
 #   scripts/web-build.sh --dev           fast unoptimized build
@@ -30,7 +30,7 @@ done
 # This app pins Rune d81a070, whose dependency set needs Rust 1.96+. Prefer the toolchain Rune
 # uses when it is installed; RUSTC is set alongside Cargo so a Homebrew `cargo` still finds the
 # matching compiler.
-toolchain=${PLAYA_WEB_TOOLCHAIN:-1.99.1}
+toolchain=${SPLICE_WEB_TOOLCHAIN:-1.99.1}
 cargo=$(rustup which --toolchain "$toolchain" cargo 2>/dev/null || command -v cargo)
 rustc=$(rustup which --toolchain "$toolchain" rustc 2>/dev/null || command -v rustc)
 export RUSTC=$rustc
@@ -51,18 +51,18 @@ if ! command -v wasm-bindgen >/dev/null || [[ $(wasm-bindgen --version) != "wasm
 fi
 
 if $dev; then
-    echo "Building playa-rune (wasm32, dev)…"
+    echo "Building Splice (Web) (wasm32, dev)…"
     "$cargo" build --target wasm32-unknown-unknown --lib
-    wasm=target/wasm32-unknown-unknown/debug/playa_rune.wasm
+    wasm=target/wasm32-unknown-unknown/debug/splice.wasm
 else
-    echo "Building playa-rune (wasm32, release)…"
+    echo "Building Splice (Web) (wasm32, release)…"
     CARGO_PROFILE_RELEASE_OPT_LEVEL=${CARGO_PROFILE_RELEASE_OPT_LEVEL:-s} \
     CARGO_PROFILE_RELEASE_LTO=${CARGO_PROFILE_RELEASE_LTO:-thin} \
     CARGO_PROFILE_RELEASE_CODEGEN_UNITS=${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-1} \
     CARGO_PROFILE_RELEASE_DEBUG=${CARGO_PROFILE_RELEASE_DEBUG:-0} \
     CARGO_PROFILE_RELEASE_STRIP=${CARGO_PROFILE_RELEASE_STRIP:-debuginfo} \
     "$cargo" build --target wasm32-unknown-unknown --lib --release
-    wasm=target/wasm32-unknown-unknown/release/playa_rune.wasm
+    wasm=target/wasm32-unknown-unknown/release/splice.wasm
 fi
 
 rm -rf "$out"
@@ -81,15 +81,15 @@ cat > "$out/index.html" <<'HTML'
 <html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="color-scheme" content="dark light">
-<title>Playa</title>
+<meta name="color-scheme" content="dark">
+<title>Splice (Web)</title>
 <style>
     html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: #080808; overscroll-behavior: none; touch-action: pinch-zoom; }
     #status { font: 15px system-ui, sans-serif; color: #bbb; padding: 24px; }
     #status a { color: #7aa2f7; }
     :focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
 </style>
-<main id="status" aria-live="polite">Loading Playa…</main>
+<main id="status" aria-live="polite">Loading Splice…</main>
 <script type="module">
 if (new URLSearchParams(location.search).has('automation')) globalThis.RUNE_AUTOMATION = true;
 import init, { start } from './app.js';
