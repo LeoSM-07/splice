@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Splice — profile avatar (1024)</title>
+<style>
+{{BASE_CSS}}
+
+/* Profile / avatar image, 1:1. The real mark enlarged on the app's #080808 window black.
+   The slab's corners stay 67 px inside a circular crop, so it reads on X, GitHub, etc. */
+html, body { width: 1024px; height: 1024px; }
+.card {
+  position: relative;
+  width: 1024px;
+  height: 1024px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background:
+    radial-gradient(560px 560px at 50% 50%, #111111 0%, rgba(17, 17, 17, 0) 72%),
+    var(--bg);
+}
+.mark { width: 900px; height: 900px; }
+</style>
+</head>
+<body>
+<main class="card">
+  <svg class="mark" viewBox="0 0 1024 1024" width="900" height="900" aria-hidden="true">{{LOGO}}</svg>
+</main>
+</body>
+</html>

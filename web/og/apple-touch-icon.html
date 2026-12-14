@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Splice — apple-touch-icon (180)</title>
+<style>
+{{BASE_CSS}}
+
+/* apple-touch-icon, 180x180. Opaque (iOS dislikes transparency): the mark sits nearly edge to
+   edge on #080808 so the system's rounded mask lands on the slab's own corners. */
+html, body { width: 180px; height: 180px; }
+.card {
+  position: relative;
+  width: 180px;
+  height: 180px;
+  overflow: hidden;
+  background: var(--bg);
+}
+.mark { position: absolute; left: -8px; top: -8px; width: 196px; height: 196px; }
+</style>
+</head>
+<body>
+<main class="card">
+  <svg class="mark" viewBox="0 0 1024 1024" width="196" height="196" aria-hidden="true">{{LOGO}}</svg>
+</main>
+</body>
+</html>

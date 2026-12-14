@@ -107,8 +107,10 @@ scripts/web-build.sh --dev      # fast unoptimized iteration
 ```
 
 The script builds the library target, runs `wasm-bindgen --target web`, copies Rune's full Inter
-faces, writes `dist/index.html`, and prints the serve command. Any static server works as long
-as `.wasm` is served as `application/wasm` (Python's `http.server` does).
+faces, writes `dist/index.html` (with the Open Graph / Twitter meta tags and favicon links filled
+in from the `site_url` and `og_image` variables at the top of the script), copies the committed
+share artwork from [`web/og/`](../web/og/README.md), and prints the serve command. Any static server
+works as long as `.wasm` is served as `application/wasm` (Python's `http.server` does).
 
 The app pins Rune `d81a070`, whose dependency set needs Rust **1.96+**. The script prefers the
 `1.99.1` toolchain Rune uses (`SPLICE_WEB_TOOLCHAIN` overrides it); a plain `cargo build
@@ -230,7 +232,7 @@ raw / ~106 KB gzip, and is fetched only when a stream actually needs HLS.
 - `cargo check` on macOS (Rust 1.99.1) — native build unchanged.
 - `cargo build --target wasm32-unknown-unknown` (dev, lib + bin, plain command) — builds.
 - `cargo build --target wasm32-unknown-unknown --lib --release` — builds.
-- `scripts/web-build.sh` — produces `dist/` with `index.html`, `app.js`, `app_bg.wasm` and fonts.
+- `scripts/web-build.sh` — produces `dist/` with `index.html`, `app.js`, `app_bg.wasm`, fonts and the share artwork (og images, avatar, favicons).
 - No downloads on the web: `downloads` and `downloads_view` are `not(wasm32)`, the `State`
   downloads field and its offline hooks are gated out, and a grep of the wasm-reachable UI finds
   no download control, Downloads page/nav segment, palette command, shortcut or offline badge.
