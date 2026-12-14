@@ -2119,6 +2119,18 @@ fn run_desktop() {
                 };
                 if let Some(it) = movie { open_item(s, &it, None); }
             }),
+            // The same page opened from its card with the item fetch async (run with --realtime):
+            // the action row from the first frame while the server's details are still arriving.
+            ("detail-more-async", |s| {
+                scene_session(s);
+                open_tab(s, Tab::Movies);
+                let movie = match s.grids.values().next() {
+                    Some(Load::Ready(g)) => g.items.iter().find(|i| i.kind == "Movie").cloned(),
+                    _ => None,
+                };
+                s.sync = false;
+                if let Some(it) = movie { open_item(s, &it, None); }
+            }),
             // The series of the first Next Up episode, loading for real (run with --realtime).
             ("detail-async", |s| {
                 scene_session(s);
