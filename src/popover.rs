@@ -40,7 +40,7 @@ const MAX_W: f32 = 360.0;
 /// static Inter faces only offer 400/500/600, so 440 selects Medium and reads heavier; Regular
 /// at 12.8 matches OpenCode's sampled cap height (19 px at 2x) and advance widths (e.g. "Rename"
 /// 95 px) closely.
-const LABEL: TextStyle = TextStyle::new(12.8, 400.0).lh(16.0).tracking(-0.04);
+pub const LABEL: TextStyle = TextStyle::new(12.8, 400.0).lh(16.0).tracking(-0.04);
 
 fn is_dark(t: &Theme) -> bool { t.bg.to_oklab()[0] < 0.5 }
 
