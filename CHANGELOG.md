@@ -4,9 +4,21 @@ What changed in each Splice release, newest first. This file is the source of tr
 in-app "What's new" sheet and, at release time, the GitHub release notes: add a `## X.Y.Z`
 heading (optionally with a date) and a `- ` bullet for each user-facing change.
 
-## Unreleased
+## 0.5.0 — 2026-12-14
 
-- Movies and Shows have a filter bar (genre, decade, rating, length, quality, watched, favourites, studio and show status) with sorting and animated grid updates.
+- Filters on Movies and Shows: genre, decade, rating, length, quality, watched, favorites and studio (plus status for shows), with sorting and a grid that animates as you filter.
+- New Labs page in Settings for experimental features you can switch on:
+  - Skip intros, recaps and credits, and start the next episode when the credits roll.
+  - Smart downloads: keep the next few episodes of shows you're watching, delete watched ones, and fill a size you choose for travel.
+  - Remember your audio language, subtitles and speed for every episode of a show.
+  - Thumbnail previews while scrubbing, and chapters you can see and jump between.
+  - Dialogue boost and night mode.
+- Splice now keeps your screen on while a video is playing, and lets it sleep again when you pause.
+- Playback shows up in macOS Now Playing with artwork, and your media keys, AirPods and Control Center controls work.
+- Search results are ranked by how well the title matches, and Enter opens the best match instead of the first movie.
+- Overviews on detail pages and the text in dialogs can be selected and copied. Long overviews have a Show more button.
+- Third-party notices now include the full licence texts for everything Splice ships, and the notices and MIT licence travel with the app.
+- Settings' cards and dividers have a tidier look.
 
 ## 0.4.1 — 2026-12-14
 
