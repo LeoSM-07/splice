@@ -9,7 +9,7 @@
     <key>CFBundleExecutable</key>
     <string>splice</string>
     <key>CFBundleIdentifier</key>
-    <string>dev.splice.ios</string>
+    <string>app.splice.ios</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>

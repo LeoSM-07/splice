@@ -2,6 +2,7 @@
 # Build the internal "Splice Dev" edition from a worktree and install it on the laptop.
 #
 #   scripts/dev-deploy.sh [--skip-build] [--build-only] [path-to-worktree]
+#   scripts/dev-deploy.sh --ios …      Splice Dev for the iPhone (see dev-deploy-ios.sh)
 #
 # With no path the worktree this script lives in is used. The build uses the rustup 1.99.1
 # toolchain (Homebrew's rustc is too old for Rune), the release profile with incremental enabled
@@ -16,16 +17,24 @@
 # Flags:
 #   --skip-build   reuse the archive already built for this commit (no cargo/bundle/ditto)
 #   --build-only   build and archive, but do not touch the laptop; useful while it is asleep
+#   --ios          build the iOS app instead and install it on the paired iPhone
+#                  (--dry-run and --device are accepted there too)
 #
 # An offline laptop is detected before a build starts, with a short timeout, and the archive is
 # kept so a later `--skip-build` can install it without rebuilding.
 set -eu
 
 usage() {
-  sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 REPO=$(cd "$(dirname "$0")/.." && pwd)
+# The iPhone deploy shares the flags but has a different remote half; it lives in its own script.
+for arg in "$@"; do
+  if [ "$arg" = "--ios" ]; then
+    exec "$REPO/scripts/dev-deploy-ios.sh" "$@"
+  fi
+done
 TREE=$REPO
 SKIP_BUILD=0
 BUILD_ONLY=0
