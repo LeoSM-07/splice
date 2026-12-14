@@ -122,24 +122,123 @@ cat > "$out/index.html" <<'HTML'
 <meta name="color-scheme" content="dark">
 <title>Splice (Web)</title>
 <style>
-    html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: #080808; overscroll-behavior: none; touch-action: pinch-zoom; }
-    #status { font: 15px system-ui, sans-serif; color: #bbb; padding: 24px; }
-    #status a { color: #7aa2f7; }
+    html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: #080808; overscroll-behavior: none; touch-action: pinch-zoom; color-scheme: dark; }
+    #status { position: fixed; inset: 0; z-index: 1000; display: flex; align-items: center; justify-content: center; box-sizing: border-box; padding: 32px 24px; background: #080808; color: #e8e8e8; font: 15px/1.5 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; overflow: auto; }
+    #status .loading { color: #999; }
+    #status .screen { width: 100%; max-width: 460px; display: flex; flex-direction: column; align-items: center; gap: 10px; text-align: center; }
+    #status .logo { width: 52px; height: 52px; margin-bottom: 8px; border-radius: 14px; border: 1px solid #2a2a2a; background: #141414; color: #f4f4f4; font: 600 25px/1 system-ui, sans-serif; display: flex; align-items: center; justify-content: center; }
+    #status h1 { margin: 0; color: #f4f4f4; font-size: 22px; font-weight: 600; line-height: 1.25; letter-spacing: -0.01em; }
+    #status .lead { margin: 0; color: #a3a3a3; }
+    #status .support { width: 100%; margin-top: 10px; padding: 14px 16px; box-sizing: border-box; border: 1px solid #242424; border-radius: 12px; background: #101010; color: #cfcfcf; font-size: 14px; }
+    #status .support .label { margin: 0 0 8px; color: #808080; font-size: 11px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; }
+    #status .support ul { margin: 0; padding: 0; list-style: none; display: flex; flex-wrap: wrap; justify-content: center; gap: 6px 18px; }
+    #status .support li { white-space: nowrap; }
+    #status .support .note { margin: 10px 0 0; color: #7d7d7d; font-size: 12px; }
+    #status .button { display: inline-flex; align-items: center; justify-content: center; margin-top: 10px; padding: 9px 18px; border: 0; border-radius: 8px; background: #f0f0f0; color: #080808; font: 600 14px/1.2 system-ui, sans-serif; text-decoration: none; cursor: pointer; }
+    #status .button:hover { background: #fff; }
+    #status details { width: 100%; margin-top: 14px; color: #888; font-size: 12px; text-align: left; }
+    #status details summary { cursor: pointer; text-align: center; user-select: none; }
+    #status details pre { margin: 8px 0 0; padding: 10px 12px; border: 1px solid #222; border-radius: 8px; background: #0d0d0d; color: #a0a0a0; font: 11px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 180px; overflow: auto; }
     :focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
 </style>
-<main id="status" aria-live="polite">Loading Splice…</main>
+<main id="status" aria-live="polite"><span class="loading">Loading Splice…</span></main>
 <script type="module">
 if (new URLSearchParams(location.search).has('automation')) globalThis.RUNE_AUTOMATION = true;
-import init, { start } from './app.js';
-try {
-    await init();
-    // The app owns the canvas and never returns; remove the loading note first.
-    document.querySelector('#status').remove();
-    start();
-} catch (error) {
-    const status = document.querySelector('#status');
-    status.textContent = String(error);
-    console.error(error);
+
+const status = document.querySelector('#status');
+
+function node(tag, className, text) {
+    const el = document.createElement(tag);
+    if (className) el.className = className;
+    if (text !== undefined) el.textContent = text;
+    return el;
+}
+
+function screen(title, message) {
+    if (!status.isConnected) document.body.append(status);
+    status.replaceChildren();
+    const root = node('section', 'screen');
+    const logo = node('div', 'logo', 'S');
+    logo.setAttribute('aria-hidden', 'true');
+    root.append(logo, node('h1', '', title), node('p', 'lead', message));
+    status.append(root);
+    return root;
+}
+
+function showUnsupported() {
+    const root = screen(
+        'Splice needs a newer browser',
+        "Your browser doesn't support a feature Splice needs.",
+    );
+    const support = node('div', 'support');
+    support.append(node('p', 'label', 'Supported browsers'));
+    const list = node('ul');
+    for (const name of ['Chrome / Edge 137+', 'Firefox 153+', 'Safari 27+ (iOS 27+)']) {
+        list.append(node('li', '', name));
+    }
+    support.append(list, node('p', 'note', 'Requires WebAssembly JSPI and WebGPU or WebGL2.'));
+    const link = node('a', 'button', 'Download Chrome');
+    link.href = 'https://www.google.com/chrome/';
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    root.append(support, link);
+}
+
+function showError(error) {
+    const root = screen(
+        'Something went wrong loading Splice',
+        "Splice couldn't finish starting. Reloading usually fixes it.",
+    );
+    const reload = node('button', 'button', 'Reload');
+    reload.type = 'button';
+    reload.addEventListener('click', () => location.reload());
+    const details = node('details');
+    const summary = node('summary', '', 'Details');
+    const pre = node('pre');
+    pre.textContent = String((error && (error.stack || error.message)) || error);
+    details.append(summary, pre);
+    root.append(reload, details);
+}
+
+function hasJspi() {
+    return typeof WebAssembly === 'object' && WebAssembly !== null &&
+        typeof WebAssembly.Suspending === 'function' &&
+        typeof WebAssembly.promising === 'function';
+}
+
+function hasGraphics() {
+    try {
+        if (typeof navigator === 'object' && navigator !== null && 'gpu' in navigator && navigator.gpu) return true;
+    } catch (error) {}
+    if (typeof WebGL2RenderingContext === 'undefined') return false;
+    try {
+        const gl = document.createElement('canvas').getContext('webgl2');
+        if (!gl) return false;
+        const lose = gl.getExtension('WEBGL_lose_context');
+        if (lose) lose.loseContext();
+        return true;
+    } catch (error) {
+        return false;
+    }
+}
+
+// Check capabilities before downloading or instantiating the wasm module. JSPI is used by
+// Rune's task fibers and the `start` export; without it app.js throws a raw TypeError on the
+// WebAssembly.Suspending constructor. The GPU probe accepts WebGPU or the compiled-in WebGL2
+// fallback.
+if (!hasJspi() || !hasGraphics()) {
+    showUnsupported();
+} else {
+    try {
+        const { default: init, start } = await import('./app.js');
+        await init();
+        // The app owns the canvas and never returns; remove the loading note first.
+        status.remove();
+        await start();
+    } catch (error) {
+        showError(error);
+        console.error(error);
+    }
 }
 </script>
 </html>
