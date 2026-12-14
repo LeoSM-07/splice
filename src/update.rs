@@ -798,12 +798,28 @@ fn verify(bundle: &Path, update: &Update, running: &Path) -> Result<(), String> 
     // Any Developer ID update must pass Gatekeeper; an ad-hoc bundle cannot, and is only
     // accepted when the running app is ad-hoc too.
     if update_team.is_some() {
-        let ok = Command::new("/usr/bin/spctl")
-            .args(["--assess", "--type", "execute", "--verbose=4"]).arg(bundle)
-            .output().map(|o| o.status.success()).unwrap_or(false);
-        if !ok { return Err("the update didn't pass Gatekeeper".into()); }
+        gatekeeper_assess(Path::new(SPCTL), bundle)?;
     }
     Ok(())
+}
+
+/// `spctl` lives in `/usr/sbin`, not `/usr/bin`; use the real path and keep "couldn't run the
+/// check" distinct from "Gatekeeper rejected the bundle" so a missing tool can't masquerade as a
+/// policy failure.
+const SPCTL: &str = "/usr/sbin/spctl";
+
+fn gatekeeper_assess(program: &Path, bundle: &Path) -> Result<(), String> {
+    let out = Command::new(program)
+        .args(["--assess", "--type", "execute", "--verbose=4"]).arg(bundle)
+        .output()
+        .map_err(|e| format!("couldn't run the Gatekeeper check ({e})"))?;
+    if out.status.success() { return Ok(()); }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let detail = stderr.lines().rev().find(|l| !l.trim().is_empty()).map(str::trim);
+    Err(match detail {
+        Some(detail) => format!("the update didn't pass Gatekeeper ({detail})"),
+        None => "the update didn't pass Gatekeeper".into(),
+    })
 }
 
 /// Whether `update`'s signing team is acceptable for `running`'s. The same team (or two ad-hoc
@@ -904,6 +920,32 @@ mod tests {
         let key: [u8; 32] = key.try_into().unwrap();
         signature::UnparsedPublicKey::new(&signature::ED25519, key).verify(b"", &sig).unwrap();
         assert!(signature::UnparsedPublicKey::new(&signature::ED25519, key).verify(b"x", &sig).is_err());
+    }
+
+    #[test]
+    fn gatekeeper_convenience_reports_spawn_failures_distinctly() {
+        let err = gatekeeper_assess(Path::new("/no/such/spctl"), Path::new("/tmp")).unwrap_err();
+        assert!(err.contains("couldn't run the Gatekeeper check"), "{err}");
+        assert!(!err.contains("didn't pass Gatekeeper"), "{err}");
+        #[cfg(target_os = "macos")]
+        assert!(Path::new(SPCTL).is_file(), "{SPCTL} must be the real spctl path");
+    }
+
+    #[test]
+    fn a_developer_id_staged_bundle_passes_verification() {
+        // Network/artefact-gated check against a real extracted release bundle:
+        // SPLICE_UPDATE_TEST_BUNDLE=/tmp/gk-test/unpacked/Splice.app \
+        // SPLICE_UPDATE_TEST_VERSION=0.4.0 SPLICE_UPDATE_TEST_BUILD=8 \
+        //   cargo test --lib update::tests::a_developer_id_staged_bundle_passes_verification
+        let Ok(bundle) = std::env::var("SPLICE_UPDATE_TEST_BUNDLE") else { return; };
+        let bundle = PathBuf::from(bundle);
+        let update = Update {
+            version: std::env::var("SPLICE_UPDATE_TEST_VERSION").expect("version"),
+            build: std::env::var("SPLICE_UPDATE_TEST_BUILD").expect("build"),
+            notes_url: None,
+            target: Target { name: "macos-arm64".into(), url: String::new(), size: 0, sha256: String::new() },
+        };
+        verify(&bundle, &update, &bundle).expect("the staged release bundle verifies");
     }
 
     #[test]

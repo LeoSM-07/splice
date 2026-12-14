@@ -8,6 +8,11 @@ heading (optionally with a date) and a `- ` bullet for each user-facing change.
 
 - Movies and Shows have a filter bar (genre, decade, rating, length, quality, watched, favourites, studio and show status) with sorting and animated grid updates.
 
+## 0.4.1 — 2026-12-14
+
+- Fixed automatic updates failing with "the update didn't pass Gatekeeper". Install this version once from the DMG; updates install on their own from here on.
+- The web version now explains when your browser is too old to run Splice, instead of showing an error.
+
 ## 0.4.0 — 2026-12-14
 
 - New Settings (⌘,) with an About page and an Accounts page that manages your servers and the people signed in to them in one place. "Manage servers" now opens it.

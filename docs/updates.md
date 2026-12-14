@@ -278,7 +278,8 @@ The spike implements the manual trigger and the worker; the schedule belongs in 
    - `codesign --verify --deep --strict --verbose=2 Splice.app` (all nested code);
    - `codesign -dv --verbose=4` and match `TeamIdentifier` to the running app's team (or a
      compile-time expected team);
-   - `spctl --assess --type execute --verbose=4 Splice.app` (Gatekeeper);
+   - `/usr/sbin/spctl --assess --type execute --verbose=4 Splice.app` (Gatekeeper; `spctl` is
+     in `/usr/sbin`, not `/usr/bin`);
    - `Info.plist` `CFBundleIdentifier == app.splice.desktop` and
      `CFBundleShortVersionString == manifest.version`;
    - optionally re-hash the bundled executable.
