@@ -168,8 +168,20 @@ fn choose(s: &mut State, id: &str, tx: &mut Tx) {
     return_focus(tx, &open.menu.anchor);
     match open.action {
         Action::Card(t) => crate::card_menu::pick(s, &t, id, tx),
-        Action::Subs => { crate::playback::set_track(s, "sid", id); crate::playback::poke(s); }
-        Action::Settings => { crate::player_view::settings_pick(s, id); crate::playback::poke(s); }
+        Action::Subs => {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                crate::playback::set_track(s, "sid", id);
+                crate::playback::poke(s);
+            }
+        }
+        Action::Settings => {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                crate::player_view::settings_pick(s, id);
+                crate::playback::poke(s);
+            }
+        }
         Action::Download { id: dl_id, name } => match id {
             "pause" => crate::downloads::pause(s, &dl_id),
             "resume" => crate::downloads::resume(s, &dl_id),

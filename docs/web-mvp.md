@@ -1,0 +1,137 @@
+# Playa on the web — MVP
+
+A first browser build of Playa: the existing Rune UI (same views, theme, menus, springs and
+keyboard handling) compiled to `wasm32-unknown-unknown`, talking to Jellyfin over `fetch`.
+Video playback and downloads are deliberately not part of this pass.
+
+This is the compile-and-run spike described in [`web-port.md`](web-port.md) §8, not a shippable
+client yet. The critical-path questions (bundle size, JSPI fetch, images via the browser) are
+answered; the player and the hosting/CORS story are not.
+
+## What works in the browser
+
+- Server address → sign in → profile/server state, persisted in `localStorage` (profiles,
+  tokens, active profile, the server list), with the same multi-profile and multi-server model.
+- Home: Continue Watching, Next Up, Recently Added.
+- Movies and Shows: library picker, poster grids, paging on scroll (100 per page), refresh.
+- Search: titled search field and the ⌘K palette, local index plus server search (debounced,
+  latest wins).
+- Detail page: hero/backdrop (browser-decoded), overview, seasons, episode lists, cast, More
+  Like This.
+- Account menu (switch profile, sign out), "Who's watching?", server picker and manager.
+- Toasts (including the two web notices below), keyboard shortcuts, theme, springs, overlays.
+- Images: `ImageCache::url` — the browser fetches and decodes, including WebP/AVIF; BlurHash
+  placeholders draw until they arrive.
+
+## What is stubbed
+
+- **Video.** Play / Resume / any player control shows a toast: “Video playback isn't available
+  in the web build yet.” The native player (`mpv/`, `playback.rs`, `player_view.rs`,
+  `player_api.rs`, `player_icons.rs`) is compiled out of the wasm; the code is untouched for
+  macOS.
+- **Downloads.** The Downloads page shows an empty state saying downloads aren't available on
+  the web yet; the download buttons on movie/season pages are hidden. `downloads_web.rs` keeps
+  the data types the browse UI refers to and makes every operation a no-op.
+- **Offline mode.** Suppressed: `set_offline` is a no-op, so the app never enters the
+  Downloads-only offline shell. Errors surface as the normal retry states.
+- **Update checks.** `update_web.rs` reports “Not available on the web” and the palette row is
+  disabled. A page is updated by reloading it.
+- **Disk caches.** API JSON lives in `localStorage`; there is no image disk cache (the browser's
+  HTTP cache does that job).
+
+## Run it
+
+Requirements: Rust with the `wasm32-unknown-unknown` target, Python 3 for the static server, and
+`wasm-bindgen-cli` matching `Cargo.lock` (`0.2.130` at the time of writing).
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version 0.2.130 --locked
+
+scripts/web-build.sh            # release build into dist/
+scripts/web-build.sh --serve    # build, then http://localhost:8080
+scripts/web-build.sh --dev      # fast unoptimized iteration
+```
+
+The script builds the library target, runs `wasm-bindgen --target web`, copies Rune's full Inter
+faces, writes `dist/index.html`, and prints the serve command. Any static server works as long
+as `.wasm` is served as `application/wasm` (Python's `http.server` does).
+
+The app pins Rune `d81a070`, whose dependency set needs Rust **1.96+**. The script prefers the
+`1.99.1` toolchain Rune uses (`PLAYA_WEB_TOOLCHAIN` overrides it); a plain `cargo build
+--target wasm32-unknown-unknown` works when the active toolchain is new enough.
+
+### A server to try it against
+
+Two options:
+
+1. **A real Jellyfin 10.11 server.** Enter its address and sign in. Because the page is a
+   cross-origin browser client, the server must send CORS headers. Jellyfin answers
+   `Access-Control-Allow-Origin: *` and allows the `Authorization` header on loopback, which is
+   what this MVP was tested against. A page served over HTTPS cannot call an `http://` LAN
+   server (mixed content); use HTTPS for both or run the page locally.
+2. **The fixture**, for UI work with no media:
+
+   ```sh
+   python3 scripts/dev-jellyfin.py --port 18097
+   ```
+
+   Enter `http://127.0.0.1:18097` and any username/password. It serves sample movies, series,
+   episodes, people and a 1×1 image; posters fall back to the app's placeholders. It is a test
+   double, not Jellyfin.
+
+Open the page with `?automation` (e.g. `http://localhost:8080/?automation`) to set
+`globalThis.RUNE_AUTOMATION = true` before boot, which forwards DOM clicks/fills through Rune's
+accessibility mirror — useful for Playwright and the browser tooling used to verify this build.
+
+## How the port is wired
+
+- **Entry.** `src/lib.rs` now owns the app (`run_app`); `src/main.rs` is a one-line native entry.
+  On wasm an exported `start()` runs `rune::task::start_runners()` and then the app. The JSPI
+  export is awaited/started from `dist/index.html`.
+- **Build.** `[lib] crate-type = ["cdylib", "rlib"]`; `build.rs` skips the libmpv link for wasm;
+  `ureq`, `ring` and `base64` are non-wasm dependencies; `wasm-bindgen`, `js-sys`, `web-sys` and
+  `wasm-bindgen-futures` are wasm-only.
+- **Portability.** `mpv`, `player_api`, `player_icons`, `player_view` are `not(wasm32)`.
+  `playback` and `downloads` switch to `playback_web.rs` / `downloads_web.rs` on wasm; `update`
+  switches to `update_web.rs`. `std::thread::spawn` in app code goes through `task::spawn`
+  (`rune::task::spawn` on the web). `std::time::Instant` is `rune::time::Instant` in the app's
+  clocks.
+- **HTTP.** `http.rs` wraps `ureq` natively; `http_web.rs` is the same three entry points over
+  `fetch`, awaited on the current JSPI fiber with `rune::task::wait`. `api.rs` is therefore still
+  blocking `Result<_, String>` and unchanged at its call sites. A 4xx/5xx maps to the same
+  `Error::Status` shape as native `ureq`, so `describe` and `unreachable` behave identically.
+- **Storage.** `store.rs` writes small blobs to the support directory natively and to
+  `localStorage` (`playa-rune:<name>`) on the web. `cache::Store` uses it for API JSON;
+  `profiles.rs` keeps its native 0600 atomic write and uses `store` on wasm.
+- **Images.** `State::want_urls` has a wasm arm using `ImageCache::url`; the native image pool
+  (`Jobs`, `Condvar`, worker threads) is not started on the web.
+
+## Remaining path to video
+
+The investigation's recommendation still holds: browser decode → GPU texture → the existing
+`El::native_surface`, with Jellyfin HLS through hls.js/MediaSource.
+
+1. Re-enable a web player backend (`rune::Player` or a JS `<video>` pushed into
+   `rune::surface(id)`), mapping the current `Playing` state and controls onto it.
+2. Fetch `PlaybackInfo` with a browser-aware device profile (default to HLS transcode; the
+   native profile's direct-play codec list is too broad for browsers).
+3. Attach hls.js to a `MediaSource` object URL and hand that to the player; verify start, seek,
+   pause, quality restart and fullscreen on Chrome and Safari.
+4. Subtitles: fetch sidecar WebVTT and draw `active_text_cue` in Rust, or burn in via the
+   transcode for bitmap subs. Audio switching restarts the transcode with `AudioStreamIndex`.
+5. Downloads/offline (OPFS + Range shim) remains a separate project; the API cache and session
+   already survive reloads.
+
+Hosting is part of that story: HTTPS, CORS, and Chrome's Local Network Access permission decide
+whether a hosted page can reach a typical LAN Jellyfin at all.
+
+## Verification done for this pass
+
+- `cargo check` on macOS (Rust 1.99.1) — native build unchanged.
+- `cargo build --target wasm32-unknown-unknown --lib --release` — builds.
+- `scripts/web-build.sh` — produces `dist/` with `index.html`, `app.js`, `app_bg.wasm` and fonts.
+- Chrome (via the browser tool): the page boots the Rune canvas and accessibility mirror, the
+  server screen and sign-in render, server discovery (`/System/Info/Public`) and the
+  authenticated Home requests go through the JSPI fetch client, and the app persists the
+  profile in `localStorage`.

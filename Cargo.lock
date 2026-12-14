@@ -2625,12 +2625,16 @@ dependencies = [
  "base64",
  "blake3",
  "blurhash",
+ "js-sys",
  "ring",
  "rune",
  "rune-kit-core",
  "serde",
  "serde_json",
  "ureq",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
 ]
 
 [[package]]

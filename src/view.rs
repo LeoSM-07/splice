@@ -183,6 +183,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     };
     // The player covers the window; what's under it stays mounted (scroll positions survive).
     let mut root = el().w_full().h_full().fill(ui.t.bg).child(if s.playing.is_some() { page.inert() } else { page });
+    #[cfg(not(target_arch = "wasm32"))]
     if let Some(p) = &s.playing {
         root = root.child(crate::player_view::player(s, p, lead, &ui).transition(pop_transition()));
     }
@@ -1037,7 +1038,13 @@ fn hero(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
     col().w_full().gap(18.0)
         .child(stage.child(scrim).child(over))
         .child(row().px(32.0).gap(10.0).items_center().child(play_button(s, ui, d, info))
-            .children((info.kind != "Series" && !d.partial && !s.offline).then(|| crate::downloads_view::movie_button(s, ui, info))))
+            .children({
+                #[cfg(not(target_arch = "wasm32"))]
+                let b = (info.kind != "Series" && !d.partial && !s.offline).then(|| crate::downloads_view::movie_button(s, ui, info));
+                #[cfg(target_arch = "wasm32")]
+                let b = None;
+                b
+            }))
         .child(overview(s, ui, d, info))
 }
 
@@ -1183,12 +1190,16 @@ fn seasons(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
         (None, None) => swap("eps/wait".into(), (0..3).fold(col().w_full().gap(18.0), |c, i| c.child(episode_placeholder(ui, i)))),
     };
     // Downloading seasons needs the server; offline the downloaded ones are already here.
+    // The web build has no downloads yet, so the control isn't offered.
+    #[cfg(not(target_arch = "wasm32"))]
     let season_button = if s.offline { el() } else {
         match (&d.info, d.season.as_ref().and_then(|id| d.episodes.get(id))) {
             (Load::Ready(info), Some(Load::Ready(eps))) if !eps.is_empty() => crate::downloads_view::season_button(s, ui, info, d.season.clone(), eps),
             _ => el(),
         }
     };
+    #[cfg(target_arch = "wasm32")]
+    let season_button = el();
     // Offline the list is only what's downloaded, so the header says so: the titlebar's badge
     // without its Refresh (that stays in the titlebar and on the Downloads page).
     let offline = s.offline.then(|| crate::downloads_view::offline_badge_only(ui).key("detail/offline")

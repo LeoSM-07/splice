@@ -1,7 +1,7 @@
 //! What the player asks Jellyfin besides the stream: the item's favourite flag, chapters and
 //! trickplay tiles, the series' episodes for the queue, and the favourite toggle.
 
-use crate::api::{Session, agent, auth, describe, get, tag, ticks};
+use crate::api::{Session, auth, describe, get, tag, ticks};
 use serde_json::Value;
 
 /// Trickplay tiles at one width: sheets of `cols × rows` thumbnails, one every `interval` s.
@@ -114,7 +114,7 @@ pub fn series_episodes(s: &Session, series: &str) -> Result<Vec<QueueEp>, String
 
 pub fn set_favorite(s: &Session, id: &str, on: bool) -> Result<(), String> {
     let url = format!("{}/UserFavoriteItems/{id}?userId={}", s.server, s.user_id);
-    let req = if on { agent().post(&url) } else { agent().delete(&url) };
+    let req = if on { crate::http::post(&url) } else { crate::http::request("DELETE", &url) };
     req.set("Authorization", &auth(&s.device_id, s.token.as_deref())).call().map_err(describe)?;
     Ok(())
 }

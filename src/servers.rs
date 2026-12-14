@@ -17,7 +17,8 @@ use rune::tok::TextStyle;
 use rune::{Align, Color, El, KeyEvent, Side, Spring, TextEdit, Transition, Tx, col, el, icon, row, text, text_input};
 use rune_kit_core::{Button, ButtonVariant, Dialog};
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use rune::time::Instant;
+use std::time::Duration;
 
 pub const TRIGGER: &str = "server/trigger";
 const MENU: &str = "server/menu";
@@ -118,7 +119,7 @@ pub fn refresh_reach(s: &mut State) {
             s.servers.reach.insert(url, if ok { Reach::Online } else { Reach::Offline });
             continue;
         };
-        std::thread::spawn(move || {
+        crate::task::spawn("server-reach", move || {
             let ok = api::check_server(&url).is_ok();
             h.update(move |s, tx| {
                 tx.instant();

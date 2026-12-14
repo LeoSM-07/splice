@@ -13,7 +13,8 @@ use crate::view::{springs, Ui};
 use crate::State;
 use rune::{el, icon, row, text, Color, El, Icon, TextStyle, Transition, Tx, WakeKey};
 use rune_kit_core::glyphs::CIRCLE_CHECK;
-use std::time::{Duration, Instant};
+use rune::time::Instant;
+use std::time::Duration;
 
 /// How long a drop waits before it's worth announcing: a blip that recovers inside it is quiet.
 const SETTLE: Duration = Duration::from_secs(1);
@@ -31,6 +32,9 @@ pub enum Kind {
     Offline,
     /// It answers again: the full app is back.
     Online,
+    /// A feature the web build doesn't ship yet was pressed.
+    NoVideo,
+    NoDownloads,
 }
 
 impl Kind {
@@ -38,12 +42,16 @@ impl Kind {
         match self {
             Kind::Offline => "You're offline",
             Kind::Online => "Back online",
+            Kind::NoVideo => "Video playback isn't available in the web build yet",
+            Kind::NoDownloads => "Downloads aren't available on the web yet",
         }
     }
     fn glyph(self) -> &'static Icon {
         match self {
             Kind::Offline => &icons::OFFLINE,
             Kind::Online => &CIRCLE_CHECK,
+            Kind::NoVideo => &icons::PLAY,
+            Kind::NoDownloads => &icons::DOWNLOAD,
         }
     }
     /// The glyph's ink alone: a reconnect wears the online green, a drop the app's danger red.
@@ -52,6 +60,7 @@ impl Kind {
         match self {
             Kind::Offline => ui.danger(),
             Kind::Online => crate::view::online_green(),
+            Kind::NoVideo | Kind::NoDownloads => ui.t.text_secondary,
         }
     }
 }
@@ -105,6 +114,13 @@ pub fn restored(s: &mut State) {
 
 /// Signing out: no notice survives into the next profile.
 pub fn clear(s: &mut State) { s.toast = Notices::default(); }
+
+/// The web build pressed a feature it doesn't ship yet.
+#[cfg(target_arch = "wasm32")]
+pub fn no_video(s: &mut State) { s.toast.show(Kind::NoVideo); }
+
+#[cfg(target_arch = "wasm32")]
+pub fn no_downloads(s: &mut State) { s.toast.show(Kind::NoDownloads); }
 
 /// Runs on every `poll`: show a settled drop, retire an expired notice, and ask for a wake at
 /// the next deadline. Returns whether the tree changed.

@@ -137,14 +137,11 @@ pub struct Library {
     pub kind: String,
 }
 
-pub(crate) fn agent() -> ureq::Agent {
-    ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(15)).build()
-}
-
 pub(crate) fn auth(device_id: &str, token: Option<&str>) -> String {
+    let os = if cfg!(target_arch = "wasm32") { "Web" } else { std::env::consts::OS };
     let mut h = format!(
         r#"MediaBrowser Client="{CLIENT}", Device="{}", DeviceId="{device_id}", Version="{VERSION}""#,
-        std::env::consts::OS
+        os
     );
     if let Some(t) = token {
         h.push_str(&format!(r#", Token="{t}""#));
@@ -152,11 +149,11 @@ pub(crate) fn auth(device_id: &str, token: Option<&str>) -> String {
     h
 }
 
-pub(crate) fn describe(e: ureq::Error) -> String {
+pub(crate) fn describe(e: crate::http::Error) -> String {
     match e {
-        ureq::Error::Status(401, _) => "Wrong username or password.".into(),
-        ureq::Error::Status(code, _) => format!("The server answered {code}."),
-        ureq::Error::Transport(t) => format!("Couldn't reach the server ({}).", t.kind()),
+        crate::http::Error::Status(401) => "Wrong username or password.".into(),
+        crate::http::Error::Status(code) => format!("The server answered {code}."),
+        crate::http::Error::Transport(t) => format!("Couldn't reach the server ({t})."),
     }
 }
 
@@ -168,7 +165,7 @@ pub fn normalize(url: &str) -> String {
 /// Checks `/System/Info/Public`; returns (normalized URL, server name).
 pub fn check_server(url: &str) -> Result<(String, String), String> {
     let server = normalize(url);
-    let v: Value = agent().get(&format!("{server}/System/Info/Public")).call().map_err(describe)?
+    let v: Value = crate::http::get(&format!("{server}/System/Info/Public")).call().map_err(describe)?
         .into_json().map_err(|_| "That doesn't look like a Jellyfin server.".to_string())?;
     let name = v["ServerName"].as_str().ok_or("That doesn't look like a Jellyfin server.")?;
     Ok((server, name.to_string()))
@@ -176,7 +173,7 @@ pub fn check_server(url: &str) -> Result<(String, String), String> {
 
 pub fn sign_in(server: &str, server_name: &str, user: &str, pw: &str) -> Result<Session, String> {
     let device_id = new_device_id();
-    let v: Value = agent().post(&format!("{server}/Users/AuthenticateByName"))
+    let v: Value = crate::http::post(&format!("{server}/Users/AuthenticateByName"))
         .set("Authorization", &auth(&device_id, None))
         .send_json(serde_json::json!({ "Username": user, "Pw": pw })).map_err(describe)?
         .into_json().map_err(|e| e.to_string())?;
@@ -191,12 +188,12 @@ pub fn sign_in(server: &str, server_name: &str, user: &str, pw: &str) -> Result<
 }
 
 pub fn sign_out(s: &Session) {
-    let _ = agent().post(&format!("{}/Sessions/Logout", s.server))
+    let _ = crate::http::post(&format!("{}/Sessions/Logout", s.server))
         .set("Authorization", &auth(&s.device_id, s.token.as_deref())).call();
 }
 
 pub(crate) fn get(s: &Session, path: &str) -> Result<Value, String> {
-    agent().get(&format!("{}{path}", s.server))
+    crate::http::get(&format!("{}{path}", s.server))
         .set("Authorization", &auth(&s.device_id, s.token.as_deref()))
         .call().map_err(describe)?.into_json().map_err(|e| e.to_string())
 }
@@ -527,7 +524,7 @@ pub fn playback(s: &Session, item: &str, o: &StreamOpts) -> Result<Playback, Str
     if let Some(i) = o.audio_index { body["AudioStreamIndex"] = json!(i); }
     if let Some(i) = o.subtitle_index { body["SubtitleStreamIndex"] = json!(i); }
     if let Some(id) = &o.source_id { body["MediaSourceId"] = json!(id); }
-    let v: Value = agent().post(&format!("{}/Items/{item}/PlaybackInfo?userId={}", s.server, s.user_id))
+    let v: Value = crate::http::post(&format!("{}/Items/{item}/PlaybackInfo?userId={}", s.server, s.user_id))
         .set("Authorization", &auth(&s.device_id, s.token.as_deref()))
         .send_json(body).map_err(describe)?
         .into_json().map_err(|e| e.to_string())?;
@@ -592,7 +589,7 @@ pub fn stop_transcode(s: &Session, play_session_id: &str) {
 
 /// `Playing`, `Playing/Progress` or `Playing/Stopped`, as the web client sends them.
 pub fn report(s: &Session, path: &str, body: Value) -> Result<(), String> {
-    agent().post(&format!("{}/Sessions/{path}", s.server))
+    crate::http::post(&format!("{}/Sessions/{path}", s.server))
         .set("Authorization", &auth(&s.device_id, s.token.as_deref()))
         .send_json(body).map_err(describe)?;
     Ok(())
@@ -600,7 +597,7 @@ pub fn report(s: &Session, path: &str, body: Value) -> Result<(), String> {
 
 /// A write (`POST` or `DELETE`, with an optional JSON body) whose answer isn't needed.
 pub fn send(s: &Session, method: &str, path: &str, body: Option<Value>) -> Result<(), String> {
-    let req = agent().request(method, &format!("{}{path}", s.server))
+    let req = crate::http::request(method, &format!("{}{path}", s.server))
         .set("Authorization", &auth(&s.device_id, s.token.as_deref()));
     match body { Some(b) => req.send_json(b), None => req.call() }.map_err(describe)?;
     Ok(())
@@ -613,6 +610,7 @@ pub fn auth_header(s: &Session) -> String { auth(&s.device_id, s.token.as_deref(
 pub fn unreachable(e: &str) -> bool { e.starts_with("Couldn't reach") }
 
 /// For downloads: no overall deadline (a file takes as long as it takes), only stalls fail.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn download_agent() -> ureq::Agent {
     ureq::AgentBuilder::new()
         .timeout_connect(std::time::Duration::from_secs(10))
@@ -620,7 +618,14 @@ pub fn download_agent() -> ureq::Agent {
         .build()
 }
 
-pub fn describe_error(e: ureq::Error) -> String { describe(e) }
+#[cfg(not(target_arch = "wasm32"))]
+pub fn describe_error(e: ureq::Error) -> String {
+    match e {
+        ureq::Error::Status(401, _) => "Wrong username or password.".into(),
+        ureq::Error::Status(code, _) => format!("The server answered {code}."),
+        ureq::Error::Transport(t) => format!("Couldn't reach the server ({}).", t.kind()),
+    }
+}
 
 /// What downloading an item needs: its media source, the file's extension and size, and the
 /// external text subtitles worth saving beside it (embedded ones come with the file).
@@ -634,7 +639,7 @@ pub struct Source {
 }
 
 pub fn source(s: &Session, item: &str) -> Result<Source, String> {
-    let v: Value = agent().post(&format!("{}/Items/{item}/PlaybackInfo?userId={}", s.server, s.user_id))
+    let v: Value = crate::http::post(&format!("{}/Items/{item}/PlaybackInfo?userId={}", s.server, s.user_id))
         .set("Authorization", &auth(&s.device_id, s.token.as_deref()))
         .send_json(serde_json::json!({ "UserId": s.user_id })).map_err(describe)?
         .into_json().map_err(|e| e.to_string())?;
@@ -663,30 +668,34 @@ pub fn subtitle_url(s: &Session, item: &str, ms: &str, index: i64, ext: &str) ->
 }
 
 pub fn bytes(url: &str) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    let resp = agent().get(url).call().map_err(describe)?;
-    std::io::Read::read_to_end(&mut resp.into_reader(), &mut out).map_err(|e| e.to_string())?;
-    Ok(out)
+    let resp = crate::http::get(url).call().map_err(describe)?;
+    resp.into_bytes()
 }
 
 fn new_device_id() -> String {
-    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-    format!("playa-rune-{:x}{:x}", t.as_nanos(), std::process::id())
+    #[cfg(not(target_arch = "wasm32"))]
+    let stamp = {
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        format!("{:x}{:x}", t.as_nanos(), std::process::id())
+    };
+    // A page has no process id; a random suffix keeps two tabs from sharing a device id.
+    #[cfg(target_arch = "wasm32")]
+    let stamp = format!("{:x}{:x}", js_sys::Date::now() as u64, (js_sys::Math::random() * 1e12) as u64);
+    format!("playa-rune-{stamp}")
 }
 
 // ── Saved session ──────────────────────────────────────────────────────────────────────
 
-/// The app's support directory (`PLAYA_RUNE_HOME` overrides it).
+/// The app's support directory (`PLAYA_RUNE_HOME` overrides it). Unused on the web, where
+/// `store` keeps the same blobs in `localStorage`.
 pub fn support_dir() -> PathBuf {
     std::env::var_os("PLAYA_RUNE_HOME").map(PathBuf::from).unwrap_or_else(|| {
         PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("Library/Application Support/playa-rune")
     })
 }
 
-fn store() -> PathBuf { support_dir().join("session.json") }
-
 pub fn load_session() -> Option<Session> {
-    serde_json::from_slice(&std::fs::read(store()).ok()?).ok()
+    serde_json::from_slice(&crate::store::read("session.json")?).ok()
 }
 
 // ── Profiles ───────────────────────────────────────────────────────────────────────────
