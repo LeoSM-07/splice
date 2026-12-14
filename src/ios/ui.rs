@@ -193,6 +193,32 @@ pub fn picture(s: &State, u: &Frame, url: Option<String>, hash: Option<&String>,
     base
 }
 
+/// A wide, short backdrop band (the pushed detail page's hero): the picture covers the band but
+/// is anchored at the desktop hero's focal point rather than centred, so faces in the backdrop's
+/// upper third are not cropped away. Its BlurHash, decoded at the same aspect, sits underneath.
+pub fn backdrop(s: &State, u: &Frame, url: Option<String>, hash: Option<&String>, fallback: &str, w: f32, h: f32) -> El {
+    let ready = url.as_ref().and_then(|u| s.images.get(u)).filter(|i| i.is_ready());
+    let ready = ready.filter(|i| {
+        // A fixture's 1×1 image is not a backdrop: leave the blur or letter showing.
+        let (w, h) = i.pixels().size();
+        w > 2 && h > 2
+    });
+    let blur = crate::view::backdrop_blur(s, hash);
+    let mut base = el().size(w, h).fill(u.t.control_track);
+    match &blur {
+        Some(b) => base = base.child(crate::view::backdrop_layer(b, w, h)
+            .key("pic/blur").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))),
+        None if ready.is_none() => base = base.child(text(fallback.chars().next().map(String::from).unwrap_or_default())
+            .key("pic/letter").font(TITLE).color(u.t.text_secondary)),
+        None => {}
+    }
+    if let (Some(img), Some(url)) = (ready, url) {
+        base = base.child(crate::view::backdrop_layer(img, w, h)
+            .key(format!("pic/{url}")).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).transition(image_fade()));
+    }
+    base
+}
+
 /// A poster card: 2:3 art, a progress bar and watched mark, title and subtitle. The whole card is
 /// one 44+ pt target; a long press opens the item's action sheet.
 pub fn poster(s: &State, u: &Frame, it: &Item, w: f32) -> El {
