@@ -2,12 +2,12 @@
 //! avatars across, full-width settings rows, and explicit Rename / Remove buttons instead of the
 //! desktop's right-click card menu.
 
-use super::ui::{self, BODY, BODY_STRONG, CAPTION, HIT, LARGE, MARGIN, SMALL};
-use super::{Sheet, Ui};
+use super::ui::{self, BODY, BODY_STRONG, CAPTION, LARGE, MARGIN, SMALL};
+use super::Sheet;
 use crate::icons;
 use crate::servers::Reach;
-use crate::{Load, Screen, State};
-use rune::{col, el, icon, row, text, ScrollSpec, TextStyle};
+use crate::{Screen, State};
+use rune::{col, el, icon, row, text, El, ScrollSpec, TextStyle};
 
 fn server_name(s: &State) -> String {
     s.profiles.current().map(|v| v.name.clone()).unwrap_or_else(|| "No server".into())
@@ -21,7 +21,7 @@ fn active_profile<'a>(s: &'a State) -> Option<&'a crate::profiles::Profile> {
     s.session.as_ref().and_then(|x| s.profiles.get(&x.user_id))
 }
 
-pub fn who(s: &State, u: &Ui) -> El {
+pub fn who(s: &State, u: &ui::Frame) -> El {
     let done = s.session.is_some().then(|| ui::text_action(u, "ios/who/done", "Done", u.accent())
         .on_press(|s: &mut State| s.screen = Screen::Main));
     let mut body = col().w_full().gap(16.0).px(MARGIN).pt(u.top + 16.0);
@@ -39,6 +39,8 @@ pub fn who(s: &State, u: &Ui) -> El {
             .role("button").label(p.name.as_str()).focusable(true)
             .on_press(move |s: &mut State, tx: &mut rune::Tx| {
                 tx.haptic(rune::Haptic::Selection);
+                s.ios.tab = super::Tab::Home;
+                s.ios.details.clear();
                 crate::profiles::switch(s, &id, Some(tx));
             })
             .child(el().size(92.0, 92.0).radius(46.0).center().border(if active { 2.0 } else { 0.0 }, u.accent())
@@ -72,7 +74,7 @@ pub fn who(s: &State, u: &Ui) -> El {
     el().key("ios/who").w_full().h_full().scroll(ScrollSpec::default()).child(body)
 }
 
-pub fn profile(s: &State, u: &Ui) -> El {
+pub fn profile(s: &State, u: &ui::Frame) -> El {
     let mut body = col().w_full().child(ui::large_header(u, "Profile", None));
     match active_profile(s) {
         Some(p) => {
@@ -88,7 +90,7 @@ pub fn profile(s: &State, u: &Ui) -> El {
         }
     }
     body = body.child(el().h(12.0));
-    let mut card = col().w_full().mx(MARGIN).radius(12.0).clip_rounded(12.0).fill(u.t.card).border(1.0, u.t.card_border);
+    let mut card = col().w(u.content_w()).mx(MARGIN).radius(12.0).clip_rounded(12.0).fill(u.t.card).border(1.0, u.t.card_border);
     let mut first = true;
     let entries: [(&str, &str, Option<&str>); 3] = [
         ("ios/profile/switch", "Switch Profile", Some("›")),
@@ -111,7 +113,7 @@ pub fn profile(s: &State, u: &Ui) -> El {
     );
     body = body.child(card);
     body = body.child(ui::section(u, "About"));
-    body = body.child(col().w_full().mx(MARGIN).padding(14.0).gap(4.0).radius(12.0)
+    body = body.child(col().w(u.content_w()).mx(MARGIN).padding(14.0).gap(4.0).radius(12.0)
         .fill(u.t.card).border(1.0, u.t.card_border)
         .child(text(crate::APP_NAME).font(BODY_STRONG).color(u.t.text))
         .child(text(format!("Version {}", env!("CARGO_PKG_VERSION"))).font(SMALL).color(u.t.text_secondary))
@@ -129,7 +131,7 @@ fn reach(s: &State, url: &str) -> Reach {
     }
 }
 
-fn dot(u: &Ui, r: Reach) -> El {
+fn dot(u: &ui::Frame, r: Reach) -> El {
     let color = match r {
         Reach::Online => u.online(),
         Reach::Offline => u.danger(),
@@ -138,23 +140,21 @@ fn dot(u: &Ui, r: Reach) -> El {
     el().size(8.0, 8.0).radius(4.0).fill(color).a11y_hidden()
 }
 
-pub fn servers(s: &State, u: &Ui) -> El {
+pub fn servers(s: &State, u: &ui::Frame) -> El {
     let add = Some(ui::glyph_button(u, "ios/servers/add", "+", "Add server")
         .on_press(|s: &mut State| {
             s.servers.add = rune::TextEdit::new("");
             s.servers.error = None;
             s.ios.sheet = Some(Sheet::AddServer);
         }));
-    let mut body = col().w_full()
-        .child(ui::nav_bar(u, "Servers", add))
-        .child(el().h(12.0));
+    let mut body = col().w_full().child(el().h(12.0));
     for (i, server) in s.profiles.servers.iter().enumerate() {
         let current = s.profiles.current.as_deref() == Some(server.url.as_str());
         let last = s.profiles.servers.len() == 1;
         let url = server.url.clone();
         let rename_url = url.clone();
         let remove_url = url.clone();
-        let mut card = col().w_full().mx(MARGIN).gap(6.0).padding(14.0).radius(12.0)
+        let mut card = col().w(u.content_w()).mx(MARGIN).gap(6.0).padding(14.0).radius(12.0)
             .fill(u.t.card).border(1.0, u.t.card_border);
         let mut head = row().w_full().gap(8.0).items_center()
             .child(dot(u, reach(s, &url)))
@@ -192,5 +192,8 @@ pub fn servers(s: &State, u: &Ui) -> El {
         body = body.child(text(e.as_str()).font(SMALL).color(u.danger()).px(MARGIN).wrap());
     }
     body = body.child(el().h(24.0 + u.bottom));
-    el().key("ios/servers").w_full().h_full().scroll(ScrollSpec::default()).child(body)
+    col().key("ios/servers").w_full().h_full().fill(u.t.bg)
+        .child(col().w_full().pt(u.top).pl(u.left).pr(u.right).child(ui::nav_bar(u, "Servers", add)))
+        .child(el().key("ios/servers/scroll").w_full().grow(1.0).min_h(0.0)
+            .scroll(ScrollSpec::default()).child(body))
 }

@@ -27,3 +27,6 @@ Releases and the in-app updater: [docs/updates.md](docs/updates.md).
 
 Splice (Web) MVP (browse + sign-in, no video yet): [docs/web-mvp.md](docs/web-mvp.md) —
 build with `scripts/web-build.sh`.
+
+Splice (iOS) initial port (browse + sign-in, no video or downloads yet):
+[docs/ios.md](docs/ios.md) — build with `scripts/ios.sh --install`.

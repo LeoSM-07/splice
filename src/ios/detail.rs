@@ -3,18 +3,18 @@
 //! taps raise the shared "not available" notice; long-press on an episode opens its action sheet.
 
 use super::ui::{self, BODY, BODY_STRONG, CAPTION, MARGIN, SMALL};
-use super::{Sheet, Ui};
+use super::Sheet;
 use crate::api::{Episode, Info, Item, Person};
 use crate::icons;
 use crate::{Detail, Load, State};
-use rune::{col, el, icon, row, text, ScrollSpec, SurfaceFit, TextStyle};
+use rune::{col, el, icon, row, text, El, ScrollSpec, TextStyle};
 
 const HERO_H: f32 = 268.0;
 const POSTER_W: f32 = 96.0;
 const STILL_W: f32 = 128.0;
 const STILL_H: f32 = 72.0;
 
-pub fn view(s: &State, u: &Ui, d: &Detail) -> El {
+pub fn view(s: &State, u: &ui::Frame, d: &Detail) -> El {
     let title = match &d.info { Load::Ready(i) => i.title.clone(), _ => String::new() };
     let target = match &d.info {
         Load::Ready(info) => Some(crate::card_menu::Target::item(&item(info))),
@@ -42,7 +42,7 @@ pub fn view(s: &State, u: &Ui, d: &Detail) -> El {
     }
     body = body.child(el().h(32.0 + u.bottom));
     col().key("ios/detail").w_full().h_full().fill(u.t.bg)
-        .child(col().w_full().pt(u.top).child(ui::nav_bar(u, &title, more)))
+        .child(col().w_full().pt(u.top).pl(u.left).pr(u.right).child(ui::nav_bar(u, &title, more)))
         .child(el().key("ios/detail/scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(body))
 }
 
@@ -50,8 +50,7 @@ fn item(info: &Info) -> Item {
     Item {
         id: info.id.clone(), kind: info.kind.clone(), title: info.title.clone(), year: info.year.clone(),
         image: info.poster.clone(), backdrop: info.backdrop.clone(), logo: info.logo.clone(),
-        image_hash: info.poster_hash.clone(), backdrop_hash: info.backdrop_hash.clone(),
-        resume: info.resume, ..Default::default()
+        image_hash: info.poster_hash.clone(), backdrop_hash: info.backdrop_hash.clone(), ..Default::default()
     }
 }
 
@@ -67,7 +66,7 @@ fn meta(info: &Info, d: &Detail) -> String {
     out.join("  ·  ")
 }
 
-fn hero(s: &State, u: &Ui, d: &Detail, info: &Info) -> El {
+fn hero(s: &State, u: &ui::Frame, d: &Detail, info: &Info) -> El {
     let backdrop = ui::picture(s, u, s.backdrop_url(info.backdrop.as_ref()), info.backdrop_hash.as_ref(), &info.title, u.w, HERO_H, 0.0);
     let scrim = el().key("ios/detail/scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .linear_gradient(std::f32::consts::PI, [
@@ -110,7 +109,7 @@ fn play_target(d: &Detail, info: &Info) -> (String, String, String, f64) {
     (info.id.clone(), info.title.clone(), info.year.clone(), info.resume)
 }
 
-fn actions(s: &State, u: &Ui, d: &Detail, info: &Info) -> El {
+fn actions(s: &State, u: &ui::Frame, d: &Detail, info: &Info) -> El {
     let (id, title, sub, resume) = play_target(d, info);
     let label = if resume > 0.0 { format!("Resume from {}", crate::playback::clock(resume)) } else { "Play".to_string() };
     let target = crate::card_menu::Target::item(&item(info));
@@ -129,7 +128,7 @@ fn actions(s: &State, u: &Ui, d: &Detail, info: &Info) -> El {
             .child(text("•••").font(TextStyle::new(17.0, 700.0)).color(u.t.text)))
 }
 
-fn overview(s: &State, u: &Ui, d: &Detail, info: &Info) -> El {
+fn overview(s: &State, u: &ui::Frame, d: &Detail, info: &Info) -> El {
     let _ = s;
     let long = info.overview.len() > 360;
     let mut txt = text(info.overview.as_str()).font(BODY).color(u.t.text).wrap();
@@ -155,7 +154,7 @@ fn shown_episodes(d: &Detail) -> (Option<&Vec<Episode>>, bool) {
     }
 }
 
-fn episodes(s: &State, u: &Ui, d: &Detail, info: &Info) -> El {
+fn episodes(s: &State, u: &ui::Frame, d: &Detail, info: &Info) -> El {
     let mut c = col().w_full().gap(0.0)
         .child(ui::section_header(u, "Episodes", None));
     if let Some(Load::Ready(list)) = &d.seasons && !list.is_empty() {
@@ -192,7 +191,7 @@ fn episodes(s: &State, u: &Ui, d: &Detail, info: &Info) -> El {
     c
 }
 
-fn episode(s: &State, u: &Ui, e: &Episode, info: &Info, season_id: Option<String>) -> El {
+fn episode(s: &State, u: &ui::Frame, e: &Episode, info: &Info, season_id: Option<String>) -> El {
     let target = crate::card_menu::Target::episode(e, info, season_id);
     let (id, title, name, resume) = (e.id.clone(), info.title.clone(), e.title.clone(), if e.played { 0.0 } else { e.resume });
     let mut still = ui::picture(s, u, s.still_url(e.still.as_ref()), e.still_hash.as_ref(), &e.title, STILL_W, STILL_H, 8.0);
@@ -225,7 +224,7 @@ fn episode(s: &State, u: &Ui, e: &Episode, info: &Info, season_id: Option<String
             .children((!e.overview.is_empty()).then(|| text(e.overview.as_str()).font(SMALL).color(u.t.text_secondary).max_lines(2).wrap())))
 }
 
-fn cast(s: &State, u: &Ui, info: &Info) -> El {
+fn cast(s: &State, u: &ui::Frame, info: &Info) -> El {
     let rank = |p: &Person| match p.kind.as_str() { "Actor" => 0, "Director" => 1, "Writer" => 2, _ => 3 };
     let mut people: Vec<&Person> = info.people.iter().collect();
     people.sort_by_key(|p| rank(p));
@@ -242,7 +241,7 @@ fn cast(s: &State, u: &Ui, info: &Info) -> El {
         .child(el().w_full().scroll_x().child(strip.pl(MARGIN).pr(MARGIN).pb(8.0)))
 }
 
-fn similar(s: &State, u: &Ui, d: &Detail) -> El {
+fn similar(s: &State, u: &ui::Frame, d: &Detail) -> El {
     if s.offline { return el(); }
     let list = match &d.similar {
         Load::Ready(list) if list.is_empty() => return el(),

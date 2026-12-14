@@ -1,12 +1,11 @@
 //! First run: the Jellyfin address, then sign-in. A scrolling form so the software keyboard can
 //! never cover the fields (the page pads by `Cx::keyboard_inset`), with 50 pt fields and buttons.
 
-use super::ui::{self, BODY, CAPTION, MARGIN, SMALL, TITLE};
-use super::Ui;
+use super::ui::{self, BODY, CAPTION, MARGIN, SMALL};
 use crate::{Screen, State};
-use rune::{col, el, text, ScrollSpec};
+use rune::{col, el, text, El, ScrollSpec};
 
-pub fn view(s: &State, u: &Ui) -> El {
+pub fn view(s: &State, u: &ui::Frame) -> El {
     let mut body = col().w_full().gap(14.0).px(MARGIN).pt(28.0).pb(28.0);
     body = body
         .child(text("Splice").font(ui::LARGE).color(u.t.text))

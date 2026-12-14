@@ -70,7 +70,7 @@ pub enum Load<T> { Loading, Ready(T), Failed(String) }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tab { Home, Movies, Shows, Downloads }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Screen { Server, Login, Main, Profiles, Servers }
 
 pub type Rows = Vec<(String, Vec<Item>)>;
@@ -1791,12 +1791,15 @@ fn scene_session(s: &mut State) {
 
 fn run_app() {
     // The iOS edition has its own native shell (bottom tabs, pushed detail pages, sheets) and a
-    // plain `App` without a titlebar or traffic lights. The desktop spec below stays untouched.
+    // plain `App` without a titlebar or traffic lights. The desktop spec stays untouched.
     #[cfg(target_os = "ios")]
-    {
-        ios::run();
-        return;
-    }
+    ios::run();
+    #[cfg(not(target_os = "ios"))]
+    run_desktop();
+}
+
+#[cfg(not(target_os = "ios"))]
+fn run_desktop() {
     let spec = AppSpec::<State> {
         min_size: Some((520.0, 400.0)),
         on_key: Some(on_key),

@@ -1,7 +1,7 @@
-//! Downloads on the web: a deferred feature. The page and its types stay (the browse UI refers
-//! to them), but nothing downloads; the Downloads page shows an empty state and the download
-//! buttons are hidden. The native module (`downloads.rs`: two worker threads, `ureq`, HTTP
-//! `Range` resume, `.part` files) is compiled out on wasm.
+//! Downloads on the web and iOS: a deferred feature. The page and its types stay (the desktop
+//! browse UI refers to them), but nothing downloads; the web Downloads page shows an empty state
+//! and the iOS UI builds no download controls at all. The native module (`downloads.rs`: two
+//! worker threads, `ureq`, HTTP `Range` resume, `.part` files) is compiled out on both.
 
 use crate::api::{Episode, Info, Season};
 use crate::State;

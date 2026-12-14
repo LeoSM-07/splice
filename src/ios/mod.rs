@@ -17,9 +17,8 @@ mod setup;
 mod ui;
 
 use crate::api::Item;
-use crate::{App, AppSpec, ColorScheme, Cx, El, Load, Screen, State, Tab as BrowseTab};
-use rune::{el, row, text, Phase, SwipeEdge, Transition, Tx};
-use ui::Ui;
+use crate::{App, AppSpec, ColorScheme, Load, Screen, State, Tab as BrowseTab};
+use rune::{el, row, text, Cx, El, Phase, SwipeEdge, Transition, Tx};
 
 /// The bottom tabs. Search and Profile are iOS-only screens; Home, Movies and Shows map onto
 /// the shared `crate::Tab` and its loaders.
@@ -84,12 +83,32 @@ fn item_from_info(info: &crate::api::Info) -> Item {
     }
 }
 
+/// The item whose detail page a card opens: an episode or season card opens its series, so the
+/// trail stores the series rather than the episode (otherwise Back would reopen the series from
+/// the episode forever).
+fn page_item(it: &Item) -> Item {
+    match it.kind.as_str() {
+        "Episode" | "Season" => Item {
+            id: it.series_id.clone().unwrap_or_else(|| it.id.clone()),
+            kind: "Series".into(),
+            title: it.title.clone(),
+            image: it.image.clone(),
+            backdrop: it.backdrop.clone(),
+            logo: it.logo.clone(),
+            image_hash: it.image_hash.clone(),
+            backdrop_hash: it.backdrop_hash.clone(),
+            ..Default::default()
+        },
+        _ => it.clone(),
+    }
+}
+
 /// Opens a card's detail page from the browse pages or search. Starts a fresh trail.
 pub fn open_detail(s: &mut State, it: &Item) {
     if s.detail.is_some() { return open_related(s, it); }
     s.ios.sheet = None;
     s.ios.details.clear();
-    s.ios.details.push(it.clone());
+    s.ios.details.push(page_item(it));
     s.ios.detail_dir = 1.0;
     crate::open_item(s, it);
 }
@@ -103,7 +122,7 @@ pub fn open_related(s: &mut State, it: &Item) {
     {
         s.ios.details.push(item_from_info(info));
     }
-    s.ios.details.push(it.clone());
+    s.ios.details.push(page_item(it));
     s.ios.detail_dir = 1.0;
     crate::open_item(s, it);
 }
@@ -196,6 +215,8 @@ pub fn run() {
                 }
                 crate::load_index(s);
             }
+            #[cfg(debug_assertions)]
+            debug_start(s);
         }))
         .on_focus(|s, focused, tx| {
             if !focused { return; }
@@ -208,13 +229,75 @@ pub fn run() {
         .run();
 }
 
+/// Debug-only start positions for simulator screenshots and manual UI work. Launch with e.g.
+/// `SIMCTL_CHILD_SPLICE_IOS_START=detail-show xcrun simctl launch …`; release builds never see
+/// it. The same idea as the desktop's `--scene`, but iOS has no headless renderer.
+#[cfg(debug_assertions)]
+fn debug_start(s: &mut State) {
+    let Ok(scene) = std::env::var("SPLICE_IOS_START") else { return };
+    // Load synchronously so the first frame is the finished screen.
+    s.sync = true;
+    match scene.as_str() {
+        "movies" => { s.ios.tab = Tab::Movies; crate::open_tab(s, BrowseTab::Movies); }
+        "shows" => { s.ios.tab = Tab::Shows; crate::open_tab(s, BrowseTab::Shows); }
+        "search" => {
+            s.ios.tab = Tab::Search;
+            s.nav_search.search.query = rune::TextEdit::new("the");
+            s.nav_search.open = true;
+            crate::nav_query_changed(s);
+        }
+        "profile" => s.ios.tab = Tab::Profile,
+        "account" => { s.ios.tab = Tab::Profile; s.ios.sheet = Some(Sheet::Account); }
+        "servers" => { s.ios.tab = Tab::Profile; crate::servers::open_manage(s); }
+        "add-server" => { s.ios.tab = Tab::Profile; crate::servers::open_manage(s); s.ios.sheet = Some(Sheet::AddServer); }
+        "notice" => crate::toast::no_video(s),
+        "who" => s.screen = Screen::Profiles,
+        "actions" => {
+            let tab = BrowseTab::Shows;
+            s.ios.tab = Tab::Shows;
+            crate::open_tab(s, tab);
+            let item = s.grids.values().find_map(|g| match g {
+                Load::Ready(g) => g.items.iter().find(|i| i.kind == "Series").cloned(),
+                _ => None,
+            });
+            if let Some(it) = item {
+                open_detail(s, &it);
+                if let Some(d) = s.detail.as_ref() && let Load::Ready(info) = &d.info {
+                    let target = d.season.as_ref().and_then(|season| d.episodes.get(season)).and_then(|l| match l {
+                        Load::Ready(eps) => eps.first().map(|e| crate::card_menu::Target::episode(e, info, d.season.clone())),
+                        _ => None,
+                    }).unwrap_or_else(|| crate::card_menu::Target::item(&item_from_info(info)));
+                    s.ios.sheet = Some(Sheet::Actions(target));
+                }
+            }
+        }
+        "detail-movie" | "detail-show" => {
+            let tab = if scene == "detail-movie" { BrowseTab::Movies } else { BrowseTab::Shows };
+            s.ios.tab = if tab == BrowseTab::Movies { Tab::Movies } else { Tab::Shows };
+            crate::open_tab(s, tab);
+            let wanted = if tab == BrowseTab::Movies { "Movie" } else { "Series" };
+            let item = s.grids.values().find_map(|g| match g {
+                Load::Ready(g) => g.items.iter().find(|i| i.kind == wanted).cloned(),
+                _ => None,
+            }).or_else(|| match &s.home {
+                Some(Load::Ready(rows)) => rows.iter().flat_map(|r| r.1.iter()).find(|i| i.kind == wanted).cloned(),
+                _ => None,
+            });
+            if let Some(it) = item { open_detail(s, &it); }
+        }
+        _ => {}
+    }
+    // The screen is loaded; let later work go back to the normal background path.
+    s.sync = false;
+}
+
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let dark = cx.system_dark();
-    let (w, h) = cx.window_size();
+    let (w, _h) = cx.window_size();
     if crate::set_scale(cx.env().scale) { s.scale_changed(); }
     let [top, right, bottom, left] = cx.safe_area();
-    let u = Ui {
-        t: crate::view::theme(dark), dark, w, h, top, right, bottom, left,
+    let u = ui::Frame {
+        t: crate::view::theme(dark), dark, w, top, right, bottom, left,
         keyboard: cx.keyboard_inset(), reduced: cx.is_reduced_motion(),
     };
     let page = match s.screen {
@@ -222,6 +305,12 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         Screen::Main => main(s, &u),
         Screen::Profiles => account::who(s, &u),
         Screen::Servers => account::servers(s, &u),
+    };
+    let page = if s.screen == Screen::Main {
+        page
+    } else {
+        // The pre-main screens scroll; keep their content out of a landscape notch.
+        el().w_full().h_full().pl(u.left).pr(u.right).child(page)
     };
     let mut root = el().key(format!("ios/screen/{:?}", s.screen)).w_full().h_full().fill(u.t.bg).child(page);
     root = root.child(sheet::layer(s, &u));
@@ -236,7 +325,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     })
 }
 
-fn main(s: &State, u: &Ui) -> El {
+fn main(s: &State, u: &ui::Frame) -> El {
     let has_detail = s.detail.is_some();
     let tab_h = if has_detail { 0.0 } else { ui::TAB_H + u.bottom };
     let who = s.session.as_ref().map(|x| x.user_id.as_str()).unwrap_or_default();
@@ -253,22 +342,24 @@ fn main(s: &State, u: &Ui) -> El {
         .child(page);
     let mut root = el().key("ios/main").w_full().h_full().fill(u.t.bg).child(content);
     if !has_detail { root = root.child(browse::tab_bar(s, u)); }
-    // The detail layer stays mounted so a closing page can play its exit transition over the
-    // browse page; the page itself is keyed by item, so a related title replaces it with a push.
-    let mut layer = el().key("ios/detail-layer").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0));
+    // The detail page is a layer over the browse page (which stays mounted, so its scroll
+    // position survives Back). It is only mounted while a page is open; an empty full-screen
+    // layer would otherwise sit over the tab bar.
     if let Some(d) = &s.detail {
         let dir = s.ios.detail_dir;
-        layer = layer.child(
-            detail::view(s, u, d)
-                .key(format!("ios/detail/{}", d.id))
-                .transition(Transition::asymmetric(ui::push_transition(u, dir), ui::push_transition(u, -dir))),
-        );
+        let layer = el().key("ios/detail-layer").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .transition(ui::fade())
+            .child(
+                detail::view(s, u, d)
+                    .key(format!("ios/detail/{}", d.id))
+                    .transition(Transition::asymmetric(ui::push_transition(u, dir), ui::push_transition(u, -dir))),
+            );
+        root = root.child(layer);
     }
-    root = root.child(layer);
     root
 }
 
-fn toast(s: &State, u: &Ui) -> Option<El> {
+fn toast(s: &State, u: &ui::Frame) -> Option<El> {
     let t = s.toast.current.as_ref()?;
     let color = match t.kind {
         crate::toast::Kind::Offline => u.danger(),
@@ -276,13 +367,13 @@ fn toast(s: &State, u: &Ui) -> Option<El> {
         _ => u.t.text_secondary,
     };
     Some(el().key(format!("ios/toast/{}", t.kind.label()))
-        .pin(None, None, Some(ui::TAB_H + u.bottom + 10.0), Some(16.0))
-        .h(44.0).px(16.0).radius(22.0).center()
+        .pin(None, None, Some(16.0 + u.right), Some(ui::TAB_H + u.bottom + 10.0))
+        .min_h(44.0).max_w(u.w - 32.0).px(16.0).py(10.0).radius(22.0).center()
         .fill(u.t.card).border(1.0, u.t.card_border)
         .shadow(10.0, 24.0, u.t.shadow)
         .transition(ui::fade())
         .inert()
         .child(row().gap(9.0).items_center()
             .child(rune::icon(t.kind.glyph(), 17.0).color(color).a11y_hidden())
-            .child(text(t.kind.label()).font(ui::SMALL).color(u.t.text))))
+            .child(text(t.kind.label()).font(ui::SMALL).color(u.t.text).max_lines(2).wrap())))
 }

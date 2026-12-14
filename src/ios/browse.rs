@@ -2,19 +2,19 @@
 //! tab bar that ties them together. These are phone layouts: three-ish columns, 44 pt targets,
 //! no hover-only affordances, and long-press for item actions.
 
-use super::ui::{self, BODY, BODY_STRONG, CAPTION, HIT, MARGIN, SMALL, TAB_H};
-use super::{Sheet, Tab, Ui};
-use crate::api::{Item, Library};
+use super::ui::{self, BODY_STRONG, HIT, MARGIN, SMALL, TAB_H};
+use super::{Sheet, Tab};
+use crate::api::Library;
 use crate::icons;
 use crate::{Grid, Load, State, Tab as BrowseTab};
-use rune::{col, el, icon, row, text, ScrollSpec, TextStyle};
+use rune::{col, el, icon, row, text, El, ScrollSpec, TextStyle};
 
 /// The poster width for a three-column-phone shelf or grid.
-fn card_w(u: &Ui) -> f32 { ((u.content_w() - 24.0) / 3.0).round().clamp(96.0, 132.0) }
+fn card_w(u: &ui::Frame) -> f32 { ((u.content_w() - 24.0) / 3.0).round().clamp(96.0, 132.0) }
 
 fn kind(tab: BrowseTab) -> &'static str { if tab == BrowseTab::Movies { "movies" } else { "tvshows" } }
 
-pub fn tab_bar(s: &State, u: &Ui) -> El {
+pub fn tab_bar(s: &State, u: &ui::Frame) -> El {
     let tabs: [(Tab, &str, &'static rune::Icon); 5] = [
         (Tab::Home, "Home", &icons::HOME),
         (Tab::Movies, "Movies", &icons::FILM),
@@ -22,7 +22,7 @@ pub fn tab_bar(s: &State, u: &Ui) -> El {
         (Tab::Search, "Search", &icons::SEARCH),
         (Tab::Profile, "Profile", &icons::USER),
     ];
-    let item_w = u.w / tabs.len() as f32;
+    let item_w = (u.w - u.left - u.right) / tabs.len() as f32;
     let items = tabs.iter().fold(row().w_full().h(TAB_H), |r, (tab, label, glyph)| {
         let on = s.ios.tab == *tab;
         let color = if on { u.accent() } else { u.t.text_secondary };
@@ -33,13 +33,13 @@ pub fn tab_bar(s: &State, u: &Ui) -> El {
             .child(icon(glyph, 24.0).color(color).a11y_hidden())
             .child(text(*label).font(TextStyle::new(10.5, 500.0)).color(color)))
     });
-    col().key("ios/tabbar").w_full().h(TAB_H + u.bottom).pb(u.bottom)
+    col().key("ios/tabbar").w_full().h(TAB_H + u.bottom).pb(u.bottom).pl(u.left).pr(u.right)
         .fill(u.t.bg).border_sides([1.0, 0.0, 0.0, 0.0], ui::hairline(u))
         .child(items)
         .pin(Some(0.0), None, Some(0.0), Some(0.0))
 }
 
-pub fn home(s: &State, u: &Ui) -> El {
+pub fn home(s: &State, u: &ui::Frame) -> El {
     let avatar = s.session.as_ref()
         .and_then(|x| s.profiles.get(&x.user_id))
         .map(|p| {
@@ -76,7 +76,7 @@ pub fn home(s: &State, u: &Ui) -> El {
     el().key("ios/home").w_full().h_full().scroll(ScrollSpec::default()).child(body)
 }
 
-pub fn library(s: &State, u: &Ui, tab: BrowseTab) -> El {
+pub fn library(s: &State, u: &ui::Frame, tab: BrowseTab) -> El {
     let title = if tab == BrowseTab::Movies { "Movies" } else { "Shows" };
     let refresh = Some(ui::icon_button(u, "ios/library/refresh", &icons::REFRESH, "Refresh")
         .on_press(|s: &mut State, _: &mut rune::Tx| crate::refresh(s)));
@@ -119,7 +119,7 @@ pub fn library(s: &State, u: &Ui, tab: BrowseTab) -> El {
     scroll
 }
 
-fn grid(s: &State, u: &Ui, lib: &Library, g: &Grid) -> El {
+fn grid(s: &State, u: &ui::Frame, _lib: &Library, g: &Grid) -> El {
     let gap = 12.0;
     let avail = (u.w - u.left - u.right - 2.0 * MARGIN).max(100.0);
     let cols = (((avail + gap) / (108.0 + gap)).floor() as usize).max(2);
@@ -147,7 +147,7 @@ fn grid(s: &State, u: &Ui, lib: &Library, g: &Grid) -> El {
     c
 }
 
-pub fn search(s: &State, u: &Ui) -> El {
+pub fn search(s: &State, u: &ui::Frame) -> El {
     let field = row().key("ios/search/field").w_full().h(44.0).px(12.0).gap(8.0).items_center()
         .radius(10.0).fill(u.t.control_track)
         .child(icon(&icons::SEARCH, 17.0).color(u.t.text_secondary).a11y_hidden())
@@ -201,6 +201,6 @@ pub fn search(s: &State, u: &Ui) -> El {
             body = body.child(list);
         }
     }
-    body = body.child(el().h(24.0 + u.bottom));
+    body = body.child(el().h(24.0 + u.bottom.max(u.keyboard)));
     el().key("ios/search").w_full().h_full().scroll(ScrollSpec::default()).child(body)
 }

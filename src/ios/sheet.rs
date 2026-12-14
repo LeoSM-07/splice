@@ -3,12 +3,12 @@
 //! a dimming scrim, with 56 pt rows and a Cancel row.
 
 use super::ui::{self, BODY, CAPTION, SMALL};
-use super::{Sheet, Tab, Ui};
+use super::{Sheet, Tab};
 use crate::icons;
 use crate::{Screen, State};
-use rune::{col, el, icon, row, text, TextStyle, Transition};
+use rune::{col, el, icon, row, text, El, TextStyle, Transition};
 
-fn sheet_transition(u: &Ui) -> Transition {
+fn sheet_transition(u: &ui::Frame) -> Transition {
     if u.reduced {
         Transition::opacity()
     } else {
@@ -16,44 +16,45 @@ fn sheet_transition(u: &Ui) -> Transition {
     }
 }
 
-/// The always-mounted sheet layer: no children when closed, so a closing sheet can play its exit
-/// transition while the layer itself stays put.
-pub fn layer(s: &State, u: &Ui) -> El {
+/// The sheet layer: mounted only while a sheet is open, so a closed sheet never sits over the
+/// tab bar. The card itself slides up on the shared spring when it appears.
+pub fn layer(s: &State, u: &ui::Frame) -> El {
+    let Some(sheet) = s.ios.sheet.clone() else { return el() };
     let mut root = el().key("ios/sheets").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0));
-    let Some(sheet) = s.ios.sheet.clone() else { return root };
     let scrim = el().key("ios/sheet/scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .fill(rune::Color::srgb(0).alpha(if u.dark { 0.5 } else { 0.25 }))
         .transition(ui::fade())
         .on_press(|s: &mut State| s.ios.sheet = None);
     let card = sheet_card(s, u, sheet);
     root = root.child(scrim).child(
-        el().pin(Some(8.0), None, Some(8.0), Some(8.0 + u.bottom)).w_full()
+        el().pin(Some(8.0 + u.left), None, Some(8.0 + u.right), Some(8.0 + u.bottom.max(u.keyboard)))
             .child(card.w_full().radius(16.0).clip_rounded(16.0).fill(u.t.card)
                 .border(1.0, u.t.card_border)
                 .shadow(24.0, 40.0, u.t.shadow)
+                .on_press(|_: &mut State| {})
                 .transition(sheet_transition(u)))
     );
     root
 }
 
-fn handle(u: &Ui) -> El {
+fn handle(u: &ui::Frame) -> El {
     el().w_full().h(18.0).center().child(el().size(36.0, 4.0).radius(2.0).fill(u.t.control_off))
 }
 
-fn title(u: &Ui, label: &str, subtitle: Option<&str>) -> El {
+fn title(u: &ui::Frame, label: &str, subtitle: Option<&str>) -> El {
     col().w_full().px(18.0).pt(2.0).pb(8.0).gap(3.0)
         .child(text(label).font(TextStyle::new(19.0, 650.0)).color(u.t.text).truncate())
         .children(subtitle.map(|s| text(s).font(SMALL).color(u.t.text_secondary).max_lines(2).wrap()))
 }
 
-fn cancel(u: &Ui) -> El {
+fn cancel(u: &ui::Frame) -> El {
     el().key("ios/sheet/cancel").w_full().h(56.0).center()
         .role("button").label("Cancel").focusable(true)
         .on_press(|s: &mut State| s.ios.sheet = None)
         .child(text("Cancel").font(BODY).color(u.t.text))
 }
 
-fn sheet_card(s: &State, u: &Ui, sheet: Sheet) -> El {
+fn sheet_card(s: &State, u: &ui::Frame, sheet: Sheet) -> El {
     let mut card = col().key("ios/sheet").w_full().gap(0.0).child(handle(u));
     card = match sheet {
         Sheet::Actions(t) => actions(s, u, t, card),
@@ -66,7 +67,7 @@ fn sheet_card(s: &State, u: &Ui, sheet: Sheet) -> El {
     card.child(ui::separator(u)).child(cancel(u))
 }
 
-fn actions(s: &State, u: &Ui, t: crate::card_menu::Target, mut card: El) -> El {
+fn actions(s: &State, u: &ui::Frame, t: crate::card_menu::Target, mut card: El) -> El {
     let _ = s;
     card = card.child(title(u, &t.name(), Some(if t.kind.is_empty() { "Item" } else { t.kind.as_str() })));
     let playable = matches!(t.kind.as_str(), "Movie" | "Episode" | "Video" | "MusicVideo");
@@ -106,7 +107,7 @@ fn actions(s: &State, u: &Ui, t: crate::card_menu::Target, mut card: El) -> El {
         }))
 }
 
-fn account(s: &State, u: &Ui, mut card: El) -> El {
+fn account(s: &State, u: &ui::Frame, mut card: El) -> El {
     card = card.child(title(u, "Account", None));
     for p in s.profiles.list() {
         let current = s.profiles.active() == Some(p.user_id.as_str());
@@ -153,9 +154,11 @@ fn account(s: &State, u: &Ui, mut card: El) -> El {
                 s.ios.details.clear();
                 crate::sign_out(s);
             }))
+    .child(el().h(6.0));
+    card
 }
 
-fn servers(s: &State, u: &Ui, mut card: El) -> El {
+fn servers(s: &State, u: &ui::Frame, mut card: El) -> El {
     card = card.child(title(u, "Servers", None));
     for (i, server) in s.profiles.servers.iter().enumerate() {
         let id = server.url.clone();
@@ -189,9 +192,11 @@ fn servers(s: &State, u: &Ui, mut card: El) -> El {
                 s.servers.error = None;
                 s.ios.sheet = Some(Sheet::AddServer);
             }))
+    .child(el().h(6.0));
+    card
 }
 
-fn add_server(s: &State, u: &Ui, mut card: El) -> El {
+fn add_server(s: &State, u: &ui::Frame, mut card: El) -> El {
     card = card.child(title(u, "Add Server", Some("The address of your Jellyfin server, including the port.")))
         .child(el().w_full().px(18.0).child(ui::field(&s.servers.add, "http://192.168.1.10:8096", false)
             .on_edit(|s: &mut State| &mut s.servers.add)
@@ -208,7 +213,7 @@ fn add_server(s: &State, u: &Ui, mut card: El) -> El {
     card.child(el().h(12.0))
 }
 
-fn rename_server(s: &State, u: &Ui, url: &str, mut card: El) -> El {
+fn rename_server(s: &State, u: &ui::Frame, url: &str, mut card: El) -> El {
     card = card.child(title(u, "Rename Server", Some(url)))
         .child(el().w_full().px(18.0).child(ui::field(&s.servers.rename_in, "Server name", false)
             .on_edit(|s: &mut State| &mut s.servers.rename_in)
@@ -226,15 +231,17 @@ fn rename_server(s: &State, u: &Ui, url: &str, mut card: El) -> El {
     card
 }
 
-fn remove_server(_s: &State, u: &Ui, url: &str, mut card: El) -> El {
+fn remove_server(_s: &State, u: &ui::Frame, url: &str, mut card: El) -> El {
+    let url = url.to_string();
+    let shown = url.clone();
     card = card.child(title(u, "Remove Server?", Some("This forgets the server and every profile signed in on it. It does not touch the server itself.")))
         .child(el().w_full().px(18.0).pt(6.0).gap(8.0)
             .child(ui::action_row(u, "ios/sheet/remove", "Remove Server", Some(&icons::TRASH), true)
                 .on_press(move |s: &mut State| {
                     s.ios.sheet = None;
-                    crate::servers::remove(s, url);
+                    crate::servers::remove(s, &url);
                 }))
-            .child(text(url).font(CAPTION).color(u.t.text_secondary).px(18.0).pb(10.0).truncate()))
+            .child(text(shown).font(CAPTION).color(u.t.text_secondary).px(18.0).pb(10.0).truncate()))
         .child(el().h(10.0));
     card
 }
