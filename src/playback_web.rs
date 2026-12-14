@@ -17,6 +17,10 @@ pub fn stop(_s: &mut State, _tx: Option<&mut Tx>) {}
 
 pub fn poke(_s: &mut State) {}
 
+/// The native player retires its speed pill here; the web has no player, so there is nothing to
+/// expire and no wake to ask for.
+pub fn tick(_s: &mut State, _tx: &mut Tx) -> bool { false }
+
 pub fn set_track(_s: &mut State, _kind: &str, _id: &str) {}
 
 pub fn on_key(_s: &mut State, _ev: &KeyEvent, _tx: &mut Tx) -> bool { false }
