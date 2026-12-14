@@ -435,7 +435,9 @@ ORIGINAL_MOVIE_EXTRAS = {
     "m13": ("A24", 1080, False, "PG-13", 7.0, "PG-13"),
 }
 for _i, _m in enumerate(MOVIES):
-    studio_name, height, hdr, content_rating, score, _ = ORIGINAL_MOVIE_EXTRAS[_m["Id"]]
+    # The search-ranking fixtures (m14–m18) have no extras of their own.
+    studio_name, height, hdr, content_rating, score, _ = ORIGINAL_MOVIE_EXTRAS.get(
+        _m["Id"], ("Universal Pictures", 1080, False, "PG-13", 6.5, "PG-13"))
     _m.setdefault("OfficialRating", content_rating)
     _m.setdefault("CommunityRating", score)
     _m["Studios"] = [studio(studio_name)]
@@ -508,7 +510,7 @@ ORIGINAL_SERIES_EXTRAS = {
     "s4": ("Netflix", "TV-MA", 8.7), "s5": ("HBO", "TV-MA", 7.8), "s6": ("Showtime", "TV-MA", 8.8),
 }
 for _s in SERIES:
-    _network, _rating, _score = ORIGINAL_SERIES_EXTRAS[_s["Id"]]
+    _network, _rating, _score = ORIGINAL_SERIES_EXTRAS.get(_s["Id"], ("Comedy Central", "TV-14", 8.9))
     _s.setdefault("OfficialRating", _rating)
     _s.setdefault("CommunityRating", _score)
     _s["Studios"] = [studio(_network)]
