@@ -36,6 +36,8 @@ pub struct Playing {
     /// The series' episodes (empty for a movie, or until they arrive).
     pub queue: Vec<QueueEp>,
     pub queue_open: bool,
+    /// The chapters drawer is open.
+    pub chapters_open: bool,
     /// Pointer over the seek bar: (x, bar width) in points.
     pub hover: Option<(f32, f32)>,
     /// Where a drag on the seek bar is: (x, bar width).
@@ -52,7 +54,7 @@ pub struct Playing {
     audio_af: String,
     last_scrub_seek: Instant,
     /// Trickplay sheets asked for, oldest first (a few are kept decoded).
-    sheets: Vec<String>,
+    pub(crate) sheets: Vec<String>,
     started: bool,
     last_report: Instant,
     last_paused: bool,
@@ -77,7 +79,7 @@ impl Playing {
 
     pub fn controls_visible(&self) -> bool {
         self.snap.paused || self.player.is_none() || self.error.is_some() || self.scrub.is_some()
-            || self.queue_open || self.hover.is_some() || self.active.elapsed() < Duration::from_secs(3)
+            || self.queue_open || self.chapters_open || self.hover.is_some() || self.active.elapsed() < Duration::from_secs(3)
     }
 
     pub fn position(&self) -> f64 { self.scrub.unwrap_or(self.snap.time) }
@@ -94,7 +96,7 @@ impl Playing {
     /// The chapter playing at `secs`, if the item has chapters.
     pub fn chapter_at(&self, secs: f64) -> Option<&str> {
         let ch = &self.meta.as_ref()?.chapters;
-        ch.iter().rev().find(|c| c.0 <= secs + 0.01).map(|c| c.1.as_str()).filter(|n| !n.is_empty())
+        crate::trickplay::chapter_at(ch, secs).map(|c| c.name.as_str()).filter(|n| !n.is_empty())
     }
 
     /// Direct play, direct stream (repackaging) or transcode, refined by the live session once
@@ -290,11 +292,10 @@ fn start(
         instance, item_id: item_id.clone(), title, subtitle, resume, surface, player: None, pb: None,
         snap: Snapshot { paused: false, speed: 1.0, volume: 100.0, ..Default::default() },
         error: None, scrub: None, vol_scrub: None, active: Instant::now(), full_screen: false,
-        meta: None, favorite: false, queue: Vec::new(), queue_open: false, hover: None, drag: None,
+        meta: None, favorite: false, queue: Vec::new(), queue_open: false, chapters_open: false, hover: None, drag: None,
         speed_notice: None, sub_notice: None, mode_notice: None,
         transcode_state: TranscodeState::default(), audio_af: String::new(),
-        last_scrub_seek: Instant::now(), sheets: Vec::new(),
-        started: false, last_report: Instant::now(), last_paused: false, local: local.is_some(),
+        last_scrub_seek: Instant::now(), sheets: Vec::new(),        started: false, last_report: Instant::now(), last_paused: false, local: local.is_some(),
         transcode: false, quality: cap.bits, subs_applied: false, skip, prefs,
     });
     if lab && !seeded { load_segments(s, instance, item_id.clone()); }
@@ -653,8 +654,9 @@ fn load_segments(s: &mut State, instance: u64, item_id: String) {
 /// Fetches the item's favourite flag, chapters and trickplay, then the series' episodes.
 fn load_meta(s: &mut State, instance: u64, item_id: String, lab: bool) {
     let (Some(session), Some(h)) = (s.session.clone(), s.handle.clone()) else { return };
+    let extras = crate::labs::enabled(s, crate::labs::Lab::Trickplay);
     std::thread::spawn(move || {
-        let meta = match papi::meta(&session, &item_id) {
+        let meta = match papi::meta_with(&session, &item_id, extras) {
             Ok(m) => m,
             Err(e) => { eprintln!("splice: item meta: {e}"); return; }
         };
@@ -666,7 +668,7 @@ fn load_meta(s: &mut State, instance: u64, item_id: String, lab: bool) {
             p.meta = Some(meta);
             p.prefs.resolve(meta_series);
             apply_show_prefs(p);
-        });
+            crate::trickplay::want_chapters(s);        });
         let Some(series) = series else { return };
         match papi::series_episodes(&session, &series) {
             Ok(eps) => {
@@ -727,7 +729,7 @@ pub fn play_next(s: &mut State) {
 }
 
 pub fn toggle_queue(s: &mut State, tx: &mut Tx) {
-    with(s, |p| p.queue_open = !p.queue_open);
+    with(s, |p| { p.queue_open = !p.queue_open; if p.queue_open { p.chapters_open = false; } });
     // Opening lands on the current episode, with the earlier ones above the viewport.
     if let Some(p) = s.playing.as_ref().filter(|p| p.queue_open)
         && let Some(i) = p.queue_index()
@@ -756,25 +758,7 @@ pub fn hover_seek(s: &mut State, at: Option<(f32, f32)>) {
     p.active = Instant::now();
     let Some((x, w)) = p.drag.or(at) else { return };
     let secs = (x / w.max(1.0)).clamp(0.0, 1.0) as f64 * p.snap.duration;
-    want_sheet(s, secs);
-}
-
-/// The trickplay sheet for `secs`, keeping the three most recently used decoded.
-fn want_sheet(s: &mut State, secs: f64) {
-    let Some(url) = sheet_url(s, secs) else { return };
-    let Some(p) = s.playing.as_mut() else { return };
-    if p.sheets.last() == Some(&url) { return; }
-    p.sheets.retain(|u| *u != url);
-    p.sheets.push(url.clone());
-    let old: Vec<String> = if p.sheets.len() > 3 { p.sheets.drain(..p.sheets.len() - 3).collect() } else { vec![] };
-    for u in old { s.forget_image(&u); }
-    s.request_images(vec![url], crate::images::TIER_URGENT);
-}
-
-pub fn sheet_url(s: &State, secs: f64) -> Option<String> {
-    let p = s.playing.as_ref()?;
-    let tp = p.meta.as_ref()?.trickplay.as_ref()?;
-    Some(papi::trickplay_url(s.session.as_ref()?, &p.item_id, tp, tp.locate(secs).0))
+    crate::trickplay::want_sheet(s, secs);
 }
 
 /// A drag on the seek bar: previews where it is (seeking to keyframes every ~120 ms so the
@@ -795,7 +779,7 @@ pub fn drag_seek(s: &mut State, x: f32, w: f32, up: bool, cancelled: bool) {
         p.last_scrub_seek = Instant::now();
         p.cmd(&["seek", &format!("{at:.3}"), "absolute+keyframes"]);
     }
-    want_sheet(s, at);
+    crate::trickplay::want_sheet(s, at);
 }
 
 fn on_event(s: &mut State, instance: u64, ev: Event, tx: &mut Tx) {
@@ -931,6 +915,17 @@ pub fn toggle_pause(s: &mut State) { with(s, |p| { p.snap.paused = !p.snap.pause
 pub fn seek_by(s: &mut State, secs: f64) { with(s, |p| p.cmd(&["seek", &format!("{secs}"), "relative+exact"])) }
 pub fn seek_to(s: &mut State, secs: f64) {
     with(s, |p| { p.snap.time = secs; p.cmd(&["seek", &format!("{secs:.3}"), "absolute+exact"]) })
+}
+
+pub fn toggle_chapters(s: &mut State, tx: &mut Tx) {
+    let _ = tx;
+    with(s, |p| { p.chapters_open = !p.chapters_open; if p.chapters_open { p.queue_open = false; } });
+    crate::trickplay::want_chapters(s);
+}
+
+pub fn jump_chapter(s: &mut State, at: f64) {
+    with(s, |p| p.chapters_open = false);
+    seek_to(s, at);
 }
 pub fn set_volume(s: &mut State, v: f64) {
     with(s, |p| {
@@ -1211,8 +1206,13 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.playing.is_none() || ev.mods.cmd || ev.mods.ctrl || tx.text_focused() { return false; }
     let speed = s.playing.as_ref().map_or(1.0, |p| p.snap.speed);
     let volume = s.playing.as_ref().map_or(100.0, |p| p.snap.volume);
+    let chapters = crate::trickplay::has_chapters(s);
     match &ev.key {
         Key::Text(t) if t == " " => toggle_pause(s),
+        Key::Left if chapters && ev.mods.shift => { crate::trickplay::step_chapter(s, false); }
+        Key::Right if chapters && ev.mods.shift => { crate::trickplay::step_chapter(s, true); }
+        Key::PageUp if chapters => { crate::trickplay::step_chapter(s, false); }
+        Key::PageDown if chapters => { crate::trickplay::step_chapter(s, true); }
         Key::Left => seek_by(s, -(prefs().skip_back as f64)),
         Key::Right => seek_by(s, prefs().skip_forward as f64),
         Key::Up => set_volume(s, volume + 5.0),

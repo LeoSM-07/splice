@@ -314,6 +314,13 @@ def series_item(series_id):
 
 CLIP_SECONDS = 300
 CLIP_TICKS = CLIP_SECONDS * 10_000_000
+# Trickplay: two resolutions so the client picks by display scale (~240 px x scale), sheets of
+# 5x3 thumbnails every 10 s (15 per sheet, 30 thumbnails = 2 full sheets).
+TRICKPLAY_WIDTHS = [(320, 180), (480, 270)]
+TRICKPLAY_INTERVAL = 10
+TRICKPLAY_TILE = (5, 3)
+# Chapter markers every minute, with a thumbnail taken from the clip at its start.
+CHAPTERS = [("Opening", 0), ("The Search", 60), ("The Arrival", 120), ("The Truth", 180), ("Finale", 240)]
 # A file the server can't read: its stream 404s, so a client's error path can be tried.
 BROKEN_ITEMS = {"m12"}
 # Fake containers: these need a remux for AVPlayer (HLS); everything else is an MP4.
@@ -512,6 +519,8 @@ def make_media(media):
             "-metadata:s:s:0", "language=eng", "-metadata:s:s:0", "title=English ASS",
             "-metadata:s:s:1", "language=eng", "-metadata:s:s:1", "title=English PGS", mkv], check=True)
 
+    make_trickplay(media, clip)
+    make_chapter_images(media, clip)
     make_multi_media(media)
 
 def make_multi_media(media):
@@ -569,6 +578,72 @@ def make_multi_media(media):
             "-c:v", "copy", "-c:a", "aac", "-b:a", "64k", "-c:s", "srt",
             *meta_a, *meta_s, *disp, part], check=True)
         os.replace(part, out)
+
+def make_trickplay(media, clip):
+    """Generate the trickplay tile sheets from the sample clip (cached under --media)."""
+    root = os.path.join(media, "trickplay")
+    if all(os.path.exists(os.path.join(root, str(w), "0.jpg")) for w, _ in TRICKPLAY_WIDTHS):
+        return
+    if not shutil.which("ffmpeg"):
+        return
+    print("dev-jellyfin: generating trickplay sheets…", flush=True)
+    cols, rows = TRICKPLAY_TILE
+    for width, height in TRICKPLAY_WIDTHS:
+        folder = os.path.join(root, str(width))
+        os.makedirs(folder, exist_ok=True)
+        subprocess.run([
+            "ffmpeg", "-loglevel", "error", "-y", "-i", clip,
+            "-vf", f"fps=1/{TRICKPLAY_INTERVAL},scale={width}:{height},tile={cols}x{rows}",
+            "-q:v", "4", "-start_number", "0", os.path.join(folder, "%d.jpg"),
+        ], check=True)
+
+def make_chapter_images(media, clip):
+    """A 320x180 still from the clip at each chapter's start."""
+    folder = os.path.join(media, "chapters")
+    need = [os.path.join(folder, f"{i}.jpg") for i in range(len(CHAPTERS))]
+    if all(os.path.exists(f) for f in need):
+        return
+    if not shutil.which("ffmpeg"):
+        return
+    print("dev-jellyfin: generating chapter thumbnails…", flush=True)
+    os.makedirs(folder, exist_ok=True)
+    subprocess.run([
+        "ffmpeg", "-loglevel", "error", "-y", "-i", clip,
+        "-vf", "fps=1/60,scale=320:180", "-frames:v", str(len(CHAPTERS)),
+        "-q:v", "4", "-start_number", "0", os.path.join(folder, "%d.jpg"),
+    ], check=True)
+
+def chapters_meta(item_id):
+    return [
+        {"StartPositionTicks": start * 10_000_000, "Name": name,
+         "ImageTag": f"{item_id}-ch{i}", "IndexNumber": i}
+        for i, (name, start) in enumerate(CHAPTERS)
+    ]
+
+def trickplay_meta(item_id):
+    cols, rows = TRICKPLAY_TILE
+    count = CLIP_SECONDS // TRICKPLAY_INTERVAL
+    return {
+        item_id: {
+            str(width): {
+                "Width": width, "Height": height,
+                "TileWidth": cols, "TileHeight": rows,
+                "ThumbnailCount": count, "Interval": TRICKPLAY_INTERVAL * 1000,
+                "Bandwidth": 0,
+            }
+            for width, height in TRICKPLAY_WIDTHS
+        }
+    }
+
+def add_fields(out, item_id, query):
+    """Jellyfin returns Chapters/Trickplay only when the request asks for them."""
+    raw = next((v[0] for k, v in query.items() if k.lower() == "fields"), "")
+    fields = {f.strip().lower() for f in raw.split(",") if f.strip()}
+    if "chapters" in fields:
+        out["Chapters"] = chapters_meta(item_id)
+    if "trickplay" in fields:
+        out["Trickplay"] = trickplay_meta(item_id)
+    return out
 
 def direct_plays(profile, container):
     """Whether the client's DeviceProfile direct plays an H.264/AAC file in `container`."""
@@ -995,12 +1070,20 @@ class Handler(BaseHTTPRequestHandler):
                             {"Id": "p1", "Name": "Amy Adams", "Type": "Actor", "Role": "Louise Banks"},
                             {"Id": "p2", "Name": "Denis Villeneuve", "Type": "Director"},
                         ])
-                        return self.send_json(out)
+                        return self.send_json(add_fields(out, wanted, query))
             for series_id, eps in ALL_EPISODES.items():
                 for e in eps:
                     if e["Id"] == wanted:
-                        return self.send_json(ud(e))
+                        return self.send_json(add_fields(ud(e), wanted, query))
             return self.send_json({}, 404)
+        m = re.match(r"^/Videos/([^/]+)/Trickplay/(\d+)/(\d+)\.jpg$", path, re.I)
+        if m:
+            file = os.path.join(MEDIA or "", "trickplay", m.group(2), f"{m.group(3)}.jpg")
+            return self.send_file(file, "image/jpeg")
+        m = re.match(r"^/Items/([^/]+)/Images/Chapter/(\d+)$", path, re.I)
+        if m:
+            file = os.path.join(MEDIA or "", "chapters", f"{m.group(2)}.jpg")
+            return self.send_file(file, "image/jpeg")
         m = re.match(r"^/(?:Items|Users)/([^/]+)/Images/([^/]+)$", path)
         if m:
             if IMAGE_DELAY_MS > 0:

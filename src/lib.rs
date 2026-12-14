@@ -43,6 +43,7 @@ mod store;
 mod switch;
 mod task;
 mod toast;
+mod trickplay;
 #[cfg_attr(any(target_arch = "wasm32", target_os = "ios"), path = "update_web.rs")]
 mod update;
 mod view;
