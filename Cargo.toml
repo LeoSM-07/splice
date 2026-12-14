@@ -36,6 +36,14 @@ objc2-core-foundation = { version = "0.3", default-features = false, features = 
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSData", "NSDictionary", "NSGeometry", "NSObject", "NSString", "NSValue"] }
 objc2-media-player = { version = "0.3", default-features = false, features = ["std", "MPMediaItem", "MPNowPlayingInfoCenter", "MPRemoteCommand", "MPRemoteCommandCenter", "MPRemoteCommandEvent", "block2", "objc2-app-kit", "objc2-core-foundation"] }
 
+# Windows system integration: WinRT System Media Transport Controls (Now Playing / media keys)
+# plus Win32 power status and local-time helpers. Versions match Rune's own windows stack
+# (Cargo.lock), so Cargo reuses the same crates. The mpv DLL is imported by name with
+# `kind = "raw-dylib"` in `src/mpv/ffi.rs`, so no import library is needed at build time.
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62", features = ["Foundation", "Media", "Security_Cryptography", "Storage_Streams", "Win32_Foundation", "Win32_System_WinRT"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Power", "Win32_System_Time", "Win32_UI_WindowsAndMessaging"] }
+
 # UIKit bridges: the native tab bar and the AVKit player both message UIKit through objc2, with
 # versions matching Rune's own objc2 stack so Cargo reuses the same crates. `rune-core` is Rune's
 # own crate and is already in the graph; it gives us a main-queue hop for installing view

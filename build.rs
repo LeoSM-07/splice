@@ -2,7 +2,18 @@
 // Neither a browser nor the iOS build plays video yet: they link none of it.
 fn main() {
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    if target_os != "ios" && std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() != Ok("wasm32") {
+    if target_os == "windows" {
+        // Windows imports `libmpv-2.dll` by name at link time (`raw-dylib` in `src/mpv/ffi.rs`), so
+        // no import library is needed to build. MPV_PREFIX is optional: when set, its `bin`/`lib`
+        // folder is added as a link search path for tools that expect one, and the packaging
+        // script copies `libmpv-2.dll` from it next to `splice.exe`.
+        println!("cargo:rerun-if-env-changed=MPV_PREFIX");
+        if let Ok(prefix) = std::env::var("MPV_PREFIX") {
+            println!("cargo:rustc-link-search=native={prefix}/bin");
+            println!("cargo:rustc-link-search=native={prefix}/lib");
+        }
+    } else if target_os != "ios" && std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() != Ok("wasm32") {
+        // libmpv from Homebrew (`brew install mpv`); scripts/bundle-macos.sh copies it into the app.
         let prefix = std::env::var("MPV_PREFIX").unwrap_or_else(|_| "/opt/homebrew/opt/mpv".into());
         println!("cargo:rustc-link-search=native={prefix}/lib");
         println!("cargo:rerun-if-env-changed=MPV_PREFIX");

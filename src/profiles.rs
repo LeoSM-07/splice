@@ -220,20 +220,31 @@ impl Profiles {
     }
 
     /// Written to a temp file created 0600, then renamed over the old one. A browser has no file
-    /// modes; `localStorage` in `store` stands in for the file.
+    /// modes; `localStorage` in `store` stands in for the file. On Windows the file lives under
+    /// the per-user `%APPDATA%` profile (ACL-protected to this user); there are no POSIX modes.
+    /// TODO(windows): optionally move tokens to Credential Manager via `rune::credentials`.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn save(&self) {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let path = file();
         let dir = path.parent().unwrap();
         let _ = std::fs::create_dir_all(dir);
-        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
         let tmp = path.with_extension(format!("tmp{}", std::process::id()));
         let _ = std::fs::remove_file(&tmp);
-        let Ok(mut f) = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp) else { return };
-        let ok = std::io::Write::write_all(&mut f, &serde_json::to_vec_pretty(self).unwrap_or_default()).is_ok();
-        drop(f);
-        if ok { let _ = std::fs::rename(&tmp, &path); } else { let _ = std::fs::remove_file(&tmp); }
+        let bytes = serde_json::to_vec_pretty(self).unwrap_or_default();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+            let Ok(mut f) = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp) else { return };
+            let ok = std::io::Write::write_all(&mut f, &bytes).is_ok();
+            drop(f);
+            if ok { let _ = std::fs::rename(&tmp, &path); } else { let _ = std::fs::remove_file(&tmp); }
+        }
+        #[cfg(not(unix))]
+        {
+            let ok = std::fs::write(&tmp, &bytes).is_ok();
+            if ok { let _ = std::fs::rename(&tmp, &path); } else { let _ = std::fs::remove_file(&tmp); }
+        }
     }
 
     #[cfg(target_arch = "wasm32")]

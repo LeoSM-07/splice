@@ -1508,6 +1508,25 @@ pub fn support_dir() -> PathBuf {
         if let Some(dir) = std::env::var_os("SPLICE_HOME") {
             return PathBuf::from(dir);
         }
+        #[cfg(target_os = "windows")]
+        let support = {
+            // `%APPDATA%` (Roaming AppData). Fall back to `<profile>\AppData\Roaming` when it is
+            // unset, rather than to a relative path in the working directory.
+            let roaming = std::env::var_os("APPDATA")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| {
+                    let home = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()).map(PathBuf::from)
+                        .or_else(|| {
+                            let mut drive = std::env::var_os("HOMEDRIVE").filter(|v| !v.is_empty())?;
+                            drive.push(std::env::var_os("HOMEPATH").filter(|v| !v.is_empty())?);
+                            Some(PathBuf::from(drive))
+                        })?;
+                    Some(home.join("AppData").join("Roaming"))
+                });
+            roaming.unwrap_or_else(|| PathBuf::from("."))
+        };
+        #[cfg(not(target_os = "windows"))]
         let support = PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
             .join("Library/Application Support");
         let dir = if crate::edition::DEV {

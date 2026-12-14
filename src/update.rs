@@ -166,6 +166,12 @@ pub fn config() -> Result<Config, &'static str> {
     if crate::edition::DEV {
         return Err("updates are off in Splice Dev");
     }
+    // The updater (`.app` bundle swap, `ditto`, `codesign`, `spctl`) is macOS-only for now.
+    // Windows/Linux builds ship without in-app updates: manual downloads for the preview.
+    // TODO(windows): port the manifest check/download + Authenticode/swappable helper.
+    if cfg!(not(target_os = "macos")) {
+        return Err("updates aren't available on this platform yet");
+    }
     let feed = setting(FEED_ENV, "SpliceUpdateFeed")
         .ok_or("no update feed configured")?;
     if !(feed.starts_with("https://") || feed.starts_with("file://")) {
@@ -636,6 +642,21 @@ fn install_target() -> Result<PathBuf, String> {
 
 fn cache_root() -> PathBuf {
     if let Some(dir) = std::env::var_os("SPLICE_UPDATE_CACHE") { return PathBuf::from(dir); }
+    #[cfg(target_os = "windows")]
+    {
+        let local = std::env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                let home = std::env::var_os("USERPROFILE")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)?;
+                Some(home.join("AppData").join("Local"))
+            });
+        if let Some(local) = local {
+            return local.join("Splice").join("Updates");
+        }
+    }
     PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
         .join("Library/Caches/Splice/Updates")
 }
@@ -846,13 +867,18 @@ fn team_id(app: &Path) -> Option<String> {
 /// Moves the verified bundle into the install's directory under a dot-name, so the helper's
 /// final two renames happen on one volume and a failed swap can be rolled back.
 fn prepare(bundle: &Path, target: &Path) -> Result<PathBuf, String> {
-    use std::os::unix::fs::MetadataExt;
     let parent = target.parent().ok_or("the app has no install folder")?;
     let name = target.file_name().ok_or("the app has no bundle name")?;
     let new = parent.join(format!(".{}.update", name.to_string_lossy()));
     let _ = fs::remove_dir_all(&new);
 
-    let same_volume = fs::metadata(bundle).ok().map(|m| m.dev()) == fs::metadata(parent).ok().map(|m| m.dev());
+    #[cfg(unix)]
+    let same_volume = {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(bundle).ok().map(|m| m.dev()) == fs::metadata(parent).ok().map(|m| m.dev())
+    };
+    #[cfg(not(unix))]
+    let same_volume = false;
     let moved = same_volume && fs::rename(bundle, &new).is_ok();
     if !moved {
         let status = Command::new("/usr/bin/ditto").arg(bundle).arg(&new).status()
@@ -963,6 +989,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn a_target_is_chosen_and_validated() {
         let mut assets = BTreeMap::new();
         assets.insert("macos-arm64".to_owned(), Asset {
@@ -977,6 +1004,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn a_signed_manifest_offers_the_archive() {
         // Generated once with `openssl genpkey -algorithm ed25519`; signed with `pkeyutl -rawin`.
         const KEY: &str = "0ss3AiMYeFPXK4emtfFwUGxfWt4pbFOubbnTzCp/YGA=";

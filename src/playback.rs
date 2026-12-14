@@ -1284,5 +1284,23 @@ fn local_hm(t: i64) -> (i32, i32) {
     (tm.hour, tm.min)
 }
 
-#[cfg(not(unix))]
+#[cfg(target_os = "windows")]
+fn local_hm(t: i64) -> (i32, i32) {
+    use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+    // Unix seconds -> 100 ns ticks since 1601-01-01.
+    let ticks = ((t as i128 + 11_644_473_600i128).max(0) * 10_000_000) as u64;
+    let file = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+    let mut utc: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    let mut local: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    // SAFETY: all pointers are valid for the calls.
+    let ok = unsafe {
+        FileTimeToSystemTime(&file, &mut utc) != 0
+            && SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) != 0
+    };
+    if !ok { return ((t / 3600 % 24) as i32, (t / 60 % 60) as i32); }
+    (local.wHour as i32, local.wMinute as i32)
+}
+
+#[cfg(not(any(unix, target_os = "windows")))]
 fn local_hm(t: i64) -> (i32, i32) { ((t / 3600 % 24) as i32, (t / 60 % 60) as i32) }
