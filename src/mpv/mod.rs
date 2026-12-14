@@ -9,12 +9,19 @@
 //! mpv's render context, and an event thread that turns mpv events into `Snapshot`s.
 
 mod ffi;
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+use linux::render_thread;
 
 use ffi::*;
 use rune::NativeSurface;
 use serde::Deserialize;
+#[cfg(target_os = "macos")]
 use std::collections::HashMap;
-use std::ffi::{CStr, CString, c_void};
+#[cfg(target_os = "macos")]
+use std::ffi::c_void;
+use std::ffi::{CStr, CString};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -249,20 +256,25 @@ fn event_thread(mpv: Arc<Handle>, quit: Arc<AtomicBool>, on_event: impl Fn(Event
 
 // ── Rendering ────────────────────────────────────────────────────────────────────────
 
-unsafe extern "C" fn get_proc_address(ctx: *mut c_void, name: *const std::ffi::c_char) -> *mut c_void {
+#[cfg(target_os = "macos")]
+unsafe extern "C" fn get_proc_address(ctx: *mut std::ffi::c_void, name: *const std::ffi::c_char) -> *mut std::ffi::c_void {
     unsafe { dlsym(ctx, name) }
 }
 
-unsafe extern "C" fn on_update(ctx: *mut c_void) {
+#[cfg(target_os = "macos")]
+unsafe extern "C" fn on_update(ctx: *mut std::ffi::c_void) {
     let wake = unsafe { &*(ctx as *const (Mutex<bool>, Condvar)) };
     *wake.0.lock().unwrap() = true;
     wake.1.notify_one();
 }
 
+#[cfg(target_os = "macos")]
 struct Target { tex: u32, fbo: u32 }
 
+#[cfg(target_os = "macos")]
 struct Pool { pool: CVPixelBufferPoolRef, w: i32, h: i32, targets: HashMap<u32, Target> }
 
+#[cfg(target_os = "macos")]
 impl Pool {
     unsafe fn new(w: i32, h: i32) -> Option<Pool> {
         unsafe {
@@ -291,6 +303,7 @@ impl Pool {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn render_thread(
     mpv: Arc<Handle>,
     quit: Arc<AtomicBool>,
