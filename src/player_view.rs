@@ -124,10 +124,10 @@ fn speed_pill(speed: f64) -> El {
     let label = format!("{}×", trim(speed));
     let fade = SpringPair::new(Spring::new(0.16, 0.0), Spring::new(0.16, 0.0));
     row().key("player/speed").role("status").label(format!("Speed {label}"))
-        .pin(Some(16.0), Some(80.0), None, None).h(26.0).px(10.0).items_center().radius(13.0)
+        .pin(Some(16.0), Some(80.0), None, None).h(26.0).min_w(60.0).px(10.0).center().radius(13.0)
         .fill(black(0.55)).inert()
         .transition(Transition::opacity().springs(fade))
-        .child(text(label).font(TINY).color(white(0.92)).a11y_hidden())
+        .child(text(label).font(TINY).font_features([(*b"tnum", 1)]).color(white(0.92)).a11y_hidden())
 }
 
 fn bottom_bar(s: &State, p: &Playing) -> El {
@@ -395,9 +395,12 @@ fn queue_row(s: &State, p: &Playing, e: &crate::player_api::QueueEp, accent: Col
 
 // ── Menus ────────────────────────────────────────────────────────────────────────────
 
+/// A speed ("1.0", "1.5", "1.25") with at most two decimals, but always at least one: "1" would
+/// make the pill jump a character narrower than "1.5", and "0.75" needs both.
 fn trim(v: f64) -> String {
-    let s = format!("{v:.2}");
-    s.trim_end_matches('0').trim_end_matches('.').to_string()
+    let mut s = format!("{v:.2}");
+    if s.ends_with('0') { s.pop(); }
+    s
 }
 
 fn scrub_volume(s: &mut State, d: &mut Drag, tx: &mut Tx) {
