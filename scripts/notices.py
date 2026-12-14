@@ -645,7 +645,7 @@ def format_entry(e: dict) -> str:
 def source_offer_section(native: dict, version: str) -> str:
     copyleft = copyleft_native(native)
     lines = [
-        "# Written offer and source availability for GPL / LGPL components (Desktop edition)",
+        "# Source availability for GPL / LGPL components (Desktop edition)",
         "",
         "The macOS desktop app dynamically links libmpv with Homebrew's GPL-enabled FFmpeg and other",
         "GPL/LGPL libraries. Those libraries remain under their own licences (listed below and in the",
@@ -654,15 +654,15 @@ def source_offer_section(native: dict, version: str) -> str:
         f"{REPO_URL} (tag v{version}); scripts/bundle-macos.sh in that repository packages the app and",
         "copies the Homebrew dylibs into Splice.app/Contents/Frameworks.",
         "",
-        "For at least three years from the date this version of Splice was distributed, the",
-        "distributor of Splice (Léo Mindlin, via https://github.com/LeoSM-07/splice/issues) offers,",
-        "on written request, to provide a machine-readable copy of the complete corresponding source",
-        "code for every GPL, LGPL and MPL component shipped in this binary, including the exact",
-        "Homebrew recipes and patches, at no more than the reasonable cost of physically performing",
-        "source distribution; the same source is available for download at no charge from the upstream",
-        "URLs below (each with its SHA-256 checksum or commit id).",
+        "The corresponding source code for the GPL, LGPL and MPL components in this build is",
+        "available at the public GitHub repository tag above and from the exact upstream URLs below",
+        "(each with its SHA-256 checksum or commit id), together with the exact Homebrew recipes and",
+        "patches copied into the repository at scripts/third-party-formulae/. The full GPL/LGPL/MPL",
+        "licence texts are reproduced at the end of this document. Anyone redistributing this bundle",
+        "should keep this source-availability statement and the licence texts with it and make the",
+        "corresponding source available for the versions they ship.",
         "",
-        "Exact corresponding source for each copyleft component in this build:",
+        "Upstream source for each copyleft component in this build:",
         "",
     ]
     for f in copyleft:

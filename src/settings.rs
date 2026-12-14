@@ -406,27 +406,102 @@ fn close_notices(s: &mut State, tx: &mut Tx) {
 }
 
 /// The third-party notices dialog, drawn into the window's overlay layer. Renders the complete
-/// generated notice document for this edition as compact preformatted text blocks in the shared
-/// scrollable modal.
+/// generated notice document for this edition as structured text: proportional sans headings and
+/// prose, compact component entries, neat lists, and the full licence texts in a monospace block.
 pub fn dialog(s: &State, ui: &Ui, layer: &mut Vec<El>) {
     if !s.settings.notices { return; }
+    use crate::notices::Kind;
     let t = &ui.t;
-    let heading = TextStyle::new(14.0, 600.0).lh(19.0);
-    let subheading = TextStyle::new(12.5, 600.0).lh(17.0);
-    let prose = TextStyle::new(11.0, 400.0).lh(16.5).mono();
-    let mut body = col().w_full().gap(10.0);
+    let heading = TextStyle::new(14.0, 600.0).lh(20.0);
+    let subheading = TextStyle::new(12.5, 600.0).lh(17.5);
+    let prose = TextStyle::new(12.5, 400.0).lh(19.0);
+    let entry_title = TextStyle::new(12.5, 500.0).lh(18.0);
+    let entry_meta = TextStyle::new(11.5, 400.0).lh(17.0);
+    let list = TextStyle::new(12.5, 400.0).lh(19.0);
+    let licence = TextStyle::new(11.0, 400.0).lh(16.5).mono();
+    let sel = t.text.alpha(0.22);
+    let mut body = col().w_full();
+    let mut prev: Option<Kind> = None;
     for block in crate::notices::blocks() {
-        let (style, color) = match block.kind {
-            crate::notices::Kind::Heading => (heading, t.text),
-            crate::notices::Kind::Subheading => (subheading, t.text),
-            crate::notices::Kind::Body => (prose, t.text_secondary),
+        let top = match block.kind {
+            Kind::Heading => if prev.is_none() { 0.0 } else { 16.0 },
+            Kind::Subheading => if matches!(prev, Some(Kind::Heading)) { 8.0 } else { 14.0 },
+            Kind::Prose => if matches!(prev, Some(Kind::NumberedList | Kind::Bullets)) { 4.0 } else { 8.0 },
+            Kind::Entry => 10.0,
+            Kind::NumberedList | Kind::Bullets => 4.0,
+            Kind::Licence => if matches!(prev, Some(Kind::Licence)) { 0.0 } else { 8.0 },
         };
-        body = body.child(text(block.text.clone()).font(style).color(color).wrap().selectable(true).selection_color(t.text.alpha(0.22)));
+        match block.kind {
+            Kind::Heading => {
+                body = body.child(text(block.text.clone()).font(heading).color(t.text).wrap()
+                    .selectable(true).selection_color(sel).mt(top));
+            }
+            Kind::Subheading => {
+                body = body.child(text(block.text.clone()).font(subheading).color(t.text).wrap()
+                    .selectable(true).selection_color(sel).mt(top));
+            }
+            Kind::Prose => {
+                body = body.child(text(block.text.clone()).font(prose).color(t.text_secondary).wrap()
+                    .selectable(true).selection_color(sel).mt(top));
+            }
+            Kind::Entry => {
+                let (title, details) = block.text.split_once('\n').unwrap_or((block.text.as_str(), ""));
+                let mut entry = col().w_full().gap(2.0).mt(top)
+                    .child(text(title.to_owned()).font(entry_title).color(t.text).wrap()
+                        .selectable(true).selection_color(sel));
+                if !details.is_empty() {
+                    entry = entry.child(text(details.to_owned()).font(entry_meta).color(t.text_secondary).wrap()
+                        .selectable(true).selection_color(sel));
+                }
+                body = body.child(entry);
+            }
+            Kind::NumberedList => {
+                let mut items = col().w_full().gap(2.0).mt(top).pl(4.0);
+                for line in block.text.lines() {
+                    let (num, label) = line.split_once(' ').unwrap_or(("", line));
+                    items = items.child(row().w_full().gap(6.0).items_start()
+                        .child(text(num.to_owned()).font(list).color(t.text_secondary.alpha(0.65)).w(20.0)
+                            .selectable(true).selection_color(sel))
+                        .child(text(label.to_owned()).font(list).color(t.text_secondary).wrap()
+                            .grow(1.0).shrink().min_w(0.0).selectable(true).selection_color(sel)));
+                }
+                body = body.child(items);
+            }
+            Kind::Bullets => {
+                let mut parsed: Vec<(String, Vec<String>)> = Vec::new();
+                for line in block.text.lines() {
+                    if let Some(rest) = line.strip_prefix("- ") {
+                        parsed.push((rest.trim().to_owned(), Vec::new()));
+                    } else if let Some(last) = parsed.last_mut() {
+                        last.1.push(line.trim().to_owned());
+                    }
+                }
+                let mut items = col().w_full().gap(8.0).mt(top).pl(2.0);
+                for (title, details) in parsed {
+                    let mut text_col = col().gap(1.0).grow(1.0).shrink().min_w(0.0)
+                        .child(text(title).font(entry_title).color(t.text).wrap()
+                            .selectable(true).selection_color(sel));
+                    if !details.is_empty() {
+                        text_col = text_col.child(text(details.join("\n")).font(entry_meta).color(t.text_secondary).wrap()
+                            .selectable(true).selection_color(sel));
+                    }
+                    items = items.child(row().w_full().gap(8.0).items_start()
+                        .child(text("•").font(list).color(t.text_secondary.alpha(0.7)))
+                        .child(text_col));
+                }
+                body = body.child(items);
+            }
+            Kind::Licence => {
+                body = body.child(text(block.text.clone()).font(licence).color(t.text_secondary).wrap()
+                    .selectable(true).selection_color(sel).mt(top));
+            }
+        }
+        prev = Some(block.kind);
     }
     if let Some(url) = crate::notices::WEB_NOTICES_URL {
         body = body.child(text("Open third-party-notices.txt").font(TextStyle::new(12.0, 500.0))
             .color(t.text).role("link").label("Open third-party-notices.txt").help(url).focusable(true)
-            .cursor(rune::Cursor::Pointer).hover_brightness(1.25)
+            .cursor(rune::Cursor::Pointer).hover_brightness(1.25).mt(16.0)
             .on_press(move |_: &mut State, tx: &mut Tx| { let _ = tx.open_url(url); }));
     }
     layer.push(crate::dialog_modal::build(ui, crate::dialog_modal::Modal {

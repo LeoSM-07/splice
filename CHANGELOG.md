@@ -4,7 +4,7 @@ What changed in each Splice release, newest first. This file is the source of tr
 in-app "What's new" sheet and, at release time, the GitHub release notes: add a `## X.Y.Z`
 heading (optionally with a date) and a `- ` bullet for each user-facing change.
 
-## 0.5.0 — 2026-12-14
+## 0.5.1 — 2026-12-14
 
 - Filters on Movies and Shows: genre, decade, rating, length, quality, watched, favorites and studio (plus status for shows), with sorting and a grid that animates as you filter.
 - New Labs page in Settings for experimental features you can switch on:

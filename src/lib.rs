@@ -138,6 +138,12 @@ pub struct Detail {
     /// +1 when the picked season comes after the one before it, -1 before: the side the new
     /// list slides in from.
     pub season_dir: f32,
+    /// Whether the next alignment of the season picker scrolls smoothly (a season picked in the
+    /// control) rather than jumping there (the page opening, or the picker resizing).
+    pub season_scroll_animate: bool,
+    /// The season picker's scroll viewport width last aligned to, so layout-only moves (the page
+    /// scrolling vertically) don't re-centre while the picker keeps its width.
+    pub season_scroll_w: Option<f32>,
     /// Season to pick once seasons arrive (an episode opened from Home).
     want_season: Option<String>,
     pub episodes: HashMap<String, Load<Vec<Episode>>>,
@@ -1109,7 +1115,7 @@ pub fn open_from(s: &mut State, it: &Item, from: Option<CardSource>, tx: Option<
         if !s.offline { s.infos.insert(id.clone(), info.clone()); }
         want_hero(s, &info);
     }
-    s.detail = Some(Detail { id: id.clone(), info: Load::Ready(info), partial, seasons: None, season: None, prev_season: None, overview_open: false, season_dir: 1.0, want_season, episodes: HashMap::new(), similar: Load::Loading, from });
+    s.detail = Some(Detail { id: id.clone(), info: Load::Ready(info), partial, seasons: None, season: None, prev_season: None, overview_open: false, season_dir: 1.0, season_scroll_animate: false, season_scroll_w: None, want_season, episodes: HashMap::new(), similar: Load::Loading, from });
     if series { load_seasons(s, false); }
     load_similar(s, false);
     let fetch = id.clone();
@@ -2226,6 +2232,14 @@ fn on_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
         tx.animated();
         return true;
     }
+    // Escape leaves a detail page, as the titlebar's Back does (Settings owns it above, and
+    // dialogs, menus and the search popover claim it before this).
+    if s.screen == Screen::Main && s.detail.is_some() && s.menu.is_none()
+        && s.palette.is_none() && !s.nav_search.open && ev.key == rune::Key::Escape {
+        close_detail(s);
+        tx.animated();
+        return true;
+    }
     match ev.key {
         // ⌘[ goes back: out of the player, else off the detail page.
         rune::Key::Command('[') if s.playing.is_some() => { playback::stop(s, Some(tx)); return true; }
@@ -2420,7 +2434,7 @@ fn run_desktop() {
                 s.detail = Some(Detail {
                     id: id.into(), info: Load::Ready(info), partial: false,
                     seasons: Some(Load::Ready(seasons)), season: Some(season), prev_season: None,
-                    overview_open: false, season_dir: 1.0, want_season: None,
+                    overview_open: false, season_dir: 1.0, season_scroll_animate: false, season_scroll_w: None, want_season: None,
                     episodes: episodes_by_season, similar: Load::Ready(Vec::new()), from: None,
                 });
             }),

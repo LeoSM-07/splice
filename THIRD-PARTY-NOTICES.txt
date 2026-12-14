@@ -1,4 +1,4 @@
-# Third-Party Notices — Splice 0.4.1 (Desktop / macOS edition)
+# Third-Party Notices — Splice 0.5.0 (Desktop / macOS edition)
 
 This document lists the third-party software and assets distributed with this edition of Splice,
 with the licence, copyright notice and source for each component; the full licence texts follow
@@ -19,24 +19,24 @@ Contents:
   7. Trademarks (1 entry)
   8. Full licence texts (29 licences)
 
-# Written offer and source availability for GPL / LGPL components (Desktop edition)
+# Source availability for GPL / LGPL components (Desktop edition)
 
 The macOS desktop app dynamically links libmpv with Homebrew's GPL-enabled FFmpeg and other
 GPL/LGPL libraries. Those libraries remain under their own licences (listed below and in the
 Desktop playback section); the GPL/LGPL obligations apply to those libraries and to the
 combined work. Splice's own source code is MIT-licensed and is available at
-https://github.com/LeoSM-07/splice (tag v0.4.1); scripts/bundle-macos.sh in that repository packages the app and
+https://github.com/LeoSM-07/splice (tag v0.5.0); scripts/bundle-macos.sh in that repository packages the app and
 copies the Homebrew dylibs into Splice.app/Contents/Frameworks.
 
-For at least three years from the date this version of Splice was distributed, the
-distributor of Splice (Léo Mindlin, via https://github.com/LeoSM-07/splice/issues) offers,
-on written request, to provide a machine-readable copy of the complete corresponding source
-code for every GPL, LGPL and MPL component shipped in this binary, including the exact
-Homebrew recipes and patches, at no more than the reasonable cost of physically performing
-source distribution; the same source is available for download at no charge from the upstream
-URLs below (each with its SHA-256 checksum or commit id).
+The corresponding source code for the GPL, LGPL and MPL components in this build is
+available at the public GitHub repository tag above and from the exact upstream URLs below
+(each with its SHA-256 checksum or commit id), together with the exact Homebrew recipes and
+patches copied into the repository at scripts/third-party-formulae/. The full GPL/LGPL/MPL
+licence texts are reproduced at the end of this document. Anyone redistributing this bundle
+should keep this source-availability statement and the licence texts with it and make the
+corresponding source available for the versions they ship.
 
-Exact corresponding source for each copyleft component in this build:
+Upstream source for each copyleft component in this build:
 
   - ffmpeg 9.1 [GPL-3.0-or-later]
       Upstream source: https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz (SHA-256 1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433)
@@ -98,9 +98,9 @@ patches applied by Homebrew. See docs/licensing.md for build flags, scope and di
 
 # Splice
 
-Splice 0.4.1 — MIT
+Splice 0.5.0 — MIT
   Copyright: Copyright (c) 2026 Léo Mindlin
-  Source: https://github.com/LeoSM-07/splice (tag v0.4.1)
+  Source: https://github.com/LeoSM-07/splice (tag v0.5.0)
   Note: Splice's own source code and assets are released under the MIT License (LICENSE in the repository and bundled with the app).
 
 # Desktop playback (macOS bundled libraries)
