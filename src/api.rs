@@ -485,6 +485,10 @@ pub struct MediaStream {
     pub codec: Option<String>,
     /// A text subtitle (mpv's own tracks, and the ones the server can burn in).
     pub text: bool,
+    /// A forced subtitle stream (`IsForced`).
+    pub forced: bool,
+    /// An SDH / hearing-impaired subtitle stream (`IsHearingImpaired`, or a title saying so).
+    pub hearing_impaired: bool,
     /// How the server delivers a subtitle for this playback ("Hls", "Embed", "Encode",
     /// "External"), when it says. (iOS picks AVFoundation's options from these.)
     #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
@@ -781,6 +785,8 @@ fn playback_info(s: &Session, item: &str, o: &StreamOpts, profile: Value) -> Res
         title: x["Title"].as_str().filter(|t| !t.is_empty()).map(String::from),
         codec: x["Codec"].as_str().map(String::from),
         text: x["IsTextSubtitleStream"].as_bool().unwrap_or(false),
+        forced: x["IsForced"].as_bool().unwrap_or(false),
+        hearing_impaired: x["IsHearingImpaired"].as_bool().unwrap_or(false),
         delivery: x["DeliveryMethod"].as_str().map(String::from),
     })).collect();
     let pick = |k: &str| source[k].as_i64().filter(|i| *i >= 0);

@@ -408,6 +408,25 @@ pub fn select(kind: Media, language: Option<&str>, title: Option<&str>) -> bool 
     })
 }
 
+/// Clears the selected audio or subtitle option (e.g. subtitles off).
+pub fn deselect(kind: Media) -> bool {
+    ACTIVE.with(|a| {
+        let a = a.borrow();
+        let Some(item) = a.as_ref().and_then(|n| n.item.as_ref()) else { return false };
+        // SAFETY: main-thread AVFoundation calls on the loaded item and its asset.
+        unsafe {
+            let asset: *mut AnyObject = msg_send![&**item, asset];
+            if asset.is_null() { return false; }
+            let ch = match kind { Media::Audio => AVMediaCharacteristicAudible, Media::Subtitles => AVMediaCharacteristicLegible };
+            let group: *mut AnyObject = msg_send![asset, mediaSelectionGroupForMediaCharacteristic: ch];
+            if group.is_null() { return false; }
+            let opt = ptr::null::<AnyObject>();
+            let _: () = msg_send![&**item, selectMediaOption: opt, inMediaSelectionGroup: group];
+            true
+        }
+    })
+}
+
 /// "eng", "en" and "en-US" all as "en", through `NSLocale`.
 fn language_code(s: &str) -> String {
     let canonical = class(c"NSLocale").and_then(|cls| {

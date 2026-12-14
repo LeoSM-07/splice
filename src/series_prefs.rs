@@ -1,0 +1,684 @@
+//! Remembered audio, subtitle and speed choices per series (per item for movies), behind the
+//! `SeriesChoices` lab.
+//!
+//! Choices are stored as language + subtitle kind (forced / SDH / full) + a title hint, never as
+//! a stream index: episode files list their streams in different orders. Playback matches the
+//! remembered descriptor against whatever tracks the episode actually has and falls back to the
+//! Jellyfin user's own preferences (the server's `DefaultAudioStreamIndex` /
+//! `DefaultSubtitleStreamIndex`) when nothing matches.
+//!
+//! Storage is one JSON blob (`series_prefs.json`) under the app's support directory on the
+//! desktop, in `localStorage` on the web, keyed by server + profile and then by series id (or
+//! item id for a movie). Writes are debounced; the `Session` below is the per-playback state the
+//! player keeps and only the player's explicit menu/key actions record new choices, so tracks
+//! the decoder picks on its own are never captured.
+
+use crate::api::{MediaStream, Session as ApiSession};
+use crate::player_state::Track;
+use crate::store;
+use rune::Tx;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+
+const FILE: &str = "series_prefs.json";
+const SAVE_DELAY: Duration = Duration::from_millis(500);
+/// How long the "Using your … settings" pill stays up.
+const PILL_MS: f64 = 4500.0;
+const PILL_WAKE: rune::WakeKey = rune::WakeKey::new(0x7365_7269_6573_7072);
+
+// ── Data model ───────────────────────────────────────────────────────────────────────
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SubKind {
+    #[default]
+    Full,
+    Forced,
+    Sdh,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AudioPref {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lang: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "lowercase")]
+pub enum SubPref {
+    Off,
+    Track {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lang: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        kind: SubKind,
+    },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Pref {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio: Option<AudioPref>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle: Option<SubPref>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed: Option<f64>,
+}
+
+impl Pref {
+    fn has_any(&self) -> bool { self.audio.is_some() || self.subtitle.is_some() || self.speed.is_some() }
+}
+
+/// What an audio/subtitle pref resolves to among an item's tracks or streams.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubPick {
+    Off,
+    Track(i64),
+    /// The pref names nothing this item has: keep the server/player default.
+    Unmatched,
+}
+
+// ── Language and title matching ──────────────────────────────────────────────────────
+
+/// Canonical short language key ("en", "es", …): accepts ISO 639-1 and 639-2/3 spellings and
+/// strips a region ("en-US" → "en").
+pub fn lang_key(lang: &str) -> String {
+    let base = lang.trim().to_lowercase();
+    let base = base.split(['-', '_']).next().unwrap_or("").to_string();
+    let mapped = match base.as_str() {
+        "en" | "eng" => "en", "es" | "spa" => "es", "fr" | "fre" | "fra" => "fr",
+        "de" | "deu" | "ger" => "de", "it" | "ita" => "it", "pt" | "por" => "pt",
+        "ru" | "rus" => "ru", "ja" | "jpn" => "ja", "ko" | "kor" => "ko",
+        "zh" | "chi" | "zho" => "zh", "nl" | "dut" | "nld" => "nl", "pl" | "pol" => "pl",
+        "sv" | "swe" => "sv", "no" | "nor" | "nob" | "nb" => "no", "nn" | "nno" => "nn",
+        "da" | "dan" => "da", "fi" | "fin" => "fi", "is" | "ice" | "isl" => "is",
+        "cs" | "cze" | "ces" => "cs", "sk" | "slo" | "slk" => "sk", "hu" | "hun" => "hu",
+        "ro" | "rum" | "ron" => "ro", "bg" | "bul" => "bg", "el" | "gre" | "ell" => "el",
+        "tr" | "tur" => "tr", "he" | "heb" => "he", "ar" | "ara" => "ar", "hi" | "hin" => "hi",
+        "th" | "tha" => "th", "vi" | "vie" => "vi", "id" | "ind" => "id",
+        "ms" | "may" | "msa" => "ms", "uk" | "ukr" => "uk", "hr" | "hrv" => "hr",
+        "sr" | "srp" => "sr", "sl" | "slv" => "sl", "et" | "est" => "et", "lv" | "lav" => "lv",
+        "lt" | "lit" => "lt", "fa" | "per" | "fas" => "fa", "ca" | "cat" => "ca",
+        "eu" | "eus" | "baq" => "eu", "gl" | "glg" => "gl", "ta" | "tam" => "ta",
+        "te" | "tel" => "te", "ml" | "mal" => "ml", "bn" | "ben" => "bn", "ur" | "urd" => "ur",
+        "tl" | "tgl" | "fil" => "tl",
+        other => other,
+    };
+    mapped.to_string()
+}
+
+fn lang_name(lang: &str) -> String {
+    let key = lang_key(lang);
+    match key.as_str() {
+        "en" => "English", "es" => "Spanish", "fr" => "French", "de" => "German",
+        "it" => "Italian", "pt" => "Portuguese", "ru" => "Russian", "ja" => "Japanese",
+        "ko" => "Korean", "zh" => "Chinese", "nl" => "Dutch", "pl" => "Polish",
+        "sv" => "Swedish", "no" => "Norwegian", "nn" => "Norwegian", "da" => "Danish",
+        "fi" => "Finnish", "is" => "Icelandic", "cs" => "Czech", "sk" => "Slovak",
+        "hu" => "Hungarian", "ro" => "Romanian", "bg" => "Bulgarian", "el" => "Greek",
+        "tr" => "Turkish", "he" => "Hebrew", "ar" => "Arabic", "hi" => "Hindi",
+        "th" => "Thai", "vi" => "Vietnamese", "id" => "Indonesian", "ms" => "Malay",
+        "uk" => "Ukrainian", "hr" => "Croatian", "sr" => "Serbian", "sl" => "Slovenian",
+        "et" => "Estonian", "lv" => "Latvian", "lt" => "Lithuanian", "fa" => "Persian",
+        "ca" => "Catalan", "eu" => "Basque", "gl" => "Galician", "ta" => "Tamil",
+        "te" => "Telugu", "ml" => "Malayalam", "bn" => "Bengali", "ur" => "Urdu",
+        "tl" => "Tagalog",
+        _ => return key.to_uppercase(),
+    }.into()
+}
+
+fn norm_title(title: Option<&str>) -> Option<String> {
+    let t = title?.trim().to_lowercase();
+    (!t.is_empty()).then_some(t)
+}
+
+fn title_has_forced(title: Option<&str>) -> bool {
+    norm_title(title).is_some_and(|t| t.contains("forced"))
+}
+
+fn title_says_sdh(title: Option<&str>) -> bool {
+    let Some(t) = norm_title(title) else { return false };
+    if t.contains("sdh") || t.contains("hearing impaired") || t.contains("hearing-impaired")
+        || t.contains("closed caption") || t.contains("closed-caption") {
+        return true;
+    }
+    t.split(|c: char| !c.is_alphanumeric()).any(|w| w == "cc")
+}
+
+fn is_commentary(title: Option<&str>) -> bool {
+    norm_title(title).is_some_and(|t| t.contains("commentary") || t.contains("descriptive"))
+}
+
+/// The subtitle kind a track represents: forced, SDH, or full.
+pub fn kind_of(forced: bool, title: Option<&str>, hearing: bool) -> SubKind {
+    if forced || title_has_forced(title) {
+        SubKind::Forced
+    } else if hearing || title_says_sdh(title) {
+        SubKind::Sdh
+    } else {
+        SubKind::Full
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Cand<'a> {
+    id: i64,
+    lang: Option<&'a str>,
+    title: Option<&'a str>,
+    forced: bool,
+    hearing: bool,
+}
+
+fn audio_pref_from(lang: Option<&str>, title: Option<&str>) -> AudioPref {
+    AudioPref {
+        lang: lang.filter(|l| !l.trim().is_empty()).map(lang_key),
+        title: title.map(str::trim).filter(|t| !t.is_empty()).map(String::from),
+    }
+}
+
+fn sub_pref_from(lang: Option<&str>, title: Option<&str>, forced: bool, hearing: bool) -> SubPref {
+    SubPref::Track {
+        lang: lang.filter(|l| !l.trim().is_empty()).map(lang_key),
+        title: title.map(str::trim).filter(|t| !t.is_empty()).map(String::from),
+        kind: kind_of(forced, title, hearing),
+    }
+}
+
+pub fn audio_pref_from_track(t: &Track) -> AudioPref {
+    audio_pref_from(t.lang.as_deref(), t.title.as_deref())
+}
+
+pub fn sub_pref_from_track(t: &Track) -> SubPref {
+    sub_pref_from(t.lang.as_deref(), t.title.as_deref(), t.forced, t.hearing_impaired)
+}
+
+pub fn audio_pref_from_stream(s: &MediaStream) -> AudioPref {
+    audio_pref_from(s.language.as_deref(), s.title.as_deref())
+}
+
+pub fn sub_pref_from_stream(s: &MediaStream) -> SubPref {
+    sub_pref_from(s.language.as_deref(), s.title.as_deref(), s.forced, s.hearing_impaired)
+}
+
+fn match_audio(cands: &[Cand], pref: &AudioPref) -> Option<i64> {
+    let pl = pref.lang.as_deref().map(lang_key).filter(|l| !l.is_empty());
+    let pt = norm_title(pref.title.as_deref());
+    if pl.is_none() && pt.is_none() { return None; }
+    let mut best: Option<(i32, i64)> = None;
+    for c in cands {
+        let mut score = 0;
+        let cl = c.lang.filter(|l| !l.trim().is_empty()).map(lang_key);
+        if let Some(pl) = &pl {
+            if cl.as_deref() == Some(pl.as_str()) { score += 10; } else { continue; }
+        }
+        if let Some(pt) = &pt {
+            let matches = norm_title(c.title).is_some_and(|ct| ct == *pt || ct.contains(pt.as_str()) || pt.contains(ct.as_str()));
+            if matches { score += 5; }
+            else if pl.is_none() { continue; }
+        } else if !is_commentary(c.title) {
+            score += 1;
+        }
+        if best.is_none_or(|(b, _)| score > b) { best = Some((score, c.id)); }
+    }
+    best.map(|(_, id)| id)
+}
+
+fn match_sub(cands: &[Cand], pref: &SubPref) -> SubPick {
+    let SubPref::Track { lang, title, kind } = pref else { return SubPick::Off };
+    let pl = lang.as_deref().map(lang_key).filter(|l| !l.is_empty());
+    let pt = norm_title(title.as_deref());
+    if pl.is_none() && pt.is_none() { return SubPick::Unmatched; }
+    let mut best: Option<(i32, i64)> = None;
+    for c in cands {
+        if kind_of(c.forced, c.title, c.hearing) != *kind { continue; }
+        let mut score = 0;
+        let cl = c.lang.filter(|l| !l.trim().is_empty()).map(lang_key);
+        if let Some(pl) = &pl {
+            if cl.as_deref() == Some(pl.as_str()) { score += 10; } else { continue; }
+        }
+        if let Some(pt) = &pt {
+            if norm_title(c.title).is_some_and(|ct| ct == *pt || ct.contains(pt.as_str()) || pt.contains(ct.as_str())) {
+                score += 5;
+            } else if pl.is_none() {
+                continue;
+            }
+        } else {
+            score += 1;
+        }
+        if best.is_none_or(|(b, _)| score > b) { best = Some((score, c.id)); }
+    }
+    match best {
+        Some((_, id)) => SubPick::Track(id),
+        None => SubPick::Unmatched,
+    }
+}
+
+fn track_cands<'a>(tracks: &'a [Track], kind: &str) -> Vec<Cand<'a>> {
+    tracks.iter().filter(|t| t.kind.eq_ignore_ascii_case(kind)).map(|t| Cand {
+        id: t.id, lang: t.lang.as_deref(), title: t.title.as_deref(),
+        forced: t.forced, hearing: t.hearing_impaired,
+    }).collect()
+}
+
+fn stream_cands<'a>(streams: &'a [MediaStream], kind: &str) -> Vec<Cand<'a>> {
+    streams.iter().filter(|s| s.kind.eq_ignore_ascii_case(kind)).map(|s| Cand {
+        id: s.index, lang: s.language.as_deref(), title: s.title.as_deref(),
+        forced: s.forced, hearing: s.hearing_impaired,
+    }).collect()
+}
+
+/// The mpv track for a remembered audio choice, or None when nothing matches.
+pub fn pick_audio(tracks: &[Track], pref: &AudioPref) -> Option<i64> {
+    match_audio(&track_cands(tracks, "audio"), pref)
+}
+
+/// The mpv track (or Off) for a remembered subtitle choice.
+pub fn pick_sub(tracks: &[Track], pref: &SubPref) -> SubPick {
+    let SubPref::Track { .. } = pref else { return SubPick::Off };
+    match_sub(&track_cands(tracks, "sub"), pref)
+}
+
+/// The Jellyfin stream index for a remembered audio choice.
+pub fn pick_audio_stream(streams: &[MediaStream], pref: &AudioPref) -> Option<i64> {
+    match_audio(&stream_cands(streams, "Audio"), pref)
+}
+
+/// The Jellyfin stream index (or Off / -1 for the browser) for a remembered subtitle choice.
+pub fn pick_sub_stream(streams: &[MediaStream], pref: &SubPref) -> SubPick {
+    let SubPref::Track { .. } = pref else { return SubPick::Off };
+    match_sub(&stream_cands(streams, "Subtitle"), pref)
+}
+
+// ── Pill text ────────────────────────────────────────────────────────────────────────
+
+fn trim(v: f64) -> String {
+    let s = format!("{v:.2}");
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+fn audio_label(a: &AudioPref) -> String {
+    if let Some(l) = &a.lang { lang_name(l) }
+    else if let Some(t) = &a.title { t.clone() }
+    else { "Audio".into() }
+}
+
+fn sub_label(s: &SubPref) -> String {
+    match s {
+        SubPref::Off => "Subtitles off".into(),
+        SubPref::Track { lang, title, kind } => {
+            let base = match (lang, title) {
+                (Some(l), _) => lang_name(l),
+                (None, Some(t)) => t.clone(),
+                _ => "Subtitles".into(),
+            };
+            match kind {
+                SubKind::Forced => format!("{base} (Forced)"),
+                SubKind::Sdh => format!("{base} (SDH)"),
+                SubKind::Full => base,
+            }
+        }
+    }
+}
+
+fn summary(p: &Pref) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(a) = &p.audio { parts.push(audio_label(a)); }
+    if let Some(s) = &p.subtitle { parts.push(sub_label(s)); }
+    if let Some(v) = p.speed { parts.push(format!("{}×", trim(v))); }
+    parts.join(" · ")
+}
+
+// ── Persistence ──────────────────────────────────────────────────────────────────────
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct Db {
+    #[serde(default)]
+    profiles: HashMap<String, HashMap<String, Pref>>,
+}
+
+struct Saved {
+    db: Db,
+    loaded: bool,
+    rev: u64,
+    saved: u64,
+}
+
+static DB: OnceLock<Mutex<Saved>> = OnceLock::new();
+
+fn db() -> &'static Mutex<Saved> {
+    DB.get_or_init(|| Mutex::new(Saved {
+        db: Db::default(), loaded: false, rev: 0, saved: 0,
+    }))
+}
+
+fn with_db<R>(f: impl FnOnce(&mut Saved) -> R) -> R {
+    let mut guard = db().lock().unwrap_or_else(|e| e.into_inner());
+    if !guard.loaded {
+        guard.db = store::read(FILE)
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        guard.loaded = true;
+    }
+    f(&mut guard)
+}
+
+fn profile_key(session: &ApiSession) -> String {
+    format!("{}|{}", session.server.trim_end_matches('/'), session.user_id)
+}
+
+fn load_pref(profile: &str, key: &str) -> Option<Pref> {
+    with_db(|st| st.db.profiles.get(profile)?.get(key).cloned())
+}
+
+fn store_pref(profile: &str, key: &str, pref: Pref) {
+    let rev = with_db(|st| {
+        let map = st.db.profiles.entry(profile.to_string()).or_default();
+        if pref.has_any() { map.insert(key.to_string(), pref); } else { map.remove(key); }
+        if map.is_empty() { st.db.profiles.remove(profile); }
+        st.rev += 1;
+        st.rev
+    });
+    schedule_save(rev);
+}
+
+fn remove_pref(profile: &str, key: &str) -> bool {
+    let (rev, existed) = with_db(|st| {
+        let existed = match st.db.profiles.get_mut(profile) {
+            Some(map) => {
+                let had = map.remove(key).is_some();
+                if map.is_empty() { st.db.profiles.remove(profile); }
+                had
+            }
+            None => false,
+        };
+        if existed { st.rev += 1; }
+        (st.rev, existed)
+    });
+    if existed { schedule_save(rev); }
+    existed
+}
+
+fn flush(rev: u64) {
+    let bytes = with_db(|st| {
+        if st.saved >= rev { return None; }
+        st.saved = st.rev;
+        Some(serde_json::to_vec_pretty(&st.db).unwrap_or_default())
+    });
+    if let Some(bytes) = bytes { store::write(FILE, &bytes); }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn schedule_save(rev: u64) {
+    let _ = rune::task::spawn_after("series-prefs-save", SAVE_DELAY, move || flush(rev));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn schedule_save(rev: u64) {
+    let _ = std::thread::Builder::new().name("series-prefs-save".into()).spawn(move || {
+        std::thread::sleep(SAVE_DELAY);
+        flush(rev);
+    });
+}
+
+/// Loads a profile's remembered pref for an item without creating a playback session (used by
+/// platform helpers that only need the descriptor). `series` is the episode's series id, or
+/// None for a movie.
+pub fn stored(session: &ApiSession, series: Option<&str>, item_id: &str) -> Option<Pref> {
+    let profile = profile_key(session);
+    let key = series.unwrap_or(item_id);
+    load_pref(&profile, key)
+}
+
+// ── Per-playback session ─────────────────────────────────────────────────────────────
+
+fn now_ms() -> f64 {
+    #[cfg(target_arch = "wasm32")]
+    { js_sys::Date::now() }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default().as_secs_f64() * 1000.0
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Session {
+    enabled: bool,
+    profile: String,
+    item_id: String,
+    title: String,
+    resolved: bool,
+    series_id: Option<String>,
+    key: Option<String>,
+    pref: Option<Pref>,
+    tracks_applied: bool,
+    speed_applied: bool,
+    pill_shown: bool,
+    pill: Option<String>,
+    pill_until: f64,
+}
+
+impl Session {
+    pub fn new(enabled: bool, session: &ApiSession, item_id: &str, title: &str) -> Self {
+        Session {
+            enabled, profile: profile_key(session), item_id: item_id.to_string(), title: title.to_string(),
+            resolved: false, series_id: None, key: None, pref: None,
+            tracks_applied: false, speed_applied: false, pill_shown: false, pill: None, pill_until: 0.0,
+        }
+    }
+
+    pub fn enabled(&self) -> bool { self.enabled }
+    pub fn is_resolved(&self) -> bool { self.resolved }
+    pub fn series_id(&self) -> Option<&str> { self.series_id.as_deref() }
+
+    /// The item's metadata arrived: settle which bucket this playback remembers into (the
+    /// series for an episode, the item for a movie) and load what was saved. Returns true when a
+    /// remembered pref exists.
+    pub fn resolve(&mut self, series_id: Option<String>) -> bool {
+        if !self.enabled || self.resolved { return self.pref.is_some(); }
+        self.resolved = true;
+        self.series_id = series_id;
+        let key = self.series_id.clone().unwrap_or_else(|| self.item_id.clone());
+        self.key = Some(key.clone());
+        let pref = load_pref(&self.profile, &key).filter(Pref::has_any);
+        self.pref = pref;
+        self.pref.is_some()
+    }
+
+    pub fn pref_snapshot(&self) -> Option<&Pref> { self.pref.as_ref() }
+
+    pub fn needs_tracks(&self) -> bool {
+        self.enabled && self.resolved && !self.tracks_applied
+            && self.pref.as_ref().is_some_and(|p| p.audio.is_some() || p.subtitle.is_some())
+    }
+
+    pub fn needs_speed(&self) -> bool {
+        self.enabled && self.resolved && !self.speed_applied
+            && self.pref.as_ref().is_some_and(|p| p.speed.is_some())
+    }
+
+    pub fn mark_tracks(&mut self) { self.tracks_applied = true; }
+    pub fn mark_speed(&mut self) { self.speed_applied = true; }
+
+    /// A restart (quality/track change) gets a fresh decoder: apply the remembered speed again,
+    /// and the tracks when the decoder lost its selection (mpv).
+    pub fn restarted(&mut self, tracks: bool) {
+        self.speed_applied = false;
+        if tracks { self.tracks_applied = false; }
+    }
+
+    /// Show the "Using your … settings" pill, once per playback, when something was applied.
+    pub fn maybe_pill(&mut self, applied: bool) {
+        if !applied || !self.enabled || self.pill_shown { return; }
+        let Some(pref) = &self.pref else { return };
+        let body = summary(pref);
+        if body.is_empty() { return; }
+        let title = self.title.trim();
+        let text = if title.is_empty() {
+            format!("Using your settings: {body}")
+        } else {
+            format!("Using your {title} settings: {body}")
+        };
+        self.pill_shown = true;
+        self.pill = Some(text);
+        self.pill_until = now_ms() + PILL_MS;
+    }
+
+    pub fn pill(&self) -> Option<&str> {
+        if !self.enabled { return None; }
+        self.pill.as_deref()
+    }
+
+    /// Retirement on the app clock: clears the pill when its time is up, and asks for a wake at
+    /// the deadline while it is still up.
+    pub fn tick(&mut self, tx: &mut Tx) -> bool {
+        if self.pill.is_none() { return false; }
+        let now = now_ms();
+        if now >= self.pill_until {
+            self.pill = None;
+            tx.animated();
+            return true;
+        }
+        let remain = (self.pill_until - now).max(1.0);
+        tx.wake_after_key(PILL_WAKE, Duration::from_millis(remain.ceil() as u64));
+        false
+    }
+
+    pub fn can_forget(&self) -> bool {
+        self.enabled && self.resolved && self.pref.as_ref().is_some_and(Pref::has_any)
+    }
+
+    /// "Forget settings for this show": removes the saved choices and stops applying them in
+    /// this playback. Returns true when something was stored.
+    pub fn forget(&mut self) -> bool {
+        if !self.enabled || !self.resolved { return false; }
+        let Some(key) = self.key.clone() else { return false };
+        let existed = remove_pref(&self.profile, &key);
+        self.pref = None;
+        self.tracks_applied = true;
+        self.speed_applied = true;
+        self.pill = None;
+        self.pill_shown = true;
+        existed
+    }
+
+    fn mutate(&mut self, f: impl FnOnce(&mut Pref)) {
+        if !self.enabled || !self.resolved { return; }
+        let Some(key) = self.key.clone() else { return };
+        let mut pref = self.pref.clone().unwrap_or_default();
+        f(&mut pref);
+        if pref.has_any() {
+            store_pref(&self.profile, &key, pref.clone());
+            self.pref = Some(pref);
+        }
+    }
+
+    pub fn record_speed(&mut self, v: f64) {
+        let v = (v * 100.0).round() / 100.0;
+        self.mutate(|p| p.speed = Some(v));
+    }
+
+    pub fn record_audio(&mut self, pref: AudioPref) {
+        if pref.lang.is_none() && pref.title.is_none() { return; }
+        self.mutate(|p| p.audio = Some(pref));
+    }
+
+    pub fn record_subtitle(&mut self, pref: SubPref) {
+        self.mutate(|p| p.subtitle = Some(pref));
+    }
+
+    pub fn record_audio_track(&mut self, t: &Track) { self.record_audio(audio_pref_from_track(t)); }
+    pub fn record_sub_track(&mut self, t: &Track) { self.record_subtitle(sub_pref_from_track(t)); }
+    pub fn record_audio_stream(&mut self, s: &MediaStream) { self.record_audio(audio_pref_from_stream(s)); }
+    pub fn record_sub_stream(&mut self, s: &MediaStream) { self.record_subtitle(sub_pref_from_stream(s)); }
+}
+
+// ── Tests ────────────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn track(id: i64, kind: &str, lang: &str, title: &str) -> Track {
+        Track {
+            id, kind: kind.into(), title: Some(title.into()), lang: Some(lang.into()),
+            codec: Some("srt".into()), selected: false, external: false, channels: None,
+            forced: false, hearing_impaired: false,
+        }
+    }
+
+    fn stream(index: i64, kind: &str, lang: &str, title: &str) -> MediaStream {
+        MediaStream {
+            index, kind: kind.into(), language: Some(lang.into()), title: Some(title.into()),
+            codec: Some("srt".into()), text: true, delivery: None, forced: false, hearing_impaired: false,
+        }
+    }
+
+    #[test]
+    fn audio_matches_language_across_iso_forms_and_ignores_index() {
+        let tracks = vec![
+            track(1, "audio", "spa", "Spanish"),
+            track(2, "audio", "eng", "English"),
+            track(3, "audio", "eng", "English Commentary"),
+        ];
+        let pref = audio_pref_from_track(&tracks[1]);
+        assert_eq!(pref.lang.as_deref(), Some("en"));
+        assert_eq!(pick_audio(&tracks, &pref), Some(2));
+        // Reordered tracks on another episode still land on English.
+        let reordered = vec![track(7, "audio", "en", "English"), track(8, "audio", "es", "Spanish")];
+        assert_eq!(pick_audio(&reordered, &pref), Some(7));
+    }
+
+    #[test]
+    fn subtitles_match_language_and_kind() {
+        let tracks = vec![
+            track(1, "sub", "eng", "English"),
+            track(2, "sub", "eng", "English (Forced)"),
+            track(3, "sub", "eng", "English SDH"),
+            track(4, "sub", "spa", "Spanish"),
+        ];
+        let forced = sub_pref_from_track(&tracks[1]);
+        assert!(matches!(forced, SubPref::Track { kind: SubKind::Forced, .. }));
+        assert_eq!(pick_sub(&tracks, &forced), SubPick::Track(2));
+        let sdh = sub_pref_from_track(&tracks[2]);
+        assert!(matches!(sdh, SubPref::Track { kind: SubKind::Sdh, .. }));
+        assert_eq!(pick_sub(&tracks, &sdh), SubPick::Track(3));
+        let full = sub_pref_from_track(&tracks[0]);
+        assert_eq!(pick_sub(&tracks, &full), SubPick::Track(1));
+        assert_eq!(pick_sub(&tracks, &SubPref::Off), SubPick::Off);
+        // Missing kind for a language falls back (Unmatched), not to another kind.
+        let only_full = vec![track(1, "sub", "eng", "English")];
+        assert_eq!(pick_sub(&only_full, &forced), SubPick::Unmatched);
+    }
+
+    #[test]
+    fn streams_match_by_language_flags_and_title() {
+        let streams = vec![
+            stream(1, "Audio", "spa", "Spanish"),
+            stream(2, "Audio", "eng", "English"),
+            stream(3, "Subtitle", "eng", "English"),
+            stream(4, "Subtitle", "eng", "English (Forced)"),
+        ];
+        let a = audio_pref_from_stream(&streams[1]);
+        assert_eq!(pick_audio_stream(&streams, &a), Some(2));
+        let f = sub_pref_from_stream(&streams[3]);
+        assert_eq!(pick_sub_stream(&streams, &f), SubPick::Track(4));
+        let off = SubPref::Off;
+        assert_eq!(pick_sub_stream(&streams, &off), SubPick::Off);
+    }
+
+    #[test]
+    fn pill_text_uses_show_title_and_choices() {
+        let pref = Pref {
+            audio: Some(AudioPref { lang: Some("en".into()), title: None }),
+            subtitle: Some(SubPref::Off),
+            speed: Some(1.25),
+        };
+        assert_eq!(summary(&pref), "English · Subtitles off · 1.25×");
+    }
+}

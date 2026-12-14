@@ -18,6 +18,10 @@ pub struct Track {
     pub selected: bool,
     #[serde(default)]
     pub external: bool,
+    #[serde(default)]
+    pub forced: bool,
+    #[serde(default, rename = "hearing-impaired")]
+    pub hearing_impaired: bool,
     #[serde(default, rename = "demux-channel-count")]
     pub channels: Option<i64>,
 }

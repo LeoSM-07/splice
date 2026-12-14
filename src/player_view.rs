@@ -95,7 +95,9 @@ pub fn player(s: &State, p: &Playing, lead: f32, ui: &Ui) -> El {
     }
     if visible { stage = stage.child(top_bar(p, lead)).child(bottom_bar(s, p)); }
     // The speed key's announcement stays up whatever the chrome is doing, above the bars.
-    if let Some((speed, _)) = p.speed_notice { stage = stage.child(speed_pill(speed)); }
+    if let Some((speed, _)) = p.speed_notice { stage = stage.child(speed_pill(speed, p.prefs.pill().is_some())); }
+    // The first time remembered choices for this show are applied, say so once, quietly.
+    if let Some(msg) = p.prefs.pill() { stage = stage.child(pref_pill(msg)); }
 
     // The queue: always mounted while there is one, so opening and closing spring its width
     // (the video and the control bar give way beside it).
@@ -120,14 +122,26 @@ fn top_bar(p: &Playing, lead: f32) -> El {
 /// the bar so it can sit beside the chrome rather than under the Back button. Mounted only while
 /// `speed_notice` is fresh, so its opacity transition fades it in on a press and out when it
 /// expires.
-fn speed_pill(speed: f64) -> El {
+fn speed_pill(speed: f64, below: bool) -> El {
     let label = format!("{}×", trim(speed));
     let fade = SpringPair::new(Spring::new(0.16, 0.0), Spring::new(0.16, 0.0));
     row().key("player/speed").role("status").label(format!("Speed {label}"))
-        .pin(Some(16.0), Some(80.0), None, None).h(26.0).px(10.0).items_center().radius(13.0)
+        .pin(Some(16.0), Some(if below { 114.0 } else { 80.0 }), None, None).h(26.0).px(10.0).items_center().radius(13.0)
         .fill(black(0.55)).inert()
         .transition(Transition::opacity().springs(fade))
         .child(text(label).font(TINY).color(white(0.92)).a11y_hidden())
+}
+
+/// The remembered-settings pill ("Using your Modern Family settings: English · Subtitles off ·
+/// 1.25×"): shown once per playback in the video's top-left corner when the series choices lab
+/// applies saved choices to an episode.
+fn pref_pill(msg: &str) -> El {
+    let fade = SpringPair::new(Spring::new(0.16, 0.0), Spring::new(0.16, 0.0));
+    row().key("player/choices").role("status").label(msg)
+        .pin(Some(16.0), Some(80.0), None, None).h(26.0).px(10.0).items_center().radius(13.0)
+        .fill(black(0.55)).inert()
+        .transition(Transition::opacity().springs(fade))
+        .child(text(msg).font(TINY).color(white(0.92)).a11y_hidden())
 }
 
 fn bottom_bar(s: &State, p: &Playing) -> El {
@@ -469,6 +483,10 @@ fn settings_menu(s: &mut State, tx: &mut Tx) {
         popover::Item::new("sub:size", "Subtitle Size").group(2).submenu(size),
         popover::Item::new("sub:place", "Subtitle Position").group(2).submenu(place),
     ]);
+    if p.prefs.can_forget() {
+        let label = if p.prefs.series_id().is_some() { "Forget settings for this show" } else { "Forget settings for this movie" };
+        rows.push(popover::Item::new("forget", label).group(3));
+    }
     let menu = popover::Menu::new("Settings", 260.0,
         popover::Anchor::Element { key: "player/settings".into(), side: Side::Top, align: Align::End }, rows).instant();
     crate::menu::open(s, menu, crate::menu::Action::Settings, tx);
@@ -485,6 +503,7 @@ pub fn settings_pick(s: &mut State, id: &str) {
         "fwd" => if let Ok(n) = v.parse() { pb::set_prefs(s, |p| p.skip_forward = n) },
         "subscale" => if let Ok(x) = v.parse() { pb::set_prefs(s, |p| p.sub_scale = x) },
         "subpos" => if let Ok(n) = v.parse() { pb::set_prefs(s, |p| p.sub_pos = n) },
+        "forget" => pb::forget_prefs(s),
         _ => {}
     }
 }
