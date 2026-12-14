@@ -1,9 +1,9 @@
-//! The browse pages: Home's shelves, the Movies and Shows grids, the Search page, and the bottom
-//! tab bar that ties them together. These are phone layouts: three-ish columns, 44 pt targets,
-//! no hover-only affordances, and long-press for item actions.
+//! The browse pages: Home's shelves, the Movies and Shows grids and the Search page. These are
+//! phone layouts: three-ish columns, 44 pt targets, no hover-only affordances, and long-press for
+//! item actions. The bottom bar itself is UIKit (`tab_bar.rs`), not drawn here.
 
-use super::ui::{self, BODY_STRONG, HIT, MARGIN, SMALL, TAB_H};
-use super::{Sheet, Tab};
+use super::ui::{self, BODY_STRONG, HIT, MARGIN, SMALL};
+use super::Sheet;
 use crate::api::Library;
 use crate::icons;
 use crate::{Grid, Load, State, Tab as BrowseTab};
@@ -13,31 +13,6 @@ use rune::{col, el, icon, row, text, El, ScrollSpec, TextStyle};
 fn card_w(u: &ui::Frame) -> f32 { ((u.content_w() - 24.0) / 3.0).round().clamp(96.0, 132.0) }
 
 fn kind(tab: BrowseTab) -> &'static str { if tab == BrowseTab::Movies { "movies" } else { "tvshows" } }
-
-pub fn tab_bar(s: &State, u: &ui::Frame) -> El {
-    let tabs: [(Tab, &str, &'static rune::Icon); 5] = [
-        (Tab::Home, "Home", &icons::HOME),
-        (Tab::Movies, "Movies", &icons::FILM),
-        (Tab::Shows, "Shows", &icons::TV),
-        (Tab::Search, "Search", &icons::SEARCH),
-        (Tab::Profile, "Profile", &icons::USER),
-    ];
-    let item_w = (u.w - u.left - u.right) / tabs.len() as f32;
-    let items = tabs.iter().fold(row().w_full().h(TAB_H), |r, (tab, label, glyph)| {
-        let on = s.ios.tab == *tab;
-        let color = if on { u.accent() } else { u.t.text_secondary };
-        let tab = *tab;
-        r.child(col().key(format!("ios/tab/{:?}", tab)).w(item_w).h(TAB_H).center().gap(2.0)
-            .role("tab").label(*label).checked(on).focusable(true)
-            .on_press(move |s: &mut State, tx: &mut rune::Tx| crate::ios::select_tab(s, tab, tx))
-            .child(icon(glyph, 24.0).color(color).a11y_hidden())
-            .child(text(*label).font(TextStyle::new(10.5, 500.0)).color(color)))
-    });
-    col().key("ios/tabbar").w_full().h(TAB_H + u.bottom).pb(u.bottom).pl(u.left).pr(u.right)
-        .fill(u.t.bg).border_sides([1.0, 0.0, 0.0, 0.0], ui::hairline(u))
-        .child(items)
-        .pin(Some(0.0), None, Some(0.0), Some(0.0))
-}
 
 pub fn home(s: &State, u: &ui::Frame) -> El {
     let avatar = s.session.as_ref()
@@ -70,9 +45,9 @@ pub fn home(s: &State, u: &ui::Frame) -> El {
                     .child(ui::section_header(u, title, None))
                     .child(ui::poster_shelf(s, u, items, w));
             }
-            body = body.child(el().h(24.0));
         }
     }
+    body = body.child(el().h(24.0 + u.bottom));
     el().key("ios/home").w_full().h_full().scroll(ScrollSpec::default()).child(body)
 }
 
