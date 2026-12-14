@@ -1,0 +1,83 @@
+# Windows desktop (x86_64-pc-windows-msvc) compile/test check.
+#
+# No secrets are used. The job type-checks the crate (including tests), runs the library unit
+# tests with a pinned libmpv DLL on PATH, and links splice.exe to catch Windows import/link
+# mistakes. Release packaging/signing lives in release.yml (macOS-only for now).
+name: Windows
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "src/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "build.rs"
+      - ".github/workflows/windows.yml"
+      - "docs/windows.md"
+      - "scripts/bundle-windows.ps1"
+  pull_request:
+    paths:
+      - "src/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "build.rs"
+      - ".github/workflows/windows.yml"
+      - "docs/windows.md"
+      - "scripts/bundle-windows.ps1"
+  workflow_dispatch:
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Check, test, build (windows-x64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Rust 1.99.1 with the MSVC target
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal --target x86_64-pc-windows-msvc
+          rustup default 1.99.1
+          rustc --version
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: windows-check
+          workspaces: ". -> target"
+
+      - name: Fetch pinned libmpv DLL (runtime dependency of libmpv tests)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $url = "https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/20261210/mpv-dev-x86_64-20261210-git-afd386480c.7z"
+          $expected = "9f7cb0c52e4e1297aa5ab2e33fe59273b81646a8d93b9361042d8d4c875d3af5"
+          Invoke-WebRequest -Uri $url -OutFile mpv-dev.7z
+          $hash = (Get-FileHash mpv-dev.7z -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -ne $expected) { throw "unexpected libmpv archive SHA-256: $hash" }
+          & 7z x mpv-dev.7z -o"$PWD\mpv" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "7z failed to extract libmpv" }
+          if (-not (Test-Path "$PWD\mpv\libmpv-2.dll")) { throw "libmpv-2.dll missing from archive" }
+          "$PWD\mpv" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Type-check library and tests
+        run: cargo check --locked --target x86_64-pc-windows-msvc --lib --tests
+
+      - name: Library unit tests
+        run: cargo test --locked --target x86_64-pc-windows-msvc --lib
+
+      - name: Link the desktop binary
+        run: cargo build --locked --target x86_64-pc-windows-msvc --bin splice
