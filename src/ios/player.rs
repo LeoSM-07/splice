@@ -305,6 +305,11 @@ pub fn open() -> bool {
         return false;
     };
     audio_session(true);
+    if crate::api::env_os("SPLICE_DEBUG").is_some() && let Some(pip) = class(c"AVPictureInPictureController") {
+        // SAFETY: a class method with no arguments.
+        let ok: Bool = unsafe { msg_send![pip, isPictureInPictureSupported] };
+        eprintln!("splice: picture in picture supported: {}", ok.as_bool());
+    }
     let delegate = Delegate::new(mtm);
     // SAFETY: main-thread AVKit/UIKit setup on objects created here.
     unsafe {

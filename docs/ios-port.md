@@ -6,6 +6,13 @@
 > tabs, Home/Movies/Shows/Search, detail pages, profiles and servers, with no video or downloads.
 > See [ios.md](ios.md) for the build/run instructions and the done/not-done list. This document
 > remains the investigation behind it, especially §3 (libmpv, rendering, packaging).
+>
+> **Update, video:** iOS playback went the AVKit route (§3.2's option C without the mpv half):
+> `AVPlayerViewController` fed by `PlaybackInfo` with an AVFoundation device profile, the server
+> remuxing/transcoding to HLS whatever AVFoundation can't play. No libmpv, GLES or `NativeSurface`
+> on iOS. The reasoning, what was verified and what's left are in
+> [ios.md → Video playback](ios.md#video-playback). The libmpv analysis below still applies if a
+> Splice-drawn player with mpv's format coverage is wanted later.
 
 ## Verdict
 
