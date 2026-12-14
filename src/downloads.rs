@@ -122,6 +122,11 @@ impl Downloads {
     pub fn get(&self, id: &str) -> Option<&Entry> { self.entries.iter().find(|e| e.id == id) }
     fn get_mut(&mut self, id: &str) -> Option<&mut Entry> { self.entries.iter_mut().find(|e| e.id == id) }
 
+    /// A download is queued or writing: an update must not restart the app under it.
+    pub fn working(&self) -> bool {
+        !self.running.is_empty() || self.entries.iter().any(|e| matches!(e.status, Status::Queued | Status::Downloading))
+    }
+
     /// The complete file on disk, for a finished download.
     pub fn file(&self, id: &str) -> Option<PathBuf> {
         let e = self.get(id).filter(|e| e.status == Status::Done)?;
