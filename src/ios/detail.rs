@@ -123,7 +123,7 @@ fn actions(s: &State, u: &ui::Frame, d: &Detail, info: &Info) -> El {
     let label = if resume > 0.0 { format!("Resume from {}", crate::playback::clock(resume)) } else { "Play".to_string() };
     let target = crate::card_menu::Target::item(&item(info));
     let _ = s;
-    row().w_full().px(MARGIN).pt(16.0).gap(10.0)
+    row().key("ios/detail/actions").w_full().px(MARGIN).pt(16.0).gap(10.0).instant_changes()
         .child(el().key("ios/detail/play").h(50.0).grow(1.0).radius(12.0).center()
             .role("button").label(label.as_str()).focusable(true)
             .fill(u.t.text)

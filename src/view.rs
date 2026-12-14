@@ -1099,10 +1099,14 @@ fn hero(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
 
     col().w_full().gap(18.0)
         .child(stage.child(scrim).child(over))
-        .child(row().px(32.0).gap(10.0).items_center().child(play_button(s, ui, d, info))
+        // Every button is mounted from the first frame at its final width, and nothing in the
+        // row animates its layout: the Download button waits disabled while the item's details
+        // (or the connection) arrive, so "…" never slides to make room for it.
+        .child(row().key("detail/actions").px(32.0).gap(10.0).items_center().instant_changes()
+            .child(play_button(s, ui, d, info))
             .children({
                 #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
-                let b = (info.kind != "Series" && !d.partial && !s.offline).then(|| crate::downloads_view::movie_button(s, ui, info));
+                let b = (info.kind != "Series").then(|| crate::downloads_view::movie_button(s, ui, info, !d.partial && !s.offline));
                 #[cfg(any(target_arch = "wasm32", target_os = "ios"))]
                 let b = None;
                 b
@@ -1288,7 +1292,17 @@ fn seasons(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
     let season_button = if s.offline { el() } else {
         match (&d.info, d.season.as_ref().and_then(|id| d.episodes.get(id))) {
             (Load::Ready(info), Some(Load::Ready(eps))) if !eps.is_empty() => crate::downloads_view::season_button(s, ui, info, d.season.clone(), eps),
-            _ => el(),
+            // No season to download (failed seasons, an empty show, or an empty season): no slot.
+            (_, Some(Load::Ready(_) | Load::Failed(_))) => el(),
+            (_, None) => match &d.seasons {
+                Some(Load::Failed(_)) => el(),
+                Some(Load::Ready(list)) if list.is_empty() => el(),
+                // Still loading the seasons: hold the button's place with its disabled state
+                // so the real one replaces it in place.
+                _ => crate::downloads_view::season_button_disabled(ui),
+            },
+            // Still loading the picked season's episodes: same disabled slot.
+            _ => crate::downloads_view::season_button_disabled(ui),
         }
     };
     #[cfg(any(target_arch = "wasm32", target_os = "ios"))]
@@ -1301,7 +1315,7 @@ fn seasons(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
     #[cfg(any(target_arch = "wasm32", target_os = "ios"))]
     let offline: Option<El> = None;
     col().w_full().px(32.0).pt(28.0).gap(18.0)
-        .child(row().w_full().min_h(32.0).items_center().gap(12.0)
+        .child(row().key("episodes/actions").w_full().min_h(32.0).items_center().gap(12.0).instant_changes()
             .child(text("Episodes").font(H2).color(t.text).grow(1.0))
             .child(season_button)
             .children(offline))
