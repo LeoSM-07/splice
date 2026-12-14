@@ -186,7 +186,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     };
     // The player covers the window; what's under it stays mounted (scroll positions survive).
     let mut root = el().w_full().h_full().fill(ui.t.bg).child(if s.playing.is_some() { page.inert() } else { page });
-    #[cfg(all(not(target_arch = "wasm32"), not(target_os = "ios")))]
+    #[cfg(not(target_os = "ios"))]
     if let Some(p) = &s.playing {
         root = root.child(crate::player_view::player(s, p, lead, &ui).transition(pop_transition()));
     }

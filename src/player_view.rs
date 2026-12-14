@@ -500,10 +500,17 @@ fn settings_menu(s: &mut State, tx: &mut Tx) {
         .map(|t| item(format!("aid:{}", t.id), t.label(), t.selected)).collect();
     let back = SKIPS.iter().map(|n| item(format!("back:{n}"), format!("{n} seconds"), *n == prefs.skip_back)).collect();
     let fwd = SKIPS.iter().map(|n| item(format!("fwd:{n}"), format!("{n} seconds"), *n == prefs.skip_forward)).collect();
-    let sizes = [(0.75, "Small"), (1.0, "Normal"), (1.25, "Large"), (1.5, "Extra Large")];
-    let size = sizes.iter().map(|(v, n)| item(format!("subscale:{v}"), n.to_string(), (v - prefs.sub_scale).abs() < 0.01)).collect();
-    let places = [(100, "Bottom"), (92, "Raised"), (84, "Higher")];
-    let place = places.iter().map(|(v, n)| item(format!("subpos:{v}"), n.to_string(), *v == prefs.sub_pos)).collect();
+    // The browser burns subtitles into the transcode, so mpv's size and position don't apply.
+    #[cfg(not(target_arch = "wasm32"))]
+    let size = {
+        let sizes = [(0.75, "Small"), (1.0, "Normal"), (1.25, "Large"), (1.5, "Extra Large")];
+        sizes.iter().map(|(v, n)| item(format!("subscale:{v}"), n.to_string(), (v - prefs.sub_scale).abs() < 0.01)).collect::<Vec<_>>()
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let place = {
+        let places = [(100, "Bottom"), (92, "Raised"), (84, "Higher")];
+        places.iter().map(|(v, n)| item(format!("subpos:{v}"), n.to_string(), *v == prefs.sub_pos)).collect::<Vec<_>>()
+    };
 
     let mut rows = vec![
         popover::Item::new("sub:quality", format!("Quality: {quality_name}")).submenu(qualities),
@@ -513,6 +520,9 @@ fn settings_menu(s: &mut State, tx: &mut Tx) {
     rows.extend([
         popover::Item::new("sub:back", format!("Skip Back: {} s", prefs.skip_back)).group(1).submenu(back),
         popover::Item::new("sub:fwd", format!("Skip Forward: {} s", prefs.skip_forward)).group(1).submenu(fwd),
+    ]);
+    #[cfg(not(target_arch = "wasm32"))]
+    rows.extend([
         popover::Item::new("sub:size", "Subtitle Size").group(2).submenu(size),
         popover::Item::new("sub:place", "Subtitle Position").group(2).submenu(place),
     ]);

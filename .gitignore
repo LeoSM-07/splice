@@ -1,5 +1,6 @@
 /target
 /dist
+/dist-*
 /.wrangler
 /.cloudflare
 /node_modules

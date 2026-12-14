@@ -24,55 +24,9 @@ struct Handle(*mut mpv_handle);
 unsafe impl Send for Handle {}
 unsafe impl Sync for Handle {}
 
-#[derive(Clone, Debug, Default, Deserialize)]
-pub struct Track {
-    pub id: i64,
-    #[serde(rename = "type")]
-    pub kind: String,
-    #[serde(default)]
-    pub title: Option<String>,
-    #[serde(default)]
-    pub lang: Option<String>,
-    #[serde(default)]
-    pub codec: Option<String>,
-    #[serde(default)]
-    pub selected: bool,
-    #[serde(default)]
-    pub external: bool,
-    #[serde(default, rename = "demux-channel-count")]
-    pub channels: Option<i64>,
-}
-
-impl Track {
-    pub fn label(&self) -> String {
-        let mut parts: Vec<String> = Vec::new();
-        if let Some(t) = &self.title { parts.push(t.clone()); }
-        if let Some(l) = &self.lang { parts.push(l.to_uppercase()); }
-        if let Some(c) = &self.codec { parts.push(c.to_uppercase()); }
-        if let Some(n) = self.channels { parts.push(format!("{n}ch")); }
-        if self.external { parts.push("external".into()); }
-        if parts.is_empty() { format!("Track {}", self.id) } else { parts.join(" · ") }
-    }
-}
-
-/// What the UI shows, read from mpv on each change.
-#[derive(Clone, Debug, Default)]
-pub struct Snapshot {
-    pub time: f64,
-    pub duration: f64,
-    pub paused: bool,
-    pub volume: f64,
-    pub muted: bool,
-    pub speed: f64,
-    pub buffering: bool,
-    /// Seconds of the contiguous demuxer-cache range ahead of `time` (0 when nothing is cached
-    /// ahead): how far the seek bar's buffer segment reaches past the playhead.
-    pub buffered: f64,
-    pub tracks: Vec<Track>,
-    pub loaded: bool,
-    /// The current video carries HDR10/HLG metadata (played tone-mapped into the SDR surface).
-    pub hdr: bool,
-}
+// The track and snapshot shapes are shared with the browser player (`player_state`), so the
+// player screen draws both without knowing which decoder filled them in.
+pub use crate::player_state::{Snapshot, Track};
 
 pub enum Event {
     Changed(Snapshot),
