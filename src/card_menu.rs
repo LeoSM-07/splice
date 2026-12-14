@@ -159,9 +159,9 @@ pub fn pick(s: &mut State, t: &Target, id: &str, tx: &mut Tx) {
                 id: it.series_id.clone().unwrap_or_default(), kind: "Series".into(), title: it.title.clone(),
                 image: it.image.clone(), backdrop: it.backdrop.clone(), logo: it.logo.clone(), ..Default::default()
             };
-            crate::open_item(s, &series);
+            crate::open_item(s, &series, Some(tx));
         },
-        "season" | "details" => if let Some(it) = &t.item { crate::open_item(s, it); },
+        "season" | "details" => if let Some(it) = &t.item { crate::open_item(s, it, Some(tx)); },
         "watched" | "unwatched" => {
             let played = id == "watched";
             patch(s, &t.id, |p| { p.played = played; p.position = 0.0; p.progress = None; });

@@ -252,7 +252,7 @@ pub fn page(s: &State, ui: &Ui) -> El {
             .gap(12.0).items_center().pb(6.0).cursor(Cursor::Pointer)
             .child(picture(s, ui, s.poster_url(first.poster.as_ref()), None, &name).size(36.0, 54.0).radius(4.0).clip_rounded(4.0))
             .child(col().gap(2.0).child(text(name.as_str()).font(H2).color(t.text)).child(text(count).font(SMALL).color(t.text_secondary)))
-            .on_press(move |s: &mut State| crate::open_item(s, &item));
+            .on_press(move |s: &mut State, tx: &mut rune::Tx| crate::open_item(s, &item, Some(tx)));
         c = c.child(eps.iter().fold(col().w_full().gap(6.0).child(header), |col, e| col.child(entry_row(s, ui, e))));
     }
     c
@@ -314,10 +314,10 @@ fn entry_row(s: &State, ui: &Ui, e: &Entry) -> El {
     row().key(format!("downloads/{}", e.id)).role("button").label(title.as_str()).focusable(true)
         .w_full().gap(14.0).padding(6.0).items_center().radius(10.0).hover_fill(t.hover).cursor(Cursor::Pointer)
         .child(thumb).child(info).child(actions)
-        .on_press(move |s: &mut State| open(s, &entry))
+        .on_press(move |s: &mut State, tx: &mut rune::Tx| open(s, &entry, tx))
 }
 
-fn open(s: &mut State, e: &Entry) {
+fn open(s: &mut State, e: &Entry, tx: &mut rune::Tx) {
     if e.status == Status::Done {
         let (title, sub) = if e.kind == "Episode" { (e.series.clone(), e.title.clone()) } else { (e.title.clone(), e.year.clone()) };
         crate::playback::play(s, e.id.clone(), title, sub, e.resume);
@@ -332,5 +332,5 @@ fn open(s: &mut State, e: &Entry) {
             image: e.poster.clone(), backdrop: e.backdrop.clone(), logo: e.logo.clone(), year: e.year.clone(),
             image_hash: None, backdrop_hash: None, original: String::new(), ..Default::default() }
     };
-    crate::open_item(s, &item);
+    crate::open_item(s, &item, Some(tx));
 }
