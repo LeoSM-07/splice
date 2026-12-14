@@ -42,6 +42,12 @@ const HELPER: &str = include_str!("../scripts/install-update.sh");
 
 /// The app this feed serves; a manifest for anything else is refused.
 const APP_ID: &str = "app.splice.desktop";
+/// The Developer ID team releases are signed with. `SPLICE_TEAM_ID` can override it at build
+/// time; an ad-hoc build may migrate to this team once (the first notarized release).
+const EXPECTED_TEAM: &str = match option_env!("SPLICE_TEAM_ID") {
+    Some(team) => team,
+    None => "YMN3MW57X2",
+};
 const SCHEMA: u32 = 1;
 /// A manifest is a few kilobytes; anything near this is a mistake or an attack.
 const MAX_MANIFEST: u64 = 128 * 1024;
@@ -360,6 +366,17 @@ pub fn check_feed(config: &Config) -> Result<Outcome, String> {
 /// Verifies the detached signature over `bytes`, then compares the manifest with this build.
 /// Split from `check_feed` so a signed fixture can exercise it without a network.
 fn check_manifest(bytes: &[u8], signature: &[u8], config: &Config) -> Result<Outcome, String> {
+    check_manifest_against(bytes, signature, config, &running())
+}
+
+/// `check_manifest` with the running build injected, so a fixture can pin the version it was
+/// signed for instead of depending on `CARGO_PKG_VERSION`.
+fn check_manifest_against(
+    bytes: &[u8],
+    signature: &[u8],
+    config: &Config,
+    running: &Running,
+) -> Result<Outcome, String> {
     let signature = decode_signature(signature)?;
     signature::UnparsedPublicKey::new(&signature::ED25519, config.key)
         .verify(bytes, &signature)
@@ -373,9 +390,8 @@ fn check_manifest(bytes: &[u8], signature: &[u8], config: &Config) -> Result<Out
         return Err(format!("the update feed is for the {} channel", manifest.channel));
     }
     let version = Version::parse(&manifest.version).ok_or("the update feed has no valid version")?;
-    let running = running();
     if !version.is_newer_than(&running.version) {
-        let stamp = if running.build.is_empty() { running.commit } else { running.build };
+        let stamp = if running.build.is_empty() { running.commit.clone() } else { running.build.clone() };
         let shown = if stamp.is_empty() { running.version.to_string() } else { format!("{} ({stamp})", running.version) };
         return Ok(Outcome::Current(shown));
     }
@@ -731,8 +747,7 @@ fn unpack(zip: &Path, into: &Path, bundle: &Path) -> Result<(), String> {
 }
 
 /// The checks `docs/updates.md` promises: bundle identity and version, a valid code signature,
-/// the same signing team as the running app, and Gatekeeper when the running app itself passes
-/// it. Ad-hoc builds are held to their own (weaker) standard rather than relaxed by name.
+/// an acceptable signing team, and Gatekeeper for every Developer ID update.
 fn verify(bundle: &Path, update: &Update, running: &Path) -> Result<(), String> {
     let plist = bundle.join("Contents/Info.plist");
     let plist_err = || "the update has no readable Info.plist".to_owned();
@@ -767,21 +782,33 @@ fn verify(bundle: &Path, update: &Update, running: &Path) -> Result<(), String> 
 
     let running_team = team_id(running);
     let update_team = team_id(bundle);
-    if running_team != update_team {
-        return Err(match &running_team {
-            Some(team) => format!("the update is signed by a different team than this app ({team})"),
-            None => "the update is signed with a different identity than this app".into(),
+    if !team_change_allowed(running_team.as_deref(), update_team.as_deref()) {
+        return Err(match (&running_team, &update_team) {
+            (Some(team), None) => format!("the update is not Developer ID signed like this app ({team})"),
+            (None, Some(team)) => format!("the update is signed by team {team}, not {EXPECTED_TEAM}"),
+            (Some(ours), Some(theirs)) => format!("the update is signed by team {theirs}, not this app's team ({ours})"),
+            (None, None) => "the update's signing identity doesn't match this app".into(),
         });
     }
-    // An ad-hoc build has no TeamIdentifier and never passes Gatekeeper; a Developer ID build
-    // must pass it exactly as the running app does.
-    if running_team.is_some() {
+    // Any Developer ID update must pass Gatekeeper; an ad-hoc bundle cannot, and is only
+    // accepted when the running app is ad-hoc too.
+    if update_team.is_some() {
         let ok = Command::new("/usr/bin/spctl")
             .args(["--assess", "--type", "execute", "--verbose=4"]).arg(bundle)
             .output().map(|o| o.status.success()).unwrap_or(false);
         if !ok { return Err("the update didn't pass Gatekeeper".into()); }
     }
     Ok(())
+}
+
+/// Whether `update`'s signing team is acceptable for `running`'s. The same team (or two ad-hoc
+/// builds, which carry no team) is always fine. An ad-hoc build may migrate once to the expected
+/// Developer ID team, which is how the first notarized release reaches existing installs. The
+/// reverse, or a move between teams, is never allowed: a team-signed app cannot be downgraded to
+/// an unsigned one. The manifest's Ed25519 signature remains the root of trust either way.
+fn team_change_allowed(running: Option<&str>, update: Option<&str>) -> bool {
+    if running == update { return true; }
+    matches!((running, update), (None, Some(team)) if team == EXPECTED_TEAM)
 }
 
 /// The Developer ID team that signed `app`, or `None` for an ad-hoc build.
@@ -867,6 +894,20 @@ mod tests {
     }
 
     #[test]
+    fn signing_team_migration_is_one_way() {
+        // Same team, and two ad-hoc builds, are fine.
+        assert!(team_change_allowed(Some(EXPECTED_TEAM), Some(EXPECTED_TEAM)));
+        assert!(team_change_allowed(None, None));
+        // The first notarized release may update an ad-hoc install...
+        assert!(team_change_allowed(None, Some(EXPECTED_TEAM)));
+        // ...but never the reverse, and never a move between teams.
+        assert!(!team_change_allowed(Some(EXPECTED_TEAM), None));
+        assert!(!team_change_allowed(Some("OTHER"), None));
+        assert!(!team_change_allowed(Some("OTHER"), Some(EXPECTED_TEAM)));
+        assert!(!team_change_allowed(None, Some("OTHER")));
+    }
+
+    #[test]
     fn a_target_is_chosen_and_validated() {
         let mut assets = BTreeMap::new();
         assets.insert("macos-arm64".to_owned(), Asset {
@@ -887,7 +928,8 @@ mod tests {
         const SIG: &str = "4IlGLNghIkoc9tyvHOT40BsnqLdndwxfqftWZYjqktBV2/Aw22gX7IqkeN6HJlw/NK70Lk2bcp+4iaUv758PBA==";
         const JSON: &[u8] = br#"{"schema":1,"app":"app.splice.desktop","channel":"stable","version":"0.2.0","build":"42","notes_url":"https://example.com/notes","targets":{"macos-arm64":{"url":"https://example.com/Splice-0.2.0-macos-arm64.zip","size":123,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}}"#;
         let config = Config { feed: "file:///unused".into(), key: decode_key(KEY).unwrap(), channel: "stable".into() };
-        let Outcome::Available(update) = check_manifest(JSON, SIG.as_bytes(), &config).unwrap() else {
+        let running = Running { version: Version::parse("0.1.0").unwrap(), build: "1".into(), commit: String::new() };
+        let Outcome::Available(update) = check_manifest_against(JSON, SIG.as_bytes(), &config, &running).unwrap() else {
             panic!("expected an available update");
         };
         assert_eq!(update.version, "0.2.0");
@@ -896,7 +938,7 @@ mod tests {
 
         let mut tampered = JSON.to_vec();
         tampered[20] ^= 1;
-        assert!(check_manifest(&tampered, SIG.as_bytes(), &config).is_err());
+        assert!(check_manifest_against(&tampered, SIG.as_bytes(), &config, &running).is_err());
     }
 
     /// End-to-end check against a live release, run only when pointed at one:
@@ -904,7 +946,7 @@ mod tests {
     /// ```sh
     /// SPLICE_UPDATE_TEST_FEED=https://example.com/latest.json \
     /// SPLICE_UPDATE_TEST_PUBKEY=<base64> \
-    ///   cargo test --bin splice a_published_feed_verifies
+    ///   cargo test --lib update::tests::a_published_feed_verifies
     /// ```
     #[test]
     fn a_published_feed_verifies() {

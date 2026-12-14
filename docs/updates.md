@@ -16,10 +16,11 @@ helper that relaunches it. Rollback/install-on-quit remain design notes below.
   curve as Sparkle and Tauri. The public key ships in `Info.plist` (`SpliceUpdatePublicKey`); the
   private key exists only in the protected `release` GitHub environment and never reaches a build
   job. The signed manifest carries the archive's size and SHA-256. Before the swap, the downloaded
-  bundle must additionally pass `codesign --verify --deep --strict`, a TeamIdentifier check, a
-  Gatekeeper (`spctl`) assessment, and its bundle id/version must match the manifest. This is
-  defence in depth: a compromised GitHub account can replace assets but still cannot mint an
-  update that runs.
+  bundle must additionally pass `codesign --verify --deep --strict`, a TeamIdentifier rule (the
+  same team as the running app, or this ad-hoc build moving once to the expected Developer ID team
+  `YMN3MW57X2`), a Gatekeeper (`spctl`) assessment for every Developer ID update, and its bundle
+  id/version must match the manifest. This is defence in depth: a compromised GitHub account can
+  replace assets but still cannot mint an update that runs.
 - **Check**: manually from **⌘K → Check for Updates…** today; the launch/periodic/focus schedule
   below is still design. Picking the row checks, downloads and installs in one pass, then
   relaunches ("Restarting…"). Nothing reboots under a playing video or a running download: that
@@ -369,11 +370,13 @@ libmpv/ffmpeg (and every transitive dylib) before `lipo`; until then the manifes
    identifier are discovered from the built `.app`, so renaming the product never touches the
    release plumbing; `ASSET` only prefixes the published files (`Splice-…`).
 2. **sign** (`environment: release`): download the artifact and unpack it. If the Apple
-   Developer ID secrets are present, import the `.p12` into a throwaway keychain, re-sign every
-   nested dylib and the bundle inside-out with the Developer ID, hardened runtime, and timestamps,
-   then zip and submit to `notarytool`, staple the app, build the DMG, and sign/notarize/staple
-   it. If they are absent, the step logs an ad-hoc notice and the build job's signature is kept
-   as-is. Either way it writes `latest.json` with the zip/DMG size and SHA-256 (version and build
+   Developer ID secrets are present, import the `.p12` into a throwaway keychain, find the
+   Developer ID Application identity for the team, re-sign every nested dylib and the bundle
+   inside-out with hardened runtime and timestamps, then zip and submit to `notarytool`, staple
+   the app, **repack the updater zip from the stapled app** (`ditto -c -k --keepParent`, so its
+   root is exactly `Splice.app`), build the DMG, and sign/notarize/staple it. If they are absent,
+   the step logs an ad-hoc notice and the build job's signature is kept as-is. Either way it
+   writes `latest.json` with the zip/DMG size and SHA-256 (version and build
    read back from the stamped bundle), signs `latest.json` with the Ed25519 key to
    `latest.json.sig`, signs the zip for `appcast.xml`, writes `SHA256SUMS`, and verifies that the
    signing key matches the key embedded in the app. It checks out no repository code: it only
@@ -392,8 +395,8 @@ Required setup:
 | --- | --- | --- |
 | variable | `UPDATE_PUBKEY` | Base64 32-byte Ed25519 public key; mirrors the value in `Info.plist`. |
 | secret | `UPDATE_SIGNING_KEY` | PKCS#8 Ed25519 private key. Generate offline; never commit. |
-| secret (optional) | `APPLE_CERT_P12`, `APPLE_CERT_P12_PASSWORD`, `APPLE_SIGNING_IDENTITY` | Developer ID Application certificate + its password and exact identity string. Omit for an ad-hoc release. |
-| secret (optional) | `APPLE_NOTARY_KEY_P8` (base64), `APPLE_NOTARY_KEY_ID`, `APPLE_NOTARY_ISSUER_ID` | App Store Connect API key; avoids an Apple ID password and 2FA in CI. Omit for an ad-hoc release. |
+| secret (optional) | `MACOS_CERT_P12_BASE64`, `MACOS_CERT_PASSWORD`, `APPLE_TEAM_ID` | Developer ID Application certificate (base64 `.p12`), its password, and the team (`YMN3MW57X2`); the identity string is discovered from the certificate. Omit for an ad-hoc release. |
+| secret (optional) | `NOTARY_KEY_P8_BASE64`, `NOTARY_KEY_ID`, `NOTARY_ISSUER_ID` | App Store Connect API key; avoids an Apple ID password and 2FA in CI. Omit for an ad-hoc release. |
 | environment | `release` | Created with no protection rules; add reviewers/tag restrictions when Developer ID secrets are added. |
 
 Generate the key pair once (OpenSSL 3+):
@@ -492,11 +495,16 @@ The flow when the palette row is picked:
    a write probe in the install folder fails.
 3. Stream the archive to `~/Library/Caches/Splice/Updates/<version>-<build>/update.zip`, hashing
    as it goes, with a hard cap at the manifest's size; mismatch fails closed.
-4. `ditto -x -k` it, require exactly the expected `<Bundle>.app` at the root, then check its
+4. `release.yml` builds the archive as `Splice-X.Y.Z-macos-arm64.zip` (when signing is
+   configured, the build job's ad-hoc copy is replaced by one repacked from the stapled
+   Developer ID app), always with `ditto -c -k --keepParent` so the only root entry is the
+   `.app`; the updater downloads to its own filename and never uses the URL's name. Then
+   `ditto -x -k` it, require exactly the expected `<Bundle>.app` at the root, and check its
    `CFBundleIdentifier`, `CFBundleShortVersionString`/`CFBundleVersion`, executable,
-   `codesign --verify --deep --strict`, TeamIdentifier equality with the running app, and
-   `spctl` when the running app is Developer ID signed. Ad-hoc builds are compared to ad-hoc
-   builds rather than relaxed by name.
+   `codesign --verify --deep --strict`, the signing-team rule, and `spctl` for any Developer ID
+   update. The team must equal the running app's, or — only when the running app is ad-hoc — be
+   the expected Developer ID team (`YMN3MW57X2`, overridable at build time with
+   `SPLICE_TEAM_ID`). Team-signed → ad-hoc is never accepted.
 5. Move the verified bundle to `.<Bundle>.app.update` beside the install (rename on the same
    volume, `ditto` across volumes), clear `com.apple.quarantine`, then either restart immediately
    or, if a video is playing or a download is writing, show "Restart to update" and wait.
@@ -521,7 +529,8 @@ cargo run
 The signature asset is fetched from `<feed>.sig`; it may be base64 (with or without padding) or
 hex. `SPLICE_UPDATE_CHANNEL` defaults to `stable`. In a release, the same values come from
 `SpliceUpdateFeed`, `SpliceUpdatePublicKey`, and `SpliceUpdateChannel` in `Info.plist`.
-`SPLICE_UPDATE_CACHE` overrides the staging/helper cache for a local smoke test.
+`SPLICE_UPDATE_CACHE` overrides the staging/helper cache for a local smoke test, and the
+build-time `SPLICE_TEAM_ID` overrides the expected Developer ID team (default `YMN3MW57X2`).
 
 A `file://` feed accepts a `file://` archive only, so a local test can serve a signed manifest and
 a zipped build from disk. The updater refuses to swap a bundle that does not pass the checks
@@ -532,7 +541,7 @@ Checks run:
 
 ```sh
 RUSTC=$HOME/.rustup/toolchains/1.99.1-aarch64-apple-darwin/bin/rustc cargo check
-RUSTC=$HOME/.rustup/toolchains/1.99.1-aarch64-apple-darwin/bin/rustc cargo test --bin splice update::
+RUSTC=$HOME/.rustup/toolchains/1.99.1-aarch64-apple-darwin/bin/rustc cargo test --lib update::
 ```
 
 Tests cover semver ordering (including pre-releases), the RFC 8032 Ed25519 vector, target
@@ -556,11 +565,13 @@ still design notes below.
 
 - A Developer ID Application certificate and Apple Developer Program membership are required;
   ad-hoc builds cannot pass `spctl`, and changing the signing identity changes TCC/authorization
-  state. The first notarized release must be installed manually (users of the current ad-hoc app
-  will not self-update into a differently signed app unless the updater explicitly allows it).
+  state. Existing ad-hoc installs can still take the first notarized release: the updater accepts
+  ad-hoc → Developer ID team `YMN3MW57X2` when the new bundle passes `spctl`. It never accepts
+  team-signed → ad-hoc, so a signed install cannot be downgraded to unsigned code. Test one such
+  update from the current ad-hoc build (TCC state may reset) before announcing it.
 - `TeamIdentifier` must be baked into or verified against the running app; checking only "some
   valid signature" is weaker. The update's bundle id and short version must match the signed
-  manifest.
+  manifest, and the manifest's Ed25519 signature is the root of trust in every case.
 - Certificate expiry/revocation: keep the cert and its password in the protected environment, renew
   before expiry, and test a dummy notarization monthly.
 
