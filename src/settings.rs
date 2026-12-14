@@ -14,7 +14,7 @@ use crate::icons;
 use crate::popover;
 use crate::profiles::{self, Profile};
 use crate::servers;
-use crate::view::{BODY, H1, SMALL, STRONG, Ui};
+use crate::view::{BODY, PAGE_TITLE, SMALL, STRONG, Ui};
 use crate::{Screen, State};
 use rune::tok::TextStyle;
 use rune::{Color, El, Icon, ScrollSpec, SurfaceFit, TextEdit, Tx, col, el, icon, row, text, text_input};
@@ -305,16 +305,16 @@ fn content(s: &State, ui: &Ui, section: Section) -> El {
 
 fn content_shell(ui: &Ui, title: &str, subtitle: &str, action: Option<El>, body: El) -> El {
     let t = &ui.t;
-    // One centred column for the header, the divider, the cards and the footnote. The action
-    // sits on the column's trailing edge, so it lines up with the cards below.
-    let head = row().w_full().max_w(CONTENT_W).gap(16.0).items_center().pt(30.0).pb(20.0)
-        .child(col().gap(4.0).grow(1.0).shrink().min_w(0.0)
-            .child(text(title.to_owned()).font(H1).color(t.text))
+    // The header spans the pane (title at the leading padding, action at the trailing one, the
+    // divider edge to edge); only the content below it sits in the centred column.
+    let head = row().w_full().gap(16.0).items_center().px(28.0).pt(26.0).pb(18.0)
+        .child(col().gap(3.0).grow(1.0).shrink().min_w(0.0)
+            .child(text(title.to_owned()).font(PAGE_TITLE).color(t.text))
             .child(text(subtitle.to_owned()).font(SMALL).color(t.text_secondary).wrap()))
         .children(action);
     col().w_full().h_full()
-        .child(col().w_full().items_center().child(head))
-        .child(col().w_full().items_center().child(el().w_full().max_w(CONTENT_W).h(1.0).fill(t.separator)))
+        .child(head)
+        .child(el().w_full().h(1.0).fill(t.separator))
         .child(col().w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default())
             .child(col().w_full().items_center()
                 .child(body.w_full().max_w(CONTENT_W).pt(28.0).pb(36.0))))

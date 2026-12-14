@@ -9,7 +9,7 @@ use crate::api::{Episode, Info, Item};
 use crate::downloads::{self as dl, Entry, Status};
 use crate::icons;
 use crate::popover;
-use crate::view::{BODY, H1, H2, SMALL, STRONG, Ui, button_icon, picture, status};
+use crate::view::{BODY, H2, PAGE_TITLE, SMALL, STRONG, Ui, button_icon, picture, status};
 use crate::State;
 use rune::{Align, Cursor, El, Icon, Side, Tx, col, el, icon, row, text};
 use rune_kit_core::{Button, ButtonVariant, Dialog, ProgressCircle};
@@ -225,7 +225,7 @@ pub fn page(s: &State, ui: &Ui) -> El {
     {
         let t = &ui.t;
         return col().gap(12.0)
-            .child(text("Downloads").font(H1).color(t.text))
+            .child(text("Downloads").font(PAGE_TITLE).color(t.text))
             .child(text("Downloads aren't available on the web yet. Everything streams from your Jellyfin server while the browser is online.")
                 .font(SMALL).color(t.text_secondary).wrap());
     }
@@ -238,7 +238,7 @@ pub fn page(s: &State, ui: &Ui) -> El {
         if active > 0 { t.push_str(&format!(" · {active} downloading")); }
         t
     };
-    let mut title = col().gap(4.0).child(text("Downloads").font(H1).color(t.text));
+    let mut title = col().gap(3.0).child(text("Downloads").font(PAGE_TITLE).color(t.text));
     if !summary.is_empty() { title = title.child(text(summary).font(SMALL).color(t.text_secondary)); }
     let mut head = row().w_full().items_center().gap(16.0).child(title.grow(1.0));
     // Where the files are, for dragging them elsewhere or opening them by hand.

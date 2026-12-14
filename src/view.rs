@@ -20,6 +20,8 @@ pub(crate) const BODY: TextStyle = TextStyle::new(14.0, 400.0);
 pub(crate) const SMALL: TextStyle = TextStyle::new(12.5, 400.0);
 pub(crate) const STRONG: TextStyle = TextStyle::new(14.0, 600.0);
 pub(crate) const H1: TextStyle = TextStyle::new(26.0, 700.0);
+/// A page's title (Movies, Shows, Downloads, a Settings section): H1 scaled down a quarter.
+pub(crate) const PAGE_TITLE: TextStyle = TextStyle::new(19.5, 700.0);
 pub(crate) const H2: TextStyle = TextStyle::new(18.0, 650.0);
 const HERO: TextStyle = TextStyle::new(38.0, 750.0);
 
@@ -914,8 +916,8 @@ fn grid(s: &State, ui: &Ui, lib: &crate::api::Library, g: &Grid) -> El {
     // The same page header as the Downloads page: a large title over a small count. Only the
     // count is keyed, so loading another page never re-creates (or moves) the title.
     let count = format!("{} {}", g.total, if g.total == 1 { "title" } else { "titles" });
-    let head = col().gap(4.0)
-        .child(text(lib.name.as_str()).font(H1).color(ui.t.text))
+    let head = col().gap(3.0)
+        .child(text(lib.name.as_str()).font(PAGE_TITLE).color(ui.t.text))
         .child(swap(format!("grid/count/{}/{}", lib.id, count), text(count).font(SMALL).color(ui.t.text_secondary)));
     let mut c = col().w_full().gap(28.0).child(head);
     if g.items.is_empty() {
