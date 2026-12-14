@@ -392,8 +392,10 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
     // The browse view stays mounted under an open detail page so its scroll position survives;
     // each page is keyed, so switching crossfades one into the other.
     let mut browse = match s.tab {
+        // The rows bare the page's left/right inset themselves (so they can bleed to the panel
+        // edges); only the top and bottom inset stays on the page.
         Tab::Home => page_scroll(ui, col().key("scroll/home").w_full().h_full().scroll(ScrollSpec::default())
-            .child(home(s, ui).w_full().padding(PAD))),
+            .child(home(s, ui).w_full().py(PAD))),
         Tab::Downloads => page_scroll(ui, col().key("scroll/downloads").w_full().h_full().scroll(ScrollSpec::default())
             .child(crate::downloads_view::page(s, ui).w_full().padding(PAD))),
         _ => library(s, ui),
@@ -679,9 +681,12 @@ fn home(s: &State, ui: &Ui) -> El {
         let page = format!("row/{title}");
         let strip = items.iter().fold(row().gap(16.0), |r, it| r.child(
             poster(s, ui, title, it, POSTER_W, Some(&page)).matched(format!("item/{who}/{}", it.id))));
+        // Full-bleed like the detail page's shelves: the viewport spans the panel edge to edge
+        // and the strip carries the page inset itself, so the first card lines up with the row
+        // title at rest and the row scrolls out under both edges instead of clipping inside it.
         c = c.child(col().key(format!("rowcol/{title}")).w_full().gap(12.0).motion(MOVE)
-            .child(text(title.as_str()).font(H2).color(ui.t.text))
-            .child(el().key(format!("row/{title}")).w_full().scroll_x().child(strip)));
+            .child(text(title.as_str()).font(H2).color(ui.t.text).px(PAD))
+            .child(el().key(format!("row/{title}")).w_full().scroll_x().child(strip.px(PAD))));
     }
     c
 }
@@ -765,10 +770,12 @@ fn grid(s: &State, ui: &Ui, lib: &crate::api::Library, g: &Grid) -> El {
 }
 
 /// The shared-element id a card's picture and its detail page's poster both carry:
-/// `plaque/{user}/{page}/{item}`, where `page` is the row or library the card sits on. Scoped by
-/// user like Home's card ids, so switching profiles never hands a poster across, and by page, so
-/// a tab or library switch is never a handover either.
-fn plaque_id(who: &str, page: &str, id: &str) -> String { format!("plaque/{who}/{page}/{id}") }
+/// `plaque/{user}/{page}/{card}`, where `page` is the row or library the card sits on and `card`
+/// is the card's own item id (not the page's: an episode card opens its series, whose poster it
+/// shares). Scoped by user like Home's card ids, so switching profiles never hands a poster
+/// across, and by page and card, so a tab or library switch, the same title in two rows, or two
+/// episodes of one series in a row are never one handover.
+fn plaque_id(who: &str, page: &str, card: &str) -> String { format!("plaque/{who}/{page}/{card}") }
 
 /// A card. `page` is the page the card sits on (a Home row's title, or `grid/{library}`) and
 /// names the shared-element id its picture shares with the item's detail poster; `None` for a
@@ -788,7 +795,11 @@ fn poster(s: &State, ui: &Ui, scope: &str, it: &Item, w: f32, page: Option<&str>
     // commit the page closes), which is the handover `matched` needs. `plaque-pic` and
     // `plaque-gap` are different keys, so Rune sees them as different nodes rather than one
     // element that never left.
-    let flying = page.is_some() && s.detail.as_ref().is_some_and(|d| d.id == it.id && d.from.as_deref() == page);
+    // Match the recorded source (page *and* card), not the page's id: an episode card opens its
+    // series' page, so comparing the detail's id to the card's would never let it fly — and of
+    // two episodes of one series in a row, only the card actually pressed may draw the gap.
+    let flying = page.is_some_and(|page| s.detail.as_ref().is_some_and(|d|
+        d.from.as_ref().is_some_and(|f| f.page == page && f.card == it.id)));
     let art = if flying {
         el().key(format!("plaque-gap/{}", it.id)).size(w, w * 1.5).radius(8.0).clip_rounded(8.0)
             .fill(ui.t.control_track)
@@ -797,7 +808,7 @@ fn poster(s: &State, ui: &Ui, scope: &str, it: &Item, w: f32, page: Option<&str>
             .key(format!("plaque-pic/{}", it.id)).size(w, w * 1.5).radius(8.0).clip_rounded(8.0);
         match plaque { Some(id) => pic.matched(id), None => pic }
     };
-    let source = page.map(str::to_string);
+    let source = page.map(|page| crate::CardSource { page: page.to_string(), card: it.id.clone() });
     // Keyed by item id (never by row), so the same episode keeps one identity when it moves from
     // Next Up to Continue Watching. `home` adds the matching id that flies it between rows.
     col().key(format!("poster/{}", it.id)).motion(MOVE)
@@ -1030,8 +1041,14 @@ fn hero(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
     // picture was and springs it here — and, closing, hands it back to the card the same way.
     // Both are 2:3 and radius 8, so there is no corner or crop pop at either end.
     let who = s.session.as_ref().map(|x| x.user_id.as_str()).unwrap_or_default();
+    // Key the poster to the exact card that opened the page: for an episode that is the episode
+    // card's id, even though this page is its series (the card shows the series poster too).
+    let plaque = match &d.from {
+        Some(from) => plaque_id(who, &from.page, &from.card),
+        None => plaque_id(who, "-", &d.id),
+    };
     let poster = picture(s, ui, s.poster_url(info.poster.as_ref()), info.poster_hash.as_ref(), &info.title)
-        .key("detail/poster").matched(plaque_id(who, d.from.as_deref().unwrap_or("-"), &d.id)).matched_motion(FLY)
+        .key("detail/poster").matched(plaque).matched_motion(FLY)
         .size(140.0, 210.0).radius(8.0).clip_rounded(8.0);
     let block = col().gap(10.0).shrink().grow(1.0).min_w(0.0).child(title_box).child(meta_line).child(genre_line);
     let over = row().key("hero/over").pin(Some(32.0), None, Some(32.0), Some(24.0)).gap(24.0).items_end().child(poster).child(block);
