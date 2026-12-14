@@ -38,15 +38,25 @@ pub enum Kind {
 }
 
 impl Kind {
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Kind::Offline => "You're offline",
             Kind::Online => "Back online",
-            Kind::NoVideo => "Video playback isn't available in the web build yet",
-            Kind::NoDownloads => "Downloads aren't available on the web yet",
+            Kind::NoVideo => {
+                #[cfg(target_os = "ios")]
+                { "Video playback isn't available on iOS yet" }
+                #[cfg(not(target_os = "ios"))]
+                { "Video playback isn't available in the web build yet" }
+            }
+            Kind::NoDownloads => {
+                #[cfg(target_os = "ios")]
+                { "Downloads aren't available on iOS yet" }
+                #[cfg(not(target_os = "ios"))]
+                { "Downloads aren't available on the web yet" }
+            }
         }
     }
-    fn glyph(self) -> &'static Icon {
+    pub(crate) fn glyph(self) -> &'static Icon {
         match self {
             Kind::Offline => &icons::OFFLINE,
             Kind::Online => &CIRCLE_CHECK,
@@ -116,10 +126,10 @@ pub fn restored(s: &mut State) {
 pub fn clear(s: &mut State) { s.toast = Notices::default(); }
 
 /// The web build pressed a feature it doesn't ship yet.
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", target_os = "ios"))]
 pub fn no_video(s: &mut State) { s.toast.show(Kind::NoVideo); }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", target_os = "ios"))]
 pub fn no_downloads(s: &mut State) { s.toast.show(Kind::NoDownloads); }
 
 /// Runs on every `poll`: show a settled drop, retire an expired notice, and ask for a wake at

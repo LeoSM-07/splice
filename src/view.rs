@@ -62,7 +62,7 @@ fn neutral(c: Color) -> Color {
     Color::from_oklab([l, 0.0, 0.0, a])
 }
 
-fn theme(dark: bool) -> Theme {
+pub(crate) fn theme(dark: bool) -> Theme {
     let t = tok::theme(dark);
     // OpenCode's two-step greys: an almost-black root (window, titlebar band and, through
     // `layer_01`/`bg_deep`, the season control's recessed track) under a lifted content surface
@@ -186,7 +186,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     };
     // The player covers the window; what's under it stays mounted (scroll positions survive).
     let mut root = el().w_full().h_full().fill(ui.t.bg).child(if s.playing.is_some() { page.inert() } else { page });
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), not(target_os = "ios")))]
     if let Some(p) = &s.playing {
         root = root.child(crate::player_view::player(s, p, lead, &ui).transition(pop_transition()));
     }
@@ -255,7 +255,7 @@ fn blur_sized(s: &State, hash: Option<&String>, w: u32, h: u32) -> Option<rune::
 }
 
 /// A square BlurHash for cards, posters and stills.
-fn blur(s: &State, hash: Option<&String>) -> Option<rune::Image> { blur_sized(s, hash, 24, 24) }
+pub(crate) fn blur(s: &State, hash: Option<&String>) -> Option<rune::Image> { blur_sized(s, hash, 24, 24) }
 
 /// How a decoded picture comes in over its placeholder: a fade, no movement.
 fn image_fade() -> Transition { Transition::opacity().springs(SpringPair::new(Spring::new(0.3, 0.0), Spring::new(0.25, 0.0))) }

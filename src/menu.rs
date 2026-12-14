@@ -171,14 +171,14 @@ fn choose(s: &mut State, id: &str, tx: &mut Tx) {
     match open.action {
         Action::Card(t) => crate::card_menu::pick(s, &t, id, tx),
         Action::Subs => {
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
             {
                 crate::playback::set_track(s, "sid", id);
                 crate::playback::poke(s);
             }
         }
         Action::Settings => {
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
             {
                 crate::player_view::settings_pick(s, id);
                 crate::playback::poke(s);

@@ -1,22 +1,22 @@
 mod api;
 mod cache;
 mod card_menu;
-#[cfg_attr(target_arch = "wasm32", path = "downloads_web.rs")]
+#[cfg_attr(any(target_arch = "wasm32", target_os = "ios"), path = "downloads_web.rs")]
 mod downloads;
 mod downloads_view;
 #[cfg_attr(target_arch = "wasm32", path = "http_web.rs")]
 mod http;
 mod icons;
 mod menu;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 mod mpv;
-#[cfg_attr(target_arch = "wasm32", path = "playback_web.rs")]
+#[cfg_attr(any(target_arch = "wasm32", target_os = "ios"), path = "playback_web.rs")]
 mod playback;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 mod player_api;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 mod player_icons;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 mod player_view;
 mod popover;
 mod profiles;
@@ -24,9 +24,13 @@ mod servers;
 mod store;
 mod task;
 mod toast;
-#[cfg_attr(target_arch = "wasm32", path = "update_web.rs")]
+#[cfg_attr(any(target_arch = "wasm32", target_os = "ios"), path = "update_web.rs")]
 mod update;
 mod view;
+// The iOS edition's native UI (bottom tabs, push navigation, sheets). Desktop and web keep
+// `view.rs`; this module only exists when building for iOS.
+#[cfg(target_os = "ios")]
+mod ios;
 
 use api::{Episode, Info, Item, Library, Season, Session};
 use rune::{App, AppHandle, AppSpec, ColorScheme, Image, ImageCache, TextEdit, Waker};
@@ -37,9 +41,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// The edition's product name, as the window title (and the Jellyfin device profile) shows it.
+#[cfg(target_os = "ios")]
+pub(crate) const APP_NAME: &str = "Splice (iOS)";
 #[cfg(target_arch = "wasm32")]
 pub(crate) const APP_NAME: &str = "Splice (Web)";
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 pub(crate) const APP_NAME: &str = "Splice (Desktop)";
 
 /// The app's appearance, forced dark for now. Every light-mode path (the theme, the `dark`/`light`
@@ -307,6 +313,10 @@ pub struct State {
     pub adding_server: bool,
     /// "Who's watching?" shows each profile's Sign out.
     pub who_manage: bool,
+    /// iOS-only UI state: the selected bottom tab, the detail stack and the open sheet. Desktop
+    /// and web never touch it.
+    #[cfg(target_os = "ios")]
+    pub ios: ios::Ui,
 }
 
 impl State {
@@ -364,6 +374,8 @@ impl State {
             adding: false,
             adding_server: false,
             who_manage: false,
+            #[cfg(target_os = "ios")]
+            ios: ios::Ui::default(),
         };
         if let Some(v) = s.profiles.current() {
             let (url, name, active, any) = (v.url.clone(), v.name.clone(), v.active_session(), !v.list.is_empty());
@@ -1778,6 +1790,13 @@ fn scene_session(s: &mut State) {
 }
 
 fn run_app() {
+    // The iOS edition has its own native shell (bottom tabs, pushed detail pages, sheets) and a
+    // plain `App` without a titlebar or traffic lights. The desktop spec below stays untouched.
+    #[cfg(target_os = "ios")]
+    {
+        ios::run();
+        return;
+    }
     let spec = AppSpec::<State> {
         min_size: Some((520.0, 400.0)),
         on_key: Some(on_key),

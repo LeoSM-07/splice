@@ -1,6 +1,7 @@
-//! Playback on the web: video is deferred for the MVP, so the player's state type stays (the
-//! browse view is built around it) but pressing Play/Resume only shows a notice. The native
-//! player (`playback.rs`, libmpv, `player_view` and `player_api`) is compiled out on wasm.
+//! Playback on the web and iOS: video is outside these editions' first pass, so the player's
+//! state type stays (the browse view is built around it) but pressing Play/Resume only shows a
+//! notice. The native player (`playback.rs`, libmpv, `player_view` and `player_api`) is compiled
+//! out on wasm and iOS.
 
 use crate::State;
 use rune::{KeyEvent, Tx};
