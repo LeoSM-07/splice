@@ -211,11 +211,11 @@ pub fn render(s: &State, ui: &Ui, layer: &mut Vec<El>) {
     let depth = panels.len() - 1;
 
     // Where the root opens: clamped to the window at a pointer point, or against a trigger.
+    let root_w = popover::fit_width(panels[0], menu.width);
     let point = match &menu.anchor {
         Anchor::Point(at) => {
-            let w = menu.width;
             let h = height(panels[0]);
-            Some(Vec2::new(at.x.clamp(8.0, (ui.w - w - 8.0).max(8.0)), at.y.clamp(8.0, (ui.h - h - 8.0).max(8.0))))
+            Some(Vec2::new(at.x.clamp(8.0, (ui.w - root_w - 8.0).max(8.0)), at.y.clamp(8.0, (ui.h - h - 8.0).max(8.0))))
         }
         Anchor::Element { .. } => None,
     };
@@ -300,7 +300,8 @@ pub fn render(s: &State, ui: &Ui, layer: &mut Vec<El>) {
             if animate { popover::place(surface, key, side, align, gap) }
             else { surface.anchored_fit(key.to_owned(), side, align, gap).anchored_round() }
         };
-        let surface = popover::surface::<State>(&ui.k, t, &format!("menu/{p}"), &menu.label, menu.width).child(body);
+        let width = if p == 0 { root_w } else { popover::fit_width(rows, menu.width) };
+        let surface = popover::surface::<State>(&ui.k, t, &format!("menu/{p}"), &menu.label, width).child(body);
         // An instant menu carries no presence motion, so it is gone in the frame it closes even
         // when a pick animates the page behind it (a card leaving a Home row, say) in the same
         // commit; the default 0.24 s fade would otherwise leave it hanging over that motion.
