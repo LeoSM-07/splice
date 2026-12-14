@@ -33,7 +33,7 @@
 	<key>SpliceUpdateFeed</key>
 	<string>https://github.com/LeoSM-07/splice/releases/latest/download/latest.json</string>
 	<key>SpliceUpdatePublicKey</key>
-	<string>vRsOmARfk0uKrsKoC0ayGZnJigHaYzXoG2zKHxxitZI=</string>
+	<string>nZCdNCsyewSdvrd5/1SMyQp3ZJ404oEoXnUQMAFTKBo=</string>
 	<key>SpliceUpdateChannel</key>
 	<string>stable</string>
 </dict>
