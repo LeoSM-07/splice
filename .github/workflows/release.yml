@@ -1,25 +1,28 @@
-# Build and publish a Playa (Rune) release to GitHub Releases.
+# Build and publish a Splice release to GitHub Releases.
 #
 # One tag (`vX.Y.Z`) produces:
-#   PlayaRune-X.Y.Z-macos-arm64.zip   the updater archive (also for a fresh install)
-#   PlayaRune-X.Y.Z-macos-arm64.dmg   the download people double-click
-#   latest.json / latest.json.sig     the update manifest and its Ed25519 signature
-#   appcast.xml                       the same release for Sparkle-compatible clients
-#   SHA256SUMS                        every asset above
+#   Splice-X.Y.Z-macos-arm64.zip   the updater archive (also for a fresh install)
+#   Splice-X.Y.Z-macos-arm64.dmg   the download people double-click
+#   latest.json / latest.json.sig  the update manifest and its Ed25519 signature
+#   appcast.xml                    the same release for Sparkle-compatible clients
+#   SHA256SUMS                     every asset above
 #
-# The release is created as a draft, all assets are uploaded, and only then is it published
-# and marked latest, so releases/latest/download/latest.json never serves a half-built release.
+# Nothing here hardcodes the bundle's name, executable, or identifier: the build job discovers
+# the `.app` the packaging script produced and the manifest carries that bundle's own
+# CFBundleIdentifier and stamped version/build. `ASSET` only prefixes the release assets.
 #
-# Required repository variable (public):
-#   UPDATE_PUBKEY   base64 of the 32-byte Ed25519 public key (Info.plist PlayaUpdatePublicKey)
-# Required repository secret:
-#   UPDATE_SIGNING_KEY   PKCS#8 Ed25519 private key (PEM); signs latest.json and the appcast
-#
-# Optional `release` environment secrets (Apple Developer ID):
+# Required repository variables (public):
+#   UPDATE_PUBKEY   base64 of the 32-byte Ed25519 public key (Info.plist *UpdatePublicKey)
+# Required secret:
+#   UPDATE_SIGNING_KEY (PKCS#8 Ed25519 private key; signs latest.json and the appcast)
+# Optional `release` environment secrets (Developer ID signing + notarization):
 #   APPLE_CERT_P12, APPLE_CERT_P12_PASSWORD, APPLE_SIGNING_IDENTITY
 #   APPLE_NOTARY_KEY_P8 (base64 .p8), APPLE_NOTARY_KEY_ID, APPLE_NOTARY_ISSUER_ID
-# Without them the workflow still publishes, ad-hoc signed and not notarized.
+#   Without them the release is still built, archived, signed at the manifest level, and
+#   published — it is simply ad-hoc signed and not notarized (Gatekeeper will warn).
 #
+# The release is created as a draft, all assets are uploaded, and only then is it published and
+# marked latest, so releases/latest/download/latest.json never serves a half-built release.
 # The build job never sees a secret. Signing and publishing run in the protected `release`
 # environment and only handle files the build job produced, addressed by SHA-256.
 
@@ -42,8 +45,7 @@ permissions:
   contents: read
 
 env:
-  APP: target/bundle/PlayaRune.app
-  BUNDLE_ID: app.playa.rune
+  ASSET: Splice
   CHANNEL: stable
   HOMEBREW_NO_AUTO_UPDATE: "1"
 
@@ -54,7 +56,7 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
       tag: ${{ steps.version.outputs.tag }}
-      build: ${{ steps.version.outputs.build }}
+      title: ${{ steps.bundle.outputs.title }}
       pubkey: ${{ steps.bundle.outputs.pubkey }}
     steps:
       - uses: actions/checkout@v4
@@ -74,14 +76,10 @@ jobs:
           # CFBundleShortVersionString is numeric; a -beta tag is a pre-release of that version.
           VERSION="${TAG#v}"
           VERSION="${VERSION%%-*}"
-          # CFBundleVersion names the exact build; the run number is monotonic per release.
-          BUILD="${GITHUB_RUN_NUMBER}"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "build=$BUILD" >> "$GITHUB_OUTPUT"
           echo "TAG=$TAG" >> "$GITHUB_ENV"
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
-          echo "BUILD=$BUILD" >> "$GITHUB_ENV"
 
       - name: Free disk space
         run: |
@@ -99,10 +97,9 @@ jobs:
           brew install mpv dylibbundler
 
       - name: Build the bundle
-        id: bundle
         env:
           VERSION: ${{ steps.version.outputs.version }}
-          BUILD: ${{ steps.version.outputs.build }}
+          BUILD: ${{ github.run_number }}
           PLAYA_UPDATE_FEED: https://github.com/${{ github.repository }}/releases/latest/download/latest.json
           PLAYA_UPDATE_PUBKEY: ${{ vars.UPDATE_PUBKEY }}
           PLAYA_UPDATE_CHANNEL: stable
@@ -110,21 +107,32 @@ jobs:
         run: |
           set -eu
           scripts/bundle-macos.sh
-          # The bundle must actually carry a feed and a key, or the published app cannot update.
-          FEED="$(plutil -extract PlayaUpdateFeed raw -o - "$APP/Contents/Info.plist")"
-          PUBKEY="$(plutil -extract PlayaUpdatePublicKey raw -o - "$APP/Contents/Info.plist")"
-          [ -n "$FEED" ] && [ -n "$PUBKEY" ] || { echo "bundle has no update feed/key" >&2; exit 1; }
-          echo "feed=$FEED"
-          echo "pubkey=$PUBKEY"
+          # `Info.plist` carries checked-in defaults; the env above may override them. Either way
+          # the published app must be able to update, so fail the build before shipping one that
+          # cannot.
+          FEED="$(plutil -extract PlayaUpdateFeed raw -o - target/bundle/*.app/Contents/Info.plist)"
+          PUBKEY="$(plutil -extract PlayaUpdatePublicKey raw -o - target/bundle/*.app/Contents/Info.plist)"
+          [ -n "$FEED" ] && [ -n "$PUBKEY" ] || { echo "the bundle has no update feed/key" >&2; exit 1; }
+          echo "feed: $FEED"
+
+      - name: Locate the built bundle
+        id: bundle
+        run: |
+          set -eu
+          APP_PATH="$(find target/bundle -maxdepth 1 -name '*.app' -print -quit)"
+          [ -n "$APP_PATH" ] || { echo "no .app under target/bundle" >&2; exit 1; }
+          BUNDLE_NAME="$(basename "$APP_PATH")"
+          PUBKEY="$(plutil -extract PlayaUpdatePublicKey raw "$APP_PATH/Contents/Info.plist")"
+          echo "bundle_name=$BUNDLE_NAME" >> "$GITHUB_OUTPUT"
+          echo "title=${BUNDLE_NAME%.app} ${VERSION}" >> "$GITHUB_OUTPUT"
           echo "pubkey=$PUBKEY" >> "$GITHUB_OUTPUT"
 
       - name: Archive the app
         run: |
           set -eu
-          NAME="PlayaRune-${VERSION}-macos-arm64.zip"
+          NAME="${ASSET}-${VERSION}-macos-arm64.zip"
           mkdir -p dist
-          ditto -c -k --sequesterRsrc --keepParent "$APP" "dist/$NAME"
-          shasum -a 256 "dist/$NAME"
+          ditto -c -k --sequesterRsrc --keepParent "target/bundle/"*.app "dist/$NAME"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -140,14 +148,36 @@ jobs:
     env:
       VERSION: ${{ needs.build.outputs.version }}
       TAG: ${{ needs.build.outputs.tag }}
-      BUILD: ${{ needs.build.outputs.build }}
-      APP: PlayaRune.app
+      TITLE: ${{ needs.build.outputs.title }}
+      # An empty certificate means this checkout has no Developer ID yet: skip Apple signing
+      # and notarization instead of failing the whole release.
+      HAS_APPLE_SIGNING: ${{ secrets.APPLE_CERT_P12 != '' && secrets.APPLE_SIGNING_IDENTITY != '' }}
     steps:
       # No checkout: this job handles the build job's files and never repository code.
       - uses: actions/download-artifact@v4
         with:
           name: unsigned
           path: dist
+
+      - name: Unpack the bundle
+        run: |
+          set -eu
+          ditto -x -k dist/"${ASSET}"-*.zip .
+          APP_PATH="$(find . -maxdepth 1 -name '*.app' -print -quit)"
+          [ -n "$APP_PATH" ] || { echo "the archive has no .app at its root" >&2; exit 1; }
+          APP_PATH="$(cd "$APP_PATH" && pwd)"
+          PLIST="$APP_PATH/Contents/Info.plist"
+          BUNDLE_ID="$(plutil -extract CFBundleIdentifier raw "$PLIST")"
+          MIN_SYSTEM="$(plutil -extract LSMinimumSystemVersion raw "$PLIST" 2>/dev/null || echo 12.0)"
+          echo "APP_PATH=$APP_PATH" >> "$GITHUB_ENV"
+          echo "BUNDLE_ID=$BUNDLE_ID" >> "$GITHUB_ENV"
+          echo "MIN_SYSTEM=$MIN_SYSTEM" >> "$GITHUB_ENV"
+          echo "bundle: $APP_PATH ($BUNDLE_ID, macOS $MIN_SYSTEM)"
+          if [ "$HAS_APPLE_SIGNING" = "true" ]; then
+            codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+          else
+            echo "::notice title=Ad-hoc build::Apple Developer ID / notarization secrets are not configured; the ad-hoc signature from the build job is kept."
+          fi
 
       - name: OpenSSL 3 (Ed25519 signing)
         run: |
@@ -159,33 +189,13 @@ jobs:
           fi
           echo "OPENSSL=$OPENSSL" >> "$GITHUB_ENV"
 
-      - name: Unpack the archive
-        run: |
-          set -eu
-          ditto -x -k dist/PlayaRune-${VERSION}-macos-arm64.zip .
-          codesign --verify --deep --strict --verbose=2 "$APP"
-          plutil -extract CFBundleShortVersionString raw -o - "$APP/Contents/Info.plist"
-
-      # Developer ID signing and notarization need an Apple Developer Program account. Without
-      # one, the ad-hoc signature from the build job is kept and the app still runs locally
-      # (Gatekeeper asks once on first launch of the downloaded zip/dmg).
-      - name: Developer ID signing and notarization
-        id: developer_id
+      - name: Import the Developer ID identity
+        if: env.HAS_APPLE_SIGNING == 'true'
         env:
           CERT_P12: ${{ secrets.APPLE_CERT_P12 }}
           CERT_PASSWORD: ${{ secrets.APPLE_CERT_P12_PASSWORD }}
-          IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          NOTARY_KEY: ${{ secrets.APPLE_NOTARY_KEY_P8 }}
-          NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
-          NOTARY_ISSUER: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
         run: |
           set -eu
-          if [ -z "${CERT_P12:-}" ] || [ -z "${CERT_PASSWORD:-}" ] || [ -z "${IDENTITY:-}" ] \
-             || [ -z "${NOTARY_KEY:-}" ] || [ -z "${NOTARY_KEY_ID:-}" ] || [ -z "${NOTARY_ISSUER:-}" ]; then
-            echo "::notice title=Ad-hoc build::Apple Developer ID / notarization credentials are not configured; publishing an ad-hoc signed, non-notarized build."
-            echo "signed=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
           KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
           PASSWORD="$(openssl rand -hex 16)"
           security create-keychain -p "$PASSWORD" "$KEYCHAIN"
@@ -197,29 +207,46 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$PASSWORD" "$KEYCHAIN"
           security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
           rm -f "$RUNNER_TEMP/cert.p12"
+
+      - name: Re-sign inside-out with Developer ID and hardened runtime
+        if: env.HAS_APPLE_SIGNING == 'true'
+        env:
+          IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          set -eu
           # Every Mach-O in the bundle gets the team identity and a secure timestamp, so
           # notarization sees no ad-hoc code. The executable and bundle also opt into the
           # hardened runtime.
-          find "$APP/Contents/Frameworks" -name '*.dylib' -print0 \
-            | xargs -0 -n1 codesign --force --timestamp -s "$IDENTITY"
-          codesign --force --options runtime --timestamp -s "$IDENTITY" "$APP/Contents/MacOS/playa-rune"
-          codesign --force --options runtime --timestamp -s "$IDENTITY" "$APP"
-          codesign --verify --deep --strict --verbose=2 "$APP"
-          codesign -dv --verbose=4 "$APP" 2>&1 | grep -E 'Authority|TeamIdentifier|flags'
+          if [ -d "$APP_PATH/Contents/Frameworks" ]; then
+            find "$APP_PATH/Contents/Frameworks" -name '*.dylib' -print0 \
+              | xargs -0 -n1 codesign --force --timestamp -s "$IDENTITY"
+          fi
+          EXE="$(plutil -extract CFBundleExecutable raw "$APP_PATH/Contents/Info.plist")"
+          codesign --force --options runtime --timestamp -s "$IDENTITY" "$APP_PATH/Contents/MacOS/$EXE"
+          codesign --force --options runtime --timestamp -s "$IDENTITY" "$APP_PATH"
+          codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+          codesign -dv --verbose=4 "$APP_PATH" 2>&1 | grep -E 'Authority|TeamIdentifier|flags'
+
+      - name: Notarize and staple the app
+        if: env.HAS_APPLE_SIGNING == 'true'
+        env:
+          NOTARY_KEY: ${{ secrets.APPLE_NOTARY_KEY_P8 }}
+          NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          NOTARY_ISSUER: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          set -eu
           printf '%s' "$NOTARY_KEY" | openssl base64 -d -A > "$RUNNER_TEMP/AuthKey.p8"
-          NAME="PlayaRune-${VERSION}-macos-arm64.zip"
+          NAME="${ASSET}-${VERSION}-macos-arm64.zip"
           rm -f "dist/$NAME"
-          ditto -c -k --sequesterRsrc --keepParent "$APP" "dist/$NAME"
+          ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" "dist/$NAME"
           xcrun notarytool submit "dist/$NAME" --key "$RUNNER_TEMP/AuthKey.p8" \
             --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER" --wait
-          xcrun stapler staple "$APP"
-          xcrun stapler validate "$APP"
+          xcrun stapler staple "$APP_PATH"
+          xcrun stapler validate "$APP_PATH"
           rm -f "dist/$NAME"
-          ditto -c -k --sequesterRsrc --keepParent "$APP" "dist/$NAME"
-          shasum -a 256 "dist/$NAME"
-          echo "signed=true" >> "$GITHUB_OUTPUT"
+          ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" "dist/$NAME"
 
-      - name: Build the DMG
+      - name: Build, sign, notarize, and staple the DMG
         env:
           IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           NOTARY_KEY: ${{ secrets.APPLE_NOTARY_KEY_P8 }}
@@ -227,16 +254,16 @@ jobs:
           NOTARY_ISSUER: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
         run: |
           set -eu
-          DMG="dist/PlayaRune-${VERSION}-macos-arm64.dmg"
-          hdiutil create -volname "Playa (Rune)" -srcfolder "$APP" -ov -format UDZO "$DMG"
-          if [ "${{ steps.developer_id.outputs.signed }}" = "true" ]; then
+          DMG="dist/${ASSET}-${VERSION}-macos-arm64.dmg"
+          hdiutil create -volname "$TITLE" -srcfolder "$APP_PATH" -ov -format UDZO "$DMG"
+          if [ "$HAS_APPLE_SIGNING" = "true" ]; then
             codesign --force --timestamp -s "$IDENTITY" "$DMG"
             xcrun notarytool submit "$DMG" --key "$RUNNER_TEMP/AuthKey.p8" \
               --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER" --wait
             xcrun stapler staple "$DMG"
             xcrun stapler validate "$DMG"
           else
-            echo "::notice::DMG left ad-hoc signed (no Developer ID credentials)."
+            echo "::warning::No Developer ID secrets: the archive is ad-hoc signed and not notarized."
           fi
 
       - name: Write latest.json and the appcast
@@ -247,52 +274,54 @@ jobs:
           version = os.environ["VERSION"]
           tag = os.environ["TAG"]
           repo = os.environ["GITHUB_REPOSITORY"]
-          app = pathlib.Path(os.environ["APP"])
+          asset = os.environ["ASSET"]
+          app = pathlib.Path(os.environ["APP_PATH"])
           info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
           build = str(info["CFBundleVersion"])
           bundled_version = info["CFBundleShortVersionString"]
           if bundled_version != version:
               raise SystemExit(f"bundle version {bundled_version} does not match tag {version}")
-          name = f"PlayaRune-{version}-macos-arm64.zip"
-          dmg = f"PlayaRune-{version}-macos-arm64.dmg"
+          name = f"{asset}-{version}-macos-arm64.zip"
+          dmg = f"{asset}-{version}-macos-arm64.dmg"
           z = pathlib.Path("dist") / name
           d = pathlib.Path("dist") / dmg
+          target = {
+              "url": f"https://github.com/{repo}/releases/download/{tag}/{name}",
+              "size": z.stat().st_size,
+              "sha256": hashlib.sha256(z.read_bytes()).hexdigest(),
+          }
+          # The DMG is the human download and is optional; the updater never needs it.
+          if d.exists():
+              target["dmg_url"] = f"https://github.com/{repo}/releases/download/{tag}/{dmg}"
+              target["dmg_size"] = d.stat().st_size
+              target["dmg_sha256"] = hashlib.sha256(d.read_bytes()).hexdigest()
           manifest = {
               "schema": 1,
-              "app": "app.playa.rune",
+              "app": os.environ["BUNDLE_ID"],
               "channel": os.environ["CHANNEL"],
               "version": version,
               "build": build,
-              "minimum_system": "12.0",
+              "minimum_system": os.environ["MIN_SYSTEM"],
               "notes_url": f"https://github.com/{repo}/releases/tag/{tag}",
-              "targets": {
-                  "macos-arm64": {
-                      "url": f"https://github.com/{repo}/releases/download/{tag}/{name}",
-                      "size": z.stat().st_size,
-                      "sha256": hashlib.sha256(z.read_bytes()).hexdigest(),
-                      "dmg_url": f"https://github.com/{repo}/releases/download/{tag}/{dmg}",
-                      "dmg_size": d.stat().st_size,
-                      "dmg_sha256": hashlib.sha256(d.read_bytes()).hexdigest(),
-                  }
-              },
+              "targets": {"macos-arm64": target},
           }
           # The signature covers these exact bytes: write once, sign the file, never reformat it.
           pathlib.Path("dist/latest.json").write_bytes(
               json.dumps(manifest, separators=(",", ":")).encode() + b"\n")
 
-          version_xml = (
+          appcast = (
               '<?xml version="1.0" standalone="yes"?>\n'
               '<rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">'
-              '<channel><title>Playa (Rune)</title><item>'
+              f'<channel><title>{os.environ["TITLE"]}</title><item>'
               f'<title>{version}</title>'
               f'<sparkle:version>{build}</sparkle:version>'
               f'<sparkle:shortVersionString>{version}</sparkle:shortVersionString>'
-              '<sparkle:minimumSystemVersion>12.0</sparkle:minimumSystemVersion>'
+              f'<sparkle:minimumSystemVersion>{os.environ["MIN_SYSTEM"]}</sparkle:minimumSystemVersion>'
               f'<enclosure url="https://github.com/{repo}/releases/download/{tag}/{name}" '
               f'length="{z.stat().st_size}" type="application/octet-stream" '
               'sparkle:edSignature="__SIGNATURE__"/>'
               '</item></channel></rss>\n')
-          pathlib.Path("dist/appcast.xml").write_text(version_xml)
+          pathlib.Path("dist/appcast.xml").write_text(appcast)
           PY
 
       - name: Sign the manifest and the appcast
@@ -306,7 +335,7 @@ jobs:
           printf '%s' "$SIGNING_KEY" > "$RUNNER_TEMP/update-key.pem"
           DERIVED="$("$OPENSSL" pkey -in "$RUNNER_TEMP/update-key.pem" -pubout -outform DER \
             | tail -c 32 | base64 | tr -d '\n')"
-          EMBEDDED="$(plutil -extract PlayaUpdatePublicKey raw -o - "$APP/Contents/Info.plist")"
+          EMBEDDED="$(plutil -extract PlayaUpdatePublicKey raw "$APP_PATH/Contents/Info.plist")"
           [ "$DERIVED" = "$EMBEDDED" ] \
             || { echo "the embedded PlayaUpdatePublicKey does not match the signing key" >&2; exit 1; }
           if [ -n "${PUBKEY:-}" ] && [ "$DERIVED" != "$PUBKEY" ]; then
@@ -317,7 +346,7 @@ jobs:
           base64 -i "$RUNNER_TEMP/latest.sig" | tr -d '\n' > dist/latest.json.sig
           # Sparkle's enclosure signature is Ed25519 over the archive bytes.
           SIG="$("$OPENSSL" pkeyutl -sign -rawin -inkey "$RUNNER_TEMP/update-key.pem" \
-            -in "dist/PlayaRune-${VERSION}-macos-arm64.zip" | base64 | tr -d '\n')"
+            -in "dist/${ASSET}-${VERSION}-macos-arm64.zip" | base64 | tr -d '\n')"
           sed -i '' "s|__SIGNATURE__|$SIG|" dist/appcast.xml
           rm -f "$RUNNER_TEMP/update-key.pem"
 
@@ -326,7 +355,7 @@ jobs:
           set -eu
           cd dist
           rm -f SHA256SUMS
-          shasum -a 256 PlayaRune-* latest.json latest.json.sig appcast.xml > SHA256SUMS
+          shasum -a 256 "${ASSET}"-* latest.json latest.json.sig appcast.xml > SHA256SUMS
           cat SHA256SUMS
 
       - uses: actions/upload-artifact@v4
@@ -352,37 +381,39 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.build.outputs.tag }}
+          TITLE: ${{ needs.build.outputs.title }}
           VERSION: ${{ needs.build.outputs.version }}
         run: |
           set -eu
           cd dist
-          ASSETS="PlayaRune-${VERSION}-macos-arm64.zip PlayaRune-${VERSION}-macos-arm64.dmg latest.json latest.json.sig appcast.xml SHA256SUMS"
+          ASSETS="${ASSET}-${VERSION}-macos-arm64.zip ${ASSET}-${VERSION}-macos-arm64.dmg latest.json latest.json.sig appcast.xml SHA256SUMS"
           # Draft first: every asset exists before `latest` moves, so a half-uploaded release is
           # never what releases/latest/download/latest.json serves.
           if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --draft --title "Playa (Rune) $VERSION" --generate-notes
+            gh release create "$TAG" --draft --title "$TITLE" --generate-notes
           fi
           gh release upload "$TAG" $ASSETS --clobber
           # A tag with a pre-release tail (`v0.2.0-beta.1`) never takes the `latest` pointer.
           case "$TAG" in
-            *-*) gh release edit "$TAG" --draft=false --prerelease --title "Playa (Rune) $VERSION" ;;
-            *)   gh release edit "$TAG" --draft=false --latest --title "Playa (Rune) $VERSION" ;;
+            *-*) gh release edit "$TAG" --draft=false --prerelease --title "$TITLE" ;;
+            *)   gh release edit "$TAG" --draft=false --latest --title "$TITLE" ;;
           esac
 
       - name: Verify the published feed
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.build.outputs.tag }}
+          VERSION: ${{ needs.build.outputs.version }}
           PUBKEY: ${{ needs.build.outputs.pubkey }}
           REPO: ${{ github.repository }}
         run: |
           set -eu
-          FEED="https://github.com/${REPO}/releases/latest/download/latest.json"
-          # The manifest is also reachable by tag; prefer the stable `latest` pointer.
           if [[ "$TAG" == *-* ]]; then
             FEED="https://github.com/${REPO}/releases/download/${TAG}/latest.json"
+          else
+            FEED="https://github.com/${REPO}/releases/latest/download/latest.json"
           fi
-          for i in $(seq 1 24); do
+          for _ in $(seq 1 24); do
             if curl -fsSL --retry 3 "$FEED" -o latest.json \
                && curl -fsSL --retry 3 "$FEED.sig" -o latest.json.sig; then
               break
@@ -397,9 +428,9 @@ jobs:
           base64 -d latest.json.sig > latest.sig
           openssl pkeyutl -verify -pubin -inkey pubkey.pem -rawin -in latest.json -sigfile latest.sig
           python3 - <<'PY'
-          import json, sys
+          import json, os
           m = json.load(open("latest.json"))
-          assert m["app"] == "app.playa.rune", m
+          assert m["version"] == os.environ["VERSION"], m
           assert m["schema"] == 1, m
           assert "macos-arm64" in m["targets"], m
           print(f"feed ok: {m['version']} (build {m['build']}) for {m['channel']}")
