@@ -111,6 +111,31 @@ pub struct CardSource {
     pub card: String,
 }
 
+/// How long a poster handover can still be moving. Opening or closing a page inside this window
+/// retargets the shared-element spring mid-flight (which can strand a poster), so those
+/// transitions go plain: the `matched` id is dropped and the poster enters or leaves by itself.
+const PLAQUE_SETTLE: Duration = Duration::from_millis(350);
+
+/// Whether a poster handover started recently enough to still be in flight.
+fn plaque_busy(s: &State) -> bool {
+    s.plaque.is_some_and(|t| t.elapsed() < PLAQUE_SETTLE)
+}
+
+/// Folds the detail page away. A close whose handover would retarget one still in flight (a
+/// rapid open then close, or two pages in a row) drops the stored source first, so the poster's
+/// last render carries no `matched` id and the close is a normal transition.
+fn plaque_close(s: &mut State) {
+    let flying = s.detail.as_ref().is_some_and(|d| d.from.is_some());
+    if flying {
+        if plaque_busy(s) {
+            if let Some(d) = s.detail.as_mut() { d.from = None; }
+        } else {
+            s.plaque = Some(Instant::now());
+        }
+    }
+    s.detail = None;
+}
+
 /// The query and answer shared by the ⌘K palette and the titlebar search: optimistic (local
 /// matches show at once), debounced, latest wins. The last answer that landed is kept (dimmed)
 /// while a newer one is on its way, so the list never jumps.
@@ -228,6 +253,8 @@ pub struct State {
     episodes: HashMap<String, Vec<Episode>>,
     similar: HashMap<String, Vec<Item>>,
     pub detail: Option<Detail>,
+    /// When the current poster handover started (see `PLAQUE_SETTLE`).
+    plaque: Option<Instant>,
     pub playing: Option<playback::Playing>,
     pub palette: Option<Palette>,
     /// The titlebar search: its query stays when the popover closes.
@@ -306,6 +333,7 @@ impl State {
             episodes: HashMap::new(),
             similar: HashMap::new(),
             detail: None,
+            plaque: None,
             playing: None,
             palette: None,
             nav_search: NavSearch::default(),
@@ -673,6 +701,7 @@ pub(crate) fn clear(s: &mut State) {
     s.home_refreshing = false;
     s.home_again = false;
     s.detail = None;
+    s.plaque = None;
     s.palette = None;
     s.nav_search = NavSearch::default();
     s.search.cancel();
@@ -700,7 +729,7 @@ pub fn open_tab(s: &mut State, tab: Tab) {
     // Offline, Downloads is the whole app: a tab shortcut or a stray pick can't leave the shell.
     let tab = if s.offline { Tab::Downloads } else { tab };
     s.tab = tab;
-    s.detail = None;
+    plaque_close(s);
     s.palette = None;
     s.nav_search.open = false;
     s.nav_search.search.waiting = false;
@@ -959,6 +988,9 @@ pub fn open_item(s: &mut State, it: &Item) { open_from(s, it, None) }
 /// `plaque_id`). Every other way into a page (search, a "Go to" row, a related card) passes
 /// `None` and the poster enters by itself.
 pub fn open_from(s: &mut State, it: &Item, from: Option<CardSource>) {
+    // A handover still in flight must not be retargeted at this page's poster: open plain.
+    let from = from.filter(|_| !plaque_busy(s));
+    s.plaque = from.as_ref().map(|_| Instant::now());
     let (id, want_season) = match it.kind.as_str() {
         "Episode" => (it.series_id.clone().unwrap_or_else(|| it.id.clone()), it.season_id.clone()),
         "Season" => (it.series_id.clone().unwrap_or_else(|| it.id.clone()), Some(it.id.clone())),
@@ -1185,7 +1217,7 @@ pub fn toggle_overview(s: &mut State) {
 }
 
 pub fn close_detail(s: &mut State) {
-    s.detail = None;
+    plaque_close(s);
     refresh_home(s);
 }
 

@@ -186,7 +186,7 @@ pub fn set_offline(s: &mut State, offline: bool) {
         // whatever overlay was open (a detail page, a search) so no server-backed page shows.
         s.offline_return = (s.tab != crate::Tab::Downloads).then_some(s.tab);
         s.tab = crate::Tab::Downloads;
-        s.detail = None;
+        crate::plaque_close(s);
         s.palette = None;
         s.nav_search.open = false;
         s.nav_search.search.waiting = false;
