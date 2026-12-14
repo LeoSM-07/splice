@@ -67,7 +67,11 @@ fi
 
 rm -rf "$out"
 mkdir -p "$out"
-wasm-bindgen --target web --out-dir "$out" --out-name app --no-typescript "$wasm"
+# Workers Static Assets caps each file at 25 MiB. The release wasm is ~28 MiB with the debug
+# `name` section that wasm-bindgen carries over (Rune's monomorphised generics make it ~9 MiB);
+# drop it and the producers telemetry section so dist/ fits without changing the code.
+wasm-bindgen --target web --out-dir "$out" --out-name app --no-typescript \
+    --remove-name-section --remove-producers-section "$wasm"
 
 # Rune's embedded fonts are a Latin/Greek/Cyrillic subset; the full faces beside app.js are
 # fetched after the first frame for anything else. Without them the app still draws.
