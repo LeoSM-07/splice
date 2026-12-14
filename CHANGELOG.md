@@ -4,6 +4,12 @@ What changed in each Splice release, newest first. This file is the source of tr
 in-app "What's new" sheet and, at release time, the GitHub release notes: add a `## X.Y.Z`
 heading (optionally with a date) and a `- ` bullet for each user-facing change.
 
+## 0.5.2 — 2026-12-14
+
+- Pressing Escape in the player now closes the player instead of the page underneath; if the chapters list is open, Escape closes it first.
+- The macOS download is now a branded DMG with a drag-to-Applications layout.
+- The web version has Splice favicons and share artwork, and shows the Splice app icon while it loads.
+
 ## 0.5.1 — 2026-12-14
 
 - Filters on Movies and Shows: genre, decade, rating, length, quality, watched, favorites and studio (plus status for shows), with sorting and a grid that animates as you filter.
