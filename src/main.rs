@@ -570,11 +570,11 @@ impl Jobs {
     }
 }
 
-/// `SPLICE_DEBUG` (`PLAYA_DEBUG` still works): counts image loads from disk vs. network.
+/// `SPLICE_DEBUG`: counts image loads from disk vs. network.
 fn debug_count(disk: bool) {
     static DISK: AtomicU32 = AtomicU32::new(0);
     static NET: AtomicU32 = AtomicU32::new(0);
-    if api::env_os("SPLICE_DEBUG", "PLAYA_DEBUG").is_none() { return; }
+    if api::env_os("SPLICE_DEBUG").is_none() { return; }
     let (d, n) = if disk { (DISK.fetch_add(1, Ordering::Relaxed) + 1, NET.load(Ordering::Relaxed)) }
         else { (DISK.load(Ordering::Relaxed), NET.fetch_add(1, Ordering::Relaxed) + 1) };
     eprintln!("splice: images from disk {d}, from network {n}");
@@ -1700,7 +1700,7 @@ fn on_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
 
 fn scene_session(s: &mut State) {
     s.sync = true;
-    let server = api::env_var("SPLICE_TEST_SERVER", "PLAYA_TEST_SERVER")
+    let server = api::env_var("SPLICE_TEST_SERVER")
         .unwrap_or_else(|| "http://127.0.0.1:18097".into());
     s.server_in = TextEdit::new(&server);
     connect(s);
@@ -1800,7 +1800,7 @@ fn main() {
             // SPLICE_TEST_ITEM's series with its first season loaded (pick another from a script).
             ("detail-season-switch", |s| {
                 scene_session(s);
-                let id = api::env_var("SPLICE_TEST_ITEM", "PLAYA_TEST_ITEM").unwrap_or_default();
+                let id = api::env_var("SPLICE_TEST_ITEM").unwrap_or_default();
                 let it = Item { id, kind: "Series".into(), title: "Test".into(), ..Default::default() };
                 open_item(s, &it);
                 s.sync = false;
@@ -1816,15 +1816,15 @@ fn main() {
                 s.sync = false;
                 // SPLICE_TEST_ITEM / SPLICE_TEST_START pick the item and start point.
                 let first = match &s.home { Some(Load::Ready(rows)) => rows.iter().find_map(|r| r.1.first().cloned()), _ => None };
-                let id = api::env_var("SPLICE_TEST_ITEM", "PLAYA_TEST_ITEM").or(first.map(|i| i.id));
-                let start = api::env_var("SPLICE_TEST_START", "PLAYA_TEST_START").and_then(|v| v.parse().ok()).unwrap_or(0.0);
+                let id = api::env_var("SPLICE_TEST_ITEM").or(first.map(|i| i.id));
+                let start = api::env_var("SPLICE_TEST_START").and_then(|v| v.parse().ok()).unwrap_or(0.0);
                 if let Some(id) = id { playback::play(s, id, "Test".into(), String::new(), start); }
             }),
             // Downloads SPLICE_TEST_ITEM (a movie or an episode): run with --realtime and SPLICE_DEBUG=1.
             ("download", |s| {
                 scene_session(s);
                 s.sync = false;
-                let id = api::env_var("SPLICE_TEST_ITEM", "PLAYA_TEST_ITEM").unwrap_or_default();
+                let id = api::env_var("SPLICE_TEST_ITEM").unwrap_or_default();
                 let info = s.session.clone().and_then(|ss| api::info(&ss, &id).ok());
                 if let Some(info) = info { downloads::add(s, vec![downloads::movie(&info)]); }
                 open_tab(s, Tab::Downloads);
@@ -1834,11 +1834,11 @@ fn main() {
                 s.sync = false;
                 downloads::pump(s);
                 if s.session.is_some() { s.tab = Tab::Downloads; }
-                if let Some(id) = api::env_var("SPLICE_TEST_ITEM", "PLAYA_TEST_ITEM") {
-                    let start = api::env_var("SPLICE_TEST_START", "PLAYA_TEST_START").and_then(|v| v.parse().ok()).unwrap_or(0.0);
+                if let Some(id) = api::env_var("SPLICE_TEST_ITEM") {
+                    let start = api::env_var("SPLICE_TEST_START").and_then(|v| v.parse().ok()).unwrap_or(0.0);
                     playback::play(s, id, "Test".into(), String::new(), start);
                     // SPLICE_TEST_STOP: leave the player after that many seconds (its Stopped report).
-                    if let (Some(secs), Some(h)) = (api::env_var("SPLICE_TEST_STOP", "PLAYA_TEST_STOP").and_then(|v| v.parse().ok()), s.handle.clone()) {
+                    if let (Some(secs), Some(h)) = (api::env_var("SPLICE_TEST_STOP").and_then(|v| v.parse().ok()), s.handle.clone()) {
                         std::thread::spawn(move || { std::thread::sleep(Duration::from_secs(secs)); h.update(|s, _| playback::stop(s, None)); });
                     }
                 }
