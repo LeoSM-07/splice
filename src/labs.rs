@@ -1,45 +1,74 @@
 //! Labs: experimental features behind per-installation flags.
 //!
-//! Placeholder while `agent/labs-infra` lands: same API shape (`Lab`, `Labs`, `enabled`, `set`)
-//! so the series-choices feature can call `crate::labs::enabled(s, Lab::SeriesChoices)`. Replace
-//! this file with the branch's module on merge (adding `SeriesChoices` there if it isn't listed).
+//! Flags are stored in `labs.json` next to `profiles.json` (a file under the support directory on
+//! the desktop/iOS, `localStorage` on the web) and loaded into [`State`] at startup. All labs are
+//! off by default. `SPLICE_LABS=all` or `SPLICE_LABS=skip-segments,trickplay` forces labs on for
+//! headless scenes and tests regardless of what was saved.
 
 use crate::State;
 
 const KEY: &str = "labs";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Lab { SeriesChoices }
+pub enum Lab { SkipSegments, SmartDownloads, SeriesChoices, Trickplay, AudioModes }
 
 impl Lab {
-    pub const ALL: [Lab; 1] = [Lab::SeriesChoices];
+    pub const ALL: [Lab; 5] = [
+        Lab::SkipSegments,
+        Lab::SmartDownloads,
+        Lab::SeriesChoices,
+        Lab::Trickplay,
+        Lab::AudioModes,
+    ];
 
     /// Stable persisted key.
     pub fn id(self) -> &'static str {
         match self {
+            Lab::SkipSegments => "skip-segments",
+            Lab::SmartDownloads => "smart-downloads",
             Lab::SeriesChoices => "series-choices",
+            Lab::Trickplay => "trickplay",
+            Lab::AudioModes => "audio-modes",
         }
     }
 
     pub fn title(self) -> &'static str {
         match self {
+            Lab::SkipSegments => "Skip intros and credits",
+            Lab::SmartDownloads => "Smart downloads",
             Lab::SeriesChoices => "Remember choices per show",
+            Lab::Trickplay => "Scrub previews and chapters",
+            Lab::AudioModes => "Dialogue boost and night mode",
         }
     }
 
     pub fn description(self) -> &'static str {
         match self {
-            Lab::SeriesChoices => "Remember audio language, subtitles and playback speed per series, and apply them to every episode.",
+            Lab::SkipSegments => "Skip intros, recaps and credits using your server's markers, and start the next episode when the credits roll.",
+            Lab::SmartDownloads => "Keep the next few episodes of shows you're watching downloaded and remove watched ones. Includes a travel mode that fills a size you choose.",
+            Lab::SeriesChoices => "Keep your audio language, subtitles and speed for every episode of a show.",
+            Lab::Trickplay => "Show thumbnails while scrubbing, and chapter marks you can jump between.",
+            Lab::AudioModes => "Make voices clearer and loud scenes quieter.",
         }
     }
 
-    pub fn available(self) -> bool { true }
+    /// False where a lab can't work (platform); hidden in UI.
+    pub fn available(self) -> bool {
+        let native_desktop = !cfg!(any(target_arch = "wasm32", target_os = "ios"));
+        let has_web = cfg!(target_arch = "wasm32");
+        match self {
+            Lab::SkipSegments | Lab::SeriesChoices | Lab::Trickplay => native_desktop || has_web,
+            Lab::SmartDownloads | Lab::AudioModes => native_desktop,
+        }
+    }
 
     fn from_id(id: &str) -> Option<Lab> {
-        Self::ALL.into_iter().find(|lab| lab.id() == id)
+        Lab::ALL.into_iter().find(|lab| lab.id() == id)
     }
 }
 
+/// The persisted flags, loaded at startup. Env-forced labs are folded in here as well as checked
+/// by [`enabled`], so a headless run sees them on without having to save them.
 #[derive(Clone, Debug, Default)]
 pub struct Labs {
     on: Vec<Lab>,
@@ -113,4 +142,29 @@ pub fn enabled(s: &State, lab: Lab) -> bool {
 /// Turns a lab on or off and persists the change.
 pub fn set(s: &mut State, lab: Lab, on: bool) {
     s.labs.set(lab, on && lab.available());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persistence_round_trip() {
+        let saved = Labs { on: vec![Lab::Trickplay] };
+        let bytes = saved.encode();
+        let loaded = Labs::decode(&String::from_utf8_lossy(&bytes));
+        assert_eq!(loaded, vec![Lab::Trickplay]);
+        let empty = Labs::decode("[]");
+        assert!(empty.is_empty());
+        assert!(Labs::decode("not json").is_empty());
+        assert_eq!(parse_env("all"), Lab::ALL.to_vec());
+        assert_eq!(parse_env("skip-segments, trickplay"), vec![Lab::SkipSegments, Lab::Trickplay]);
+    }
+
+    #[test]
+    fn ids_are_unique_and_round_trip() {
+        for lab in Lab::ALL {
+            assert_eq!(Lab::from_id(lab.id()), Some(lab));
+        }
+    }
 }
