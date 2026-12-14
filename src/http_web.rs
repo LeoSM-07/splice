@@ -8,13 +8,34 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen(inline_js = r#"
+// Server/API calls time out after this long. A public https page can have its requests to a LAN
+// http:// Jellyfin held (Chrome's Local Network Access) or dropped without an answer; without a
+// deadline the UI would sit on "Connecting…" indefinitely. Media never goes through this path,
+// so a slow transcode or a buffering stream is unaffected.
+const API_TIMEOUT_MS = 10000;
+
 export function spliceFetch(method, url, headersJson, body) {
-    const init = { method, headers: JSON.parse(headersJson), mode: 'cors', credentials: 'omit', cache: 'no-store' };
+    const controller = new AbortController();
+    let timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; controller.abort(); }, API_TIMEOUT_MS);
+    const init = {
+        method, headers: JSON.parse(headersJson), mode: 'cors', credentials: 'omit',
+        cache: 'no-store', signal: controller.signal,
+    };
     if (body !== undefined && body !== null) init.body = body;
     return fetch(url, init).then(async (response) => {
         const bytes = new Uint8Array(await response.arrayBuffer());
         return { status: response.status, body: bytes };
-    });
+    }).catch((error) => {
+        if (timedOut) {
+            let server = url;
+            try { server = new URL(url).origin; } catch (e) {}
+            const timeout = new Error(server);
+            timeout.name = 'SpliceTimeout';
+            throw timeout;
+        }
+        throw error;
+    }).finally(() => clearTimeout(timer));
 }
 "#)]
 extern "C" {
@@ -26,6 +47,8 @@ extern "C" {
 pub enum Error {
     /// The server answered a 4xx/5xx.
     Status(u16),
+    /// No answer within the API deadline: the carrier is the server origin, for the message.
+    Timeout(String),
     /// The request never reached an answer (CORS, mixed content, offline, DNS).
     Transport(String),
 }
@@ -96,7 +119,14 @@ impl Request {
                 else if status == 0 { Err(Error::Transport("the browser returned no response".into())) }
                 else { Ok(Response { status, body }) }
             }
-            Some(Err(error)) => Err(Error::Transport(describe_js(&error))),
+            Some(Err(error)) => {
+                let name = js_sys::Reflect::get(&error, &JsValue::from_str("name")).ok().and_then(|v| v.as_string());
+                if name.as_deref() == Some("SpliceTimeout") {
+                    Err(Error::Timeout(describe_js(&error)))
+                } else {
+                    Err(Error::Transport(describe_js(&error)))
+                }
+            }
             None => Err(Error::Transport("JSPI is unavailable in this browser".into())),
         }
     }

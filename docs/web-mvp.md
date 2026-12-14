@@ -40,8 +40,8 @@ hosting/CORS story) are now answered for a lean client; it is still an MVP, not 
 ### How video works
 
 - **Decode + present.** `playback_web.js` creates one detached `<video>` per play, direct-plays
-  the original file or attaches hls.js (pinned CDN build, loaded only when first needed) / native
-  HLS, and pushes every decoded frame into the player's Rune `NativeSurface` from
+  the original file or attaches hls.js / native HLS, and pushes every decoded frame into the
+  player's Rune `NativeSurface` from
   `requestVideoFrameCallback`. `El::native_surface` draws it in the canvas, so the same
   `player_view` chrome from the Desktop sits over the picture, full screen is the browser
   Fullscreen API (`Tx::set_full_screen`), and the accessibility mirror keeps working. Nothing is
@@ -58,10 +58,13 @@ hosting/CORS story) are now answered for a lean client; it is still an MVP, not 
   `video.buffered`, errors) into the shared `player_state::Snapshot` and sends the same
   `Sessions/Playing`, `/Progress` (every 10 s, and on pause/unpause/seek) and `/Stopped` bodies as
   the desktop. Resuming uses `StartTimeTicks` and seeks the element to the resume point.
-- **Failures.** Mixed content (an https page and an http Jellyfin server) is caught before the
-  stream is requested and shown in the player with a Back button; a blocked autoplay simply leaves
-  the chrome on Play (the click is a user gesture); a missing hls.js CDN, CORS failure or
-  unsupported codec lands as a readable player error instead of a silent black screen.
+- **Failures.** Mixed content (an https page and a non-loopback http Jellyfin server) is caught
+  before the stream is requested and shown in the player with a Back button; a blocked autoplay
+  simply leaves the chrome on Play (the click is a user gesture); a missing vendored hls.js,
+  CORS failure or unsupported codec lands as a readable player error instead of a silent black
+  screen. API calls have a 10-second `AbortController` deadline: a LAN address Chrome's Local
+  Network Access holds (or a black-holed route) resolves to “Couldn't reach … your browser may be
+  blocking it” instead of an endless “Connecting…”. Media itself is not subject to that deadline.
 - **GPU.** The build enables Rune's `webgl` feature: WebGPU where available, WebGL2 otherwise.
   The CPU 2D fallback composites surfaces on a second canvas under the UI, so the chrome cannot
   draw over the picture there; the WebGL2 backend keeps browsers without WebGPU (for example
@@ -192,10 +195,12 @@ transcode. That burn-in was not exercised against a real server here, but it is 
 mechanism the desktop player uses when it asks for a subtitle with a transcode.
 
 Hosting is part of the story: HTTPS, CORS, and Chrome's Local Network Access permission decide
-whether a hosted page can reach a typical LAN Jellyfin at all. An https:// page can never play
-http:// media; use an HTTPS server address or open the page over http://localhost. If a
-Content-Security-Policy is added to the page, `script-src` must allow `cdn.jsdelivr.net` for the
-lazy hls.js load (or vendor that file into `dist/`).
+whether a hosted page can reach a typical LAN Jellyfin at all. An https:// page blocks `http://`
+LAN media (loopback addresses such as `http://localhost:8096` are exempt); use an HTTPS server
+address or open the page over http://localhost. hls.js is vendored beside the app by
+`scripts/web-build.sh` (the pinned `hls.light.min.js`, fetched once into a gitignored cache and
+sha256-checked), so playback has no runtime CDN dependency and a strict CSP needs no third-party
+`script-src` entry.
 
 ## What's next
 
@@ -217,7 +222,8 @@ Rune app reaches: the next size step is turning off Rune's default features this
 `[lib]` features `accessibility`, `embedded-fonts`, `media`, `web-video`, `png`, `jpeg`, `webp`,
 `svg`, `icc`, `webgl`. `media`/`web-video` are required by the player (`NativeSurface` and
 `rune::web::register_surface`), so they can't be trimmed away. It was left otherwise on for the
-MVP so the compile surface matched the native app.
+MVP so the compile surface matched the native app. The vendored `hls.light.min.js` adds ~346 KB
+raw / ~106 KB gzip, and is fetched only when a stream actually needs HLS.
 
 ## Verification done for this pass
 
@@ -247,10 +253,14 @@ MVP so the compile surface matched the native app.
     `Playing/Stopped` at 1:21 and the reopened detail says “Resume from 1:21” (Home's Continue
     Watching gains Arrival); the fixture's progress log shows `Playing`, `/Progress` (timeupdate,
     pause/unpause, seek) and `/Stopped`;
-  - a synthetically forced hls.js path reports a `blob:` media URL and a live HLS.js instance;
+  - a synthetically forced hls.js path reports a `blob:` media URL and a live HLS.js instance,
+    and the only HLS script request is same-origin `hls.light.min.js` (no jsDelivr call);
   - the fixture's deliberately broken item (The Zone of Interest) 404s its stream and the player
     shows the readable “not playable … format is unsupported, the server blocked the request,
-    or the page is mixed content” state with a Back button rather than a black screen.
+    or the page is mixed content” state with a Back button rather than a black screen;
+  - a black-holed server (`http://10.255.255.1`) aborts after ~10 s with “Couldn't reach
+    http://10.255.255.1. If it's on your local network, your browser may be blocking it. Allow
+    local network access for this site, or use an https address.”
 - Against a real Jellyfin 10.11 server: `/System/Info/Public` discovery works cross-origin and
   a bad password maps to “Wrong username or password.” (the fetch client preserves `ureq`'s
   4xx/5xx error shape). Successful sign-in against the user's server needs their credentials;

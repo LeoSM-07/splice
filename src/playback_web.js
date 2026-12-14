@@ -9,7 +9,9 @@
 // No tokens travel through here: the Rust side puts api_key= into every URL, since a media
 // element cannot send an Authorization header.
 
-const HLS_URL = 'https://cdn.jsdelivr.net/npm/hls.js@1.6.15/dist/hls.min.js';
+// `scripts/web-build.sh` vendors the pinned hls.js light build beside the app: same origin, no
+// runtime CDN dependency, and a strict CSP needs no third-party script-src entry.
+const HLS_URL = new URL('hls.light.min.js', document.baseURI).href;
 
 const players = new Map();
 let nextId = 1;
@@ -22,7 +24,6 @@ function ensureHls() {
         const script = document.createElement('script');
         script.src = HLS_URL;
         script.async = true;
-        script.crossOrigin = 'anonymous';
         script.onload = () => {
             if (globalThis.Hls) resolve(globalThis.Hls);
             else reject(new Error('hls.js loaded but exports no Hls'));
@@ -232,7 +233,7 @@ export function videoLoad(id, url, hls, start) {
         h.attachMedia(p.video);
     }).catch((err) => {
         if (p.disposed) return;
-        p.error = 'Could not load the HLS player from its CDN (' + (err && err.message ? err.message : err) + '). Check the network or a content blocker.';
+        p.error = 'Could not load the HLS player beside the app (hls.light.min.js: ' + (err && err.message ? err.message : err) + '). A stale deploy or a content blocker may be missing it.';
     });
 }
 

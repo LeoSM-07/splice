@@ -80,6 +80,40 @@ if [[ -n $rune_assets ]]; then
     cp "${rune_assets%/*}"/Inter-*.ttf "$out"/
 fi
 
+# hls.js: vendored beside the app, so playback has no runtime CDN dependency and a strict CSP
+# needs no third-party script origin. The light build carries the HLS/MSE path this player uses;
+# it is fetched once into a cache (target/ is gitignored) and its bytes are checked against the
+# pinned digest below every build. Bump both together when upgrading.
+hls_version=1.6.15
+hls_sha256=9467b9a3278bce740773e59423409a02fbcbb8dc668371f17198b18c2a1ab336
+hls_url="https://cdn.jsdelivr.net/npm/hls.js@$hls_version/dist/hls.light.min.js"
+hls_cache="${SPLICE_WEB_CACHE:-target/web-cache}/hls-$hls_version.light.min.js"
+
+sha256_file() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{print $1}'
+    else
+        shasum -a 256 "$1" | awk '{print $1}'
+    fi
+}
+
+if [[ ! -f $hls_cache ]] || [[ $(sha256_file "$hls_cache") != "$hls_sha256" ]]; then
+    if ! command -v curl >/dev/null 2>&1; then
+        echo "curl is needed once to fetch hls.js $hls_version" >&2
+        exit 2
+    fi
+    echo "Fetching hls.js $hls_version (light, minified)…"
+    mkdir -p "${hls_cache%/*}"
+    rm -f "$hls_cache"
+    curl -fsSL --retry 3 --connect-timeout 10 -o "$hls_cache" "$hls_url"
+    if [[ $(sha256_file "$hls_cache") != "$hls_sha256" ]]; then
+        rm -f "$hls_cache"
+        echo "hls.js did not match the pinned sha256; refusing to vendor it." >&2
+        exit 2
+    fi
+fi
+cp "$hls_cache" "$out/hls.light.min.js"
+
 cat > "$out/index.html" <<'HTML'
 <!doctype html>
 <html lang="en">
@@ -117,7 +151,7 @@ echo "Serve it (WebGPU needs localhost or HTTPS; the WebGL2 fallback is compiled
 echo "  python3 -m http.server $port --directory $out"
 echo "  open http://localhost:$port/"
 echo
-echo "Video uses the browser's decoder and Jellyfin HLS through hls.js; downloads are a desktop feature. See docs/web-mvp.md."
+echo "Video uses the browser's decoder and Jellyfin HLS through the vendored hls.js; downloads are a desktop feature. See docs/web-mvp.md."
 
 if $serve; then
     echo

@@ -165,6 +165,13 @@ pub(crate) fn describe(e: crate::http::Error) -> String {
     match e {
         crate::http::Error::Status(401) => "Wrong username or password.".into(),
         crate::http::Error::Status(code) => format!("The server answered {code}."),
+        // The browser's `fetch` path has a deadline; name the server and the likely cause, since
+        // Chrome's Local Network Access prompt is the usual reason a LAN address never answers.
+        #[cfg(target_arch = "wasm32")]
+        crate::http::Error::Timeout(server) => format!(
+            "Couldn't reach {server}. If it's on your local network, your browser may be blocking it. \
+             Allow local network access for this site, or use an https address."
+        ),
         crate::http::Error::Transport(t) => format!("Couldn't reach the server ({t})."),
     }
 }
