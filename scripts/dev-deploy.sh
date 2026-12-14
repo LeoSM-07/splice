@@ -82,7 +82,7 @@ TRANSFER_MS=$(( $(now) - T ))
 # ── Install and launch ────────────────────────────────────────────────────────────────
 echo "→ installing $REMOTE_APP"
 T=$(now)
-"$MESH" exec "$REMOTE" -e ZIP="$REMOTE_ZIP" -e STAMP="$STAMP" -s <<'REMOTE'
+"$MESH" exec "$REMOTE" --timeout 120 --no-stall -e ZIP="$REMOTE_ZIP" -e STAMP="$STAMP" -s <<'REMOTE'
 set -eu
 APP="/Applications/Splice Dev.app"
 ZIP=${ZIP:?}
