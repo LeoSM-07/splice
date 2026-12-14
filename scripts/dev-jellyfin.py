@@ -132,6 +132,316 @@ USERDATA = {
 # Most recently played first, as Continue Watching orders it.
 ORDER = [ALL_EPISODES["s1"][0]["Id"], ALL_EPISODES["s2"][1]["Id"], "m1"]
 
+# ── A varied, deterministic library for the filter bar ──────────────────────────────────────
+# The 12 handcrafted movies and 6 shows above stay as they are for Home / detail scenes; the
+# rest of the movies (1487 total) and shows (148 total) are generated deterministically with
+# varied genres, decades, scores, content ratings, runtimes, studios and 4K/HD/HDR streams, so
+# genre/year/rating/length/quality/studio filters all have something to chew on.
+
+GENRE_POOL = [
+    "Drama", "Comedy", "Horror", "Action", "Science Fiction", "Thriller", "Romance",
+    "Animation", "Documentary", "Mystery", "Adventure", "Fantasy", "Crime", "Family",
+    "Western", "History", "Music", "War",
+]
+STUDIO_POOL = [
+    "A24", "Neon", "Universal Pictures", "Warner Bros.", "Paramount Pictures", "Sony Pictures",
+    "Walt Disney Pictures", "20th Century Studios", "MUBI", "Criterion", "Lionsgate", "Focus Features",
+]
+NETWORK_POOL = ["HBO", "Netflix", "AMC", "FX", "BBC", "Apple TV+", "Showtime", "Hulu", "Prime Video", "Disney+"]
+ADJECTIVES = [
+    "Silent", "Last", "Hidden", "Burning", "Quiet", "Distant", "Golden", "Broken", "Midnight",
+    "Wandering", "Frozen", "Gentle", "Electric", "Hollow", "Scarlet", "Wandering", "Secret",
+    "Endless", "Fading", "Northern", "Paper", "Crimson", "Sleeping", "Restless", "Silver",
+    "Wild", "Forgotten", "Lonely", "Bright", "Velvet", "Iron", "Summer", "Winter", "Velvet",
+    "Crooked", "Perfect", "Strange", "Dusty", "Neon", "Pale",
+]
+NOUNS = [
+    "Harbor", "Garden", "City", "River", "Hotel", "Country", "Frontier", "Island", "Road",
+    "Mirror", "Promise", "Signal", "Season", "House", "Station", "Journey", "Wedding", "Letter",
+    "Mountain", "Forest", "Ocean", "Orchard", "Village", "Theater", "Kingdom", "Border",
+    "Summer", "Winter", "Echo", "Shadow", "Horizon", "Archive", "Garden", "Express", "Empire",
+    "Melody", "Theory", "Coast", "Valley", "Machine",
+]
+DECADE_WEIGHTS = (
+    [2020] * 30 + [2010] * 25 + [2000] * 18 + [1990] * 12
+    + [1980] * 8 + [1970] * 4 + [1960] * 2 + [1950] * 1
+)
+CONTENT_RATINGS = ["PG-13", "R", "PG", "G", "R", "PG-13", "R", "PG-13", "PG", "G", None]
+TV_RATINGS = ["TV-MA", "TV-14", "TV-PG", "TV-MA", "TV-14", "TV-G"]
+
+FAVORITES = set()
+
+
+def video_streams(height, hdr):
+    return [
+        {"Index": 0, "Type": "Video", "Codec": "hevc" if (height >= 2160 or hdr) else "h264",
+         "Width": int(round(height * 16 / 9)), "Height": height,
+         "VideoRange": "HDR" if hdr else "SDR", "VideoRangeType": "HDR10" if hdr else "SDR",
+         "IsDefault": True},
+        {"Index": 1, "Type": "Audio", "Codec": "aac", "Channels": 2, "Language": "eng", "IsDefault": True},
+    ]
+
+
+def studio(name):
+    return {"Name": name, "Id": "studio-" + re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")}
+
+
+def item_height(x):
+    height, hdr = 0, False
+    for st in x.get("MediaStreams") or []:
+        if st.get("Type") == "Video":
+            height = max(height, int(st.get("Height") or 0))
+            vt = str(st.get("VideoRangeType") or "").lower()
+            vr = str(st.get("VideoRange") or "").lower()
+            if vr == "hdr" or "hdr" in vt or "dovi" in vt or vt == "hlg":
+                hdr = True
+    return height, hdr
+
+
+# Fill in the handcrafted movies' optional filter fields without changing their identity.
+ORIGINAL_MOVIE_EXTRAS = {
+    "m1": ("Paramount Pictures", 1080, False, "PG-13", 7.9, "R"),
+    "m2": ("Warner Bros.", 2160, True, "R", 8.0, "R"),
+    "m3": ("Warner Bros.", 2160, True, "PG-13", 8.0, "PG-13"),
+    "m4": ("A24", 1080, False, "PG-13", 7.8, "PG-13"),
+    "m5": ("A24", 1080, False, "R", 7.4, "R"),
+    "m6": ("Criterion", 1080, False, "R", 7.6, "R"),
+    "m7": ("Focus Features", 1080, False, "R", 7.4, "R"),
+    "m8": ("A24", 1080, False, "PG-13", 7.1, "PG-13"),
+    "m9": ("MUBI", 1080, False, "PG", 7.9, "PG"),
+    "m10": ("MUBI", 1080, False, "R", 7.3, "R"),
+    "m11": ("A24", 1080, False, "R", 7.8, "R"),
+    "m12": ("A24", 1080, False, "PG-13", 7.4, "PG-13"),
+}
+for _i, _m in enumerate(MOVIES):
+    studio_name, height, hdr, content_rating, score, _ = ORIGINAL_MOVIE_EXTRAS[_m["Id"]]
+    _m.setdefault("OfficialRating", content_rating)
+    _m.setdefault("CommunityRating", score)
+    _m["Studios"] = [studio(studio_name)]
+    _m["MediaStreams"] = video_streams(height, hdr)
+    _m["DateCreated"] = f"2024-{(1 + _i % 12):02d}-{(1 + _i % 27):02d}T00:00:00Z"
+    _m["PremiereDate"] = f"{_m.get('ProductionYear') or 2000:04d}-{(1 + _i % 12):02d}-{(1 + _i % 27):02d}T00:00:00Z"
+
+# 1475 generated movies → 1487 total, so the "X of 1487 titles" header has the real scale.
+_gen_movies = []
+for _i in range(1475):
+    _a = _i % len(ADJECTIVES)
+    _n = (_i // len(ADJECTIVES)) % len(NOUNS)
+    _title = f"The {ADJECTIVES[_a]} {NOUNS[_n]}"
+    _decade = DECADE_WEIGHTS[_i % len(DECADE_WEIGHTS)]
+    _year = _decade + ((_i * 7 + _i // 3) % 10) if _decade != 2020 else 2020 + (_i % 6)
+    _genres = [GENRE_POOL[_i % len(GENRE_POOL)], GENRE_POOL[(_i * 5 + 3) % len(GENRE_POOL)]]
+    if _i % 3 == 0:
+        _third = GENRE_POOL[(_i * 11 + 7) % len(GENRE_POOL)]
+        if _third not in _genres:
+            _genres.append(_third)
+    _rating = CONTENT_RATINGS[_i % len(CONTENT_RATINGS)]
+    _score = round(5.0 + ((_i * 29) % 50) / 10.0, 1)
+    _len_bucket = _i % 10
+    if _len_bucket < 3:
+        _minutes = 76 + (_i % 14)          # 76–89 min
+    elif _len_bucket < 7:
+        _minutes = 92 + (_i % 27)          # 92–118 min
+    else:
+        _minutes = 124 + (_i % 55)         # 124–178 min
+    _ticks = _minutes * 60 * 10_000_000
+    if _i % 13 == 0:
+        _height, _hdr = 480, False
+    elif _i % 5 == 0:
+        _height, _hdr = 2160, True
+    elif _i % 7 == 0:
+        _height, _hdr = 1080, True
+    else:
+        _height, _hdr = 1080, False
+    _studios = [studio(STUDIO_POOL[_i % len(STUDIO_POOL)])]
+    if _i % 4 == 0:
+        _second = STUDIO_POOL[(_i * 3 + 5) % len(STUDIO_POOL)]
+        if _second != _studios[0]["Name"]:
+            _studios.append(studio(_second))
+    _extra = dict(
+        RunTimeTicks=_ticks, CommunityRating=_score,
+        Genres=_genres, Studios=_studios, MediaStreams=video_streams(_height, _hdr),
+        DateCreated=f"{2020 + (_i % 6):04d}-{(1 + _i % 12):02d}-{(1 + _i % 27):02d}T00:00:00Z",
+        PremiereDate=f"{_year:04d}-{(1 + _i % 12):02d}-{(1 + _i % 27):02d}T00:00:00Z",
+        Overview=f"{_title} — a sample title generated for the filter bar fixture.",
+    )
+    if _rating is not None:
+        _extra["OfficialRating"] = _rating
+    _gen_movies.append(item(f"m{len(MOVIES) + _i + 1}", "Movie", _title, _year, **_extra))
+    if _i % 9 == 0:
+        USERDATA[_gen_movies[-1]["Id"]] = (0, True)
+    elif _i % 17 == 0:
+        USERDATA[_gen_movies[-1]["Id"]] = (max(1, _ticks // 3), False)
+    if _i % 11 == 0:
+        FAVORITES.add(_gen_movies[-1]["Id"])
+MOVIES.extend(_gen_movies)
+USERDATA["m3"] = (0, True)
+USERDATA["m5"] = (0, True)
+USERDATA["m8"] = (0, True)
+for _fav in ("m1", "m4", "m9"):
+    FAVORITES.add(_fav)
+
+# Fill in the handcrafted shows' ratings, networks and scores.
+ORIGINAL_SERIES_EXTRAS = {
+    "s1": ("Apple TV+", "TV-MA", 8.7), "s2": ("FX", "TV-MA", 8.5), "s3": ("Disney+", "TV-14", 8.2),
+    "s4": ("Netflix", "TV-MA", 8.7), "s5": ("HBO", "TV-MA", 7.8), "s6": ("Showtime", "TV-MA", 8.8),
+}
+for _s in SERIES:
+    _network, _rating, _score = ORIGINAL_SERIES_EXTRAS[_s["Id"]]
+    _s.setdefault("OfficialRating", _rating)
+    _s.setdefault("CommunityRating", _score)
+    _s["Studios"] = [studio(_network)]
+    _s["DateCreated"] = "2023-06-15T00:00:00Z"
+    _s["PremiereDate"] = f"{_s.get('ProductionYear') or 2000:04d}-01-10T00:00:00Z"
+FAVORITES.add("s1")
+USERDATA["s3"] = (0, True)
+
+# 142 generated shows → 148 total.
+_gen_series = []
+for _i in range(142):
+    _a = _i % len(ADJECTIVES)
+    _n = (_i // len(ADJECTIVES)) % len(NOUNS)
+    _title = f"{ADJECTIVES[_a]} {NOUNS[_n]}"
+    _decade = DECADE_WEIGHTS[_i % len(DECADE_WEIGHTS)]
+    _year = _decade + ((_i * 3 + _i // 2) % 10) if _decade != 2020 else 2020 + (_i % 6)
+    _status = "Continuing" if _i % 4 != 0 else "Ended"
+    _genres = [GENRE_POOL[_i % len(GENRE_POOL)], GENRE_POOL[(_i * 5 + 2) % len(GENRE_POOL)]]
+    _extra = dict(
+        Status=_status, EndDate=f"{_year + 1}-05-01T00:00:00.0000000Z",
+        CommunityRating=round(6.0 + ((_i * 23) % 36) / 10.0, 1),
+        OfficialRating=TV_RATINGS[_i % len(TV_RATINGS)], Genres=_genres,
+        Studios=[studio(NETWORK_POOL[_i % len(NETWORK_POOL)])], ChildCount=1 + _i % 4,
+        DateCreated=f"{2020 + (_i % 6):04d}-{(1 + _i % 12):02d}-{(1 + _i % 27):02d}T00:00:00Z",
+        PremiereDate=f"{_year:04d}-{(1 + _i % 12):02d}-{(1 + _i % 27):02d}T00:00:00Z",
+        Overview=f"{_title} — a sample show generated for the filter bar fixture.",
+    )
+    _gen_series.append(item(f"s{len(SERIES) + _i + 1}", "Series", _title, _year, **_extra))
+    if _i % 7 == 0:
+        FAVORITES.add(_gen_series[-1]["Id"])
+    if _i % 5 == 0:
+        USERDATA[_gen_series[-1]["Id"]] = (0, True)
+SERIES.extend(_gen_series)
+
+# Query helpers that mirror Jellyfin's `/Items` filters and sorts for the fixture.
+def qarg(query, name, default=None):
+    for k, v in query.items():
+        if k.lower() == name.lower():
+            return v[0] if v else default
+    return default
+
+
+def qbool(query, name):
+    raw = qarg(query, name)
+    if raw is None or raw == "":
+        return None
+    return str(raw).lower() == "true"
+
+
+def split_pipe(raw):
+    if not raw:
+        return []
+    if "|" in raw:
+        return [p.strip() for p in raw.split("|") if p.strip()]
+    return [p.strip() for p in raw.split(",") if p.strip()]
+
+
+def split_comma(raw):
+    if not raw:
+        return []
+    return [p.strip() for p in raw.split(",") if p.strip()]
+
+
+def query_items(pool, query):
+    genres = [g.lower() for g in split_pipe(qarg(query, "genres"))]
+    years = set(int(y) for y in split_comma(qarg(query, "years")) if y.lstrip("-").isdigit())
+    ratings = [r.lower() for r in split_pipe(qarg(query, "officialratings"))]
+    min_cr_raw = qarg(query, "mincommunityrating")
+    min_cr = float(min_cr_raw) if min_cr_raw not in (None, "") else None
+    filters = [f.lower() for f in split_comma(qarg(query, "filters"))]
+    is_played = qbool(query, "isplayed")
+    is_favorite = qbool(query, "isfavorite")
+    is_4k = qbool(query, "is4k")
+    is_hd = qbool(query, "ishd")
+    studios = [s.lower() for s in split_pipe(qarg(query, "studios"))]
+    statuses = [s.lower() for s in split_comma(qarg(query, "seriesstatus"))]
+
+    matched = []
+    for x in pool:
+        with LOCK:
+            pos, played = USERDATA.get(x["Id"], (0, False))
+        fav = x["Id"] in FAVORITES
+        xgenres = [g.lower() for g in x.get("Genres", [])]
+        if genres and not any(g in xgenres for g in genres):
+            continue
+        if years and x.get("ProductionYear") not in years:
+            continue
+        if ratings and (x.get("OfficialRating") or "").lower() not in ratings:
+            continue
+        if min_cr is not None and (x.get("CommunityRating") or 0) < min_cr:
+            continue
+        if is_played is not None and played != is_played:
+            continue
+        if is_favorite is not None and fav != is_favorite:
+            continue
+        ok = True
+        for tok in filters:
+            if tok in ("isunplayed", "unplayed") and played:
+                ok = False
+            elif tok == "isplayed" and not played:
+                ok = False
+            elif tok == "isresumable" and not (pos > 0 and not played):
+                ok = False
+            elif tok == "isfavorite" and not fav:
+                ok = False
+        if not ok:
+            continue
+        height, _hdr = item_height(x)
+        if is_4k is not None and (height >= 2160) != is_4k:
+            continue
+        if is_hd is not None and (height >= 720) != is_hd:
+            continue
+        if studios:
+            xstudios = [(st.get("Name") or "").lower() for st in x.get("Studios", [])]
+            if not any(s in xstudios for s in studios):
+                continue
+        if statuses and (x.get("Status") or "").lower() not in statuses:
+            continue
+        matched.append(x)
+
+    sort_by = (qarg(query, "sortby") or "SortName").split(",")[0].strip().lower()
+    order = (qarg(query, "sortorder") or "Ascending").split(",")[0].strip().lower()
+    def sort_key(x):
+        if sort_by in ("sortname", "name"):
+            v = x["Name"].lower()
+        elif sort_by == "datecreated":
+            v = x.get("DateCreated") or ""
+        elif sort_by in ("premieredate", "startdate"):
+            v = x.get("PremiereDate") or ""
+        elif sort_by == "communityrating":
+            v = float(x.get("CommunityRating") or 0)
+        elif sort_by == "runtime":
+            v = int(x.get("RunTimeTicks") or 0)
+        elif sort_by == "productionyear":
+            v = int(x.get("ProductionYear") or 0)
+        else:
+            v = x["Name"].lower()
+        return (v, x["Id"])
+    if sort_by == "random":
+        import random
+        matched.sort(key=lambda x: x["Id"])
+        random.Random(len(matched)).shuffle(matched)
+    else:
+        matched.sort(key=sort_key, reverse=(order == "descending"))
+
+    total = len(matched)
+    start_raw = qarg(query, "startindex")
+    start = int(start_raw) if start_raw not in (None, "") else 0
+    limit_raw = qarg(query, "limit")
+    limit = int(limit_raw) if limit_raw not in (None, "") else 0
+    page_items = matched[start:start + limit] if limit > 0 else matched[start:]
+    return page_items, total
+
+
 def find(item_id):
     for x in MOVIES + SERIES:
         if x["Id"] == item_id:
@@ -148,7 +458,7 @@ def ud(x):
     with LOCK:
         pos, played = USERDATA.get(x["Id"], (0, False))
     total = x.get("RunTimeTicks") or CLIP_TICKS
-    x["UserData"] = {"Played": played, "IsFavorite": False, "PlaybackPositionTicks": pos}
+    x["UserData"] = {"Played": played, "IsFavorite": x["Id"] in FAVORITES, "PlaybackPositionTicks": pos}
     if pos and total:
         x["UserData"]["PlayedPercentage"] = round(100.0 * pos / total, 1)
     return x
@@ -446,11 +756,29 @@ class Handler(BaseHTTPRequestHandler):
                 {"Id": "lib-movies", "Name": "Movies", "CollectionType": "movies"},
                 {"Id": "lib-shows", "Name": "Shows", "CollectionType": "tvshows"},
             ]})
+        if path in ("/Items/Filters", "/Items/Filters2"):
+            parent = qarg(query, "parentid")
+            types = (qarg(query, "includeitemtypes") or "").lower()
+            if parent == "lib-movies" or (not parent and "movie" in types):
+                pool = MOVIES
+            elif parent == "lib-shows" or (not parent and "series" in types):
+                pool = SERIES
+            else:
+                pool = MOVIES + SERIES
+            genres = sorted({g for x in pool for g in x.get("Genres", [])}, key=str.lower)
+            ratings = sorted({x["OfficialRating"] for x in pool if x.get("OfficialRating")}, key=str.lower)
+            years = sorted({x["ProductionYear"] for x in pool if x.get("ProductionYear")})
+            if path == "/Items/Filters2":
+                return self.send_json({"Genres": [{"Name": g, "Id": f"genre-{i}"} for i, g in enumerate(genres)], "Tags": []})
+            return self.send_json({"Genres": genres, "OfficialRatings": ratings, "Years": years, "Tags": []})
         if path == "/Items":
-            if query.get("ParentId", [None])[0] == "lib-movies":
-                return self.send_json({"Items": uds(MOVIES), "TotalRecordCount": len(MOVIES)})
-            if query.get("ParentId", [None])[0] == "lib-shows":
-                return self.send_json({"Items": SERIES, "TotalRecordCount": len(SERIES)})
+            parent = qarg(query, "parentid")
+            if parent == "lib-movies":
+                page_items, total = query_items(MOVIES, query)
+                return self.send_json({"Items": uds(page_items), "TotalRecordCount": total})
+            if parent == "lib-shows":
+                page_items, total = query_items(SERIES, query)
+                return self.send_json({"Items": uds(page_items), "TotalRecordCount": total})
             term = (query.get("searchTerm") or [""])[0].lower()
             hits = [x for x in MOVIES + SERIES if term in x["Name"].lower()]
             if not term:

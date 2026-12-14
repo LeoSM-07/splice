@@ -226,6 +226,7 @@ pub fn run() {
         setup: Some(|s, waker| {
             s.waker = Some(waker.clone());
             s.search.set_waker(waker.clone());
+            s.filters.set_waker(waker.clone());
             s.image_cache(Some(waker));
             s.start_image_pool();
             #[cfg(not(target_arch = "wasm32"))]

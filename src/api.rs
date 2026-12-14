@@ -456,14 +456,176 @@ pub fn libraries(s: &Session) -> Result<Vec<Library>, String> {
     }).collect())
 }
 
-/// One page of a library's movies or series: (items, total). `limit` 0 means a normal page.
-pub fn library_page(s: &Session, lib: &Library, start: usize, limit: usize) -> Result<(Vec<Item>, usize), String> {
+/// The server-side part of a library grid query: every filter Jellyfin's `/Items` endpoint
+/// understands. Filters the server can't express (runtime, HDR, random order) are layered on
+/// top in `filters` from the lightweight index.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LibraryQuery {
+    pub genres: Vec<String>,
+    pub years: Vec<u32>,
+    pub official_ratings: Vec<String>,
+    pub min_community_rating: Option<u8>,
+    /// Jellyfin `Filters` tokens, comma-delimited: IsUnplayed, IsResumable, …
+    pub filters: Vec<&'static str>,
+    pub is_played: Option<bool>,
+    pub is_favorite: Option<bool>,
+    pub is_4k: Option<bool>,
+    pub is_hd: Option<bool>,
+    pub studios: Vec<String>,
+    /// Jellyfin `SeriesStatus` values, comma-delimited: Continuing, Ended.
+    pub series_status: Vec<&'static str>,
+    pub sort_by: &'static str,
+    pub sort_order: &'static str,
+}
+
+/// Percent-encodes a query value (unreserved RFC 3986 characters stay literal).
+fn enc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// One page of a library's movies or series matching `q`: (items, total matching). Counts the
+/// full server-side match before paging, so `total` is the filtered total.
+pub fn library_items(s: &Session, lib: &Library, q: &LibraryQuery, start: usize, limit: usize) -> Result<(Vec<Item>, usize), String> {
+    let ty = if lib.kind == "movies" { "Movie" } else { "Series" };
+    let sort_by = if q.sort_by.is_empty() { "SortName" } else { q.sort_by };
+    let sort_order = if q.sort_order.is_empty() { "Ascending" } else { q.sort_order };
+    let mut path = format!(
+        "/Items?userId={}&ParentId={}&IncludeItemTypes={ty}&Recursive=true&SortBy={sort_by}&SortOrder={sort_order}&StartIndex={start}&Limit={limit}&{FIELDS}",
+        enc(&s.user_id), enc(&lib.id)
+    );
+    let mut push = |key: &str, value: String| {
+        if value.is_empty() { return; }
+        path.push('&');
+        path.push_str(key);
+        path.push('=');
+        path.push_str(&value);
+    };
+    // Jellyfin's binders: Genres/OfficialRatings/Studios are pipe-delimited; Years,
+    // Filters and SeriesStatus are comma-delimited.
+    push("Genres", if q.genres.is_empty() { String::new() } else { enc(&q.genres.join("|")) });
+    push("Years", if q.years.is_empty() { String::new() } else { enc(&q.years.iter().map(|y| y.to_string()).collect::<Vec<_>>().join(",")) });
+    push("OfficialRatings", if q.official_ratings.is_empty() { String::new() } else { enc(&q.official_ratings.join("|")) });
+    push("MinCommunityRating", q.min_community_rating.map(|v| v.to_string()).unwrap_or_default());
+    push("Filters", if q.filters.is_empty() { String::new() } else { enc(&q.filters.join(",")) });
+    push("IsPlayed", q.is_played.map(|b| b.to_string()).unwrap_or_default());
+    push("IsFavorite", q.is_favorite.map(|b| b.to_string()).unwrap_or_default());
+    push("Is4K", q.is_4k.map(|b| b.to_string()).unwrap_or_default());
+    push("IsHd", q.is_hd.map(|b| b.to_string()).unwrap_or_default());
+    push("Studios", if q.studios.is_empty() { String::new() } else { enc(&q.studios.join("|")) });
+    push("SeriesStatus", if q.series_status.is_empty() { String::new() } else { enc(&q.series_status.join(",")) });
+    let v = get(s, &path)?;
+    Ok((items(&v), v["TotalRecordCount"].as_u64().unwrap_or(0) as usize))
+}
+
+/// The values a library's filters can pick from (Jellyfin's legacy `/Items/Filters` facets).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LibraryFacets {
+    #[serde(default)]
+    pub genres: Vec<String>,
+    #[serde(default)]
+    pub official_ratings: Vec<String>,
+    #[serde(default)]
+    pub years: Vec<u32>,
+}
+
+/// `/Items/Filters`: the genres, content ratings and production years present in a library.
+pub fn library_facets(s: &Session, lib: &Library) -> Result<LibraryFacets, String> {
     let ty = if lib.kind == "movies" { "Movie" } else { "Series" };
     let v = get(s, &format!(
-        "/Items?userId={}&ParentId={}&IncludeItemTypes={ty}&Recursive=true&SortBy=SortName&SortOrder=Ascending&StartIndex={start}&Limit={}&{FIELDS}",
-        s.user_id, lib.id, if limit == 0 { page() } else { limit }
+        "/Items/Filters?userId={}&ParentId={}&IncludeItemTypes={ty}&Recursive=true",
+        enc(&s.user_id), enc(&lib.id)
     ))?;
-    Ok((items(&v), v["TotalRecordCount"].as_u64().unwrap_or(0) as usize))
+    let strings = |key: &str| -> Vec<String> {
+        let mut out: Vec<String> = v[key].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from)).collect()).unwrap_or_default();
+        out.sort_by_key(|s| s.to_lowercase());
+        out.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        out
+    };
+    let mut years: Vec<u32> = v["Years"].as_array().map(|a| a.iter().filter_map(|x| x.as_u64().map(|n| n as u32).or_else(|| x.as_str().and_then(|s| s.parse().ok()))).filter(|y| *y > 0).collect()).unwrap_or_default();
+    years.sort_unstable();
+    years.dedup();
+    Ok(LibraryFacets { genres: strings("Genres"), official_ratings: strings("OfficialRatings"), years })
+}
+
+/// One library item's lightweight index record: everything the filters need that a plain
+/// `/Items` page doesn't carry in the query params (runtime, resolution, HDR, studios).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct IndexRow {
+    pub id: String,
+    /// Runtime in whole seconds (RunTimeTicks / 10^7).
+    #[serde(default)]
+    pub runtime: u64,
+    /// Largest video stream height in pixels (0 when unknown).
+    #[serde(default)]
+    pub height: u32,
+    /// Any video stream is HDR (HDR10/HLG/Dolby Vision/…).
+    #[serde(default)]
+    pub hdr: bool,
+    #[serde(default)]
+    pub studios: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LibIndex {
+    pub rows: std::collections::HashMap<String, IndexRow>,
+}
+
+fn is_hdr_type(kind: &str) -> bool {
+    let k = kind.to_ascii_lowercase();
+    k.contains("hdr") || k.contains("dovi") || k == "hlg"
+}
+
+/// The whole library's lightweight index, fetched once and cached: ids + runtime + video
+/// resolution/HDR + studios, with no images or user data.
+pub fn library_index(s: &Session, lib: &Library) -> Result<LibIndex, String> {
+    let ty = if lib.kind == "movies" { "Movie" } else { "Series" };
+    let v = get(s, &format!(
+        "/Items?userId={}&ParentId={}&IncludeItemTypes={ty}&Recursive=true&SortBy=SortName&SortOrder=Ascending&Fields=RunTimeTicks,Studios,MediaStreams&EnableImages=false&EnableUserData=false",
+        enc(&s.user_id), enc(&lib.id)
+    ))?;
+    let list = v.get("Items").unwrap_or(&v).as_array().cloned().unwrap_or_default();
+    let mut rows = std::collections::HashMap::with_capacity(list.len());
+    for x in &list {
+        let id = x["Id"].as_str().unwrap_or_default().to_string();
+        if id.is_empty() { continue; }
+        let runtime = x["RunTimeTicks"].as_u64().unwrap_or(0) / 10_000_000;
+        let mut height = x["Height"].as_u64().unwrap_or(0) as u32;
+        let mut hdr = false;
+        let streams = x["MediaStreams"].as_array()
+            .or_else(|| x["MediaSources"][0]["MediaStreams"].as_array());
+        if let Some(streams) = streams {
+            for st in streams {
+                if st["Type"].as_str() == Some("Video") {
+                    height = height.max(st["Height"].as_u64().unwrap_or(0) as u32);
+                    let range = st["VideoRange"].as_str().unwrap_or("");
+                    let range_type = st["VideoRangeType"].as_str().unwrap_or("");
+                    if range.eq_ignore_ascii_case("HDR") || is_hdr_type(range_type) { hdr = true; }
+                }
+            }
+        }
+        let studios: Vec<String> = x["Studios"].as_array().map(|a| {
+            let mut out: Vec<String> = a.iter().filter_map(|st| st["Name"].as_str().filter(|n| !n.is_empty()).map(String::from)).collect();
+            out.sort_by_key(|s| s.to_lowercase());
+            out.dedup();
+            out
+        }).unwrap_or_default();
+        rows.insert(id.clone(), IndexRow { id, runtime, height, hdr, studios });
+    }
+    Ok(LibIndex { rows })
+}
+
+/// One page of a library's movies or series in the default order (Title ascending).
+#[allow(dead_code)]
+pub fn library_page(s: &Session, lib: &Library, start: usize, limit: usize) -> Result<(Vec<Item>, usize), String> {
+    let q = LibraryQuery { sort_by: "SortName", sort_order: "Ascending", ..Default::default() };
+    library_items(s, lib, &q, start, if limit == 0 { page() } else { limit })
 }
 
 /// `kind` is Primary, Backdrop or Logo; `width` in pixels.

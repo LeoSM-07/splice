@@ -3,6 +3,7 @@ mod cache;
 mod card_menu;
 mod changelog;
 mod edition;
+mod filters;
 // Downloads (files on disk, offline playback, the Downloads page) are the macOS app's. The web
 // and iOS builds have none of it: the modules are compiled out there and the shared UI asks
 // [`DOWNLOADS`] before it offers any of it.
@@ -92,10 +93,10 @@ pub enum Screen { Server, Login, Main, Profiles, Servers }
 
 pub type Rows = Vec<(String, Vec<Item>)>;
 
-pub struct Grid { pub items: Vec<Item>, pub total: usize, pub more: Option<Load<()>> }
+pub struct Grid { pub items: Vec<Item>, pub total: usize, pub more: Option<Load<()>>, pub query: String }
 
 #[derive(serde::Serialize, serde::Deserialize)]
-struct GridCache { items: Vec<Item>, total: usize }
+pub(crate) struct GridCache { pub(crate) items: Vec<Item>, pub(crate) total: usize }
 
 /// The open detail page: a movie or series, laid over the browse view (which stays mounted,
 /// so its scroll position survives Back).
@@ -273,6 +274,8 @@ pub struct State {
     /// Picked library per kind ("movies" / "tvshows").
     pub picked: HashMap<&'static str, String>,
     pub grids: HashMap<String, Load<Grid>>,
+    /// Library filter bar state: remembered filter sets, options/index, query cache and popover.
+    pub filters: filters::Filters,
     /// Per library: whether its grid's scroll viewport is within ~1.5 screens of the end.
     near_end: HashMap<String, bool>,
     /// Memory caches behind the detail page, so reopening shows at once.
@@ -366,6 +369,7 @@ impl State {
             libs: None,
             picked: HashMap::new(),
             grids: HashMap::new(),
+            filters: filters::Filters::new(),
             near_end: HashMap::new(),
             infos: HashMap::new(),
             seasons: HashMap::new(),
@@ -761,6 +765,7 @@ pub(crate) fn clear(s: &mut State) {
     s.home = None;
     s.libs = None;
     s.grids.clear();
+    s.filters.reset();
     s.near_end.clear();
     s.infos.clear();
     s.seasons.clear();
@@ -799,8 +804,10 @@ pub fn open_tab(s: &mut State, tab: Tab) {
     // Offline, Downloads is the whole app: a tab shortcut or a stray pick can't leave the shell.
     let tab = if crate::DOWNLOADS && s.offline { Tab::Downloads } else { tab };
     s.tab = tab;
+    s.filters.close_ui();
     plaque_close(s);
     s.palette = None;
+    s.filters.close_ui();
     s.nav_search.open = false;
     s.nav_search.search.waiting = false;
     if s.session.is_none() { return; }
@@ -928,54 +935,19 @@ pub fn current_library(s: &State) -> Option<Library> {
 }
 
 pub fn pick_library(s: &mut State, id: String) {
+    s.filters.close_ui();
     s.picked.insert(kind(s.tab), id);
     load_grid(s, false);
 }
 
-/// The current library's grid: memory, else disk, then refreshed as far as it was scrolled.
+/// The current library's grid: filter options/index, memory cache, else disk, then refreshed as
+/// far as it was scrolled.
 fn load_grid(s: &mut State, force: bool) {
     if s.offline { return; }
     let Some(lib) = current_library(s) else { return };
-    let id = lib.id.clone();
-    let key = format!("grid-{id}");
-    if !matches!(s.grids.get(&id), Some(Load::Ready(_))) {
-        let cached = s.cached::<GridCache>(&key);
-        if let Some(c) = &cached { s.want_images(&c.items); }
-        s.grids.insert(id.clone(), match cached {
-            Some(c) => Load::Ready(Grid { items: c.items, total: c.total, more: None }),
-            None => Load::Loading,
-        });
-    }
-    // Not while a page is on its way: the two answers would race.
-    if let Some(Load::Ready(g)) = s.grids.get(&id) && matches!(g.more, Some(Load::Loading)) { return; }
-    let shown = match s.grids.get(&id) { Some(Load::Ready(g)) => g.items.len(), _ => 0 };
-    let limit = shown.max(api::page());
-    s.revalidate(key, force, move |ss| {
-        let (items, total) = api::library_page(ss, &lib, 0, limit)?;
-        Ok(GridCache { items, total })
-    }, move |s, r| {
-        match r {
-            Ok(fresh) => {
-                s.want_images(&fresh.items);
-                match s.grids.get_mut(&id) {
-                    Some(Load::Ready(g)) => {
-                        // Keep pages that arrived while this was on its way.
-                        let seen: HashSet<&str> = fresh.items.iter().map(|i| i.id.as_str()).collect();
-                        let tail: Vec<Item> = g.items.iter().skip(fresh.items.len()).filter(|i| !seen.contains(i.id.as_str())).cloned().collect();
-                        let mut items = fresh.items;
-                        items.extend(tail);
-                        if items != g.items || g.total != fresh.total.max(items.len()) {
-                            g.total = fresh.total.max(items.len());
-                            g.items = items;
-                        }
-                    }
-                    _ => { s.grids.insert(id.clone(), Load::Ready(Grid { total: fresh.total, items: fresh.items, more: None })); }
-                }
-            }
-            Err(e) => if !matches!(s.grids.get(&id), Some(Load::Ready(_))) { s.grids.insert(id.clone(), Load::Failed(e)); },
-        }
-        keep_filling(s, &id);
-    });
+    #[cfg(not(target_os = "ios"))]
+    crate::filters::ensure(s, &lib, force);
+    crate::filters::load(s, &lib, force);
 }
 
 /// The grid's viewport reports whether its end is near; near means fetch the next page.
@@ -994,35 +966,7 @@ fn keep_filling(s: &mut State, lib: &str) {
 }
 
 pub fn load_more(s: &mut State) {
-    if s.offline { return; }
-    let (Some(lib), Some(session)) = (current_library(s), s.session.clone()) else { return };
-    let Some(Load::Ready(g)) = s.grids.get_mut(&lib.id) else { return };
-    // A failed page waits for its Retry press instead of refetching on every report.
-    if matches!(g.more, Some(Load::Loading) | Some(Load::Failed(_))) || g.items.len() >= g.total { return; }
-    g.more = Some(Load::Loading);
-    let (start, id) = (g.items.len(), lib.id.clone());
-    s.run(move || api::library_page(&session, &lib, start, 0), move |s, r| {
-        if let Ok((items, _)) = &r { s.want_images(items); }
-        let store = s.store.clone();
-        let Some(Load::Ready(g)) = s.grids.get_mut(&id) else { return };
-        match r {
-            Ok((items, total)) => {
-                // Skip anything already shown if the library shifted between pages.
-                let seen: HashSet<String> = g.items.iter().map(|i| i.id.clone()).collect();
-                g.items.extend(items.into_iter().filter(|i| !seen.contains(&i.id)));
-                g.total = if g.items.len() < total { total } else { g.items.len() };
-                g.more = None;
-                // The next launch shows as much as was scrolled to.
-                if let Some(store) = store {
-                    let snap = GridCache { items: g.items.clone(), total: g.total };
-                    let key = format!("grid-{id}");
-                    crate::task::spawn("cache", move || store.write(&key, &snap));
-                }
-            }
-            Err(e) => { g.more = Some(Load::Failed(e)); return; }
-        }
-        keep_filling(s, &id);
-    });
+    crate::filters::load_more(s);
 }
 
 pub fn retry_more(s: &mut State) {
@@ -1412,6 +1356,12 @@ fn poll(s: &mut State, _: f64, tx: &mut rune::Tx) -> bool {
     // The toast's own deadlines and the player's speed pill both expire on the app clock.
     let mut changed = toast::tick(s, tx);
     changed |= playback::tick(s, tx);
+    if let Some(ans) = s.filters.take_answer() {
+        if crate::filters::poll_answer(s, ans) {
+            tx.animated();
+            changed = true;
+        }
+    }
     let Some((term, result)) = s.search.take() else { return changed };
     // A search that couldn't reach the server is an outage noticed immediately: the shell swaps
     // to Downloads (and either search closes) on the same animated commit.
@@ -1900,6 +1850,7 @@ fn run_desktop() {
         setup: Some(|s, waker| {
             s.waker = Some(waker.clone());
             s.search.set_waker(waker.clone());
+            s.filters.set_waker(waker.clone());
             s.image_cache(Some(waker));
             s.start_image_pool();
             #[cfg(not(target_arch = "wasm32"))]
@@ -1968,6 +1919,9 @@ fn run_desktop() {
                 s.palette = Some(Palette { search: Search::new(), sel: 0 });
             }),
             ("movies", |s| { scene_session(s); open_tab(s, Tab::Movies); }),
+            // The Movies grid loaded synchronously, then left on the normal async path so a
+            // realtime script can exercise filter queries, debounce and the grid animation.
+            ("movies-async", |s| { scene_session(s); open_tab(s, Tab::Movies); s.sync = false; }),
             ("shows", |s| { scene_session(s); open_tab(s, Tab::Shows); }),
             ("detail-movie", |s| {
                 scene_session(s);
