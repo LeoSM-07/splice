@@ -107,7 +107,7 @@ impl Presentation {
 #[cfg(not(target_os = "ios"))]
 struct Published {
     pres: Presentation,
-    at: std::time::Instant,
+    at: rune::time::Instant,
 }
 
 #[cfg(not(target_os = "ios"))]
@@ -115,9 +115,9 @@ struct Shared {
     /// Whether the platform hold (IOKit assertion / wake lock) is currently requested.
     wake_held: bool,
     /// When a buffering stall began while a hold was held.
-    buffering_since: Option<std::time::Instant>,
+    buffering_since: Option<rune::time::Instant>,
     /// Deadline of the buffering grace, for [`tick`] to schedule a wake.
-    wake_at: Option<std::time::Instant>,
+    wake_at: Option<rune::time::Instant>,
     last: Option<Published>,
 }
 
@@ -249,7 +249,7 @@ pub fn sync(s: &mut State) {
         #[cfg(target_arch = "wasm32")]
         if let Some(p) = &mut pres { p.artwork_ready = p.artwork_url.is_some(); }
 
-        let now = std::time::Instant::now();
+        let now = rune::time::Instant::now();
         let mut st = shared();
 
         // Display sleep / wake lock: held only while actively playing, with a short grace for
@@ -316,10 +316,10 @@ pub fn tick(s: &mut State, tx: &mut Tx) {
             WAKE_PENDING.store(false, std::sync::atomic::Ordering::Relaxed);
             return;
         };
-        let now = std::time::Instant::now();
+        let now = rune::time::Instant::now();
         if now >= at { sync(s); }
         if let Some(at) = shared().wake_at {
-            let now = std::time::Instant::now();
+            let now = rune::time::Instant::now();
             if at > now { tx.wake_after_key(WAKE_KEY, at - now); }
         }
     }
