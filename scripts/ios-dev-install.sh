@@ -240,12 +240,32 @@ step "device: $DEV_NAME ($UDID)"
 # keychain prompt of a deploy comes from the single codesign call further down.
 step "finding the Apple Development identity"
 IDENTITIES="$(security find-identity -v -p codesigning 2>/dev/null || true)"
-IDENTITY_LINE="$(
-  printf '%s\n' "$IDENTITIES" | grep -F "Apple Development" | grep -F "($TEAM_ID)" | head -1
-)"
-[ -n "$IDENTITY_LINE" ] || IDENTITY_LINE="$(
-  printf '%s\n' "$IDENTITIES" | grep -F "Apple Development" | head -1
-)"
+
+# The parenthesised value in "Apple Development: Name (XXXXXXXXXX)" is the certificate's own ID,
+# not the team, so the certificate's subject OU is what identifies the team. Reading a
+# certificate never touches its private key.
+cert_team() {
+  security find-certificate -c "$1" -p 2>/dev/null \
+    | openssl x509 -noout -subject -nameopt sep_multiline 2>/dev/null \
+    | sed -n 's/^ *OU=//p' | head -1 || true
+}
+
+# Prefer a certificate from this team; fall back to the first Apple Development one so the
+# message below can name it. Guarded against an empty list, which is not an error here.
+IDENTITY_LINE=""
+FALLBACK_LINE=""
+while IFS= read -r LINE; do
+  [ -n "$LINE" ] || continue
+  LINE_CN="$(printf '%s\n' "$LINE" | sed -n 's/.*"\(.*\)".*/\1/p')"
+  if [ -z "$FALLBACK_LINE" ]; then FALLBACK_LINE="$LINE"; fi
+  if [ "$(cert_team "$LINE_CN")" = "$TEAM_ID" ]; then
+    IDENTITY_LINE="$LINE"
+    break
+  fi
+done <<EOF
+$(printf '%s\n' "$IDENTITIES" | grep -F "Apple Development" || true)
+EOF
+[ -n "$IDENTITY_LINE" ] || IDENTITY_LINE="$FALLBACK_LINE"
 if [ -z "$IDENTITY_LINE" ]; then
   printf 'error: no Apple Development certificate is available to code signing on this Mac.\n' >&2
   printf '  Open Xcode > Settings > Accounts, select team %s, and use Manage Certificates > + > Apple Development.\n' "$TEAM_ID" >&2
@@ -255,10 +275,10 @@ fi
 # The hash is unambiguous; the common name is only for the messages and the summary.
 IDENTITY_HASH="$(printf '%s\n' "$IDENTITY_LINE" | awk '{print $2}')"
 IDENTITY="$(printf '%s\n' "$IDENTITY_LINE" | sed -n 's/.*"\(.*\)".*/\1/p')"
-case "$IDENTITY" in
-  *"($TEAM_ID)") ;;
-  *) note "note: $IDENTITY is not marked as team $TEAM_ID; signing will fail if the profile is for that team" ;;
-esac
+IDENTITY_TEAM="$(cert_team "$IDENTITY")"
+if [ "$IDENTITY_TEAM" != "$TEAM_ID" ]; then
+  note "note: $IDENTITY belongs to team ${IDENTITY_TEAM:-unknown}, not $TEAM_ID; signing will fail if the profile is for $TEAM_ID"
+fi
 note "$IDENTITY"
 
 # ── Provisioning profile ─────────────────────────────────────────────────────────────
