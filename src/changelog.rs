@@ -1,0 +1,206 @@
+//! The "What's new" sheet: the embedded `CHANGELOG.md`, parsed into releases, and the small bit of
+//! state that decides whether it opens by itself.
+//!
+//! The release that last opened Splice is kept beside the app's other saved state (`store`: a
+//! file in the support directory on the desktop, `localStorage` in a browser). On launch a
+//! version older than the running one opens the sheet with every release newer than it, newest
+//! first; a fresh install only records the running version, so a first launch stays quiet. The
+//! palette's "What's New…" reopens every release without touching what was recorded.
+
+use crate::State;
+use rune::{El, el, row, text};
+use rune_kit_core::{Button, ButtonVariant, Dialog, Kit};
+
+/// The changelog, embedded at build time. The parser understands exactly what this file does:
+/// `## X.Y.Z` headings (a date after the version is shown, no date is fine) and `- ` bullets.
+const SOURCE: &str = include_str!("../CHANGELOG.md");
+
+/// Where the last version that opened Splice is stored, next to `profiles.json`.
+const KEY: &str = "whats-new";
+
+/// The running build's version, which is what the sheet records when it closes.
+pub fn current() -> &'static str { env!("CARGO_PKG_VERSION") }
+
+/// One release's section of the changelog.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Section {
+    pub version: String,
+    /// Whatever followed the version on its heading (`2026-12-13`), shown beside it.
+    pub date: Option<String>,
+    pub items: Vec<String>,
+}
+
+/// The open sheet: the releases it shows, newest first.
+pub struct Open {
+    pub sections: Vec<Section>,
+}
+
+/// A `major.minor.patch` with an optional pre-release tail, just enough to know which is newer.
+/// `release` is false for a pre-release, so `0.3.0-beta` sorts before `0.3.0`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Version {
+    core: [u64; 3],
+    release: bool,
+}
+
+fn version(text: &str) -> Option<Version> {
+    let text = text.trim().strip_prefix('v').unwrap_or(text.trim());
+    let core = text.split(['-', '+']).next()?;
+    let mut core_parts = core.split('.');
+    let mut nums = [0u64; 3];
+    for slot in &mut nums {
+        match core_parts.next() {
+            Some(part) => *slot = part.parse().ok()?,
+            None => break,
+        }
+    }
+    if core_parts.next().is_some() { return None; }
+    Some(Version { core: nums, release: !text.contains('-') })
+}
+
+/// Every release in the embedded changelog, in the order the file lists them.
+pub fn sections() -> Vec<Section> {
+    let mut out: Vec<Section> = Vec::new();
+    for line in SOURCE.lines() {
+        let line = line.trim_end();
+        if let Some(heading) = line.strip_prefix("## ") {
+            let mut parts = heading.split_whitespace();
+            let Some(version) = parts.next() else { continue };
+            let date = parts.collect::<Vec<_>>().join(" ");
+            let date = date.trim_start_matches(['—', '–', '-']).trim();
+            out.push(Section {
+                version: version.to_owned(),
+                date: (!date.is_empty()).then(|| date.to_owned()),
+                items: Vec::new(),
+            });
+        } else if let Some(section) = out.last_mut()
+            && let Some(item) = line.trim_start().strip_prefix("- ").or_else(|| line.trim_start().strip_prefix("* "))
+        {
+            section.items.push(item.trim().to_owned());
+        }
+    }
+    out
+}
+
+/// The releases newer than `seen`, newest first.
+fn newer_than(seen: &str) -> Vec<Section> {
+    let seen = version(seen);
+    sections().into_iter()
+        .filter(|s| match (&seen, version(&s.version)) {
+            (Some(seen), Some(section)) => section > *seen,
+            // A version this parser or the changelog can't read is shown rather than hidden.
+            _ => true,
+        })
+        .collect()
+}
+
+/// Records `version` as the one that last opened Splice.
+pub fn mark_seen(version: &str) { crate::store::write(KEY, version.as_bytes()); }
+
+/// The launch check: the releases to show, or `None`. A fresh install (nothing stored) records
+/// the running version and shows nothing; a version newer than the stored one shows the releases
+/// in between. A version bump with no changelog section yet also records the running version, so
+/// the empty sheet never appears.
+pub fn launch() -> Option<Open> {
+    let running = current();
+    let Some(bytes) = crate::store::read(KEY) else {
+        mark_seen(running);
+        return None;
+    };
+    let seen = String::from_utf8_lossy(&bytes).trim().to_owned();
+    let older = matches!((version(&seen), version(running)), (Some(a), Some(b)) if a < b);
+    if !older { return None; }
+    let sections = newer_than(&seen);
+    if sections.is_empty() {
+        mark_seen(running);
+        return None;
+    }
+    Some(Open { sections })
+}
+
+/// Opens the sheet with every release (the palette's command).
+pub fn open(s: &mut State) {
+    let sections = sections();
+    if !sections.is_empty() { s.whats_new = Some(Open { sections }); }
+}
+
+/// Closes the sheet, recording the running version as seen.
+pub fn dismiss(s: &mut State) {
+    s.whats_new = None;
+    mark_seen(current());
+}
+
+/// The sheet itself: the app's dialog surface (the same one the delete confirmations use), with
+/// a version heading per release and its bullets. Scrolls when the notes run long; Continue and
+/// Escape close it, Return takes the focused Continue.
+pub fn dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
+    let Some(open) = &s.whats_new else { return };
+    let newest = open.sections.first().map(|s| s.version.as_str()).unwrap_or(current());
+    // Children go straight into the dialog's body: its scroll viewport wraps them in a padded
+    // column itself, so spacing is per-element (a nested column would not size its content).
+    let mut children: Vec<El> = Vec::new();
+    for (i, section) in open.sections.iter().enumerate() {
+        if i > 0 { children.push(el().w_full().h(1.0).fill(k.c.border_muted).mt(18.0).mb(18.0)); }
+        let mut head = row().w_full().gap(8.0).items_center().mb(8.0)
+            .child(text(section.version.as_str()).font(HEADING).color(k.c.text_base));
+        if let Some(date) = &section.date {
+            head = head.child(text(date.as_str()).font(DATE).color(k.c.text_faint));
+        }
+        children.push(head);
+        for item in &section.items {
+            children.push(row().w_full().gap(9.0).items_start().mb(6.0)
+                .child(text("•").font(BULLET).color(k.c.text_muted))
+                .child(text(item.as_str()).font(BULLET).color(k.c.text_base).wrap().grow(1.0).shrink().min_w(0.0)));
+        }
+    }
+    let action = Button::new("Continue").variant(ButtonVariant::Submit)
+        .press_on_return(true)
+        .on_press(|s: &mut State| dismiss(s))
+        .build(k).key("whats-new/continue").autofocus();
+    let mut sheet = Dialog::new("whats-new/dialog", format!("What's new in Splice {newest}"))
+        .open(true)
+        .width(520.0)
+        .fit()
+        .body_padded(true)
+        .body_scrollable(true)
+        .footer(row().child(action))
+        .on_close(|s: &mut State| dismiss(s));
+    for child in children { sheet = sheet.child(child); }
+    sheet.build(k, layer);
+}
+
+const HEADING: rune::TextStyle = rune::TextStyle::new(15.0, 650.0);
+const DATE: rune::TextStyle = rune::TextStyle::new(12.5, 400.0);
+const BULLET: rune::TextStyle = rune::TextStyle::new(13.5, 400.0);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_headings_dates_and_bullets() {
+        let all = sections();
+        let first = all.first().unwrap();
+        assert_eq!(first.version, "0.3.0");
+        assert_eq!(first.date.as_deref(), Some("2026-12-13"));
+        assert!(first.items.iter().any(|i| i.contains("signed and notarized")));
+        assert!(all.iter().all(|s| !s.items.is_empty()));
+    }
+
+    #[test]
+    fn versions_order_like_semver() {
+        let v = |s| version(s).unwrap();
+        assert!(v("0.3.0") > v("0.2.1"));
+        assert!(v("0.3.0") > v("0.3.0-beta.1"));
+        assert!(v("v0.3.0") == v("0.3.0"));
+        assert!(v("0.10.0") > v("0.9.9"));
+    }
+
+    #[test]
+    fn only_releases_newer_than_the_stored_one() {
+        assert_eq!(newer_than("0.2.1").iter().map(|s| s.version.as_str()).collect::<Vec<_>>(), ["0.3.0"]);
+        assert_eq!(newer_than("0.1.0").len(), 3);
+        assert!(newer_than("0.3.0").is_empty());
+        assert!(newer_than("9.0.0").is_empty());
+    }
+}

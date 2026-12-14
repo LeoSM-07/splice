@@ -1,6 +1,7 @@
 mod api;
 mod cache;
 mod card_menu;
+mod changelog;
 #[cfg_attr(target_arch = "wasm32", path = "downloads_web.rs")]
 mod downloads;
 mod downloads_view;
@@ -277,6 +278,8 @@ pub struct State {
     pub toast: toast::Notices,
     /// The last manual update check, shown in the ⌘K palette.
     pub updates: update::Updates,
+    /// The "What's new" sheet, when it's open (by itself after an update, or from the palette).
+    pub whats_new: Option<changelog::Open>,
     /// Where to return when the server answers again: the page the person was on when the
     /// connection dropped (None when that was Downloads).
     offline_return: Option<Tab>,
@@ -348,6 +351,7 @@ impl State {
             offline: false,
             toast: toast::Notices::default(),
             updates: update::Updates::default(),
+            whats_new: changelog::launch(),
             offline_return: None,
             waker: None,
             images: HashMap::new(),
@@ -1364,7 +1368,7 @@ fn poll(s: &mut State, _: f64, tx: &mut rune::Tx) -> bool {
     true
 }
 
-pub enum Pick { Tab(Tab), Item(Item), Refresh, SignOut, Profile(String), CheckUpdates }
+pub enum Pick { Tab(Tab), Item(Item), Refresh, SignOut, Profile(String), CheckUpdates, WhatsNew }
 
 /// One row of the palette.
 pub struct Row { pub key: String, pub group: &'static str, pub label: String, pub info: String, pub image: Option<(String, String)>, pub hash: Option<String>, pub pick: Pick, pub enabled: bool }
@@ -1622,6 +1626,7 @@ pub fn palette_results(s: &State) -> Vec<Row> {
     commands.extend([
         ("Downloads", Pick::Tab(Tab::Downloads)),
         ("Refresh", Pick::Refresh),
+        ("What's New…", Pick::WhatsNew),
         ("Check for Updates…", Pick::CheckUpdates),
         ("Sign Out", Pick::SignOut),
     ]);
@@ -1641,6 +1646,7 @@ pub fn palette_results(s: &State) -> Vec<Row> {
             Pick::Tab(_) => "Page".to_owned(),
             Pick::CheckUpdates if updates => s.updates.info(),
             Pick::CheckUpdates => "No update feed".to_owned(),
+            Pick::WhatsNew => "Release notes".to_owned(),
             _ => "Command".to_owned(),
         };
         // The update row still says what it would do, dimmed, when no feed is configured.
@@ -1720,6 +1726,7 @@ fn choose(s: &mut State, pick: Pick, tx: &mut rune::Tx) {
         Pick::SignOut => sign_out(s),
         // The same path the account menu takes, so the palette closes over a normal switch.
         Pick::Profile(id) => profiles::switch(s, &id, Some(tx)),
+        Pick::WhatsNew => changelog::open(s),
         Pick::CheckUpdates => {}
     }
     let _ = tx;
@@ -1744,6 +1751,9 @@ fn nav_focused(tx: &rune::Tx) -> bool {
 /// App keys: ⌘K (palette), ⌘F (titlebar search), ⌘1–4 (pages), then the player's. Plain keys
 /// belong to a focused text field, so typing never reaches the app's shortcuts.
 fn on_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
+    // The "What's new" sheet is modal: its Continue button and Escape handle the keys, and no app
+    // shortcut (⌘K, a page jump) should reach the page under it.
+    if s.whats_new.is_some() && !tx.text_focused() { return false; }
     match ev.key {
         rune::Key::Command('k') => { toggle_palette(s, tx); return true; }
         // ⌘F focuses the titlebar search; a dialog's text field keeps its own keys.
@@ -1930,6 +1940,12 @@ fn run_app() {
                     pick_library(s, l.id);
                 }
                 load_more(s);
+            }),
+            // The "What's new" sheet over Home, with every release (the launch check shows only
+            // the ones newer than the stored version).
+            ("whats-new", |s| {
+                scene_session(s);
+                changelog::open(s);
             }),
         ],
         ..AppSpec::new(APP_NAME, (1100.0, 760.0), || unreachable!(), view::view)

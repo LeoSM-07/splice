@@ -514,6 +514,8 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
+
       - uses: actions/download-artifact@v8
         with:
           name: release
@@ -528,12 +530,20 @@ jobs:
           VERSION: ${{ needs.build.outputs.version }}
         run: |
           set -eu
+          # The matching CHANGELOG.md section is the release body; without one, GitHub's
+          # generated notes are the fallback.
+          awk -v v="$VERSION" 'BEGIN { gsub(/\./, "\\.", v) } $0 ~ "^## " v "([[:space:]]|$)" { on = 1; next } on && /^## / { exit } on { print }' \
+            CHANGELOG.md > dist/release-notes.md
           cd dist
           ASSETS="${ASSET}-${VERSION}-macos-arm64.zip ${ASSET}-${VERSION}-macos-arm64.dmg latest.json latest.json.sig appcast.xml SHA256SUMS"
           # Draft first: every asset exists before `latest` moves, so a half-uploaded release is
           # never what releases/latest/download/latest.json serves.
           if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --draft --title "$TITLE" --generate-notes
+            if [ -s release-notes.md ]; then
+              gh release create "$TAG" --draft --title "$TITLE" --notes-file release-notes.md
+            else
+              gh release create "$TAG" --draft --title "$TITLE" --generate-notes
+            fi
           fi
           # shellcheck disable=SC2086 # the asset list is intentionally word-split
           gh release upload "$TAG" $ASSETS --clobber
