@@ -161,8 +161,8 @@ pub fn servers(s: &State, u: &ui::Frame) -> El {
         let remove_url = url.clone();
         let mut card = col().w(u.content_w()).mx(MARGIN).gap(6.0).padding(14.0).radius(12.0)
             .fill(u.t.card).border(1.0, u.t.card_border);
-        let mut head = row().w_full().gap(8.0).items_center()
-            .child(dot(u, reach(s, &url)))
+        let mut head = row().w_full().gap(8.0).items_start()
+            .child(el().h(20.0).center().child(dot(u, reach(s, &url))))
             .child(text(server.name.as_str()).font(BODY_STRONG).color(u.t.text).grow(1.0).shrink().min_w(0.0).truncate());
         if current { head = head.child(icon(&icons::CHECK, 16.0).color(u.t.text_secondary).a11y_hidden()); }
         card = card

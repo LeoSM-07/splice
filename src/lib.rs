@@ -31,6 +31,7 @@ mod player_view;
 mod popover;
 mod profiles;
 mod servers;
+mod settings;
 mod store;
 mod task;
 mod toast;
@@ -88,7 +89,17 @@ const TAB_SHORTCUTS: [Tab; 4] = [Tab::Home, Tab::Movies, Tab::Shows, Tab::Downlo
 const TAB_SHORTCUTS: [Tab; 3] = [Tab::Home, Tab::Movies, Tab::Shows];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Screen { Server, Login, Main, Profiles, Servers }
+pub enum Screen {
+    Server,
+    Login,
+    Main,
+    Profiles,
+    Settings,
+    /// The iOS shell's phone-native server manager. The desktop's standalone screen is gone:
+    /// its content lives in Settings > Servers.
+    #[cfg(target_os = "ios")]
+    Servers,
+}
 
 pub type Rows = Vec<(String, Vec<Item>)>;
 
@@ -215,11 +226,17 @@ impl Search {
     }
 }
 
+/// Which list the ⌘K palette shows: the ordinary commands and search, or the Developer Tools
+/// page pushed from its root row.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PalettePage { Root, Developer }
+
 /// The ⌘K palette: pages and commands, and what the shared search finds.
 pub struct Palette {
     pub search: Search,
     /// The highlighted row.
     pub sel: usize,
+    pub page: PalettePage,
 }
 
 /// The titlebar search's popover: where it sits open, and its highlighted result.
@@ -334,10 +351,16 @@ pub struct State {
     pub profiles: profiles::Profiles,
     /// The server picker and the Servers page.
     pub servers: servers::Servers,
+    /// The Settings screen's section, search and notices.
+    pub settings: settings::Settings,
+    /// The About page's app icon, decoded once after the image cache exists.
+    pub app_icon: Option<Image>,
     /// The account popover, when open.
     pub account: Option<profiles::Menu>,
     /// The sign-in screen is adding a profile (it has Cancel).
     pub adding: bool,
+    /// Where a profile being added from Settings returns: the Settings section to reopen.
+    pub adding_back: Option<settings::Section>,
     /// The sign-in screen is signing in to a server just added from the manager.
     pub adding_server: bool,
     /// "Who's watching?" shows each profile's Sign out.
@@ -402,8 +425,11 @@ impl State {
             requested: HashSet::new(),
             profiles,
             servers: servers::Servers::default(),
+            settings: settings::Settings::default(),
+            app_icon: None,
             account: None,
             adding: false,
+            adding_back: None,
             adding_server: false,
             who_manage: false,
             #[cfg(target_os = "ios")]
@@ -780,6 +806,8 @@ pub(crate) fn clear(s: &mut State) {
     s.picked.clear();
     s.requested.clear();
     s.account = None;
+    s.adding_back = None;
+    s.settings.notices = false;
     s.servers.menu = None;
     s.servers.add_open = false;
     s.servers.confirm_remove = None;
@@ -907,6 +935,27 @@ pub fn refresh(s: &mut State) {
         Tab::Downloads => {}
         _ => { load_libs(s, true); load_grid(s, true); }
     }
+}
+
+/// "Clear Cache" from the palette's Developer Tools: drops the on-disk API/JSON and image
+/// caches and the decoded copies in memory, then refetches the current page. `profiles.json`,
+/// the downloads folder and the app's own settings are untouched.
+pub fn clear_caches(s: &mut State) {
+    cache::clear_disk();
+    s.images.clear();
+    s.requested.clear();
+    s.fresh.clear();
+    s.index.clear();
+    s.infos.clear();
+    s.seasons.clear();
+    s.episodes.clear();
+    s.similar.clear();
+    s.home = None;
+    s.libs = None;
+    s.grids.clear();
+    s.near_end.clear();
+    load_index(s);
+    refresh(s);
 }
 
 pub fn kind(tab: Tab) -> &'static str { if tab == Tab::Movies { "movies" } else { "tvshows" } }
@@ -1321,7 +1370,7 @@ pub fn toggle_palette(s: &mut State, tx: &mut rune::Tx) {
         // Only one search is open at a time; the titlebar field keeps its query for later.
         s.nav_search.open = false;
         s.nav_search.search.cancel(&mut s.search);
-        s.palette = Some(Palette { search: Search::new(), sel: 0 });
+        s.palette = Some(Palette { search: Search::new(), sel: 0, page: PalettePage::Root });
         tx.focus_when_shown("palette/input", false);
     } else {
         if let Some(p) = s.palette.as_mut() { p.search.cancel(&mut s.search); }
@@ -1400,12 +1449,50 @@ pub fn nav_on_input_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx) -
     true
 }
 
-/// The palette's query changed: same pipeline, same optimistic rows.
+/// The palette's query changed: same pipeline, same optimistic rows. The Developer Tools page
+/// only filters its two local rows, so it never asks the server.
 pub fn palette_query_changed(s: &mut State) {
     let session = if s.offline { None } else { s.session.clone() };
     let Some(p) = s.palette.as_mut() else { return };
     p.sel = 0;
+    if p.page == PalettePage::Developer {
+        p.search.hits = None;
+        p.search.waiting = false;
+        s.search.cancel();
+        return;
+    }
     p.search.changed(session, &mut s.search);
+}
+
+/// Pushes the palette's Developer Tools page. The swap is an instant commit: no slide, no
+/// crossfade and no shared node with the root list to morph through.
+pub fn palette_push_dev(s: &mut State, tx: &mut rune::Tx) {
+    let Some(p) = s.palette.as_mut() else { return };
+    p.page = PalettePage::Developer;
+    p.search = Search::new();
+    p.sel = 0;
+    s.search.cancel();
+    tx.instant();
+    tx.focus_when_shown("palette/input", false);
+}
+
+/// Back one level in the palette: Developer Tools → root, root → closed. Backspace on an empty
+/// query and Escape both use this, so Escape on the subpage never closes the whole palette.
+pub fn palette_back(s: &mut State, tx: &mut rune::Tx) {
+    if s.palette.as_ref().is_some_and(|p| p.page == PalettePage::Developer) {
+        if let Some(p) = s.palette.as_mut() {
+            p.page = PalettePage::Root;
+            p.search = Search::new();
+            p.sel = 0;
+        }
+        s.search.cancel();
+        tx.instant();
+        tx.focus_when_shown("palette/input", false);
+    } else {
+        s.palette = None;
+        s.search.cancel();
+        tx.instant();
+    }
 }
 
 /// `poll`: a search answer landed, or a notice's timer came due.
@@ -1440,7 +1527,7 @@ fn poll(s: &mut State, _: f64, tx: &mut rune::Tx) -> bool {
     true
 }
 
-pub enum Pick { Tab(Tab), Item(Item), Refresh, SignOut, Profile(String), CheckUpdates, WhatsNew }
+pub enum Pick { Tab(Tab), Item(Item), Refresh, ClearCache, Developer, SignOut, Profile(String), CheckUpdates, WhatsNew, Settings }
 
 /// One row of the palette.
 pub struct Row { pub key: String, pub group: &'static str, pub label: String, pub info: String, pub image: Option<(String, String)>, pub hash: Option<String>, pub pick: Pick, pub enabled: bool }
@@ -1692,6 +1779,7 @@ fn item_rows(s: &State, q: &str, hits: &Option<Result<Vec<Item>, String>>) -> Ve
 pub fn palette_results(s: &State) -> Vec<Row> {
     let Some(p) = &s.palette else { return vec![] };
     let q = p.search.term().to_lowercase();
+    if p.page == PalettePage::Developer { return developer_rows(&q); }
     let mut out: Vec<Row> = Vec::new();
     // Offline, only Downloads is a page (Refresh checks the server, Sign Out still works).
     let mut commands: Vec<(&'static str, Pick)> = Vec::new();
@@ -1706,8 +1794,9 @@ pub fn palette_results(s: &State) -> Vec<Row> {
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
     commands.push(("Downloads", Pick::Tab(Tab::Downloads)));
     commands.extend([
-        ("Refresh", Pick::Refresh),
         ("What's New…", Pick::WhatsNew),
+        ("Settings…", Pick::Settings),
+        ("Developer Tools", Pick::Developer),
     ]);
     // Dev builds have no updater at all, so they do not even offer the row.
     if !edition::DEV {
@@ -1722,6 +1811,13 @@ pub fn palette_results(s: &State) -> Vec<Row> {
         let Some(score) = score else { continue };
         ranked.push((score, label, pick));
     }
+    // The Developer Tools page's actions stay reachable from the root by name, with a subtitle
+    // naming where they live. They are not part of the empty root list.
+    if !q.is_empty() {
+        for (label, pick) in [("Refresh", Pick::Refresh), ("Clear Cache", Pick::ClearCache)] {
+            if let Some(score) = fuzzy_score(label, &q) { ranked.push((score, label, pick)); }
+        }
+    }
     if !q.is_empty() {
         ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
     }
@@ -1731,6 +1827,9 @@ pub fn palette_results(s: &State) -> Vec<Row> {
             Pick::CheckUpdates if updates => s.updates.info(),
             Pick::CheckUpdates => "No update feed".to_owned(),
             Pick::WhatsNew => "Release notes".to_owned(),
+            Pick::Settings => "Preferences".to_owned(),
+            Pick::Developer => "Refresh, clear cache".to_owned(),
+            Pick::Refresh | Pick::ClearCache => "Developer Tools".to_owned(),
             _ => "Command".to_owned(),
         };
         // The update row still says what it would do, dimmed, when no feed is configured.
@@ -1762,6 +1861,22 @@ pub fn palette_results(s: &State) -> Vec<Row> {
     if q.chars().count() < MIN_QUERY { return out; }
     out.extend(item_rows(s, &q, &p.search.hits));
     out
+}
+
+/// The Developer Tools page's rows: Refresh and Clear Cache, filtered by the query while the
+/// palette sits on that page.
+fn developer_rows(q: &str) -> Vec<Row> {
+    let rows = [
+        ("Refresh", "Refetch this page", "dev/refresh", Pick::Refresh),
+        ("Clear Cache", "Image and API caches", "dev/clear-cache", Pick::ClearCache),
+    ];
+    rows.into_iter()
+        .filter(|(label, _, _, _)| q.is_empty() || fuzzy_score(label, q).is_some())
+        .map(|(label, info, key, pick)| Row {
+            key: key.into(), group: "Developer Tools", label: label.into(), info: info.into(),
+            image: None, hash: None, pick, enabled: true,
+        })
+        .collect()
 }
 
 /// The titlebar popover's rows: movies and shows only, from the shared search.
@@ -1800,6 +1915,11 @@ fn choose(s: &mut State, pick: Pick, tx: &mut rune::Tx) {
         update::check(s, tx);
         return;
     }
+    // Developer Tools opens its own page in the palette; it does not close it.
+    if matches!(pick, Pick::Developer) {
+        palette_push_dev(s, tx);
+        return;
+    }
     s.palette = None;
     s.nav_search.open = false;
     s.nav_search.search.cancel(&mut s.search);
@@ -1807,11 +1927,13 @@ fn choose(s: &mut State, pick: Pick, tx: &mut rune::Tx) {
         Pick::Tab(t) => open_tab(s, t),
         Pick::Item(it) => open_item(s, &it, Some(tx)),
         Pick::Refresh => refresh(s),
+        Pick::ClearCache => clear_caches(s),
         Pick::SignOut => sign_out(s),
         // The same path the account menu takes, so the palette closes over a normal switch.
         Pick::Profile(id) => profiles::switch(s, &id, Some(tx)),
         Pick::WhatsNew => changelog::open(s),
-        Pick::CheckUpdates => {}
+        Pick::Settings => settings::open(s, Some(tx)),
+        Pick::Developer | Pick::CheckUpdates => {}
     }
     let _ = tx;
 }
@@ -1840,6 +1962,11 @@ fn on_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
     if s.whats_new.is_some() && !tx.text_focused() { return false; }
     match ev.key {
         rune::Key::Command('k') => { toggle_palette(s, tx); return true; }
+        // ⌘, opens Settings from anywhere in the signed-in app.
+        rune::Key::Command(',') if s.session.is_some() && s.playing.is_none() && s.whats_new.is_none() => {
+            settings::open(s, Some(tx));
+            return true;
+        }
         // ⌘F focuses the titlebar search; a dialog's text field keeps its own keys.
         rune::Key::Command('f') if !tx.text_focused() || nav_focused(tx) => {
             focus_nav_search(s, tx, true);
@@ -1848,12 +1975,13 @@ fn on_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
         _ => {}
     }
     if tx.text_focused() { return false; }
-    // The Servers page's Back: Escape and ⌘[ leave it, as they leave a detail page. A focused
-    // field keeps its own Escape (the add form's, a card's rename).
-    if s.screen == Screen::Servers && s.menu.is_none()
+    // Settings' Back: Escape and ⌘[ leave it, exactly as they leave a detail page. A focused
+    // field keeps its own Escape (the search, a card's rename), and an open card menu closes
+    // first.
+    if s.screen == Screen::Settings && s.menu.is_none()
         && matches!(ev.key, rune::Key::Escape | rune::Key::Command('[')) {
-        servers::close_manage(s);
-        tx.focus_when_shown(servers::TRIGGER, false);
+        tx.instant();
+        settings::close(s);
         return true;
     }
     match ev.key {
@@ -1902,6 +2030,12 @@ fn run_desktop() {
             s.waker = Some(waker.clone());
             s.search.set_waker(waker.clone());
             s.image_cache(Some(waker));
+            // The About page's icon: decoded once, at the size it shows at. A headless run waits
+            // for it so a snapshot never catches the placeholder.
+            let icon = s.image_cache(None).load_scaled(include_bytes!("../macos/AppIcon-1024.png").as_slice(), 92.0, scale());
+            #[cfg(not(target_arch = "wasm32"))]
+            let _ = icon.wait();
+            s.app_icon = Some(icon);
             s.start_image_pool();
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(h) = s.handle.clone() { downloads::start_probe(h); }
@@ -1950,23 +2084,22 @@ fn run_desktop() {
                 eprintln!("splice: after {}", profiles::describe(s));
             }),
             ("who", |s| { s.sync = true; s.screen = Screen::Profiles; }),
-            // The server picker open, and the Servers page: the two states added with servers.
+            // The server picker open. "Manage servers…" now opens Settings > Servers.
             ("server-menu", |s| {
                 s.sync = true;
                 s.screen = Screen::Profiles;
                 servers::refresh_reach(s);
                 s.servers.menu = Some(servers::Menu { lit: Some(0) });
             }),
-            ("servers", |s| {
-                s.sync = true;
-                s.screen = Screen::Profiles;
-                servers::open_manage(s);
-            }),
             // What a launch shows before any network: the saved session's cached Home.
             ("cached", |s| { s.sync = true; if s.session.is_some() { s.home = s.cached::<Rows>("home").map(Load::Ready); } }),
             ("palette", |s| {
                 scene_session(s);
-                s.palette = Some(Palette { search: Search::new(), sel: 0 });
+                s.palette = Some(Palette { search: Search::new(), sel: 0, page: PalettePage::Root });
+            }),
+            ("palette-dev", |s| {
+                scene_session(s);
+                s.palette = Some(Palette { search: Search::new(), sel: 0, page: PalettePage::Developer });
             }),
             ("movies", |s| { scene_session(s); open_tab(s, Tab::Movies); }),
             ("shows", |s| { scene_session(s); open_tab(s, Tab::Shows); }),
@@ -2087,6 +2220,39 @@ fn run_desktop() {
             ("whats-new", |s| {
                 scene_session(s);
                 changelog::open(s);
+            }),
+            // Settings: About, the Servers section (two servers), its "…" menu, and Accounts.
+            ("settings-about", |s| {
+                scene_session(s);
+                settings::seed_demo(s);
+                settings::open_at(s, settings::Section::About);
+            }),
+            // The picker with a profile signed in but none active: "Manage servers…" from here
+            // must return to the picker on Back, not to a Home screen with no user.
+            ("settings-from-picker", |s| {
+                scene_session(s);
+                s.sync = true;
+                s.session = None;
+                s.screen = Screen::Profiles;
+            }),
+            ("settings-servers", |s| {
+                scene_session(s);
+                settings::seed_demo(s);
+                settings::open_at(s, settings::Section::Servers);
+                servers::refresh_reach(s);
+            }),
+            ("settings-servers-menu", |s| {
+                scene_session(s);
+                settings::seed_demo(s);
+                settings::open_at(s, settings::Section::Servers);
+                servers::refresh_reach(s);
+                settings::open_servers_menu(s, 0);
+            }),
+            ("settings-accounts", |s| {
+                scene_session(s);
+                settings::seed_demo(s);
+                settings::open_at(s, settings::Section::Accounts);
+                profiles::want_all_avatars(s);
             }),
         ],
         ..AppSpec::new(APP_NAME, (1100.0, 760.0), || unreachable!(), view::view)

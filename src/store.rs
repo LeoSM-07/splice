@@ -41,3 +41,19 @@ pub fn write(name: &str, bytes: &[u8]) {
 pub fn remove(name: &str) {
     if let Some(storage) = local() { let _ = storage.remove_item(&key(name)); }
 }
+
+/// Removes every key under `prefix` (the web's stand-in for deleting a cache directory).
+#[cfg(target_arch = "wasm32")]
+pub fn remove_prefix(prefix: &str) {
+    let Some(storage) = local() else { return };
+    let full = key(prefix);
+    let mut doomed = Vec::new();
+    for i in 0..storage.length().unwrap_or(0) {
+        if let Ok(Some(name)) = storage.key(i) && name.starts_with(&full) { doomed.push(name); }
+    }
+    for name in doomed { let _ = storage.remove_item(&name); }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(dead_code)]
+pub fn remove_prefix(_prefix: &str) {}
