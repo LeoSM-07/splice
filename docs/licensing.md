@@ -2,7 +2,7 @@
 
 Splice's own code is MIT-licensed (`LICENSE`, © 2026 Léo Mindlin). This document records how the
 third-party components shipped with each edition are inventoried, where their notices live, the
-GPL/LGPL source-offer position for the macOS bundle, and the decisions still needed.
+GPL/LGPL source-availability position for the macOS bundle, and the decisions still needed.
 
 ## What is shipped, and where the notices are
 
@@ -69,8 +69,8 @@ The desktop bundle contains GPL and LGPL libraries from Homebrew's `mpv` depende
 - **GPL-2.0-or-later OR LGPL-2.1-or-later OR MPL-1.1+:** graphite2 1.3.15 (its upstream LICENSE
   additionally offers MPL-2.0 and MIT).
 - The complete upstream URLs/checksums, exact Homebrew versions, recipes and patch descriptions for
-  every copyleft component are generated into the “Written offer and source availability” section at
-  the top of `THIRD-PARTY-NOTICES.txt` (and entries in “Desktop playback”).
+  every copyleft component are generated into the “Source availability for GPL / LGPL components”
+  section at the top of `THIRD-PARTY-NOTICES.txt` (and entries in “Desktop playback”).
 
 ### Exact recipes, flags and source availability
 
@@ -95,12 +95,14 @@ The desktop bundle contains GPL and LGPL libraries from Homebrew's `mpv` depende
   has the `hardcoded-paths.diff` patch, **libsamplerate 0.2.2** has two upstream backport patches,
   **mujs 1.3.11** has one upstream patch, **libb2 0.98.1** has `configure-big_sur.diff`, and
   **libvpx 1.17.0** has an inline `patch :DATA`; all are recorded in the recipe copies and the
-  source-offer section of the notices.
-- **Written offer:** `THIRD-PARTY-NOTICES.txt` (desktop) contains a written offer for at least three
-  years from distribution to supply the complete corresponding source for every GPL/LGPL/MPL
-  component on request, plus the upstream URLs and checksums and the recipes in this repository
-  (`scripts/third-party-formulae/`). Splice's wrapper/packaging script is `scripts/bundle-macos.sh`
-  in this repository (release tag `v<version>`).
+  source-availability section of the notices.
+- **Source availability statement:** `THIRD-PARTY-NOTICES.txt` (desktop) and `docs/SOURCE-OFFER.md`
+  state plainly that the corresponding source is available at the public GitHub repository tag
+  (`https://github.com/LeoSM-07/splice/tree/v<version>`, including `scripts/bundle-macos.sh`,
+  `scripts/third-party-formulae/`, `scripts/native-libraries.json` and `scripts/notices.py`) and
+  from the exact upstream URLs and checksums listed for every GPL/LGPL/MPL component; the full
+  GPL/LGPL/MPL licence texts are included at the end of the notices. There is no personal
+  written-offer obligation to ship copies on request.
 
 ### What you must do when distributing a macOS release
 
@@ -115,11 +117,13 @@ The desktop bundle contains GPL and LGPL libraries from Homebrew's `mpv` depende
    the notices before releasing. If you need reproducible bottles across CI runs, build the bottle
    set in a pinned container/runner or commit the bottle hashes and source/recipes alongside the
    release.
-3. Keep the GPL/LGPL source available: the written offer and upstream URLs/checksums are in the
-   notices; the exact Homebrew recipes/patches are in the repository at the release tag. If you
-   publish a source tarball/mirror of the upstream tarballs, archive it with the release or ensure
-   the written offer remains honoured for three years. If you patch any GPL/LGPL library, publish
-   the patched source too.
+3. Keep the GPL/LGPL corresponding source available: the source-availability statement and
+   upstream URLs/checksums are in the notices; the exact Homebrew recipes/patches are in the
+   repository at the release tag. Keep the tag and release source archive public, and if you
+   patch any GPL/LGPL library, publish the patched source too. (GPLv2/v3 section 3 requires
+   corresponding source to accompany the binary or be available as the licence permits; the
+   public repository tag + listed upstream source is the project's chosen mechanism — confirm it
+   fits your distribution channel and counsel's advice.)
 4. Do not add licence terms, DRM, or distribution restrictions that conflict with GPL/LGPL.
    In particular, **Mac App Store distribution of the current desktop bundle is not compatible with
    GPLv3** (Apple's store terms impose additional restrictions/DRM and do not permit the required
@@ -149,8 +153,8 @@ The desktop bundle contains GPL and LGPL libraries from Homebrew's `mpv` depende
   disable/minimize the Homebrew dependency tree), verify playback/codec coverage and HDR/audio
   paths, update CI caching/signing/bundle scripts, and maintain the build. Expect fewer dylibs if
   built minimal, which also shrinks the notices and attack surface.
-- **Recommendation:** For the current release, keep the Homebrew bundle and comply via the source
-  offer/notices shipped now (fast, proven playback). If you want to distribute through the Mac App
+- **Recommendation:** For the current release, keep the Homebrew bundle and rely on the
+  source-availability statement + notices shipped now (fast, proven playback). If you want to distribute through the Mac App
   Store or want to avoid the GPL combined-work analysis entirely, plan the LGPL-only build as a
   follow-up; it still leaves LGPL/MPL obligations (source, notices, relinking) but removes the GPL
   libraries and the “whole app effectively GPL” concern.
@@ -163,7 +167,7 @@ The desktop bundle contains GPL and LGPL libraries from Homebrew's `mpv` depende
   GPLv3-compatible terms because it links libmpv + GPL FFmpeg/rubberband/x264/x265, or to move to
   the LGPL-only build above. (Not legal advice — have counsel review before a public release.)
 - **Mac App Store / notarized distribution:** GPLv3 is incompatible with Mac App Store terms;
-  Developer ID DMG/zip is fine with the source offer. If App Store is a goal, do the LGPL-only build.
+  Developer ID DMG/zip is fine when the corresponding source/notices accompany it. If App Store is a goal, do the LGPL-only build.
 - **iOS bundle/in-app notices:** `THIRD-PARTY-NOTICES.ios.txt` is generated and committed, but
   wiring it into the iOS bundle (Rune's `scripts/ios-app` bundler) and an iOS notices sheet was not
   done in this pass; add it before distributing iOS builds. No GPL/FFmpeg/mpv is in iOS.
@@ -173,10 +177,10 @@ The desktop bundle contains GPL and LGPL libraries from Homebrew's `mpv` depende
   `mpv`; if bottles move, `scripts/bundle-macos.sh` fails at `--verify-bundle` until the inventory
   and notices are regenerated. Pin the bottle versions/runner image or regenerate in CI before
   release.
-- **Source tarballs are not mirrored in this repo:** the written offer + upstream URLs/checksums +
-  recipe copies satisfy the source-availability statement for now, but for a durable public
-  release consider attaching a source tarball/bundle (or ensuring the written offer remains
-  honoured for three years).
+- **Source tarballs are not mirrored in this repo:** the notices point to the public repository
+  tag, upstream URLs/checksums and recipe copies. For a durable public release, keep the tag and
+  source archives available (or attach a source bundle to the release); there is no personal
+  on-request offer.
 - **Crates without packaged LICENSE files:** a few crates (e.g. objc2 family, `serde_json`,
   `pin-project-*`, `portable-atomic`, `webpki-roots`) ship no copyright line in their crate
   tarball; their entries use the authors field or a verified fallback notice in

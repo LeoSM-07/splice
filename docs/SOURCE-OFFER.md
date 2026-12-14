@@ -1,11 +1,11 @@
-# GPL / LGPL source offer
+# GPL / LGPL source availability
 
 `Splice-<version>-macos-arm64.dmg` and `.zip` include GPL- and LGPL-covered libraries. This is the
-written offer that accompanies each release. Replace `vX.Y.Z` with the release tag (the current
-tree is `v0.4.1` / app version 0.4.1), update the version table if Homebrew's bottles have moved
-since the versions listed below (check `THIRD-PARTY-NOTICES.txt`), and include it in the release
-notes / repository at that tag. `THIRD-PARTY-NOTICES.txt` is generated per release from the actual
-Homebrew formulae and receipts and is the authoritative full inventory.
+source-availability statement that accompanies each release. Replace `vX.Y.Z` with the release tag
+(the current tree is `v0.5.0` / app version 0.5.0), update the version table if Homebrew's bottles
+have moved since the versions listed below (check `THIRD-PARTY-NOTICES.txt`), and include it in the
+release notes / repository at that tag. `THIRD-PARTY-NOTICES.txt` is generated per release from the
+actual Homebrew formulae and receipts and is the authoritative full inventory.
 
 ## Copy-paste statement for the release page
 
@@ -88,9 +88,8 @@ Corresponding source code for the exact versions used in this release is availab
   Splice build/package scripts: scripts/bundle-macos.sh and .github/workflows/release.yml in the
     source tag above.
 
-If you would like a copy of any corresponding source, or need help rebuilding it, open an issue
-at https://github.com/LeoSM-07/splice/issues (or contact the maintainer through GitHub). This
-offer is valid for at least three years from the date this release was published.
+The full GNU General Public License, GNU Lesser General Public License and Mozilla Public
+License texts are included in THIRD-PARTY-NOTICES.txt (also inside the app).
 
 The libraries above are distributed in the hope that they will be useful, but WITHOUT ANY
 WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR
@@ -102,13 +101,13 @@ THIRD-PARTY-NOTICES.txt for details.
 
 - Run the notices generator at the tag (the release build uses the Homebrew bottles installed on
   the CI runner), commit/upload the generated `THIRD-PARTY-NOTICES.txt`, and check the versions in
-  this offer against it. The versions above are the ones in this repository's 0.4.1 build
+  this statement against it. The versions above are the ones in this repository's 0.4.1 build
   (Homebrew bottles from December 2026); Homebrew updates bottles independently, so a later tag
   can legitimately carry newer patch versions.
 - Keep the release tag, the tag's source archive and the release assets (including
   `THIRD-PARTY-NOTICES.txt` and `LICENSE`) available; don't delete tags or replace release
   binaries without keeping the matching notices.
-- The offer also needs to reach people who only download the DMG: the in-bundle
-  `Contents/Resources/THIRD-PARTY-NOTICES.txt` and the `THIRD-PARTY-NOTICES.txt` release asset
-  cover that. Putting this statement in the release notes is the simplest way to put the written
-  offer next to the download.
+- The source-availability statement also needs to reach people who only download the DMG: the
+  in-bundle `Contents/Resources/THIRD-PARTY-NOTICES.txt` and the `THIRD-PARTY-NOTICES.txt`
+  release asset cover that. Putting this statement in the release notes puts it next to the
+  download as well.
