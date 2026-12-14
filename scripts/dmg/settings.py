@@ -8,11 +8,12 @@ background = os.environ["SPLICE_DMG_BACKGROUND"]
 volume_icon = os.environ.get("SPLICE_DMG_ICON", "")
 
 # Layout constants (points, top-left origin of the 660x400 content area). Keep in sync with
-# scripts/dmg/background.swift, which draws the arrow between these two slots and the hint pill.
+# scripts/dmg/background.swift: its panel starts below the 52 pt app-style titlebar and the
+# arrow sits on the icon centre line between these two slots.
 WINDOW_WIDTH = 660
 WINDOW_HEIGHT = 400
-LEFT_ICON = (165, 150)
-RIGHT_ICON = (495, 150)
+LEFT_ICON = (165, 170)
+RIGHT_ICON = (495, 170)
 
 filename = os.environ["SPLICE_DMG_OUT"]
 format = "UDZO"
