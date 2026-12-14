@@ -375,3 +375,54 @@ pub use ui::{
     chapter_marks, chapters_panel, has_chapters, scrub_tip, step_chapter, want_chapters,
     want_sheet,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn variant(width: u32) -> Trickplay {
+        Trickplay {
+            source: "src".into(), width, height: width * 9 / 16,
+            cols: 5, rows: 3, count: 30, interval: 10.0,
+        }
+    }
+
+    #[test]
+    fn picks_resolution_closest_to_preview_times_scale() {
+        let set = TrickplaySet { source: "src".into(), variants: vec![variant(320), variant(480)] };
+        assert_eq!(set.best(1.0).unwrap().width, 320);
+        assert_eq!(set.best(2.0).unwrap().width, 480);
+    }
+
+    #[test]
+    fn locates_tiles_across_sheets() {
+        let t = variant(320);
+        assert_eq!(t.sheets(), 2);
+        assert_eq!(t.locate(0.0), (0, 0, 0));
+        assert_eq!(t.locate(140.0), (0, 4, 2));
+        assert_eq!(t.locate(150.0), (1, 0, 0));
+        assert_eq!(t.locate(290.0), (1, 4, 2));
+        assert_eq!(t.rows_in(0), 3);
+        assert_eq!(t.rows_in(1), 3);
+    }
+
+    #[test]
+    fn parses_chapters_and_navigates_them() {
+        let chapters = parse_chapters(&json!([
+            {"StartPositionTicks": 0, "Name": "Opening"},
+            {"StartPositionTicks": 600_000_000, "Name": "The Search", "ImageTag": "tag1"},
+            {"StartPositionTicks": 1_200_000_000u64, "Name": "The Arrival"}
+        ]));
+        assert_eq!(chapters.len(), 3);
+        assert_eq!(chapters[1].start, 60.0);
+        assert_eq!(chapters[1].image_tag.as_deref(), Some("tag1"));
+        assert_eq!(chapters[1].index, 1);
+        assert_eq!(chapter_at(&chapters, 75.0).unwrap().name, "The Search");
+        assert_eq!(chapter_target(&chapters, 10.0, true), Some(60.0));
+        assert_eq!(chapter_target(&chapters, 75.0, true), Some(120.0));
+        assert_eq!(chapter_target(&chapters, 75.0, false), Some(60.0));
+        assert_eq!(chapter_target(&chapters, 61.0, false), Some(0.0));
+        assert_eq!(chapter_target(&chapters, 120.0, true), None);
+    }
+}
