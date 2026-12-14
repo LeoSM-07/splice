@@ -209,6 +209,11 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     layer.extend(crate::servers::menu(s, &ui));
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
     crate::downloads_view::confirm(s, &ui, &mut layer);
+    // Travel mode's plan dialog (only ever open when the Smart Downloads lab is on).
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+    if crate::labs::enabled(s, crate::labs::Lab::SmartDownloads) {
+        crate::smart_downloads::dialog(s, &ui, &mut layer);
+    }
     crate::card_menu::confirm(s, &ui.k, &mut layer);
     // The About pane's third-party notices dialog sits over the page, below What's New.
     crate::settings::dialog(s, &ui, &mut layer);
@@ -1454,6 +1459,15 @@ fn seasons(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
     };
     #[cfg(any(target_arch = "wasm32", target_os = "ios"))]
     let season_button = el();
+    // Smart Downloads opt-in for this show, beside Download Season (lab-gated, online only).
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+    let smart_button = if s.offline || !crate::labs::enabled(s, crate::labs::Lab::SmartDownloads) {
+        el()
+    } else {
+        crate::smart_downloads::detail_button(s, ui, info)
+    };
+    #[cfg(any(target_arch = "wasm32", target_os = "ios"))]
+    let smart_button = el();
     // Offline the list is only what's downloaded, so the header says so: the titlebar's badge
     // without its Refresh (that stays in the titlebar and on the Downloads page).
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
@@ -1464,6 +1478,7 @@ fn seasons(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
     col().w_full().px(32.0).pt(28.0).gap(18.0)
         .child(row().key("episodes/actions").w_full().min_h(32.0).items_center().gap(12.0).instant_changes()
             .child(text("Episodes").font(H2).color(t.text).grow(1.0))
+            .child(smart_button)
             .child(season_button)
             .children(offline))
         .child(picker)

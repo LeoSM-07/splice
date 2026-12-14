@@ -326,6 +326,11 @@ BROKEN_ITEMS = {"m12"}
 # Fake containers: these need a remux for AVPlayer (HLS); everything else is an MP4.
 MKV_ITEMS = {"m2", "m13"} | {e["Id"] for e in ALL_EPISODES["s3"]}
 LOCK = threading.Lock()
+# Favourites/watchlist for travel mode's third priority (Movies and Series ids).
+FAVORITES = {"m3", "m9", "s2"}
+# Multiplier for the MediaSource Size PlaybackInfo reports (--scale-sizes), so travel-mode
+# plans can be exercised against realistic gigabyte budgets with the tiny test clip.
+SIZE_SCALE = 1.0
 # item id -> (position ticks, played). Seeded with the two in-progress episodes the fixture
 # always had, plus a movie, so Continue Watching has something to resume.
 USERDATA = {
@@ -352,7 +357,7 @@ def ud(x):
     with LOCK:
         pos, played = USERDATA.get(x["Id"], (0, False))
     total = x.get("RunTimeTicks") or CLIP_TICKS
-    x["UserData"] = {"Played": played, "IsFavorite": False, "PlaybackPositionTicks": pos}
+    x["UserData"] = {"Played": played, "IsFavorite": x["Id"] in FAVORITES, "PlaybackPositionTicks": pos}
     if pos and total:
         x["UserData"]["PlayedPercentage"] = round(100.0 * pos / total, 1)
     return x
@@ -778,7 +783,7 @@ def playback_info(item_id, body):
         ]
     source = {
         "Id": item_id, "Name": x["Name"], "Container": container, "Protocol": "File",
-        "RunTimeTicks": CLIP_TICKS, "Size": os.path.getsize(media_file) if os.path.exists(media_file) else 0,
+        "RunTimeTicks": CLIP_TICKS, "Size": int((os.path.getsize(media_file) if os.path.exists(media_file) else 0) * SIZE_SCALE),
         "SupportsDirectPlay": direct, "SupportsDirectStream": direct, "SupportsTranscoding": True,
         "MediaStreams": streams,
     }
@@ -962,6 +967,16 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         if parsed.path.lower() == "/videos/activeencodings":
             print(f"stop encoding {parsed.query}", flush=True)
+        m = re.match(r"^/UserPlayedItems/([^/]+)$", parsed.path)
+        if m:
+            with LOCK:
+                if find(m.group(1)):
+                    USERDATA[m.group(1)] = (0, False)
+            return self.send_json({})
+        m = re.match(r"^/UserFavoriteItems/([^/]+)$", parsed.path)
+        if m:
+            FAVORITES.discard(m.group(1))
+            return self.send_json({})
         self.send_json({})
 
     def do_POST(self):
@@ -980,6 +995,16 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/Sessions/Playing", "/Sessions/Playing/Progress", "/Sessions/Playing/Stopped"):
             reported(path, body)
             return self.send_empty()
+        m = re.match(r"^/UserPlayedItems/([^/]+)$", path)
+        if m:
+            with LOCK:
+                if find(m.group(1)):
+                    USERDATA[m.group(1)] = (0, True)
+            return self.send_json({})
+        m = re.match(r"^/UserFavoriteItems/([^/]+)$", path)
+        if m:
+            FAVORITES.add(m.group(1))
+            return self.send_json({})
         return self.send_json({})
 
     def send_segments(self, item_id):
@@ -1018,6 +1043,10 @@ class Handler(BaseHTTPRequestHandler):
                 {"Id": "lib-shows", "Name": "Shows", "CollectionType": "tvshows"},
             ]})
         if path == "/Items":
+            filters = (query.get("Filters") or [""])[0].lower()
+            if "isfavorite" in filters:
+                favs = [x for x in MOVIES + SERIES if x["Id"] in FAVORITES]
+                return self.send_json({"Items": uds(favs), "TotalRecordCount": len(favs)})
             if query.get("ParentId", [None])[0] == "lib-movies":
                 return self.send_json({"Items": uds(MOVIES), "TotalRecordCount": len(MOVIES)})
             if query.get("ParentId", [None])[0] == "lib-shows":
@@ -1157,6 +1186,11 @@ if __name__ == "__main__":
     IMAGE_REAL = args.real_images or IMAGE_RATE_BPS > 0
     if IMAGE_RATE_BPS > 0:
         LIMITER = BandwidthLimiter(args.slow)
+    parser.add_argument("--scale-sizes", type=float, default=1.0,
+                        help="multiply the MediaSource Size PlaybackInfo reports (travel-budget testing)")
+    args = parser.parse_args()
+    MEDIA = args.media
+    SIZE_SCALE = args.scale_sizes
     make_media(MEDIA)
     print(f"Splice dev Jellyfin on http://{args.bind}:{args.port} (any username/password); media in {MEDIA}",
           flush=True)

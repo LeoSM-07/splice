@@ -8,9 +8,10 @@
 use crate::api::{Episode, Info, Item};
 use crate::downloads::{self as dl, Entry, Status};
 use crate::icons;
+use crate::labs::{self, Lab};
 use crate::popover;
-use crate::view::{BODY, H2, PAGE_TITLE, SMALL, STRONG, Ui, button_icon, picture, status};
-use crate::State;
+use crate::smart_downloads;
+use crate::view::{BODY, H2, PAGE_TITLE, SMALL, STRONG, Ui, button_icon, picture, status};use crate::State;
 use rune::{Align, Cursor, El, Icon, Side, Tx, col, el, icon, row, text};
 use rune_kit_core::{Button, ButtonVariant, Dialog, ProgressCircle};
 
@@ -240,7 +241,17 @@ pub fn page(s: &State, ui: &Ui) -> El {
     };
     let mut title = col().gap(3.0).child(text("Downloads").font(PAGE_TITLE).color(t.text));
     if !summary.is_empty() { title = title.child(text(summary).font(SMALL).color(t.text_secondary)); }
-    let mut head = row().w_full().items_center().gap(16.0).child(title.grow(1.0));
+    let smart_lab = labs::enabled(s, Lab::SmartDownloads);
+    let mut head = row().w_full().items_center().gap(10.0).child(title.grow(1.0));
+    // Smart Downloads lab: travel mode and the global Smart Downloads settings menu.
+    if smart_lab && !s.offline {
+        head = head.child(button_icon(ui, "downloads/smart-global", Some(&icons::CHECK), "Smart Downloads", false)
+            .h(34.0).px(14.0).help("Smart Downloads settings")
+            .on_press(|s: &mut State, tx: &mut Tx| smart_downloads::open_global_menu(s, tx, "downloads/smart-global")));
+        head = head.child(button_icon(ui, "downloads/travel", Some(&icons::DOWNLOAD), "Fill for travel…", false)
+            .h(34.0).px(14.0).help("Queue downloads for a trip within a size budget")
+            .on_press(|s: &mut State| smart_downloads::open_travel(s)));
+    }
     // Where the files are, for dragging them elsewhere or opening them by hand.
     if !entries.is_empty() {
         head = head.child(button_icon(ui, "downloads/finder", Some(&icons::FOLDER), "Open in Finder", false)
@@ -248,6 +259,9 @@ pub fn page(s: &State, ui: &Ui) -> El {
             .on_press(|_: &mut State| dl::reveal_in_finder()));
     }
     let mut c = col().gap(28.0).child(head);
+    if smart_lab && !s.offline {
+        c = c.child(smart_downloads::page_section(s, ui));
+    }
     if s.offline {
         c = c.child(row().key("downloads/offline").gap(8.0).items_center()
             .child(icon(&icons::OFFLINE, 13.0).color(t.text_secondary))
@@ -279,12 +293,20 @@ pub fn page(s: &State, ui: &Ui) -> El {
             image_hash: None, backdrop_hash: None, original: String::new(), ..Default::default()
         };
         let count = format!("{} {}", eps.len(), if eps.len() == 1 { "episode" } else { "episodes" });
-        let header = row().key(format!("downloads/show/{series_id}")).role("link").label(name.as_str()).focusable(true)
-            .gap(12.0).items_center().pb(6.0).cursor(Cursor::Pointer)
+        let mut title_row = row().gap(8.0).items_center().child(text(name.as_str()).font(H2).color(t.text));
+        let mut header = row().key(format!("downloads/show/{series_id}")).role("link").label(name.as_str()).focusable(true)
+            .gap(12.0).items_center().pb(6.0).cursor(Cursor::Pointer);
+        let show_smart = smart_lab && smart_downloads::show_on(s, &series_id);
+        if show_smart { title_row = title_row.child(smart_downloads::smart_pill(ui)); }
+        header = header
             .child(picture(s, ui, format!("downloads/show/{series_id}"), s.poster_url_w(first.poster.as_ref(), 36.0), None, &name).size(36.0, 54.0).radius(4.0).clip_rounded(4.0))
-            .child(col().gap(2.0).child(text(name.as_str()).font(H2).color(t.text)).child(text(count).font(SMALL).color(t.text_secondary)))
-            .on_press(move |s: &mut State, tx: &mut rune::Tx| crate::open_item(s, &item, Some(tx)));
-        c = c.child(eps.iter().fold(col().w_full().gap(6.0).child(header), |col, e| col.child(entry_row(s, ui, e))));
+            .child(col().gap(2.0).grow(1.0).child(title_row).child(text(count).font(SMALL).color(t.text_secondary)));
+        if smart_lab && !s.offline {
+            let (anchor, sid) = (format!("downloads/show/{series_id}/smart"), series_id.clone());
+            header = header.child(action(ui, anchor.clone(), &icons::MORE, if show_smart { "Smart Downloads options" } else { "Smart Downloads" })
+                .on_press(move |s: &mut State, tx: &mut Tx| smart_downloads::open_show_menu(s, tx, &anchor, &sid)));
+        }
+        header = header.on_press(move |s: &mut State, tx: &mut rune::Tx| crate::open_item(s, &item, Some(tx)));        c = c.child(eps.iter().fold(col().w_full().gap(6.0).child(header), |col, e| col.child(entry_row(s, ui, e))));
     }
     c
 }
@@ -308,8 +330,10 @@ fn entry_row(s: &State, ui: &Ui, e: &Entry) -> El {
     } else if e.year.is_empty() || e.title.contains(&e.year) { e.title.clone() } else { format!("{} ({})", e.title, e.year) };
     let state = text(state_text(s, e)).font(SMALL)
         .color(if e.status == Status::Failed { ui.danger() } else { t.text_secondary }).truncate();
+    let mut title_row = row().gap(7.0).items_center().child(text(title.as_str()).font(BODY).color(t.text).truncate().shrink().min_w(0.0));
+    if labs::enabled(s, Lab::SmartDownloads) && e.smart { title_row = title_row.child(smart_downloads::smart_pill(ui)); }
     let mut info = col().gap(5.0).grow(1.0).shrink().min_w(0.0)
-        .child(text(title.as_str()).font(BODY).color(t.text).truncate())
+        .child(title_row)
         .child(state);
     if e.status != Status::Done {
         let fill = if e.status == Status::Downloading { ui.accent() } else { t.text_secondary };
