@@ -1405,6 +1405,37 @@ fn season_track_radius(k: &Kit) -> f32 {
 /// segment height is, so the episodes below never move when seasons arrive or the track is added.
 fn season_track_height(k: &Kit) -> f32 { season_segmented_metrics(k).height + 2.0 * SEASON_TRACK_PAD }
 
+/// The kit's inner scroll viewport key for the season picker (`SegmentedControl` keys its
+/// chevroned viewport `segments` inside `ScrollOverflow`'s `segments-overflow` wrapper, under
+/// this picker's `seasons/list` swap), scoped so it never resolves the titlebar tabs' own
+/// `segments` viewport.
+const SEASON_SCROLL_KEY: &str = "seasons/list/segments-overflow/segments";
+
+/// The matched `SegmentedControl::fit()` geometry the season picker lays out: the groove inset,
+/// each equal segment's width (the widest label plus its padding), the gap between segments and
+/// the total content width. Mirrors the kit's `resolve_width` + `control` for plain text segments.
+fn season_segment_geometry(k: &Kit, names: &[&str]) -> (f32, f32, f32, f32) {
+    let m = season_segmented_metrics(k);
+    let font = TextStyle { line_height: k.text_size(13.0), ..k.ty.ui };
+    let inset = m.inset.min(m.height / 2.0);
+    let seg_w = names.iter().map(|l| {
+        let label = if l.is_empty() { 0.0 } else { rune::text::measure(l, &[], font, None).0 };
+        2.0 * m.padding_x + label
+    }).fold(0.0, f32::max);
+    let n = names.len() as f32;
+    let content_w = 2.0 * inset + n * seg_w + (n - 1.0).max(0.0) * m.gap;
+    (inset, seg_w, m.gap, content_w)
+}
+
+/// The horizontal scroll offset that centres segment `at` in a viewport `viewport_w` wide when it
+/// fits, clamped to the content's ends (so early seasons start at 0 and late ones end at max).
+fn season_picker_offset(inset: f32, seg_w: f32, gap: f32, content_w: f32, n: usize, at: Option<usize>, viewport_w: f32) -> f32 {
+    let Some(i) = at.filter(|&i| i < n) else { return 0.0 };
+    let chip_mid = inset + i as f32 * (seg_w + gap) + seg_w * 0.5;
+    let max = (content_w - viewport_w).max(0.0);
+    (chip_mid - viewport_w * 0.5).clamp(0.0, max)
+}
+
 /// The picked season's pill, in the Download Season button's fill: that button's translucent
 /// `control_off` resolved over the page's `card`, then kept opaque. On the button it sits on the
 /// page; on the segmented control it sits on the darker track, where the same token alone would
@@ -1446,17 +1477,67 @@ fn seasons(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
             let names: Vec<&str> = list.iter().map(|x| x.name.as_str()).collect();
             let ids: Vec<String> = list.iter().map(|x| x.id.clone()).collect();
             let at = d.season.as_ref().and_then(|id| ids.iter().position(|x| x == id));
+            let picked_id = at.and_then(|i| ids.get(i)).cloned().unwrap_or_default();
+            let (inset, seg_w, gap, content_w) = season_segment_geometry(&ui.k, &names);
+            let count = names.len();
+            // The detail panel's picker track is the window minus the panel inset and the
+            // section's 32 pt side padding; its inner scroll viewport minus the track padding.
+            // The layout callback below corrects this from the real rect on first layout/resize.
+            let viewport_est = (ui.w - 2.0 * (INSET + 32.0 + SEASON_TRACK_PAD)).max(0.0);
             // The kit paints the picked segment's raised pill in `bg_base`; point just this
             // control's copy at the Download Season grey, leaving the rest of the page's kit be.
             let mut pill_kit = ui.k.clone();
             pill_kit.c.bg_base = season_pill_fill(t);
             let control = SegmentedControl::new(&names, at).label("Seasons").fit().scrolls(true)
-                .on_pick(move |s: &mut State, i: usize, _: &mut Tx| if let Some(id) = ids.get(i) { crate::pick_season(s, id.clone()) })
+                .on_pick(move |s: &mut State, i: usize, _: &mut Tx| {
+                    if let Some(id) = ids.get(i) {
+                        if s.detail.as_ref().and_then(|d| d.season.as_ref()) != Some(id)
+                            && let Some(d) = s.detail.as_mut() {
+                            d.season_scroll_animate = true;
+                        }
+                        crate::pick_season(s, id.clone());
+                    }
+                })
                 .build(&pill_kit);
             let radius = season_track_radius(&ui.k);
+            // Align the picked chip on mount and whenever the selection changes (an external pick,
+            // or the picker opening after seasons arrive): instant on open, gliding on a pick.
+            let align = el().key(format!("seasons/align/{at:?}/{picked_id}"))
+                .absolute(0.0, 0.0).size(0.0, 0.0).a11y_hidden()
+                .on_mount(move |s: &mut State, tx: &mut Tx| {
+                    let animate = s.detail.as_mut().is_some_and(|d| {
+                        let a = d.season_scroll_animate;
+                        d.season_scroll_animate = false;
+                        a
+                    });
+                    let viewport_w = s.detail.as_ref().and_then(|d| d.season_scroll_w).unwrap_or(viewport_est);
+                    let x = season_picker_offset(inset, seg_w, gap, content_w, count, at, viewport_w);
+                    if animate {
+                        tx.scroll_to(SEASON_SCROLL_KEY, x, 0.0);
+                    } else {
+                        tx.scroll_to_x(SEASON_SCROLL_KEY, x);
+                    }
+                    tx.live_only();
+                });
             let track = row().key("seasons/track").max_w_full().padding(SEASON_TRACK_PAD)
                 .radius(radius).clip_rounded(radius).fill(t.bg)
-                .child(control);
+                .child(control)
+                .child(align)
+                // A new viewport width (first layout, window resize) re-centres the picked chip
+                // from the real rect; moves alone (the page scrolling) keep the user's offset.
+                .on_layout_tx(move |s: &mut State, r: [f32; 4], tx: &mut Tx| {
+                    let viewport_w = (r[2] - 2.0 * SEASON_TRACK_PAD).max(0.0);
+                    let changed = s.detail.as_mut().is_some_and(|d| {
+                        let changed = d.season_scroll_w != Some(viewport_w);
+                        d.season_scroll_w = Some(viewport_w);
+                        changed
+                    });
+                    if changed {
+                        let x = season_picker_offset(inset, seg_w, gap, content_w, count, at, viewport_w);
+                        tx.scroll_to_x(SEASON_SCROLL_KEY, x);
+                    }
+                    tx.live_only();
+                });
             swap("seasons/list".into(), track)
         }
     });
