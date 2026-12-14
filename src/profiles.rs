@@ -272,7 +272,7 @@ pub fn signed_in(s: &mut State, session: Session) {
     s.adding = false;
     s.adding_server = false;
     s.who_manage = false;
-    s.servers.manage = false;
+    s.servers.add_open = false;
     s.pass_in = TextEdit::new("");
     s.server = Some((session.server.clone(), session.server_name.clone()));
     s.server_in = TextEdit::new(&session.server);
@@ -308,7 +308,7 @@ pub fn switch_server(s: &mut State, url: &str, tx: Option<&mut Tx>) {
     s.who_manage = false;
     s.adding = false;
     s.adding_server = false;
-    s.servers.manage = false;
+    s.servers.add_open = false;
     s.servers.menu = None;
     s.error = None;
     match active {
@@ -424,9 +424,11 @@ pub fn cancel_add(s: &mut State) {
         s.adding_server = false;
         s.server = s.profiles.current().map(|v| (v.url.clone(), v.name.clone()));
         s.server_in = TextEdit::new(s.profiles.url());
-        s.servers.manage = true;
+        // Back to the Servers page it was added from, on the server that was in use before.
+        s.screen = Screen::Servers;
+    } else {
+        s.screen = Screen::Profiles;
     }
-    s.screen = Screen::Profiles;
 }
 
 // ── The account popover ──────────────────────────────────────────────────────────────

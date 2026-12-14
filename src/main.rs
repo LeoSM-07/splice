@@ -29,8 +29,8 @@ pub enum Load<T> { Loading, Ready(T), Failed(String) }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tab { Home, Movies, Shows, Downloads }
 
-#[derive(PartialEq, Eq)]
-pub enum Screen { Server, Login, Main, Profiles }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Screen { Server, Login, Main, Profiles, Servers }
 
 pub type Rows = Vec<(String, Vec<Item>)>;
 
@@ -226,7 +226,7 @@ pub struct State {
     requested: HashSet<String>,
     /// Every profile signed in on the current server, and the servers this Mac knows.
     pub profiles: profiles::Profiles,
-    /// The server picker and manager.
+    /// The server picker and the Servers page.
     pub servers: servers::Servers,
     /// The account popover, when open.
     pub account: Option<profiles::Menu>,
@@ -620,7 +620,7 @@ pub(crate) fn clear(s: &mut State) {
     s.requested.clear();
     s.account = None;
     s.servers.menu = None;
-    s.servers.manage = false;
+    s.servers.add_open = false;
     s.servers.confirm_remove = None;
     s.servers.renaming = None;
     s.error = None;
@@ -628,7 +628,7 @@ pub(crate) fn clear(s: &mut State) {
 
 pub fn change_server(s: &mut State) {
     s.error = None;
-    s.servers.manage = false;
+    s.servers.add_open = false;
     s.screen = Screen::Server;
 }
 
@@ -1504,6 +1504,14 @@ fn on_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
         _ => {}
     }
     if tx.text_focused() { return false; }
+    // The Servers page's Back: Escape and ⌘[ leave it, as they leave a detail page. A focused
+    // field keeps its own Escape (the add form's, a card's rename).
+    if s.screen == Screen::Servers && s.menu.is_none()
+        && matches!(ev.key, rune::Key::Escape | rune::Key::Command('[')) {
+        servers::close_manage(s);
+        tx.focus_when_shown(servers::TRIGGER, false);
+        return true;
+    }
     match ev.key {
         // ⌘[ goes back: out of the player, else off the detail page.
         rune::Key::Command('[') if s.playing.is_some() => { playback::stop(s, Some(tx)); return true; }
@@ -1584,7 +1592,7 @@ fn main() {
                 eprintln!("playa: after {}", profiles::describe(s));
             }),
             ("who", |s| { s.sync = true; s.screen = Screen::Profiles; }),
-            // The server picker open, and the server manager: the two states added with servers.
+            // The server picker open, and the Servers page: the two states added with servers.
             ("server-menu", |s| {
                 s.sync = true;
                 s.screen = Screen::Profiles;
