@@ -2,6 +2,97 @@
 //! browser's `<video>` on the web. `playback` and `playback_web` each fill a [`Snapshot`] and the
 //! shared player chrome in `player_view` draws it.
 
+use crate::api::{LiveTranscode, PlayMethod, Playback};
+use crate::player_api::{self, TranscodeDetails};
+use rune::time::Instant;
+use std::time::Duration;
+
+/// How long the speed pill stays up after S, D or R.
+pub const SPEED_NOTICE: Duration = Duration::from_millis(750);
+/// How long the subtitles pill stays up after pressing C.
+pub const SUB_NOTICE: Duration = Duration::from_millis(1200);
+/// How often the open transcode card refreshes its live session data.
+pub const TRANSCODE_POLL: Duration = Duration::from_secs(1);
+
+/// A transient top-left pill ("1.25×", "Subtitles: English", "Subtitles off", "No subtitles")
+/// and when it was raised.
+#[derive(Clone, Debug)]
+pub struct Notice<T> {
+    pub value: T,
+    pub shown: Instant,
+}
+
+impl<T> Notice<T> {
+    pub fn new(value: T) -> Self { Notice { value, shown: Instant::now() } }
+}
+
+/// Retires `notice` once its life is up at `now`; returns the time left while it stays up and
+/// whether it was cleared on this tick.
+pub fn tick_notice<T>(notice: &mut Option<Notice<T>>, life: Duration, now: Instant) -> (Option<Duration>, bool) {
+    let Some(n) = notice else { return (None, false) };
+    let due = n.shown + life;
+    if now >= due {
+        *notice = None;
+        (None, true)
+    } else {
+        (Some(due - now), false)
+    }
+}
+
+/// The transcode badge's hover card state: shared by the mpv and browser players, which fill
+/// `live` from the server's `/Sessions` `TranscodingInfo` while the card is open.
+#[derive(Clone, Debug, Default)]
+pub struct TranscodeState {
+    /// The info popover is hovered open; the live session is polled only while true.
+    pub open: bool,
+    /// The latest live `TranscodingInfo` for this playback.
+    pub live: Option<LiveTranscode>,
+    /// When the live session was last requested.
+    pub polled: Option<Instant>,
+    /// A `/Sessions` request is already on its way.
+    pub in_flight: bool,
+    /// Bumped when the card opens or closes, so an answer for a previous open is dropped.
+    pub generation: u32,
+}
+
+impl TranscodeState {
+    /// Direct play, direct stream (repackaging) or transcode, refined by the live session's
+    /// `IsVideoDirect` / `IsAudioDirect` once polled.
+    pub fn method(&self, pb: &Playback) -> PlayMethod {
+        if let Some(live) = &self.live {
+            if live.video_direct == Some(true) && live.audio_direct == Some(true) {
+                return PlayMethod::DirectStream;
+            }
+            if live.video_direct == Some(false) || live.audio_direct == Some(false) {
+                return PlayMethod::Transcode;
+            }
+        }
+        pb.play_method
+    }
+
+    /// The badge text and card copy for `pb`; `None` for direct play (no badge).
+    pub fn details(&self, pb: &Playback, quality_cap: Option<&str>) -> Option<TranscodeDetails> {
+        let method = self.method(pb);
+        if method == PlayMethod::DirectPlay { return None; }
+        Some(player_api::transcode_details(pb, self.live.as_ref(), method, quality_cap))
+    }
+
+    /// Opens or closes the card; returns whether the state changed.
+    pub fn set_open(&mut self, open: bool) -> bool {
+        if self.open == open { return false; }
+        self.open = open;
+        self.generation = self.generation.wrapping_add(1);
+        self.in_flight = false;
+        if open { self.polled = None; }
+        true
+    }
+
+    /// Whether the open card is due for a live session poll.
+    pub fn poll_due(&self, now: Instant) -> bool {
+        self.open && !self.in_flight && self.polled.is_none_or(|t| now >= t + TRANSCODE_POLL)
+    }
+}
+
 /// One selectable track, in the shape the player menu and snapshot speak.
 #[derive(Clone, Debug, Default, PartialEq, serde::Deserialize)]
 pub struct Track {

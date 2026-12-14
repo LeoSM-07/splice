@@ -4,10 +4,12 @@
 use crate::api::{self, Playback};
 use crate::mpv::{self, Event, Snapshot};
 use crate::player_api::{self as papi, Meta, QueueEp};
+use crate::player_state::{self as pstate, Notice, TranscodeState};
 use crate::State;
+use rune::time::Instant;
 use rune::{Key, KeyEvent, NativeSurface, Tx, WakeKey};
 use serde_json::json;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub struct Playing {
     instance: u64,
@@ -36,18 +38,12 @@ pub struct Playing {
     pub hover: Option<(f32, f32)>,
     /// Where a drag on the seek bar is: (x, bar width).
     pub drag: Option<(f32, f32)>,
-    /// The speed pill: the speed it announced and when it was last pressed. It leaves itself
-    /// after [`SPEED_NOTICE`].
-    pub speed_notice: Option<(f64, Instant)>,
-    /// The subtitles "C" pill ("Subtitles: English", "Subtitles off", "No subtitles") and when
-    /// it was last pressed. It leaves itself after [`SUB_NOTICE`].
-    pub sub_notice: Option<(String, Instant)>,
-    /// The transcode badge's info popover is hovered open; the live session is polled while it is.
-    pub transcode_info_open: bool,
-    /// The latest `TranscodingInfo` from `/Sessions`, while the popover is open.
-    pub transcode_live: Option<api::LiveTranscode>,
-    transcode_polled: Option<Instant>,
-    transcode_in_flight: bool,
+    /// The speed pill: the speed it announced and when it was last pressed.
+    pub speed_notice: Option<Notice<f64>>,
+    /// The subtitles "C" pill ("Subtitles: English", "Subtitles off", "No subtitles").
+    pub sub_notice: Option<Notice<String>>,
+    /// The transcode badge's hover card state and latest live session info.
+    pub transcode_state: TranscodeState,
     last_scrub_seek: Instant,
     /// Trickplay sheets asked for, oldest first (a few are kept decoded).
     sheets: Vec<String>,
@@ -89,29 +85,18 @@ impl Playing {
         ch.iter().rev().find(|c| c.0 <= secs + 0.01).map(|c| c.1.as_str()).filter(|n| !n.is_empty())
     }
 
-    /// Direct play, direct stream (repackaging) or transcode. The live session's
-    /// `IsVideoDirect` / `IsAudioDirect` refine the `PlaybackInfo` answer once polled.
+    /// Direct play, direct stream (repackaging) or transcode, refined by the live session once
+    /// polled.
     pub fn play_method(&self) -> api::PlayMethod {
-        let base = self.pb.as_ref().map(|pb| pb.play_method).unwrap_or(api::PlayMethod::DirectPlay);
-        if let Some(live) = &self.transcode_live {
-            if live.video_direct == Some(true) && live.audio_direct == Some(true) {
-                return api::PlayMethod::DirectStream;
-            }
-            if live.video_direct == Some(false) || live.audio_direct == Some(false) {
-                return api::PlayMethod::Transcode;
-            }
-        }
-        base
+        self.pb.as_ref().map_or(api::PlayMethod::DirectPlay, |pb| self.transcode_state.method(pb))
     }
 
-    /// The badge text and popover copy for a converted/repackaged stream; `None` for direct play.
+    /// The badge text and hover card copy for a converted/repackaged stream; `None` for direct play.
     pub fn transcode_details(&self) -> Option<papi::TranscodeDetails> {
         let pb = self.pb.as_ref()?;
-        let method = self.play_method();
-        if method == api::PlayMethod::DirectPlay { return None; }
         let q = quality(self.quality);
         let cap = (q.bits != 0).then_some(q.short);
-        Some(papi::transcode_details(pb, self.transcode_live.as_ref(), method, cap))
+        self.transcode_state.details(pb, cap)
     }
 }
 
@@ -231,8 +216,8 @@ fn start(
         snap: Snapshot { paused: false, speed: 1.0, volume: 100.0, ..Default::default() },
         error: None, scrub: None, vol_scrub: None, active: Instant::now(), full_screen: false,
         meta: None, favorite: false, queue: Vec::new(), queue_open: false, hover: None, drag: None,
-        speed_notice: None, sub_notice: None, transcode_info_open: false, transcode_live: None,
-        transcode_polled: None, transcode_in_flight: false, last_scrub_seek: Instant::now(), sheets: Vec::new(),
+        speed_notice: None, sub_notice: None, transcode_state: TranscodeState::default(),
+        last_scrub_seek: Instant::now(), sheets: Vec::new(),
         started: false, last_report: Instant::now(), last_paused: false, local: local.is_some(),
         transcode: false, quality: cap.bits,
     });
@@ -660,7 +645,7 @@ pub fn set_speed(s: &mut State, v: f64) {
         let v = v.clamp(0.5, 3.0);
         p.snap.speed = v;
         // Announce it in the video's corner; pressing again restarts the pill's timer.
-        p.speed_notice = Some((v, Instant::now()));
+        p.speed_notice = Some(Notice::new(v));
         if let Some(m) = &p.player { m.set("speed", &format!("{v}")); }
     })
 }
@@ -698,73 +683,73 @@ pub fn toggle_subtitles(s: &mut State) {
     let tracks: Vec<papi::SubTrack> = p.snap.tracks.iter().filter(|t| t.kind == "sub")
         .map(|t| papi::SubTrack { id: t.id, label: t.label(), selected: t.selected }).collect();
     let action = papi::subtitle_toggle(&tracks, papi::last_subtitle(&item_id), preferred_subtitle_id(p));
-    let now = Instant::now();
     match action {
         papi::SubtitleToggle::NoTracks => {
-            p.sub_notice = Some(("No subtitles".into(), now));
+            p.sub_notice = Some(Notice::new("No subtitles".into()));
         }
         papi::SubtitleToggle::Off { id } => {
             papi::remember_subtitle(&item_id, id);
             for t in &mut p.snap.tracks { if t.kind == "sub" { t.selected = false; } }
             if let Some(m) = &p.player { m.set("sid", "no"); }
-            p.sub_notice = Some(("Subtitles off".into(), now));
+            p.sub_notice = Some(Notice::new("Subtitles off".into()));
         }
         papi::SubtitleToggle::On { id, label } => {
             papi::remember_subtitle(&item_id, id);
             for t in &mut p.snap.tracks { if t.kind == "sub" { t.selected = t.id == id; } }
             if let Some(m) = &p.player { m.set("sid", &id.to_string()); }
-            p.sub_notice = Some((format!("Subtitles: {label}"), now));
+            p.sub_notice = Some(Notice::new(format!("Subtitles: {label}")));
         }
     }
 }
 
-/// Hovering the Transcode / Direct stream badge opens its info popover and asks for a live
+/// Hovering the Transcode / Direct stream badge opens its info card and asks for a live
 /// session poll; leaving closes it and stops the polling.
 pub fn hover_transcode(s: &mut State, inside: bool, tx: &mut Tx) {
     let Some(p) = s.playing.as_mut() else { return };
-    if p.transcode_info_open == inside { return; }
-    p.transcode_info_open = inside;
+    if !p.transcode_state.set_open(inside) { return; }
     p.active = Instant::now();
-    if inside { p.transcode_polled = None; }
     tx.animated();
     if inside { poll_transcode(s); }
 }
 
-/// Polls `/Sessions?deviceId=…` once for the live `TranscodingInfo`, updating the popover.
+/// Polls `/Sessions?deviceId=…` once for the live `TranscodingInfo`, updating the card.
 /// Returns whether a synchronous (headless) poll changed the state.
 fn poll_transcode(s: &mut State) -> bool {
     let Some(session) = s.session.clone() else { return false };
     let sync = s.sync;
     let handle = s.handle.clone();
     let Some(p) = s.playing.as_mut() else { return false };
-    if !p.transcode_info_open || p.transcode_in_flight { return false; }
+    if !p.transcode_state.open || p.transcode_state.in_flight { return false; }
     let Some(pb) = &p.pb else { return false };
     if pb.play_method == api::PlayMethod::DirectPlay { return false; }
-    let (item_id, play_session, instance) = (pb.item_id.clone(), pb.play_session_id.clone(), p.instance);
+    let (item_id, play_session, instance, generation) = (
+        pb.item_id.clone(), pb.play_session_id.clone(), p.instance, p.transcode_state.generation,
+    );
     if !sync && handle.is_none() { return false; }
-    p.transcode_in_flight = true;
-    p.transcode_polled = Some(Instant::now());
+    p.transcode_state.in_flight = true;
+    p.transcode_state.polled = Some(Instant::now());
     if sync {
         let r = api::live_transcode(&session, &item_id, &play_session);
-        apply_live_transcode(s, instance, r)
+        apply_live_transcode(s, instance, generation, r)
     } else {
         if let Some(h) = handle {
             std::thread::spawn(move || {
                 let r = api::live_transcode(&session, &item_id, &play_session);
-                h.update(move |s, _| { apply_live_transcode(s, instance, r); });
+                h.update(move |s, _| { apply_live_transcode(s, instance, generation, r); });
             });
         }
         false
     }
 }
 
-fn apply_live_transcode(s: &mut State, instance: u64, r: Result<Option<api::LiveTranscode>, String>) -> bool {
+fn apply_live_transcode(s: &mut State, instance: u64, generation: u32, r: Result<Option<api::LiveTranscode>, String>) -> bool {
     let Some(p) = s.playing.as_mut().filter(|p| p.instance == instance) else { return false };
-    p.transcode_in_flight = false;
+    if !p.transcode_state.open || p.transcode_state.generation != generation { return false; }
+    p.transcode_state.in_flight = false;
     match r {
         Ok(Some(live)) => {
-            let changed = p.transcode_live.as_ref() != Some(&live);
-            p.transcode_live = Some(live);
+            let changed = p.transcode_state.live.as_ref() != Some(&live);
+            p.transcode_state.live = Some(live);
             changed
         }
         Ok(None) => false,
@@ -779,12 +764,6 @@ pub fn poke(s: &mut State) {
     if let Some(p) = s.playing.as_mut() { p.active = Instant::now(); }
 }
 
-/// How long the speed pill stays up after a speed key before it fades away.
-const SPEED_NOTICE: Duration = Duration::from_millis(750);
-/// How long the subtitles pill stays up after pressing C.
-const SUB_NOTICE: Duration = Duration::from_millis(1200);
-/// How often the open transcode popover refreshes from the live session.
-const TRANSCODE_POLL: Duration = Duration::from_secs(1);
 /// One key per deadline, so a new press replaces only its own pill's pending wake.
 const SPEED_WAKE: WakeKey = WakeKey::new(0x7370_6c69_6365_7370);
 const SUB_WAKE: WakeKey = WakeKey::new(0x7375_6274_6974_6c65);
@@ -792,33 +771,26 @@ const TRANSCODE_WAKE: WakeKey = WakeKey::new(0x7472_616e_7363_6f64);
 
 /// Runs on every `poll`: retires the speed and subtitles pills once their time is up (their exit
 /// transitions fade out on the animated commit), asks the runtime for wakes at those deadlines,
-/// and polls the live transcode session only while its popover is open.
+/// and polls the live transcode session only while its card is open.
 pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
     let Some(p) = s.playing.as_mut() else { return false };
     let now = Instant::now();
     let mut changed = false;
-    if let Some((_, shown)) = p.speed_notice {
-        let due = shown + SPEED_NOTICE;
-        if now >= due { p.speed_notice = None; changed = true; }
-        else { tx.wake_after_key(SPEED_WAKE, due - now); }
-    }
-    if let Some((_, shown)) = p.sub_notice {
-        let due = shown + SUB_NOTICE;
-        if now >= due { p.sub_notice = None; changed = true; }
-        else { tx.wake_after_key(SUB_WAKE, due - now); }
-    }
-    let want_poll = p.transcode_info_open;
-    let inflight = p.transcode_in_flight;
-    let due = p.transcode_polled.map(|t| t + TRANSCODE_POLL);
-    let poll_now = want_poll && !inflight && due.is_none_or(|d| now >= d);
-    if want_poll && !poll_now && !inflight && let Some(d) = due {
-        tx.wake_after_key(TRANSCODE_WAKE, d.saturating_duration_since(now));
+    let (speed_left, speed_retired) = pstate::tick_notice(&mut p.speed_notice, pstate::SPEED_NOTICE, now);
+    if speed_retired { changed = true; } else if let Some(d) = speed_left { tx.wake_after_key(SPEED_WAKE, d); }
+    let (sub_left, sub_retired) = pstate::tick_notice(&mut p.sub_notice, pstate::SUB_NOTICE, now);
+    if sub_retired { changed = true; } else if let Some(d) = sub_left { tx.wake_after_key(SUB_WAKE, d); }
+    let poll_now = p.transcode_state.poll_due(now);
+    if p.transcode_state.open && !p.transcode_state.in_flight && !poll_now
+        && let Some(due) = p.transcode_state.polled.map(|t| t + pstate::TRANSCODE_POLL)
+    {
+        tx.wake_after_key(TRANSCODE_WAKE, due.saturating_duration_since(now));
     }
     if changed { tx.animated(); }
     if poll_now {
         changed |= poll_transcode(s);
         if changed { tx.animated(); }
-        tx.wake_after_key(TRANSCODE_WAKE, TRANSCODE_POLL);
+        tx.wake_after_key(TRANSCODE_WAKE, pstate::TRANSCODE_POLL);
     }
     changed
 }

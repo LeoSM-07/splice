@@ -18,9 +18,10 @@ const SMALL: TextStyle = TextStyle::new(12.5, 500.0);
 const TINY: TextStyle = TextStyle::new(11.5, 600.0);
 const TITLE: TextStyle = TextStyle::new(16.0, 650.0);
 const TIME: TextStyle = TextStyle::new(12.5, 600.0);
-const INFO_TITLE: TextStyle = TextStyle::new(14.0, 650.0);
-const INFO_BODY: TextStyle = TextStyle::new(12.5, 450.0);
-const INFO_SMALL: TextStyle = TextStyle::new(11.5, 450.0);
+/// The transcode card matches the menus' prose setting: regular-weight 13 pt text, with the
+/// title one step heavier.
+const INFO_TITLE: TextStyle = TextStyle::new(13.0, 480.0);
+const INFO_BODY: TextStyle = TextStyle::new(13.0, 440.0);
 
 /// The queue panel's width.
 const QUEUE_W: f32 = 360.0;
@@ -99,14 +100,15 @@ pub fn player(s: &State, p: &Playing, lead: f32, ui: &Ui) -> El {
     if visible { stage = stage.child(top_bar(p, lead)).child(bottom_bar(s, p)); }
     // The speed and subtitles keys' pills stay up whatever the chrome is doing, above the bars.
     let (speed_up, sub_up) = (p.speed_notice.is_some(), p.sub_notice.is_some());
-    if let Some((speed, _)) = p.speed_notice {
-        stage = stage.child(speed_pill(speed, if sub_up { 112.0 } else { 80.0 }));
+    if let Some(speed) = &p.speed_notice {
+        stage = stage.child(speed_pill(speed.value, if sub_up { 112.0 } else { 80.0 }));
     }
-    if let Some((notice, _)) = &p.sub_notice {
-        stage = stage.child(notice_pill("player/sub-notice", notice, notice, if speed_up { 112.0 } else { 80.0 }));
+    if let Some(notice) = &p.sub_notice {
+        let label = notice.value.as_str();
+        stage = stage.child(notice_pill("player/sub-notice", label, label, if speed_up { 112.0 } else { 80.0 }));
     }
-    // The transcode badge's info popover: mounted while the badge is hovered, polled only then.
-    if p.transcode_info_open && let Some(details) = p.transcode_details() {
+    // The transcode badge's info card: mounted while the badge is hovered, polled only then.
+    if visible && p.transcode_state.open && let Some(details) = p.transcode_details() {
         stage = stage.child(transcode_popover(&details, ui));
     }
 
@@ -148,40 +150,26 @@ fn speed_pill(speed: f64, top: f32) -> El {
     notice_pill("player/speed", &label, &format!("Speed {label}"), top)
 }
 
-/// The transcode badge's hover card: plain-language why, what and how, in the player chrome's
-/// compact type and muted ink.
+/// The transcode badge's hover card: a short medium-weight title, scannable bullet lines in
+/// regular muted prose type, and an optional muted tip, anchored above the seek bar.
 fn transcode_popover(d: &crate::player_api::TranscodeDetails, ui: &Ui) -> El {
     let t = &ui.t;
-    let mut body = col().w_full().gap(7.0)
-        .child(text(d.headline.clone()).font(INFO_TITLE).color(white(0.96)).wrap().max_w(312.0));
-    if !d.reasons.is_empty() {
-        let mut why = col().w_full().gap(3.0);
-        for line in &d.reasons {
-            why = why.child(text(format!("• {line}")).font(INFO_BODY).color(white(0.72)).wrap().max_w(312.0));
-        }
-        body = body.child(why);
+    let mut lines = col().w_full().gap(2.0);
+    for line in &d.lines {
+        lines = lines.child(text(format!("• {line}")).font(INFO_BODY).color(white(0.62)).wrap().max_w(312.0));
     }
-    body = body.child(el().w_full().h(1.0).fill(white(0.10)));
-    let mut what = col().w_full().gap(3.0)
-        .child(text(d.video.clone()).font(INFO_BODY).color(white(0.9)).wrap().max_w(312.0))
-        .child(text(d.audio.clone()).font(INFO_BODY).color(white(0.9)).wrap().max_w(312.0));
-    if let Some(bitrate) = &d.bitrate {
-        what = what.child(text(bitrate.clone()).font(INFO_BODY).color(white(0.9)));
-    }
-    if let Some(hw) = &d.hardware {
-        what = what.child(text(hw.clone()).font(INFO_BODY).color(white(0.9)));
-    }
-    body = body.child(what);
+    let mut body = col().w_full().gap(5.0)
+        .child(text(d.title.clone()).font(INFO_TITLE).color(white(0.95)).wrap().max_w(312.0))
+        .child(lines);
     if let Some(tip) = &d.tip {
-        body = body.child(el().w_full().h(1.0).fill(white(0.10)))
-            .child(text(tip.clone()).font(INFO_SMALL).color(white(0.62)).wrap().max_w(312.0));
+        body = body.child(text(tip.clone()).font(INFO_BODY).color(white(0.45)).wrap().max_w(312.0));
     }
     let panel = popover::surface::<State>(&ui.k, t, "player/transcode-info", "Transcoding information", 340.0)
-        .child(col().w_full().px(14.0).pt(11.0).pb(10.0).child(body));
+        .child(col().w_full().px(14.0).pt(11.0).pb(12.0).child(body));
     if ui.reduced {
-        panel.anchored_fit("player/transcode", Side::Top, Align::Start, 8.0).anchored_round()
+        panel.anchored_fit("player/seek", Side::Top, Align::Center, 8.0).anchored_round()
     } else {
-        popover::place(panel, "player/transcode", Side::Top, Align::Start, 8.0)
+        popover::place(panel, "player/seek", Side::Top, Align::Center, 8.0)
     }
 }
 
