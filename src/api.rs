@@ -514,15 +514,14 @@ pub struct TranscodeInfo {
     pub reasons: Vec<String>,
     /// The source container, as the server named it (e.g. "mkv").
     pub source_container: String,
-    pub source_bitrate: Option<u64>,
+    /// The output container the server repackages/transcodes into, when it says.
+    pub output_container: Option<String>,
     /// The output the server's transcoding URL asks for.
     pub output_video_codec: Option<String>,
     pub output_audio_codec: Option<String>,
     pub output_width: Option<u32>,
     pub output_height: Option<u32>,
     pub output_audio_channels: Option<u32>,
-    pub video_bitrate: Option<u64>,
-    pub audio_bitrate: Option<u64>,
     /// Whether the video/audio are copied rather than re-encoded, when we could tell.
     pub video_direct: Option<bool>,
     pub audio_direct: Option<bool>,
@@ -862,8 +861,8 @@ fn playback_info(s: &Session, item: &str, o: &StreamOpts, profile: Value) -> Res
     let output_width = param("maxwidth").or_else(|| param("width")).and_then(|v| v.parse().ok());
     let output_height = param("maxheight").or_else(|| param("height")).and_then(|v| v.parse().ok());
     let output_audio_channels = param("maxaudiochannels").or_else(|| param("audiochannels")).and_then(|v| v.parse().ok());
-    let video_bitrate = param("videobitrate").or_else(|| param("maxvideobitrate")).and_then(|v| v.parse().ok());
-    let audio_bitrate = param("audiobitrate").or_else(|| param("maxaudiobitrate")).and_then(|v| v.parse().ok());
+    let output_container = source["TranscodingContainer"].as_str().filter(|c| !c.is_empty())
+        .or_else(|| param("segmentcontainer")).map(String::from);
     let mut reasons = parse_reasons(source.get("TranscodeReasons"));
     for r in parse_reasons(v.get("TranscodeReasons")) { if !reasons.contains(&r) { reasons.push(r); } }
     if let Some(rs) = param("transcodereasons") {
@@ -902,14 +901,12 @@ fn playback_info(s: &Session, item: &str, o: &StreamOpts, profile: Value) -> Res
     let transcode_info = TranscodeInfo {
         reasons,
         source_container: source["Container"].as_str().unwrap_or_default().to_string(),
-        source_bitrate: source["Bitrate"].as_u64().filter(|b| *b > 0),
+        output_container,
         output_video_codec,
         output_audio_codec,
         output_width,
         output_height,
         output_audio_channels,
-        video_bitrate,
-        audio_bitrate,
         video_direct,
         audio_direct,
     };

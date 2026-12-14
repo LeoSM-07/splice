@@ -8,7 +8,7 @@
 
 use crate::api::{self, Playback};
 use crate::player_api::{self as papi, Meta, QueueEp};
-use crate::player_state::{Snapshot, Track};
+use crate::player_state::{self as pstate, Notice, Snapshot, Track, TranscodeState};
 use crate::State;
 use rune::time::Instant;
 use rune::{Key, KeyEvent, NativeSurface, Tx, WakeKey};
@@ -62,8 +62,10 @@ pub struct Playing {
     pub hover: Option<(f32, f32)>,
     /// Where a drag on the seek bar is: (x, bar width).
     pub drag: Option<(f32, f32)>,
-    /// The speed pill: the speed it announced and when it was last pressed.
-    pub speed_notice: Option<(f64, Instant)>,
+    /// The speed pill, subtitles pill and transcode hover card share the native player's state.
+    pub speed_notice: Option<Notice<f64>>,
+    pub sub_notice: Option<Notice<String>>,
+    pub transcode_state: TranscodeState,
     last_scrub_seek: Instant,
     /// Trickplay sheets asked for, oldest first.
     sheets: Vec<String>,
@@ -104,6 +106,18 @@ impl Playing {
     pub fn chapter_at(&self, secs: f64) -> Option<&str> {
         let ch = &self.meta.as_ref()?.chapters;
         ch.iter().rev().find(|c| c.0 <= secs + 0.01).map(|c| c.1.as_str()).filter(|n| !n.is_empty())
+    }
+
+    pub fn play_method(&self) -> api::PlayMethod {
+        self.pb.as_ref().map_or(api::PlayMethod::DirectPlay, |pb| self.transcode_state.method(pb))
+    }
+
+    /// The badge text and hover card copy for a converted/repackaged stream; `None` for direct play.
+    pub fn transcode_details(&self) -> Option<papi::TranscodeDetails> {
+        let pb = self.pb.as_ref()?;
+        let q = quality(self.quality);
+        let cap = (q.bits != 0).then_some(q.short);
+        self.transcode_state.details(pb, cap)
     }
 }
 
@@ -247,7 +261,8 @@ fn start(
         pb: None, snap: Snapshot { paused: false, speed: 1.0, volume: 100.0, ..Default::default() },
         error: None, scrub: None, vol_scrub: None, active: Instant::now(), full_screen: false,
         meta: None, favorite: false, queue: Vec::new(), queue_open: false, hover: None, drag: None,
-        speed_notice: None, last_scrub_seek: Instant::now(), sheets: Vec::new(),
+        speed_notice: None, sub_notice: None, transcode_state: TranscodeState::default(),
+        last_scrub_seek: Instant::now(), sheets: Vec::new(),
         started: false, last_report: Instant::now(), last_paused: false,
         transcode: false, quality: cap.bits, audio, sub, hls: caps.hls,
     });
@@ -592,7 +607,7 @@ pub fn set_speed(s: &mut State, v: f64) {
         let v = (v * 100.0).round() / 100.0;
         let v = v.clamp(0.5, 3.0);
         p.snap.speed = v;
-        p.speed_notice = Some((v, Instant::now()));
+        p.speed_notice = Some(Notice::new(v));
         p.cmd("rate", &format!("{v}"));
     })
 }
@@ -600,28 +615,90 @@ pub fn set_speed(s: &mut State, v: f64) {
 /// `kind` is "aid" or "sid"; `id` "no" turns subtitles off. A track change restarts the stream at
 /// the same position (the server burns the new subtitle in, or transcodes the new audio).
 pub fn set_track(s: &mut State, kind: &str, id: &str) {
-    let Some(p) = s.playing.as_ref() else { return };
     let value = if id == "no" { None } else { id.parse::<i64>().ok() };
+    let Some(p) = s.playing.as_ref() else { return };
     let (audio, sub) = match kind {
         "aid" if value.is_some() => (value, p.sub),
-        "sid" => (p.audio, value),
+        "sid" => {
+            let item_id = p.item_id.clone();
+            if let Some(tid) = value {
+                if p.snap.tracks.iter().any(|t| t.kind == "sub" && t.id == tid) {
+                    papi::remember_subtitle(&item_id, tid);
+                }
+            } else if let Some(t) = p.snap.tracks.iter().find(|t| t.kind == "sub" && t.selected) {
+                papi::remember_subtitle(&item_id, t.id);
+            }
+            (p.audio, value)
+        }
         _ => return,
     };
+    if kind == "sid" {
+        if let Some(p) = s.playing.as_mut() {
+            for t in &mut p.snap.tracks { if t.kind == "sub" { t.selected = sub == Some(t.id); } }
+        }
+    }
     restart(s, audio, sub);
+}
+
+/// The "C" key: turn the active subtitles off (remembering the track), or turn on the item's
+/// last-used track, else the server's default/preferred one, else the first track available.
+/// The browser burns subtitles into the stream, so a change restarts at the same position with
+/// the new `SubtitleStreamIndex` (the same path as the subtitles menu) and flashes the pill.
+pub fn toggle_subtitles(s: &mut State) {
+    let Some(p) = s.playing.as_ref() else { return };
+    let item_id = p.item_id.clone();
+    let tracks: Vec<papi::SubTrack> = p.snap.tracks.iter().filter(|t| t.kind == "sub")
+        .map(|t| papi::SubTrack { id: t.id, label: t.label(), selected: t.selected }).collect();
+    let preferred = p.pb.as_ref().and_then(|pb| pb.default_subtitle);
+    let action = papi::subtitle_toggle(&tracks, papi::last_subtitle(&item_id), preferred);
+    match action {
+        papi::SubtitleToggle::NoTracks => {
+            if let Some(p) = s.playing.as_mut() {
+                p.active = Instant::now();
+                p.sub_notice = Some(Notice::new("No subtitles".into()));
+            }
+        }
+        papi::SubtitleToggle::Off { id } => {
+            papi::remember_subtitle(&item_id, id);
+            let audio = p.audio;
+            if let Some(p) = s.playing.as_mut() {
+                p.active = Instant::now();
+                for t in &mut p.snap.tracks { if t.kind == "sub" { t.selected = false; } }
+            }
+            restart_with_notice(s, audio, None, Some(Notice::new("Subtitles off".into())));
+        }
+        papi::SubtitleToggle::On { id, label } => {
+            papi::remember_subtitle(&item_id, id);
+            let audio = p.audio;
+            if let Some(p) = s.playing.as_mut() {
+                p.active = Instant::now();
+                for t in &mut p.snap.tracks { if t.kind == "sub" { t.selected = t.id == id; } }
+            }
+            restart_with_notice(s, audio, Some(id), Some(Notice::new(format!("Subtitles: {label}"))));
+        }
+    }
 }
 
 /// Restarts the current item at its position with the given streams (a quality or track change).
 fn restart(s: &mut State, audio: Option<i64>, sub: Option<i64>) {
+    restart_with_notice(s, audio, sub, None);
+}
+
+fn restart_with_notice(s: &mut State, audio: Option<i64>, sub: Option<i64>, notice: Option<Notice<String>>) {
     let Some(p) = s.playing.as_ref() else { return };
     let (item_id, title, subtitle) = (p.item_id.clone(), p.title.clone(), p.subtitle.clone());
     let at = if p.snap.loaded { p.snap.time } else { p.resume };
     let (queue, open, full) = (p.queue.clone(), p.queue_open, p.full_screen);
     let source = p.pb.as_ref().map(|pb| pb.media_source_id.clone());
+    let speed_notice = p.speed_notice.clone();
+    let sub_notice = notice.or_else(|| p.sub_notice.clone());
     start(s, item_id, title, subtitle, at, audio, sub, source);
     if let Some(n) = s.playing.as_mut() {
         n.queue = queue;
         n.queue_open = open;
         n.full_screen = full;
+        n.speed_notice = speed_notice;
+        n.sub_notice = sub_notice;
     }
 }
 
@@ -634,29 +711,69 @@ pub fn set_quality(s: &mut State, bits: u32) {
     restart(s, audio, sub);
 }
 
+/// Hovering the Transcode / Direct stream badge opens its info card and asks for a live
+/// session poll; leaving closes it and stops the polling.
+pub fn hover_transcode(s: &mut State, inside: bool, tx: &mut Tx) {
+    let Some(p) = s.playing.as_mut() else { return };
+    if !p.transcode_state.set_open(inside) { return; }
+    p.active = Instant::now();
+    tx.animated();
+    if inside { poll_transcode(s); }
+}
+
+/// Polls `/Sessions?deviceId=…` once for the live `TranscodingInfo` while the card is open.
+fn poll_transcode(s: &mut State) {
+    let (Some(session), Some(handle)) = (s.session.clone(), s.handle.clone()) else { return };
+    let Some(p) = s.playing.as_mut() else { return };
+    if !p.transcode_state.open || p.transcode_state.in_flight { return; }
+    let Some(pb) = &p.pb else { return };
+    if pb.play_method == api::PlayMethod::DirectPlay { return; }
+    let (item_id, play_session, instance, generation) = (
+        pb.item_id.clone(), pb.play_session_id.clone(), p.instance, p.transcode_state.generation,
+    );
+    p.transcode_state.in_flight = true;
+    p.transcode_state.polled = Some(Instant::now());
+    crate::task::spawn("player-transcode", move || {
+        let r = api::live_transcode(&session, &item_id, &play_session);
+        handle.update(move |s, tx| {
+            let Some(p) = s.playing.as_mut().filter(|p| p.instance == instance) else { return };
+            if !p.transcode_state.open || p.transcode_state.generation != generation { return; }
+            p.transcode_state.in_flight = false;
+            match r {
+                Ok(Some(live)) => {
+                    if p.transcode_state.live.as_ref() != Some(&live) {
+                        p.transcode_state.live = Some(live);
+                        tx.animated();
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => eprintln!("splice: live transcode: {e}"),
+            }
+        });
+    });
+}
+
 pub fn poke(s: &mut State) {
     if let Some(p) = s.playing.as_mut() { p.active = Instant::now(); }
 }
 
-const SPEED_NOTICE: Duration = Duration::from_millis(750);
 const SPEED_WAKE: WakeKey = WakeKey::new(0x7370_6c69_6365_7370);
+const SUB_WAKE: WakeKey = WakeKey::new(0x7375_6274_6974_6c65);
 
 /// Runs on every `poll` and on the player's own ticker: reads the `<video>` snapshot into `snap`,
-/// sends the Playing / Progress reports the desktop player sends, and retires the speed pill.
+/// sends the Playing / Progress reports the desktop player sends, retires the pills, and polls
+/// the live transcode session only while its card is open.
 pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
     let mut changed = false;
-    if let Some(p) = s.playing.as_mut()
-        && let Some((_, shown)) = p.speed_notice
-    {
-        let now = Instant::now();
-        let due = shown + SPEED_NOTICE;
-        if now >= due {
-            p.speed_notice = None;
-            changed = true;
-        } else {
-            tx.wake_after_key(SPEED_WAKE, due - now);
-        }
+    let now = Instant::now();
+    if let Some(p) = s.playing.as_mut() {
+        let (speed_left, speed_retired) = pstate::tick_notice(&mut p.speed_notice, pstate::SPEED_NOTICE, now);
+        if speed_retired { changed = true; } else if let Some(d) = speed_left { tx.wake_after_key(SPEED_WAKE, d); }
+        let (sub_left, sub_retired) = pstate::tick_notice(&mut p.sub_notice, pstate::SUB_NOTICE, now);
+        if sub_retired { changed = true; } else if let Some(d) = sub_left { tx.wake_after_key(SUB_WAKE, d); }
     }
+    let poll_now = s.playing.as_ref().is_some_and(|p| p.transcode_state.poll_due(now));
+    if poll_now { poll_transcode(s); }
     let mut what: Option<(&'static str, Option<&'static str>)> = None;
     let mut stop_now = false;
     if let Some(p) = s.playing.as_mut()
@@ -696,9 +813,11 @@ pub fn toggle_full_screen(s: &mut State, tx: &mut Tx) {
 
 pub const SPEEDS: [f64; 6] = [0.5, 1.0, 1.5, 2.0, 2.5, 3.0];
 
-/// Player keys: Space, ←/→ (the skip lengths), ↑/↓ (volume), F, M, S/D (speed ∓0.5×), R (1×), Escape.
+/// Player keys: Space, ←/→ (the skip lengths), ↑/↓ (volume), F, M, C (subtitles), S/D (speed
+/// ∓0.5×), R (1×), Q (queue), Shift+N/P (next/previous), Escape. Plain keys never fire while a
+/// text field holds focus.
 pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if s.playing.is_none() || ev.mods.cmd || ev.mods.ctrl { return false; }
+    if s.playing.is_none() || ev.mods.cmd || ev.mods.ctrl || tx.text_focused() { return false; }
     let speed = s.playing.as_ref().map_or(1.0, |p| p.snap.speed);
     let volume = s.playing.as_ref().map_or(100.0, |p| p.snap.volume);
     match &ev.key {
@@ -714,6 +833,7 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Text(t) => match t.to_lowercase().as_str() {
             "f" => toggle_full_screen(s, tx),
             "m" => toggle_mute(s),
+            "c" => toggle_subtitles(s),
             "s" => set_speed(s, speed - 0.5),
             "d" => set_speed(s, speed + 0.5),
             "r" => set_speed(s, 1.0),
