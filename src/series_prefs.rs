@@ -483,6 +483,11 @@ impl Session {
         let key = self.series_id.clone().unwrap_or_else(|| self.item_id.clone());
         self.key = Some(key.clone());
         let pref = load_pref(&self.profile, &key).filter(Pref::has_any);
+        // With nothing remembered there is nothing to apply automatically: mark both sides
+        // settled so choices the person makes later in this playback are only recorded, never
+        // re-applied as if they had been remembered from an earlier episode.
+        self.tracks_applied = pref.as_ref().is_none_or(|p| p.audio.is_none() && p.subtitle.is_none());
+        self.speed_applied = pref.as_ref().is_none_or(|p| p.speed.is_none());
         self.pref = pref;
         self.pref.is_some()
     }
@@ -577,6 +582,9 @@ impl Session {
             if std::env::var_os("SPLICE_DEBUG").is_some() {
                 eprintln!("splice: remember {key}: {}", summary(&pref));
             }
+            // A choice made by hand in this playback is remembered for the next episode, not
+            // re-announced as an automatic application if the stream restarts here.
+            self.pill_shown = true;
             self.pref = Some(pref);
         }
     }

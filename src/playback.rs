@@ -277,9 +277,9 @@ fn apply_show_prefs(p: &mut Playing) {
         p.prefs.mark_speed();
         p.prefs.maybe_pill(true);
     }
-    if p.prefs.needs_tracks() {
-        if !p.snap.loaded || p.snap.tracks.is_empty() { return; }
-        let Some(pref) = p.prefs.pref_snapshot().cloned() else { return };
+    if p.prefs.needs_tracks() && p.snap.loaded && !p.snap.tracks.is_empty()
+        && let Some(pref) = p.prefs.pref_snapshot().cloned()
+    {
         let mut applied = false;
         if let Some(ap) = &pref.audio
             && let Some(id) = crate::series_prefs::pick_audio(&p.snap.tracks, ap)

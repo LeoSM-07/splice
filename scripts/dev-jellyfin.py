@@ -310,9 +310,11 @@ def make_multi_media(media):
     for key, title in (("full", "English"), ("forced", "English (Forced)"), ("sdh", "English SDH")):
         path = os.path.join(media, f"sub_{key}.srt")
         if not os.path.exists(path):
+            def stamp(sec):
+                return f"{sec // 3600:02d}:{sec // 60 % 60:02d}:{sec % 60:02d},000"
             with open(path, "w") as f:
                 f.write("\n".join(
-                    f"{i + 1}\n{t // 60:02d}:{t % 60:02d},000 --> {(t + 5) // 60:02d}:{(t + 5) % 60:02d},000\n{title} at {t // 60}:{t % 60:02d}\n"
+                    f"{i + 1}\n{stamp(t)} --> {stamp(t + 5)}\n{title} at {t // 60}:{t % 60:02d}\n"
                     for i, t in enumerate(range(0, CLIP_SECONDS, 10))))
         subs[key] = path
     for variant, out in missing:

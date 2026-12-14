@@ -494,6 +494,7 @@ fn settings_menu(s: &mut State, tx: &mut Tx) {
 
 /// A settings row (`speed:1.5`, `aid:<id>`, `back:30`, …) applied to the player.
 pub fn settings_pick(s: &mut State, id: &str) {
+    if id == "forget" { pb::forget_prefs(s); return; }
     let Some((k, v)) = id.split_once(':') else { return };
     match k {
         "speed" => if let Ok(v) = v.parse() { pb::set_speed(s, v) },
@@ -503,7 +504,6 @@ pub fn settings_pick(s: &mut State, id: &str) {
         "fwd" => if let Ok(n) = v.parse() { pb::set_prefs(s, |p| p.skip_forward = n) },
         "subscale" => if let Ok(x) = v.parse() { pb::set_prefs(s, |p| p.sub_scale = x) },
         "subpos" => if let Ok(n) = v.parse() { pb::set_prefs(s, |p| p.sub_pos = n) },
-        "forget" => pb::forget_prefs(s),
         _ => {}
     }
 }
