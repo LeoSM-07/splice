@@ -405,37 +405,36 @@ fn close_notices(s: &mut State, tx: &mut Tx) {
     tx.focus_when_shown("settings/about/notices", false);
 }
 
-/// The third-party notices dialog, drawn into the window's overlay layer.
+/// The third-party notices dialog, drawn into the window's overlay layer. Renders the complete
+/// generated notice document for this edition as compact preformatted text blocks in the shared
+/// scrollable modal.
 pub fn dialog(s: &State, ui: &Ui, layer: &mut Vec<El>) {
     if !s.settings.notices { return; }
     let t = &ui.t;
-    let mut body = col().w_full().gap(24.0);
-    for section in crate::notices::sections() {
-        let mut group = col().w_full().gap(12.0)
-            .child(text(section.title).font(TextStyle::new(13.0, 500.0)).color(t.text));
-        for entry in section.entries {
-            let mut name = text(entry.name).font(TextStyle::new(13.0, 400.0)).color(t.text);
-            if let Some(url) = entry.url {
-                name = name.role("link").label(entry.name).help(url).focusable(true)
-                    .cursor(rune::Cursor::Pointer).hover_brightness(1.25)
-                    .on_press(move |_: &mut State, tx: &mut Tx| { let _ = tx.open_url(url); });
-            }
-            group = group.child(col().w_full().gap(3.0)
-                .child(row().w_full().gap(12.0).items_baseline()
-                    .child(name.grow(1.0).shrink().min_w(0.0))
-                    .child(text(entry.license).font(TextStyle::new(12.0, 400.0)).color(t.text_secondary).shrink()
-                        .selectable(true).selection_color(t.text.alpha(0.22))))
-                .child(text(entry.detail).font(TextStyle::new(12.0, 400.0)).color(t.text_secondary).wrap()
-                    .selectable(true).selection_color(t.text.alpha(0.22))));
-        }
-        body = body.child(group);
+    let heading = TextStyle::new(14.0, 600.0).lh(19.0);
+    let subheading = TextStyle::new(12.5, 600.0).lh(17.0);
+    let prose = TextStyle::new(11.0, 400.0).lh(16.5).mono();
+    let mut body = col().w_full().gap(10.0);
+    for block in crate::notices::blocks() {
+        let (style, color) = match block.kind {
+            crate::notices::Kind::Heading => (heading, t.text),
+            crate::notices::Kind::Subheading => (subheading, t.text),
+            crate::notices::Kind::Body => (prose, t.text_secondary),
+        };
+        body = body.child(text(block.text.clone()).font(style).color(color).wrap().selectable(true).selection_color(t.text.alpha(0.22)));
+    }
+    if let Some(url) = crate::notices::WEB_NOTICES_URL {
+        body = body.child(text("Open third-party-notices.txt").font(TextStyle::new(12.0, 500.0))
+            .color(t.text).role("link").label("Open third-party-notices.txt").help(url).focusable(true)
+            .cursor(rune::Cursor::Pointer).hover_brightness(1.25)
+            .on_press(move |_: &mut State, tx: &mut Tx| { let _ = tx.open_url(url); }));
     }
     layer.push(crate::dialog_modal::build(ui, crate::dialog_modal::Modal {
         key: "settings/notices",
         title: "Third-party notices".into(),
         subtitle: Some("Splice includes the following open source software.".into()),
         width: 920.0,
-        max_height: ui.h * 0.7,
+        max_height: ui.h * 0.78,
         body,
         footer: None,
         on_close: close_notices,

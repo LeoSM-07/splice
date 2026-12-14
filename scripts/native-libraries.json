@@ -1,0 +1,1250 @@
+{
+  "source": "Homebrew core formulae installed in /opt/homebrew on 2026-12-14; license, source URL, checksum and patch data read from each formula .brew/<name>.rb and Cellar license files.",
+  "formulae": [
+    {
+      "formula": "brotli",
+      "version": "1.2.1",
+      "revision": 0,
+      "license": "MIT",
+      "copyright": [
+        "Copyright (c) 2009, 2010, 2013-2016 by the Brotli Authors."
+      ],
+      "notes": "",
+      "description": "Generic-purpose lossless compression algorithm by Google",
+      "homepage": "https://github.com/google/brotli",
+      "dylibs": [
+        "libbrotlicommon.1.2.1.dylib",
+        "libbrotlidec.1.2.1.dylib"
+      ],
+      "license_files": [
+        "LICENSE"
+      ],
+      "formula_file": "brotli-1.2.1.rb",
+      "formula_sha256": "5e2f806ea663cf0b0e8d403236e043855619c22e0c646a23fbbb716461a872b3",
+      "formula_api_url": "https://formulae.brew.sh/api/formula/brotli.json",
+      "source_url": "https://github.com/google/brotli/archive/refs/tags/v1.2.1.tar.gz",
+      "source_sha256": "98d35d11a78dc453aebb7d10c3748f3f73ff78c8267c0dc697b8631f67bf7e8f",
+      "source_revision": null,
+      "patches": [],
+      "install_receipt": []
+    },
+    {
+      "formula": "dav1d",
+      "version": "1.5.5",
+      "revision": 0,
+      "license": "BSD-2-Clause",
+      "copyright": [
+        "Copyright © 2018-2025, VideoLAN and dav1d authors"
+      ],
+      "notes": "",
+      "description": "AV1 decoder targeted to be small and fast",
+      "homepage": "https://code.videolan.org/videolan/dav1d",
+      "dylibs": [
+        "libdav1d.7.dylib"
+      ],
+      "license_files": [
+        "COPYING"
+      ],
+      "formula_file": "dav1d-1.5.5.rb",
+      "formula_sha256": "057fd3418d3e015b098fd1504209328a741adbe16ce333e5d3cf1b9b5d5ae7ef",
+      "formula_api_url": "https://formulae.brew.sh/api/formula/dav1d.json",
+      "source_url": "https://code.videolan.org/videolan/dav1d/-/archive/1.5.5/dav1d-1.5.5.tar.bz2",
+      "source_sha256": "afc5378daba30eafd11d7b4f0ec863270d7b175f38393a2e1e0ff76f3a45c8b9",
+      "source_revision": null,
+      "patches": [],
+      "install_receipt": []
+    },
+    {
+      "formula": "ffmpeg",
+      "version": "9.1",
+      "revision": 0,
+      "license": "GPL-3.0-or-later",
+      "copyright": [
+        "Copyright (c) 2000-2026 the FFmpeg developers"
+      ],
+      "notes": "Homebrew builds FFmpeg with --enable-gpl --enable-version3 (plus libx264, libx265, libsvtav1, libvpx, libopus, libmp3lame, libdav1d, libvmaf, openssl and AVFoundation/VideoToolbox), making the shipped libav* libraries GPL-3.0-or-later.",
+      "description": "Play, record, convert, and stream select audio and video codecs",
+      "homepage": "https://ffmpeg.org/",
+      "dylibs": [
+        "libavcodec.63.24.100.dylib",
+        "libavdevice.63.5.100.dylib",
+        "libavfilter.12.8.100.dylib",
+        "libavformat.63.16.100.dylib",
+        "libavutil.61.19.100.dylib",
+        "libswresample.7.6.100.dylib",
+        "libswscale.10.5.100.dylib"
+      ],
+      "license_files": [
+        "COPYING.GPLv2",
+        "COPYING.GPLv3",
+        "COPYING.LGPLv2.1",
+        "COPYING.LGPLv3",
+        "LICENSE.md"
+      ],
+      "formula_file": "ffmpeg-9.1.rb",
+      "formula_sha256": "055aea31f14cb42027de6d24ceb38ae4cfd9102892ab26bf8bfa23797f91bee5",
+      "formula_api_url": "https://formulae.brew.sh/api/formula/ffmpeg.json",
+      "source_url": "https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz",
+      "source_sha256": "1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433",
+      "source_revision": null,
+      "patches": [],
+      "install_receipt": []
+    },
+    {
+      "formula": "fontconfig",
+      "version": "2.18.4",
+      "revision": 0,
+      "license": "HPND-sell-variant AND Unicode-3.0 AND MIT-Modern-Variant AND MIT AND LicenseRef-Homebrew-public-domain",
+      "copyright": [
+        "Copyright © 2000,2001,2002,2003,2004,2006,2007 Keith Packard",
+        "Copyright © 2005 Patrick Lam",
+        "Copyright © 2007 Dwayne Bailey and Translate.org.za",
+        "Copyright © 2009 Roozbeh Pournader",
+        "Copyright © 2008,2009,2010,2011,2012,2013,2014,2015,2016,2017,2018,2019,2020 Red Hat, Inc.",
+        "Copyright © 2008 Danilo Šegan",
+        "Copyright © 2012 Google, Inc.",
+        "© 2019 Unicode®, Inc. (fc-case/CaseFolding.txt)",
+        "Copyright © 2002-2003 by Juliusz Chroboczek",
+        "Copyright © 2007 Chris Wilson; Copyright © 2009,2010 Red Hat, Inc.; Copyright © 2011,2012,2013 Google, Inc."
+      ],
+      "notes": "",
+      "description": "XML-based font configuration API for X Windows",
+      "homepage": "https://wiki.freedesktop.org/www/Software/fontconfig/",
+      "dylibs": [
+        "libfontconfig.1.dylib"
+      ],
+      "license_files": [
+        "COPYING"
+      ],
+      "formula_file": "fontconfig-2.18.4.rb",
+      "formula_sha256": "eeaa2c4247365c60b9a7d8f9e4334f5f718021f250f447117bb0e539f5f48d30",
+      "formula_api_url": "https://formulae.brew.sh/api/formula/fontconfig.json",
+      "source_url": "https://gitlab.freedesktop.org/fontconfig/fontconfig/-/archive/2.18.4/fontconfig-2.18.4.tar.gz",
+      "source_sha256": "cecf4125622ed674d5630b6deaeff43e3695afe197bdcc560363a1820d858112",
+      "source_revision": null,
+      "patches": [],
+      "install_receipt": []
+    },
+    {
+      "formula": "freetype",
+      "version": "2.15.0",
+      "revision": 0,
+      "license": "FTL",
+      "copyright": [
+        "Copyright 1996-2002, 2006 by David Turner, Robert Wilhelm, and Werner Lemberg"
+      ],
+      "notes": "FreeType is dual-licensed under the FreeType License (FTL) or GPL-2.0-or-later; Splice relies on the FTL option (full FTL text included, including the FreeType credit requirement).",
+      "description": "Software library to render fonts",
+      "homepage": "https://www.freetype.org/",
+      "dylibs": [
+        "libfreetype.6.dylib"
+      ],
+      "license_files": [
+        "LICENSE.TXT"
+      ],
+      "formula_file": "freetype-2.15.0.rb",
+      "formula_sha256": "8329de81670a5bc6930efa3ed0f5255faab8f999a02db1fd19dffab7bd90c5f3",
+      "formula_api_url": "https://formulae.brew.sh/api/formula/freetype.json",
+      "source_url": "https://downloads.sourceforge.net/project/freetype/freetype2/2.15.0/freetype-2.15.0.tar.xz",
+      "source_sha256": "93cd47eb719c325107f2d3cf087d06299e944c3b48a40b55537302304dea1dd5",
+      "source_revision": null,
+      "patches": [],
+      "install_receipt": []
+    },
+    {
+      "formula": "fribidi",
+      "version": "1.0.18",
+      "revision": 0,
+      "license": "GPL-2.0-or-later AND LGPL-2.1-or-later",
+      "copyright": [
+        "Copyright (C) 1999,2000 Dov Grobgeld",
+        "Copyright (C) 2001,2002,2004 Behdad Esfahbod",
+        "Copyright (C) 2004 Sharif FarsiWeb, Inc."
+      ],
+      "notes": "Only libfribidi.0.dylib is shipped; the FriBidi library is under LGPL-2.1-or-later. Homebrew formula metadata also lists GPL-2.0-or-later for the tools.",
+      "description": "Implementation of the Unicode BiDi algorithm",
+      "homepage": "https://github.com/fribidi/fribidi",
+      "dylibs": [
+        "libfribidi.0.dylib"
+      ],
+      "license_files": [
+        "COPYING"
+      ],
+      "formula_file": "fribidi-1.0.18.rb",
+      "formula_sha256": "aebb8b26fdaacbc188660b4b765705c1f22b45fc30914ca3e027a7de545704c3",
+      "formula_api_url": "https://formulae.brew.sh/api/formula/fribidi.json",
+      "source_url": "https://github.com/fribidi/fribidi/releases/download/v1.0.18/fribidi-1.0.18.tar.xz",
+      "source_sha256": "1de5e8073d035388b71d0b2d452b1da1f8caeea8a7702997b401fe1b6250727f",
+      "source_revision": null,
+      "patches": [],
+      "install_receipt": []
+    },
+    {
+      "formula": "gettext",
+      "version": "1.0",
+      "revision": 0,
+      "license": "GPL-3.0-or-later AND LGPL-2.1-or-later",
+      "copyright": [
+        "Copyright (C) 1995-2026 Free Software Foundation, Inc."
+      ],
+      "notes": "Only libintl.8.dylib is shipped; libintl is under LGPL-2.1-or-later. Homebrew formula metadata also lists GPL-3.0-or-later for the gettext tools.",
+      "description": "GNU internationalization (i18n) and localization (l10n) library",
+      "homepage": "https://www.gnu.org/software/gettext/",
+      "dylibs": [
+        "libintl.8.dylib"
+      ],
+      "license_files": [
+        "COPYING"
+      ],
+      "formula_file": "gettext-1.0.rb",
+      "formula_sha256": "dd8d1b5914bb96c9c59140dd8cf76ad1d270f65a88111a395f79fe22106367c6",
+      "formula_api_url": "https://formulae.brew.sh/api/formula/gettext.json",
+      "source_url": "https://ftpmirror.gnu.org/gnu/gettext/gettext-1.0.tar.gz",
+      "source_sha256": "85d99b79c981a404874c02e0342176cf75c7698e2b51fe41031cf6526d974f1a",
+      "source_revision": null,
+      "patches": [],
+      "install_receipt": []
+    },
+    {
+      "formula": "glib",
+      "version": "2.90.2",
+      "revision": 0,
+      "license": "LGPL-2.1-or-later",
+      "copyright": [
+        "Copyright (C) 1995-1998 Peter Mattis, Spencer Kimball and Josh MacDonald",
+        "Copyright (C) 1995-2026 The GLib Team and others"
+      ],
+      "notes": "",
+      "description": "Core application library for C",
+      "homepage": "https://docs.gtk.org/glib/",
+      "dylibs": [
+        "libglib-2.0.0.dylib"
+      ],
+      "license_files": [],
+      "formula_file": "glib-2.90.2.rb",
+      "formula_sha256": "a3f0dd2461f07b56abfd00d166974b9fc656c0b201045c30c9a6d2dba2045baf",
+      "formula_api_url": "https://formulae.brew.sh/api/formula/glib.json",
+      "source_url": "https://download.gnome.org/sources/glib/2.90/glib-2.90.2.tar.xz",
+      "source_sha256": "edf473b4f5ee70a31d2410622ee605dc4a2c8c46dbc0ec53c9abbaf3960232fd",
+      "source_revision": null,
+      "patches": [
+        {
+          "file": "Patches/glib/hardcoded-paths.diff"
+        }
+      ],
+      "install_receipt": []
+    },
+    {
+      "formula": "graphite2",
+      "version": "1.3.15",
+      "revision": 0,
+      "license": "GPL-2.0-or-later OR LGPL-2.1-or-later OR MPL-1.1+",
+      "copyright": [
+        "Copyright 2010, SIL International"
+      ],
+      "notes": "Homebrew formula metadata declares GPL-2.0-or-later OR LGPL-2.1-or-later OR MPL-1.1+; the upstream graphite2 LICENSE also offers MPL-2.0 and MIT.",
+      "description": "Smart font renderer for non-Roman scripts",
+      "homepage": "https://graphite.sil.org/",
+      "dylibs": [
+        "libgraphite2.3.3.1.dylib"
+      ],
+      "license_files": [
+        "COPYING",
+        "LICENSE"
+      ],
+      "formula_file": "graphite2-1.3.15.rb",
+      "formula_sha256": "dc60f1784330fbf36c320a92dbf31b0f4f5ed83bab6b252963cdade7b87f6d49",
+      "formula_api_url": "https://formulae.brew.sh/api/formula/graphite2.json",
+      "source_url": "https://github.com/silnrsi/graphite/releases/download/1.3.15/graphite2-1.3.15.tgz",
+      "source_sha256": "c6bc8b4252724665297f7cad0c55897285c673f9b8e6db3522ace833593fe0b1",
+      "source_revision": null,
+      "patches": [],
+      "install_receipt": []
+    },
+    {
+      "formula": "harfbuzz",
+      "version": "15.2.0",
+      "revision": 0,
+      "license": "MIT",
+      "copyright": [
+        "Copyright © 2010-2022 Google, Inc.",
+        "Copyright © 2015-2020 Ebrahim Byagowi",
+        "Copyright © 2019,2020 Facebook, Inc.",
+        "Copyright © 2012,2015 Mozilla Foundation",
+        "Copyright © 2011 Codethink Limited",
+        "Copyright © 2008,2010 Nokia Corporation and/or its subsidiary(-ies)",
+        "Copyright © 2009 Keith Stribley",
+        "Copyright © 2011 Martin Hosken and SIL International",
+        "Copyright © 2007 Chris Wilson",
+        "Copyright © 2005,2006,2020,2021,2022,2023 Behdad Esfahbod",
+        "Copyright © 2004,2007,2008,2009,2010,2013,2021,2022,2023 Red Hat, Inc.",
+        "Copyright © 1998-2005 David Turner and Werner Lemberg",
+        "Copyright © 2016 Igalia S.L.",
+        "Copyright © 2022 Matthias Clasen",
+        "Copyright © 2018,2021 Khaled Hosny",
+        "Copyright © 2018,2019,2020 Adobe, Inc.",
+        "Copyright © 2013-2015 Alexei Podtelezhnikov"
+      ],
+      "notes": "",
+      "description": "OpenType text shaping engine",
+      "homepage": "https://github.com/harfbuzz/harfbuzz",
+      "dylibs": [
+        "libharfbuzz.0.dylib"
+      ],
+      "license_files": [
+        "COPYING"
+      ],
+      "formula_file": "harfbuzz-15.2.0.rb",
+      "formula_sha256": "458898a2cea6434480a664aa8a399b13b23b61f8caef60baeb9da686a4f4f178",
+      "formula_api_url": "https://formulae.brew.sh/api/formula/harfbuzz.json",
+      "source_url": "https://github.com/harfbuzz/harfbuzz/releases/download/15.2.0/harfbuzz-15.2.0.tar.xz",
+      "source_sha256": "e2ec49090744383cdbe7df808c1cedaafba06a97be8dc4211fe546ba585f12cb",
+      "source_revision": null,
+      "patches": [],
+      "install_receipt": []
+    },
+    {
+      "formula": "jpeg-turbo",
+      "version": "3.2.1",
+      "revision": 0,
+      "license": "IJG AND Zlib AND BSD-3-Clause",
+      "copyright": [
+        "Copyright (C) 2009-2026 D. R. Commander",
+        "Copyright (C) 2018-2023 Randy <randy408@protonmail.com>",
+        "Copyright (C) 1991-2020 Thomas G. Lane, Guido Vollbeding (IJG)"
+      ],
+      "notes": "This software is based in part on the work of the Independent JPEG Group. libjpeg-turbo is IJG AND Zlib AND BSD-3-Clause.",
+      "description": "JPEG image codec that aids compression and decompression",
+      "homepage": "https://www.libjpeg-turbo.org/",
+      "dylibs": [
+        "libjpeg.8.3.2.dylib"
+      ],
+      "license_files": [
+        "LICENSE.md",
+        "share/doc/libjpeg-turbo/LICENSE.md"
+      ],
+      "formula_file": "jpeg-turbo-3.2.1.rb",
+      "formula_sha256": "a9839e669928c7ee0666c10f85e11d2c55f60986c58ff0c835845863f71af11b",
+      "formula_api_url": "https://formulae.brew.sh/api/formula/jpeg-turbo.json",
+      "source_url": "https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.2.1/libjpeg-turbo-3.2.1.tar.gz",
+      "source_sha256": "c27ad72a68da151177929aa969ae773a2da5ac2af9ce946079314fdac8cece7f",
+      "source_revision": null,
+      "patches": [],
+      "install_receipt": []
+    },
+    {
+      "formula": "lame",
+      "version": "4.0",
+      "revision": 0,
+      "license": "LGPL-2.0-or-later",
+      "copyright": [
+        "Copyrights (c) 1999-2011 by The LAME Project",
+        "Copyrights (c) 1999,2000,2001 by Mark Taylor"
+      ],
+      "notes": "",
+      "description": "High quality MPEG Audio Layer III (MP3) encoder",
+      "homepage": "https://lame.sourceforge.io/",
+      "dylibs": [
+        "libmp3lame.0.dylib"
+      ],
+      "license_files": [
+        "COPYING",
+        "LICENSE"
+      ],
+      "formula_file": "lame-4.0.rb",
+      "formula_sha256": "54e93fd2d82f830c4a53f56f61afb352c465ea96d37f7e34db48257c78bb5478",
+      "formula_api_url": "https://formulae.brew.sh/api/formula/lame.json",
+      "source_url": "https://downloads.sourceforge.net/project/lame/lame/4.0/lame-4.0.tar.gz",
+      "source_sha256": "3df5124d5ad3a98312ffd7ba6a9b36230e4f8a3e66d3ce0f425e336c32d216eb",
+      "source_revision": null,
+      "patches": [],
+      "install_receipt": []
+    },
+    {
+      "formula": "libarchive",
+      "version": "3.8.11",
+      "revision": 0,
+      "license": "BSD-2-Clause",
+      "copyright": [
+        "Copyright by Tim Kientzle and the libarchive contributors",
+        "Copyright (c) 2003-2018 <author(s)>; portions copyright the Regents of the University of California"
+      ],
+      "notes": "libarchive as a whole is BSD-2-Clause; individual files also carry BSD-3-Clause (UC Regents), CC0-1.0/OpenSSL/Apache-2.0 (BLAKE2), and public-domain notices (see COPYING in the corresponding source).",
+      "description": "Multi-format archive and compression library",
+      "homepage": "https://www.libarchive.org",
+      "dylibs": [
+        "libarchive.13.dylib"
+      ],
+      "license_files": [
+        "COPYING"
+      ],
+      "formula_file": "libarchive-3.8.11.rb",
+      "formula_sha256": "91d4febb6429d4d0c28ba8409ad0f91612da3370c3d5810c4664d7767246e5b4",
+      "formula_api_url": "https://formulae.brew.sh/api/formula/libarchive.json",
+      "source_url": "https://www.libarchive.org/downloads/libarchive-3.8.11.tar.xz",
+      "source_sha256": "a3dc0872b1b39da34dc18ef1b944f0f11ffd37425d70ae04be679279f1cf43d2",
+      "source_revision": null,
+      "patches": [],
+      "install_receipt": []
+    },
+    {
+      "formula": "libass",
+      "version": "0.17.5_1",
+      "revision": 1,
+      "license": "ISC",
+      "copyright": [
+        "Copyright (C) 2006-2016 libass contributors",
+        "Copyright (C) 2006 Evgeniy Stepanov",
+        "Copyright (C) 2011 Grigori Goronzy"
+      ],
+      "notes": "",
+      "description": "Subtitle renderer for the ASS/SSA subtitle format",
+      "homepage": "https://github.com/libass/libass",
+      "dylibs": [
+        "libass.9.dylib"
+      ],
+      "license_files": [
+        "COPYING"
+      ],
+      "formula_file": "libass-0.17.5_1.rb",
+      "formula_sha256": "4caf85bb4b72ada675b82248eece7061286aba93b6ea4f7828d8f85ab64b8311",
+      "formula_api_url": "https://formulae.brew.sh/api/formula/libass.json",
+      "source_url": "https://github.com/libass/libass/releases/download/0.17.5/libass-0.17.5.tar.xz",
+      "source_sha256": "2dca25c0e0c837ddf00b52011b3f82cac1e4ddd3ad018227806b0c2288864acc",
+      "source_revision": null,
+      "patches": [],
+      "install_receipt": []
+    },
+    {
+      "formula": "libb2",
+      "version": "0.98.1",
+      "revision": 0,
+      "license": "CC0-1.0",
+      "copyright": [
+        "Dedicated to the public domain under CC0 1.0 Universal by the BLAKE2/libb2 authors."
+      ],
+      "notes": "",
+      "description": "Secure hashing function",
+      "homepage": "https://blake2.net/",
+      "dylibs": [
+        "libb2.1.dylib"
+      ],
+      "license_files": [
+        "COPYING"
+      ],
+      "formula_file": "libb2-0.98.1.rb",
+      "formula_sha256": "972ca2546719e26aaf8d608f75706c8fc620d253ae7de76330239b45617c9e2b",
+      "formula_api_url": "https://formulae.brew.sh/api/formula/libb2.json",
+      "source_url": "https://github.com/BLAKE2/libb2/releases/download/v0.98.1/libb2-0.98.1.tar.gz",
+      "source_sha256": "53626fddce753c454a3fea581cbbc7fe9bbcf0bc70416d48fdbbf5d87ef6c72e",
+      "source_revision": null,
+      "patches": [
+        {
+          "file": "Patches/libtool/configure-big_sur.diff"
+        }
+      ],
+      "install_receipt": []
+    },
+    {
+      "formula": "libbluray",
+      "version": "1.5.0",
+      "revision": 0,
+      "license": "LGPL-2.1-or-later",
+      "copyright": [
+        "Copyright (C) 2009-2025 VideoLAN and libbluray authors",
+        "Copyright (C) 2009-2010 Obliter0n; John Stebbins",
+        "Copyright (C) 2010-2022 Petri Hintukainen"
+      ],
+      "notes": "",
+      "description": "Blu-Ray disc playback library for media players like VLC",
+      "homepage": "https://www.videolan.org/developers/libbluray.html",
+      "dylibs": [
+        "libbluray.4.dylib"
+      ],
+      "license_files": [
+        "COPYING"
+      ],
+      "formula_file": "libbluray-1.5.0.rb",
+      "formula_sha256": "0880cfce7d8a2cd60511e1cc79c1a404c1b9167903bbef0cce17c7c7e65f328c",
+      "formula_api_url": "https://formulae.brew.sh/api/formula/libbluray.json",
+      "source_url": "https://download.videolan.org/videolan/libbluray/1.5.0/libbluray-1.5.0.tar.xz",
+      "source_sha256": "f676408e91a5d321abf8b8d4dfdae36205c297dab5c54c3ec519639025f474a2",
+      "source_revision": null,
+      "patches": [],
+      "install_receipt": []
+    },
+    {
+      "formula": "libplacebo",
+      "version": "7.387.0",
+      "revision": 0,
+      "license": "LGPL-2.1-or-later",
+      "copyright": [
+        "Copyright (c) 2017-2026 Niklas Haas and libplacebo contributors"
+      ],
+      "notes": "",
+      "description": "Reusable library for GPU-accelerated image/video processing primitives",
+      "homepage": "https://code.videolan.org/videolan/libplacebo",
+      "dylibs": [
+        "libplacebo.387.dylib"
+      ],
+      "license_files": [
+        "LICENSE"
+      ],
+      "formula_file": "libplacebo-7.387.0.rb",
+      "formula_sha256": "f1e1887d4defd6d0b7d768daacaf66403e279664220311d5b3131e9a94376c0b",
+      "formula_api_url": "https://formulae.brew.sh/api/formula/libplacebo.json",
+      "source_url": "https://code.videolan.org/videolan/libplacebo/-/archive/v7.387.0/libplacebo-v7.387.0.tar.bz2",
+      "source_sha256": "14ceeeb14d1c08fcdb1a782a06129da11f842c6fddbf3a43c1c4061406ad03d2",
+      "source_revision": null,
+      "patches": [],
+      "install_receipt": []
+    },
+    {
+      "formula": "libpng",
+      "version": "1.6.59",
+      "revision": 0,
+      "license": "libpng-2.0",
+      "copyright": [
+        "Copyright (c) 1995-2026 The PNG Reference Library Authors.",
+        "Copyright (c) 2018-2026 Cosmin Truta.",
+        "Copyright (c) 2000-2002, 2004, 2006-2018 Glenn Randers-Pehrson.",
+        "Copyright (c) 1996-1997 Andreas Dilger.",
+        "Copyright (c) 1995-1996 Guy Eric Schalnat, Group 42, Inc."
+      ],
+      "notes": "",
+      "description": "Library for manipulating PNG images",
+      "homepage": "https://www.libpng.org/pub/png/libpng.html",
+      "dylibs": [
+        "libpng16.16.dylib"
+      ],
+      "license_files": [
+        "LICENSE"
+      ],
+      "formula_file": "libpng-1.6.59.rb",
+      "formula_sha256": "3ef2e9c5f499c302dc8e9f1f76980732ad850618a00606fbfac2522080632b37",
+      "formula_api_url": "https://formulae.brew.sh/api/formula/libpng.json",
+      "source_url": "https://downloads.sourceforge.net/project/libpng/libpng16/1.6.59/libpng-1.6.59.tar.xz",
+      "source_sha256": "d80dd2a38a37f803cb9b6ac7b14bd6e74ddc3b654780a8380bdf93523fdb4389",
+      "source_revision": null,
+      "patches": [],
+      "install_receipt": []
+    },
+    {
+      "formula": "libsamplerate",
+      "version": "0.2.2",
+      "revision": 0,
+      "license": "BSD-2-Clause",
+      "copyright": [
+        "Copyright (c) 2012-2016, Erik de Castro Lopo <erikd@mega-nerd.com>"
+      ],
+      "notes": "",
+      "description": "Library for sample rate conversion of audio data",
+      "homepage": "https://github.com/libsndfile/libsamplerate",
+      "dylibs": [
+        "libsamplerate.0.2.2.dylib"
+      ],
+      "license_files": [
+        "COPYING",
+        "share/doc/libsamplerate/license.md"
+      ],
+      "formula_file": "libsamplerate-0.2.2.rb",
+      "formula_sha256": "231f7c387e0dfeb0393633e8ea9b69f1aa4cca3ac5269f82b5e3ee428b2021cb",
+      "formula_api_url": "https://formulae.brew.sh/api/formula/libsamplerate.json",
+      "source_url": "https://github.com/libsndfile/libsamplerate/releases/download/0.2.2/libsamplerate-0.2.2.tar.xz",
+      "source_sha256": "3258da280511d24b49d6b08615bbe824d0cacc9842b0e4caf11c52cf2b043893",
+      "source_revision": null,
+      "patches": [
+        {
+          "url": "https://github.com/libsndfile/libsamplerate/commit/e4a0ab46887029e0f65f145ba3987cc592f18200.patch?full_index=1",
+          "sha256": "0826fb59d733188645f3dc207c938580970700381b9bc87058b137723cb30bba",
+          "type": "backport"
+        },
+        {
+          "url": "https://github.com/libsndfile/libsamplerate/commit/1abc639420b2df8b9ff2e0bdcc28cf6613c7c0d0.patch?full_index=1",
+          "sha256": "b6fb61c763a0f072ef2ebb3a311037d2429a5e294141f6d5e552ccd25efabdc0",
+          "type": "backport"
+        }
+      ],
+      "install_receipt": []
+    },
+    {
+      "formula": "libudfread",
+      "version": "1.2.0",
+      "revision": 0,
+      "license": "LGPL-2.1-or-later",
+      "copyright": [
+        "Copyright (C) 2014-2015 VLC authors and VideoLAN"
+      ],
+      "notes": "",
+      "description": "Universal Disk Format reader",
+      "homepage": "https://code.videolan.org/videolan/libudfread",
+      "dylibs": [
+        "libudfread.3.dylib"
+      ],
+      "license_files": [
+        "COPYING"
+      ],
+      "formula_file": "libudfread-1.2.0.rb",
+      "formula_sha256": "67c9b9ff8c63b686175909f5f343f67cc17c1ab1fecbb282e7ade854addf22f4",
+      "formula_api_url": "https://formulae.brew.sh/api/formula/libudfread.json",
+      "source_url": "https://download.videolan.org/videolan/libudfread/libudfread-1.2.0.tar.xz",
+      "source_sha256": "bb477cbd4cfbfc7787d9d05b71ee5e70430f5cfebf1297497f7e83547958050f",
+      "source_revision": null,
+      "patches": [],
+      "install_receipt": []
+    },
+    {
+      "formula": "libunibreak",
+      "version": "8.0.1",
+      "revision": 0,
+      "license": "Zlib",
+      "copyright": [
+        "Copyright (C) Wu Yongwei <wuyongwei at gmail dot com>",
+        "Copyright (C) Tom Hacohen <tom at stosb dot com>",
+        "Copyright (C) Petr Filipsky <philodej at gmail dot com>",
+        "Copyright (C) Andreas Röver <roever at users dot sf dot net>"
+      ],
+      "notes": "",
+      "description": "Implementation of the Unicode line- and word-breaking algorithms",
+      "homepage": "https://github.com/adah1972/libunibreak",
+      "dylibs": [
+        "libunibreak.8.dylib"
+      ],
+      "license_files": [
+        "LICENCE"
+      ],
+      "formula_file": "libunibreak-8.0.1.rb",
+      "formula_sha256": "83c93c86f66720c66596dc2750f151c1559d440fab43092a98aeb43edefc3d08",
+      "formula_api_url": "https://formulae.brew.sh/api/formula/libunibreak.json",
+      "source_url": "https://github.com/adah1972/libunibreak/releases/download/libunibreak_8_0_1/libunibreak-8.0.1.tar.gz",
+      "source_sha256": "ac0dcc96c395bc86ff7f86f6b91d8b45bc8c39db775f3f1e73f947a11520737b",
+      "source_revision": null,
+      "patches": [],
+      "install_receipt": []
+    },
+    {
+      "formula": "libvmaf",
+      "version": "3.2.1",
+      "revision": 0,
+      "license": "BSD-2-Clause-Patent",
+      "copyright": [
+        "Copyright (c) 2020 Netflix, Inc."
+      ],
+      "notes": "",
+      "description": "Perceptual video quality assessment based on multi-method fusion",
+      "homepage": "https://github.com/Netflix/vmaf",
+      "dylibs": [
+        "libvmaf.3.dylib"
+      ],
+      "license_files": [
+        "LICENSE"
+      ],
+      "formula_file": "libvmaf-3.2.1.rb",
+      "formula_sha256": "42eb77b2768bf4f4ff1d64170f54e3c368264cf0d4c555bf3f7d9863f32fa68e",
+      "formula_api_url": "https://formulae.brew.sh/api/formula/libvmaf.json",
+      "source_url": "https://github.com/Netflix/vmaf/archive/refs/tags/v3.2.1.tar.gz",
+      "source_sha256": "5df7386911bc15fd1ca783132528748d219768ae4fc5f8e0b61184f041648092",
+      "source_revision": null,
+      "patches": [],
+      "install_receipt": []
+    },
+    {
+      "formula": "libvpx",
+      "version": "1.17.0",
+      "revision": 0,
+      "license": "BSD-3-Clause",
+      "copyright": [
+        "Copyright (c) 2010, The WebM Project authors. All rights reserved."
+      ],
+      "notes": "",
+      "description": "VP8/VP9 video codec",
+      "homepage": "https://www.webmproject.org/code/",
+      "dylibs": [
+        "libvpx.12.dylib"
+      ],
+      "license_files": [
+        "LICENSE"
+      ],
+      "formula_file": "libvpx-1.17.0.rb",
+      "formula_sha256": "ba588d5d2b2751a239a4d2d122d1c62ff47fa8aea89dddca6914e55c402b9ad4",
+      "formula_api_url": "https://formulae.brew.sh/api/formula/libvpx.json",
+      "source_url": "https://github.com/webmproject/libvpx/archive/refs/tags/v1.17.0.tar.gz",
+      "source_sha256": "1020f184046187baa2985dbde38e0691f49c44088bca7a1842b0236c6081dc0a",
+      "source_revision": null,
+      "patches": [
+        {
+          "inline": "patch :DATA (inline patch in formula file)"
+        }
+      ],
+      "install_receipt": []
+    },
+    {
+      "formula": "little-cms2",
+      "version": "2.20",
+      "revision": 0,
+      "license": "MIT",
+      "copyright": [
+        "Copyright (c) 1998-2026 Marti Maria Saguer"
+      ],
+      "notes": "",
+      "description": "Color management engine supporting ICC profiles",
+      "homepage": "https://www.littlecms.com/",
+      "dylibs": [
+        "liblcms2.2.dylib"
+      ],
+      "license_files": [
+        "LICENSE"
+      ],
+      "formula_file": "little-cms2-2.20.rb",
+      "formula_sha256": "cae38ed90fbf0bb4eef129bc0ae28582f208fd5f094414ff07754a3c4dcaeb47",
+      "formula_api_url": "https://formulae.brew.sh/api/formula/little-cms2.json",
+      "source_url": "https://downloads.sourceforge.net/project/lcms/lcms/2.20/lcms2-2.20.tar.gz",
+      "source_sha256": "18ff5504fa9cc8a2b1f3591180d90ead16c8a2ea78e530523b46eab70e1ca6b9",
+      "source_revision": null,
+      "patches": [],
+      "install_receipt": []
+    },
+    {
+      "formula": "luajit",
+      "version": "2.1.1795877850",
+      "revision": 0,
+      "license": "MIT",
+      "copyright": [
+        "Copyright (C) 2005-2026 Mike Pall. All rights reserved.",
+        "Copyright (C) 1994-2012 Lua.org, PUC-Rio.",
+        "dlmalloc by Doug Lea (public domain)"
+      ],
+      "notes": "",
+      "description": "Just-In-Time Compiler (JIT) for the Lua programming language",
+      "homepage": "https://luajit.org/luajit.html",
+      "dylibs": [
+        "libluajit-5.1.2.1.1795877850.dylib"
+      ],
+      "license_files": [
+        "COPYRIGHT"
+      ],
+      "formula_file": "luajit-2.1.1795877850.rb",
+      "formula_sha256": "9580080343e5504edb5289d8c152eff199c13076e7c5c96a7a47f520e3e35d00",
+      "formula_api_url": "https://formulae.brew.sh/api/formula/luajit.json",
+      "source_url": "https://github.com/LuaJIT/LuaJIT/archive/b82d612fe6d4d9901e63cb9fb9d7ddd201b03180.tar.gz",
+      "source_sha256": "f3d3ac2702e8fac5e7db30d8ac8092e5180113f769d6f5ae0ac88d1f79c2ae9e",
+      "source_revision": null,
+      "patches": [],
+      "install_receipt": []
+    },
+    {
+      "formula": "lz4",
+      "version": "1.11.1",
+      "revision": 0,
+      "license": "BSD-2-Clause",
+      "copyright": [
+        "Copyright (c) 2011-2025 Yann Collet and lz4 contributors"
+      ],
+      "notes": "",
+      "description": "Extremely Fast Compression algorithm",
+      "homepage": "https://lz4.github.io/lz4/",
+      "dylibs": [
+        "liblz4.1.11.1.dylib"
+      ],
+      "license_files": [
+        "LICENSE"
+      ],
+      "formula_file": "lz4-1.11.1.rb",
+      "formula_sha256": "7f2c22723df560284fc7e643892b61fc4e8f15859fada61c4e20ca4aac9f0ef4",
+      "formula_api_url": "https://formulae.brew.sh/api/formula/lz4.json",
+      "source_url": "https://github.com/lz4/lz4/archive/refs/tags/v1.11.1.tar.gz",
+      "source_sha256": "683fed08a844ad012196381e40badf80c0bbe4962959761416d41c9e67d77ec7",
+      "source_revision": null,
+      "patches": [],
+      "install_receipt": []
+    },
+    {
+      "formula": "mpg123",
+      "version": "1.33.7",
+      "revision": 0,
+      "license": "LGPL-2.1-only",
+      "copyright": [
+        "Copyright (c) 1995-2020 by Michael Hipp and others; project maintainer since 2006 Thomas Orgis"
+      ],
+      "notes": "",
+      "description": "MP3 player for Linux and UNIX",
+      "homepage": "https://www.mpg123.de/",
+      "dylibs": [
+        "libmpg123.0.dylib"
+      ],
+      "license_files": [
+        "COPYING"
+      ],
+      "formula_file": "mpg123-1.33.7.rb",
+      "formula_sha256": "309cb93b622f9eaedb587e3e2f2263a21f59177c18c49349936f3bf4d1aa9e88",
+      "formula_api_url": "https://formulae.brew.sh/api/formula/mpg123.json",
+      "source_url": "https://www.mpg123.de/download/mpg123-1.33.7.tar.bz2",
+      "source_sha256": "31d0e35a4ca567ec9b5ebda6c3062bb4435d6d3eacd6ef0d95cadd7854dc03ee",
+      "source_revision": null,
+      "patches": [],
+      "install_receipt": []
+    },
+    {
+      "formula": "mpv",
+      "version": "0.42.0_1",
+      "revision": 1,
+      "license": "GPL-2.0-or-later AND LGPL-2.1-or-later",
+      "copyright": [
+        "Copyright (C) 2000-2026 the mpv developers and contributors"
+      ],
+      "notes": "mpv as a whole is GPL-2.0-or-later by default; libmpv can be built as LGPL-2.1-or-later when built without GPL-only files. Homebrew builds it with GPL FFmpeg, rubberband, x264 and x265, so the shipped libmpv.2.dylib is distributed under GPL-2.0-or-later AND LGPL-2.1-or-later. Homebrew meson options: -Dlibmpv=true -Dlua=luajit -Dlibarchive=enabled -Duchardet=enabled -Dvulkan=enabled -Djavascript=enabled.",
+      "description": "Media player based on MPlayer and mplayer2",
+      "homepage": "https://mpv.io",
+      "dylibs": [
+        "libmpv.2.dylib"
+      ],
+      "license_files": [
+        "Copyright",
+        "LICENSE.GPL",
+        "LICENSE.LGPL"
+      ],
+      "formula_file": "mpv-0.42.0_1.rb",
+      "formula_sha256": "a53bdf2e892fec86e3d6ec55d95d9fbe56c11581df5a8168293f230e488ca105",
+      "formula_api_url": "https://formulae.brew.sh/api/formula/mpv.json",
+      "source_url": "https://github.com/mpv-player/mpv/archive/refs/tags/v0.42.0.tar.gz",
+      "source_sha256": "bcfebbfa2b65a6d88dc97ea18117831072373e38b5785a2afb874ed4df5070dd",
+      "source_revision": null,
+      "patches": [],
+      "install_receipt": []
+    },
+    {
+      "formula": "mujs",
+      "version": "1.3.11",
+      "revision": 0,
+      "license": "ISC",
+      "copyright": [
+        "Copyright (c) 2013-2020 Artifex Software, Inc."
+      ],
+      "notes": "",
+      "description": "Embeddable Javascript interpreter",
+      "homepage": "https://www.mujs.com/",
+      "dylibs": [
+        "libmujs.dylib"
+      ],
+      "license_files": [
+        "COPYING"
+      ],
+      "formula_file": "mujs-1.3.11.rb",
+      "formula_sha256": "e4437b4a3976322eb0ac4d172df92e233c60d644047da108b41300fdbb096263",
+      "formula_api_url": "https://formulae.brew.sh/api/formula/mujs.json",
+      "source_url": "https://mujs.com/downloads/mujs-1.3.11.tar.gz",
+      "source_sha256": "456a395769daf110a30f9bf6f793044261e261481d5dca33b63cdc8714774ca4",
+      "source_revision": null,
+      "patches": [
+        {
+          "url": "https://github.com/ccxvii/mujs/commit/e21c6bfdce374e19800f2455f45828a90fce39da.patch?full_index=1",
+          "sha256": "e10de8b9c3a62ffe121b61fe60b67ba8faa68eaace9a3b17a13f46a2cc795a11",
+          "type": "unofficial"
+        }
+      ],
+      "install_receipt": []
+    },
+    {
+      "formula": "openssl@4",
+      "version": "4.1.1",
+      "revision": 0,
+      "license": "Apache-2.0",
+      "copyright": [
+        "Copyright 1995-2026 The OpenSSL Project Authors. All Rights Reserved."
+      ],
+      "notes": "",
+      "description": "Cryptography and SSL/TLS Toolkit",
+      "homepage": "https://openssl-library.org",
+      "dylibs": [
+        "libcrypto.4.dylib",
+        "libssl.4.dylib"
+      ],
+      "license_files": [
+        "LICENSE.txt",
+        "share/man/man3/NOTICEREF_free.3ssl.gz",
+        "share/man/man3/NOTICEREF_new.3ssl.gz"
+      ],
+      "formula_file": "openssl@4-4.1.1.rb",
+      "formula_sha256": "7ad4d70d3505ca028bf8c9634d98fd0688a68a8229effebc70aa9d986d188bd2",
+      "formula_api_url": "https://formulae.brew.sh/api/formula/openssl@4.json",
+      "source_url": "https://github.com/openssl/openssl/releases/download/openssl-4.1.1/openssl-4.1.1.tar.gz",
+      "source_sha256": "cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62",
+      "source_revision": null,
+      "patches": [],
+      "install_receipt": []
+    },
+    {
+      "formula": "opus",
+      "version": "1.6.1",
+      "revision": 0,
+      "license": "BSD-3-Clause",
+      "copyright": [
+        "Copyright 2001-2023 Xiph.Org, Skype Limited, Octasic, Jean-Marc Valin, Timothy B. Terriberry, CSIRO, Gregory Maxwell, Mark Borgerding, Erik de Castro Lopo, Mozilla, Amazon"
+      ],
+      "notes": "",
+      "description": "Audio codec",
+      "homepage": "https://www.opus-codec.org/",
+      "dylibs": [
+        "libopus.0.dylib"
+      ],
+      "license_files": [
+        "COPYING"
+      ],
+      "formula_file": "opus-1.6.1.rb",
+      "formula_sha256": "1ce68b028656fc3cf4be67589c88730154f5c5e1e74c8290318d20af44c41a99",
+      "formula_api_url": "https://formulae.brew.sh/api/formula/opus.json",
+      "source_url": "https://ftp.osuosl.org/pub/xiph/releases/opus/opus-1.6.1.tar.gz",
+      "source_sha256": "6ffcb593207be92584df15b32466ed64bbec99109f007c82205f0194572411a1",
+      "source_revision": null,
+      "patches": [],
+      "install_receipt": []
+    },
+    {
+      "formula": "pcre2",
+      "version": "10.49",
+      "revision": 0,
+      "license": "BSD-3-Clause WITH PCRE2-exception",
+      "copyright": [
+        "Copyright (c) 1997-2007 University of Cambridge",
+        "Copyright (c) 2007-2024 Philip Hazel",
+        "Copyright (c) 2010-2024 Zoltan Herczeg",
+        "Copyright (c) 2009-2024 Zoltan Herczeg"
+      ],
+      "notes": "Homebrew formula metadata declares BSD-3-Clause; PCRE2 LICENCE.md states BSD-3-Clause WITH PCRE2-exception (full PCRE2 licence text is included at the end of this file).",
+      "description": "Perl compatible regular expressions library with a new API",
+      "homepage": "https://www.pcre.org/",
+      "dylibs": [
+        "libpcre2-8.0.dylib"
+      ],
+      "license_files": [
+        "COPYING",
+        "LICENCE.md",
+        "share/doc/pcre2/COPYING",
+        "share/doc/pcre2/LICENCE.md"
+      ],
+      "formula_file": "pcre2-10.49.rb",
+      "formula_sha256": "94c19a0d869da4990a8f3f371e37c986ad72124d2d94032e061c4a9019f9e174",
+      "formula_api_url": "https://formulae.brew.sh/api/formula/pcre2.json",
+      "source_url": "https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.49/pcre2-10.49.tar.bz2",
+      "source_sha256": "53c156e1ba416a20da8e65395daa132da0d80e76910424caca3fcdae7831d384",
+      "source_revision": null,
+      "patches": [],
+      "install_receipt": []
+    },
+    {
+      "formula": "rubberband",
+      "version": "4.0.0",
+      "revision": 0,
+      "license": "GPL-2.0-or-later",
+      "copyright": [
+        "Copyright 2007-2024 Particular Programs Ltd."
+      ],
+      "notes": "",
+      "description": "Audio time stretcher tool and library",
+      "homepage": "https://breakfastquay.com/rubberband/",
+      "dylibs": [
+        "librubberband.3.dylib"
+      ],
+      "license_files": [
+        "COPYING"
+      ],
+      "formula_file": "rubberband-4.0.0.rb",
+      "formula_sha256": "ddb3b820deeda6e6405e3adfa045c48e6aa75bc5adedfa79ffe6852d9781b891",
+      "formula_api_url": "https://formulae.brew.sh/api/formula/rubberband.json",
+      "source_url": "https://breakfastquay.com/files/releases/rubberband-4.0.0.tar.bz2",
+      "source_sha256": "af050313ee63bc18b35b2e064e5dce05b276aaf6d1aa2b8a82ced1fe2f8028e9",
+      "source_revision": null,
+      "patches": [],
+      "install_receipt": []
+    },
+    {
+      "formula": "shaderc",
+      "version": "2026.5",
+      "revision": 0,
+      "license": "Apache-2.0",
+      "copyright": [
+        "Copyright 2015-2026 The Shaderc Authors. All rights reserved."
+      ],
+      "notes": "",
+      "description": "Collection of tools, libraries, and tests for Vulkan shader compilation",
+      "homepage": "https://github.com/google/shaderc",
+      "dylibs": [
+        "libshaderc_shared.1.dylib"
+      ],
+      "license_files": [
+        "LICENSE",
+        "license-checker.cfg"
+      ],
+      "formula_file": "shaderc-2026.5.rb",
+      "formula_sha256": "cb09ab7a4a7efe219d711319a024486abeddfc1af5b30ca46674aa91c0751c6f",
+      "formula_api_url": "https://formulae.brew.sh/api/formula/shaderc.json",
+      "source_url": "https://github.com/google/shaderc/archive/refs/tags/v2026.5.tar.gz",
+      "source_sha256": "3fc77a44b18ab866009575675fb0cfd0c2953677d78d78e99b787f898c8b0d4b",
+      "source_revision": null,
+      "patches": [],
+      "install_receipt": [],
+      "embedded_components": [
+        {
+          "name": "glslang",
+          "version": "d1af4663be4afac702c852479b233a93272165b9",
+          "license": "BSD-3-Clause AND BSD-2-Clause AND MIT AND Apache-2.0",
+          "copyright": [
+            "Copyright (C) 2015-2018 Google, Inc.",
+            "Copyright (C) 2020 The Khronos Group Inc",
+            "Copyright (C) 3Dlabs Inc. Ltd. and contributors"
+          ],
+          "source_url": "https://github.com/KhronosGroup/glslang/archive/d1af4663be4afac702c852479b233a93272165b9.tar.gz",
+          "source_revision": "d1af4663be4afac702c852479b233a93272165b9",
+          "notes": "Statically compiled into libshaderc_shared.1.dylib by the Homebrew shaderc formula (resource glslang). LICENSE.txt applies BSD-3-Clause to glslang proper plus BSD-2-Clause, MIT and Apache-2.0 parts."
+        },
+        {
+          "name": "SPIRV-Tools",
+          "version": "bae21b0eccf2959ae63addd37723403a30eb1070",
+          "license": "Apache-2.0",
+          "copyright": [
+            "Copyright (c) 2015-2026 The SPIRV-Tools Authors",
+            "Copyright (c) 2015-2024 The Khronos Group Inc."
+          ],
+          "source_url": "https://github.com/KhronosGroup/SPIRV-Tools/archive/bae21b0eccf2959ae63addd37723403a30eb1070.tar.gz",
+          "source_revision": "bae21b0eccf2959ae63addd37723403a30eb1070",
+          "notes": "Statically compiled into libshaderc_shared.1.dylib by the Homebrew shaderc formula (resource spirv-tools)."
+        },
+        {
+          "name": "SPIRV-Headers",
+          "version": "fb1379425b16e58dcbdda7be0f8604a7f5cdce78",
+          "license": "MIT",
+          "copyright": [
+            "Copyright (c) 2015-2024 The Khronos Group Inc.",
+            "Copyright (c) 2007-2010 Baptiste Lepilleur (jsoncpp, public domain/MIT)"
+          ],
+          "source_url": "https://github.com/KhronosGroup/SPIRV-Headers/archive/fb1379425b16e58dcbdda7be0f8604a7f5cdce78.tar.gz",
+          "source_revision": "fb1379425b16e58dcbdda7be0f8604a7f5cdce78",
+          "notes": "Headers compiled into libshaderc_shared.1.dylib by the Homebrew shaderc formula (resource spirv-headers)."
+        }
+      ]
+    },
+    {
+      "formula": "svt-av1",
+      "version": "4.3.0",
+      "revision": 0,
+      "license": "BSD-3-Clause",
+      "copyright": [
+        "Copyright (c) 2019, Alliance for Open Media. All rights reserved.",
+        "Copyright (c) 2021, Alliance for Open Media"
+      ],
+      "notes": "",
+      "description": "AV1 encoder",
+      "homepage": "https://gitlab.com/AOMediaCodec/SVT-AV1",
+      "dylibs": [
+        "libSvtAv1Enc.4.3.0.dylib"
+      ],
+      "license_files": [
+        "LICENSE-BSD2.md",
+        "LICENSE.md"
+      ],
+      "formula_file": "svt-av1-4.3.0.rb",
+      "formula_sha256": "b2257e616925a4cfb29a9862a64b1a2632904e965469f3802e12d0e0c335a6ad",
+      "formula_api_url": "https://formulae.brew.sh/api/formula/svt-av1.json",
+      "source_url": "https://gitlab.com/AOMediaCodec/SVT-AV1/-/archive/v4.3.0/SVT-AV1-v4.3.0.tar.bz2",
+      "source_sha256": "9223ce06e6172ad41357ed23b3b00f036e03794b86b0e20ea9ccb3f648b8955d",
+      "source_revision": null,
+      "patches": [],
+      "install_receipt": []
+    },
+    {
+      "formula": "uchardet",
+      "version": "0.0.8",
+      "revision": 0,
+      "license": "MPL-1.1 OR GPL-2.0-or-later OR LGPL-2.1-or-later",
+      "copyright": [
+        "Copyright (C) 2001 Netscape Communications Corporation",
+        "Copyright (C) BYVoid",
+        "Copyright (C) Jehan"
+      ],
+      "notes": "Tri-licensed under MPL-1.1 OR GPL-2.0-or-later OR LGPL-2.1-or-later; Splice relies on the MPL-1.1 option (full MPL-1.1 text included).",
+      "description": "Encoding detector library",
+      "homepage": "https://www.freedesktop.org/wiki/Software/uchardet/",
+      "dylibs": [
+        "libuchardet.0.0.8.dylib"
+      ],
+      "license_files": [
+        "COPYING"
+      ],
+      "formula_file": "uchardet-0.0.8.rb",
+      "formula_sha256": "d11766deb9ea8cf39f10fa14c004845b4c881971edba1030d45943cae3dbe613",
+      "formula_api_url": "https://formulae.brew.sh/api/formula/uchardet.json",
+      "source_url": "https://www.freedesktop.org/software/uchardet/releases/uchardet-0.0.8.tar.xz",
+      "source_sha256": "e97a60cfc00a1c147a674b097bb1422abd9fa78a2d9ce3f3fdcc2e78a34ac5f0",
+      "source_revision": null,
+      "patches": [],
+      "install_receipt": []
+    },
+    {
+      "formula": "vulkan-loader",
+      "version": "1.4.363.0",
+      "revision": 0,
+      "license": "Apache-2.0",
+      "copyright": [
+        "Copyright 2016-2026 The Khronos Group Inc.",
+        "Copyright (c) 2015-2026 Valve Corporation"
+      ],
+      "notes": "",
+      "description": "Vulkan ICD Loader",
+      "homepage": "https://github.com/KhronosGroup/Vulkan-Loader",
+      "dylibs": [
+        "libvulkan.1.4.363.dylib"
+      ],
+      "license_files": [
+        "LICENSE.txt"
+      ],
+      "formula_file": "vulkan-loader-1.4.363.0.rb",
+      "formula_sha256": "87ebe5451f96caa57e30dbd3b2f189ee01112fe5c99f093c465e37ccca5dcd44",
+      "formula_api_url": "https://formulae.brew.sh/api/formula/vulkan-loader.json",
+      "source_url": "https://github.com/KhronosGroup/Vulkan-Loader/archive/refs/tags/vulkan-sdk-1.4.363.0.tar.gz",
+      "source_sha256": "941eff558fc74f248745fb7df367640cf89a8457f216dae498a74ae14b6ba6f7",
+      "source_revision": null,
+      "patches": [],
+      "install_receipt": []
+    },
+    {
+      "formula": "x264",
+      "version": "r3222",
+      "revision": 0,
+      "license": "GPL-2.0-or-later",
+      "copyright": [
+        "Copyright (C) 2003-2025 x264 project"
+      ],
+      "notes": "",
+      "description": "H.264/AVC encoder",
+      "homepage": "https://www.videolan.org/developers/x264.html",
+      "dylibs": [
+        "libx264.165.dylib"
+      ],
+      "license_files": [
+        "COPYING"
+      ],
+      "formula_file": "x264-r3222.rb",
+      "formula_sha256": "da5838ec43196835d231541ccb6d2c8573e7068884fa8db930bbbd6b6e46f71c",
+      "formula_api_url": "https://formulae.brew.sh/api/formula/x264.json",
+      "source_url": "https://code.videolan.org/videolan/x264.git",
+      "source_sha256": null,
+      "source_revision": "b35605ace3ddf7c1a5d67a2eb553f034aef41d55",
+      "patches": [],
+      "install_receipt": []
+    },
+    {
+      "formula": "x265",
+      "version": "4.3",
+      "revision": 0,
+      "license": "GPL-2.0-or-later",
+      "copyright": [
+        "Copyright (C) 2013-2020 MulticoreWare, Inc"
+      ],
+      "notes": "",
+      "description": "H.265/HEVC encoder",
+      "homepage": "https://github.com/Multicorewareinc/x265",
+      "dylibs": [
+        "libx265.217.dylib"
+      ],
+      "license_files": [
+        "COPYING"
+      ],
+      "formula_file": "x265-4.3.rb",
+      "formula_sha256": "e7bb844d3fb9a1ac402a41d21a507cdc0f532455479b3467a58335541c27ea98",
+      "formula_api_url": "https://formulae.brew.sh/api/formula/x265.json",
+      "source_url": "https://github.com/Multicorewareinc/x265/releases/download/4.3/x265_4.3.tar.gz",
+      "source_sha256": "83c53e4c8bbb8f1e33ed59e10a7d621d1d7801ca853910c3eb41f038b8ffb121",
+      "source_revision": null,
+      "patches": [],
+      "install_receipt": []
+    },
+    {
+      "formula": "xz",
+      "version": "5.8.5",
+      "revision": 0,
+      "license": "0BSD AND GPL-2.0-or-later",
+      "copyright": [
+        "Copyright (C) The XZ Utils authors and contributors"
+      ],
+      "notes": "Only liblzma.5.dylib is shipped; liblzma is under 0BSD. Homebrew formula metadata also lists GPL-2.0-or-later for the xz command-line tools.",
+      "description": "General-purpose data compression with high compression ratio",
+      "homepage": "https://tukaani.org/xz/",
+      "dylibs": [
+        "liblzma.5.dylib"
+      ],
+      "license_files": [
+        "COPYING",
+        "COPYING.0BSD",
+        "COPYING.GPLv2",
+        "COPYING.GPLv3",
+        "COPYING.LGPLv2.1",
+        "share/doc/xz/COPYING",
+        "share/doc/xz/COPYING.0BSD",
+        "share/doc/xz/COPYING.GPLv2"
+      ],
+      "formula_file": "xz-5.8.5.rb",
+      "formula_sha256": "75a97fed10491f97f2934ed98fbd9d3c002c71972bb34f96e29f47798f63222c",
+      "formula_api_url": "https://formulae.brew.sh/api/formula/xz.json",
+      "source_url": "https://github.com/tukaani-project/xz/releases/download/v5.8.5/xz-5.8.5.tar.gz",
+      "source_sha256": "7393bd41ebac79c9817547f27b599a55db5574978f5902453f5a9e6665fec789",
+      "source_revision": null,
+      "patches": [],
+      "install_receipt": []
+    },
+    {
+      "formula": "zimg",
+      "version": "3.0.6",
+      "revision": 0,
+      "license": "WTFPL",
+      "copyright": [
+        "Copyright (C) 2004 Sam Hocevar <sam@hocevar.net>",
+        "Copyright (c) 2015-2025 Sekrit T-WC and zimg contributors"
+      ],
+      "notes": "",
+      "description": "Scaling, colorspace conversion, and dithering library",
+      "homepage": "https://github.com/sekrit-twc/zimg",
+      "dylibs": [
+        "libzimg.2.dylib"
+      ],
+      "license_files": [
+        "COPYING",
+        "share/doc/zimg/COPYING"
+      ],
+      "formula_file": "zimg-3.0.6.rb",
+      "formula_sha256": "a2420493a581d1ffbb2ea56309880b43d95efc1d08c84f0f5a6fd39bf590c528",
+      "formula_api_url": "https://formulae.brew.sh/api/formula/zimg.json",
+      "source_url": "https://github.com/sekrit-twc/zimg/archive/refs/tags/release-3.0.6.tar.gz",
+      "source_sha256": "be89390f13a5c9b2388ce0f44a5e89364a20c1c57ce46d382b1fcc3967057577",
+      "source_revision": null,
+      "patches": [],
+      "install_receipt": []
+    },
+    {
+      "formula": "zstd",
+      "version": "1.6.0",
+      "revision": 0,
+      "license": "(BSD-3-Clause OR GPL-2.0-only) AND BSD-2-Clause AND MIT",
+      "copyright": [
+        "Copyright (c) Meta Platforms, Inc. and affiliates. All rights reserved."
+      ],
+      "notes": "Only libzstd.1.6.0.dylib is shipped; libzstd is available under BSD-3-Clause OR GPL-2.0-only. Homebrew formula metadata also lists BSD-2-Clause and MIT for other parts.",
+      "description": "Zstandard is a real-time compression algorithm",
+      "homepage": "https://meta.github.io/zstd/",
+      "dylibs": [
+        "libzstd.1.6.0.dylib"
+      ],
+      "license_files": [
+        "COPYING",
+        "LICENSE"
+      ],
+      "formula_file": "zstd-1.6.0.rb",
+      "formula_sha256": "4c5128ea49d4bb18f44acb352d80c7143a9c088205ffe6b885e364db498ab914",
+      "formula_api_url": "https://formulae.brew.sh/api/formula/zstd.json",
+      "source_url": "https://github.com/meta/zstd/archive/refs/tags/v1.6.0.tar.gz",
+      "source_sha256": "289bb207935e5b4f241239f9832e665fa6b9636c3f87f479e125371e13842b8e",
+      "source_revision": null,
+      "patches": [],
+      "install_receipt": []
+    }
+  ]
+}

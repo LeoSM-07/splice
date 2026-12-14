@@ -167,6 +167,9 @@ jobs:
           NAME="${ASSET}-${VERSION}-macos-arm64.zip"
           mkdir -p dist
           ditto -c -k --sequesterRsrc --keepParent "target/bundle/"*.app "dist/$NAME"
+          # Ship the third-party notices and Splice's MIT licence next to the DMG/zip assets too;
+          # they are also inside Splice.app/Contents/Resources (added by scripts/bundle-macos.sh).
+          cp THIRD-PARTY-NOTICES.txt LICENSE dist/
 
       - uses: actions/upload-artifact@v7
         with:
@@ -486,7 +489,7 @@ jobs:
           set -eu
           cd dist
           rm -f SHA256SUMS
-          shasum -a 256 "${ASSET}"-* latest.json latest.json.sig appcast.xml > SHA256SUMS
+          shasum -a 256 "${ASSET}"-* THIRD-PARTY-NOTICES.txt LICENSE latest.json latest.json.sig appcast.xml > SHA256SUMS
           cat SHA256SUMS
 
       - uses: actions/upload-artifact@v7
@@ -535,7 +538,7 @@ jobs:
           awk -v v="$VERSION" 'BEGIN { gsub(/\./, "\\.", v) } $0 ~ "^## " v "([[:space:]]|$)" { on = 1; next } on && /^## / { exit } on { print }' \
             CHANGELOG.md > dist/release-notes.md
           cd dist
-          ASSETS="${ASSET}-${VERSION}-macos-arm64.zip ${ASSET}-${VERSION}-macos-arm64.dmg latest.json latest.json.sig appcast.xml SHA256SUMS"
+          ASSETS="${ASSET}-${VERSION}-macos-arm64.zip ${ASSET}-${VERSION}-macos-arm64.dmg THIRD-PARTY-NOTICES.txt LICENSE latest.json latest.json.sig appcast.xml SHA256SUMS"
           # Draft first: every asset exists before `latest` moves, so a half-uploaded release is
           # never what releases/latest/download/latest.json serves.
           if ! gh release view "$TAG" >/dev/null 2>&1; then
