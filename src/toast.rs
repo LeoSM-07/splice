@@ -34,7 +34,6 @@ pub enum Kind {
     Online,
     /// A feature the web build doesn't ship yet was pressed.
     NoVideo,
-    NoDownloads,
 }
 
 impl Kind {
@@ -43,7 +42,6 @@ impl Kind {
             Kind::Offline => "You're offline",
             Kind::Online => "Back online",
             Kind::NoVideo => "Video playback isn't available in the web build yet",
-            Kind::NoDownloads => "Downloads aren't available on the web yet",
         }
     }
     fn glyph(self) -> &'static Icon {
@@ -51,7 +49,6 @@ impl Kind {
             Kind::Offline => &icons::OFFLINE,
             Kind::Online => &CIRCLE_CHECK,
             Kind::NoVideo => &icons::PLAY,
-            Kind::NoDownloads => &icons::DOWNLOAD,
         }
     }
     /// The glyph's ink alone: a reconnect wears the online green, a drop the app's danger red.
@@ -60,7 +57,7 @@ impl Kind {
         match self {
             Kind::Offline => ui.danger(),
             Kind::Online => crate::view::online_green(),
-            Kind::NoVideo | Kind::NoDownloads => ui.t.text_secondary,
+            Kind::NoVideo => ui.t.text_secondary,
         }
     }
 }
@@ -118,9 +115,6 @@ pub fn clear(s: &mut State) { s.toast = Notices::default(); }
 /// The web build pressed a feature it doesn't ship yet.
 #[cfg(target_arch = "wasm32")]
 pub fn no_video(s: &mut State) { s.toast.show(Kind::NoVideo); }
-
-#[cfg(target_arch = "wasm32")]
-pub fn no_downloads(s: &mut State) { s.toast.show(Kind::NoDownloads); }
 
 /// Runs on every `poll`: show a settled drop, retire an expired notice, and ask for a wake at
 /// the next deadline. Returns whether the tree changed.

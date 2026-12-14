@@ -117,7 +117,7 @@ echo "Serve it (WebGPU needs localhost or HTTPS; a plain LAN HTTP origin needs -
 echo "  python3 -m http.server $port --directory $out"
 echo "  open http://localhost:$port/"
 echo
-echo "Video playback and downloads are stubs in this MVP; see docs/web-mvp.md."
+echo "Video playback is a stub in this MVP; downloads are a desktop feature, not part of the web build. See docs/web-mvp.md."
 
 if $serve; then
     echo

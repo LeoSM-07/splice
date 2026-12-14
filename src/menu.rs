@@ -32,8 +32,10 @@ pub enum Action {
     /// The player's settings (speed, audio, skips, subtitle size and position).
     Settings,
     /// A download that is queued, downloading, paused, failed or done.
+    #[cfg(not(target_arch = "wasm32"))]
     Download { id: String, name: String },
     /// Every download of a season (only Delete).
+    #[cfg(not(target_arch = "wasm32"))]
     Season { ids: Vec<String>, name: String },
     /// A server card's "…" menu on the Servers page (Rename / Remove).
     Server { url: String },
@@ -184,12 +186,14 @@ fn choose(s: &mut State, id: &str, tx: &mut Tx) {
                 crate::playback::poke(s);
             }
         }
+        #[cfg(not(target_arch = "wasm32"))]
         Action::Download { id: dl_id, name } => match id {
             "pause" => crate::downloads::pause(s, &dl_id),
             "resume" => crate::downloads::resume(s, &dl_id),
             "delete" => crate::downloads::ask_delete(s, vec![dl_id], name),
             _ => {}
         },
+        #[cfg(not(target_arch = "wasm32"))]
         Action::Season { ids, name } => if id == "delete" { crate::downloads::ask_delete(s, ids, name) },
         Action::Server { url } => crate::servers::pick_menu(s, &url, id, tx),
     }
