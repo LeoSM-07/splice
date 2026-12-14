@@ -189,9 +189,8 @@ impl Profiles {
     }
 
     /// Forgets `url`. When it was the one in use, `current` is cleared (the caller picks the next
-    /// server through `switch_server`, which activates it). The last server can't go.
+    /// server through `switch_server`, or goes to first-run setup when none remain).
     pub fn remove(&mut self, url: &str) -> bool {
-        if self.servers.len() <= 1 { return false; }
         let before = self.servers.len();
         self.servers.retain(|v| v.url != url);
         if self.servers.len() == before { return false; }
@@ -206,6 +205,18 @@ impl Profiles {
         let v = self.servers.iter_mut().find(|v| v.url == url)?;
         v.name = name.to_string();
         Some(v.name.clone())
+    }
+
+    /// Moves the server at `old` to `new`. Refused when `new` is empty or already another
+    /// server's address; the caller saves. The profiles and their tokens are untouched.
+    pub fn set_url(&mut self, old: &str, new: &str) -> bool {
+        let new = new.trim().trim_end_matches('/');
+        if new.is_empty() || old == new || self.servers.iter().any(|v| v.url == new) { return false; }
+        if !self.servers.iter().any(|v| v.url == old) { return false; }
+        let was_current = self.current.as_deref() == Some(old);
+        if let Some(v) = self.servers.iter_mut().find(|v| v.url == old) { v.url = new.to_string(); }
+        if was_current { self.current = Some(new.to_string()); }
+        true
     }
 
     /// Written to a temp file created 0600, then renamed over the old one. A browser has no file
@@ -233,16 +244,32 @@ impl Profiles {
 
 // ── Avatars ──────────────────────────────────────────────────────────────────────────
 
-/// The avatar's URL (one size for every place it shows), when the user has one.
-fn avatar_url(s: &State, p: &Profile) -> Option<String> {
-    let tag = p.image_tag.as_deref()?;
-    Some(api::user_image_url(s.profiles.url(), &p.user_id, tag, crate::bucket(96.0 * crate::scale())))
+/// The avatar's URL sized for a `d` pt circle, when the user has one.
+pub(crate) fn avatar_url(s: &State, p: &Profile, d: f32) -> Option<String> {
+    avatar_url_on(p, s.profiles.url(), d)
 }
 
-/// Queues every profile's avatar on the current server (already decoded or asked for ones are
-/// skipped).
+/// As `avatar_url`, for a profile on any known server (the Accounts page lists them all).
+fn avatar_url_on(p: &Profile, server: &str, d: f32) -> Option<String> {
+    let tag = p.image_tag.as_deref()?;
+    let px = crate::bucket(d * crate::scale());
+    Some(api::user_image_url(server, &p.user_id, tag, px))
+}
+
+/// Queues every profile's avatar in headless scenes; normal async rendering requests each
+/// avatar from its visible element's watcher (so it is right-sized and visibility-prioritised).
 pub fn want_avatars(s: &mut State) {
-    let urls = s.profiles.list().iter().filter_map(|p| avatar_url(s, p)).collect();
+    if !s.sync { return; }
+    let urls = s.profiles.list().iter().filter_map(|p| avatar_url(s, p, 96.0)).collect();
+    s.want_urls(urls, false);
+}
+
+/// Queues the avatars of every profile on every server (the Accounts page).
+pub fn want_all_avatars(s: &mut State) {
+    let mut urls = Vec::new();
+    for server in &s.profiles.servers {
+        urls.extend(server.list.iter().filter_map(|p| avatar_url_on(p, &server.url, 96.0)));
+    }
     s.want_urls(urls, false);
 }
 
@@ -254,12 +281,23 @@ fn initials(name: &str) -> String {
 
 /// A `d` pt circle: the user's picture, else their initials on a neutral disc.
 pub fn avatar(s: &State, ui: &Ui, p: &Profile, d: f32) -> El {
-    let img = avatar_url(s, p).and_then(|u| s.images.get(&u)).filter(|i| i.is_ready());
-    let base = el().size(d, d).radius(d / 2.0).clip_rounded(d / 2.0).fill(ui.t.control_track).center().a11y_hidden();
+    avatar_for(s, ui, p, s.profiles.url(), d)
+}
+
+/// As `avatar`, for a profile on any known server.
+pub fn avatar_for(s: &State, ui: &Ui, p: &Profile, server: &str, d: f32) -> El {
+    let url = avatar_url_on(p, server, d);
+    let img = url.as_ref().and_then(|u| s.images.get(u)).filter(|i| i.is_ready());
+    let mut body = el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).w_full().h_full()
+        .radius(d / 2.0).clip_rounded(d / 2.0).fill(ui.t.control_track).center();
     match img {
-        Some(img) => base.pixels_fit(img.pixels(), SurfaceFit::Fill),
-        None => base.child(text(initials(&p.name)).font(TextStyle::new((d * 0.38).round(), 600.0)).color(ui.t.text_secondary)),
+        Some(img) => body = body.pixels_fit(img.pixels(), SurfaceFit::Fill),
+        None => body = body.child(text(initials(&p.name)).font(TextStyle::new((d * 0.38).round(), 600.0)).color(ui.t.text_secondary)),
     }
+    if let Some(url) = url {
+        body = crate::images::attach_watch(body, &format!("avatar/{}/{}", p.user_id, d.round() as u32), &[url], ui.w, ui.h);
+    }
+    el().size(d, d).radius(d / 2.0).clip_rounded(d / 2.0).a11y_hidden().child(body)
 }
 
 // ── Signing in, switching, signing out ───────────────────────────────────────────────
@@ -271,6 +309,8 @@ pub fn signed_in(s: &mut State, session: Session) {
         user_id: session.user_id.clone(), name: session.user_name.clone(), image_tag: None,
         token: session.token.clone().unwrap_or_default(), device_id: session.device_id.clone(),
     };
+    #[cfg(not(target_os = "ios"))]
+    let back = if s.adding_server { Some(crate::settings::Section::Accounts) } else { s.adding_back.take() };
     let (url, uid) = (session.server.clone(), session.user_id.clone());
     let entry = s.profiles.ensure(&url, &session.server_name);
     let tag = entry.get(&uid).and_then(|p| p.image_tag.clone());
@@ -279,6 +319,10 @@ pub fn signed_in(s: &mut State, session: Session) {
     entry.active = Some(uid);
     s.profiles.save();
     s.adding = false;
+    #[cfg(not(target_os = "ios"))]
+    {
+        s.adding_back = None;
+    }
     s.adding_server = false;
     s.who_manage = false;
     s.servers.add_open = false;
@@ -292,6 +336,9 @@ pub fn signed_in(s: &mut State, session: Session) {
         s.ios.sheet = None;
     }
     activate(s, session);
+    // Adding a server/account from Settings returns to the pane it started from.
+    #[cfg(not(target_os = "ios"))]
+    if let Some(section) = back { crate::settings::reopen(s, section); }
 }
 
 /// Makes `session` the one in use: what the last one loaded goes, this one's cache shows.
@@ -377,6 +424,34 @@ pub fn switch(s: &mut State, user_id: &str, tx: Option<&mut Tx>) {
     activate(s, session);
 }
 
+/// Switches to `user_id` on `url`, moving servers first when it isn't the one in use. Both steps
+/// are the ordinary switch paths, so playback stops and the target server's cache shows at once.
+pub fn switch_to_account(s: &mut State, url: &str, user_id: &str, mut tx: Option<&mut Tx>) {
+    if s.profiles.current.as_deref() != Some(url) {
+        switch_server(s, url, tx.as_deref_mut());
+    }
+    switch(s, user_id, tx);
+}
+
+/// Signs a profile out on a server other than the one in use: its token is revoked and it leaves
+/// that server's list, leaving Settings where it was. On the current server this is the ordinary
+/// [`sign_out`] path.
+pub fn sign_out_on(s: &mut State, url: &str, user_id: &str, tx: Option<&mut Tx>) {
+    if s.profiles.current.as_deref() == Some(url) {
+        sign_out(s, user_id, tx);
+        return;
+    }
+    let Some(v) = s.profiles.servers.iter().find(|v| v.url == url) else { return };
+    if let Some(session) = v.session(user_id) {
+        crate::task::spawn("sign-out", move || api::sign_out(&session));
+    }
+    if let Some(v) = s.profiles.servers.iter_mut().find(|v| v.url == url) {
+        v.list.retain(|p| p.user_id != user_id);
+        if v.active.as_deref() == Some(user_id) { v.active = None; }
+    }
+    s.profiles.save();
+}
+
 /// Revokes the profile's token on the server and forgets it here. Signing out the active one
 /// leads to "Who's watching?" when others remain, else to sign-in.
 pub fn sign_out(s: &mut State, user_id: &str, tx: Option<&mut Tx>) {
@@ -431,25 +506,55 @@ pub fn add(s: &mut State, tx: Option<&mut Tx>) {
     // Leave `who_manage` alone: the sign-in screen ignores it, and Cancel returns to the mode the
     // user left ("Who's watching?" is the only way in, in either mode).
     s.adding = true;
+    s.adding_back = None;
     s.error = None;
     s.user_in = TextEdit::new("");
     s.pass_in = TextEdit::new("");
     s.screen = Screen::Login;
 }
 
+/// "Add account" from the Settings screen: the ordinary add-profile sign-in, with Cancel coming
+/// back to the same Settings section instead of "Who's watching?".
+pub fn add_from(s: &mut State, back: crate::settings::Section, tx: Option<&mut Tx>) {
+    add(s, tx);
+    s.adding_back = Some(back);
+}
+
+/// "Add account" under a server on the Accounts page: moves to that server first when needed,
+/// then opens the ordinary add-profile sign-in, returning to Settings on Cancel.
+pub fn add_on(s: &mut State, url: &str, mut tx: Option<&mut Tx>) {
+    if s.profiles.current.as_deref() != Some(url) {
+        if !s.profiles.servers.iter().any(|v| v.url == url) { return; }
+        switch_server(s, url, tx.as_deref_mut());
+    }
+    add_from(s, crate::settings::Section::Accounts, tx);
+}
+
 /// Cancel on the add-profile sign-in goes back to "Who's watching?" (the only place Add is
 /// offered), in whatever mode it was left in — `add` keeps `who_manage`, so no need to guess.
-/// Cancelling the sign-in of a server just added returns to the server manager, on the server
-/// that was in use before.
+/// From Settings it returns there. Cancelling the sign-in of a server just added returns to
+/// Settings > Accounts, on the server that was in use before.
 pub fn cancel_add(s: &mut State) {
     s.adding = false;
     s.error = None;
+    #[cfg(not(target_os = "ios"))]
+    if let Some(section) = s.adding_back.take() {
+        crate::settings::reopen(s, section);
+        return;
+    }
     if s.adding_server {
         s.adding_server = false;
         s.server = s.profiles.current().map(|v| (v.url.clone(), v.name.clone()));
         s.server_in = TextEdit::new(s.profiles.url());
-        // Back to the Servers page it was added from, on the server that was in use before.
-        s.screen = Screen::Servers;
+        #[cfg(not(target_os = "ios"))]
+        {
+            crate::settings::reopen(s, crate::settings::Section::Accounts);
+            return;
+        }
+        #[cfg(target_os = "ios")]
+        {
+            s.screen = Screen::Servers;
+        }
     } else {
         s.screen = Screen::Profiles;
     }
@@ -461,15 +566,16 @@ pub fn cancel_add(s: &mut State) {
 pub struct Menu { pub lit: Option<usize> }
 
 #[derive(Clone)]
-enum Entry { Switch(String), Who }
+enum Entry { Switch(String), Who, Settings }
 
-/// The menu is just the other profiles and "Manage profiles". Adding, signing out and
-/// refreshing all live elsewhere: adding on the "Who's watching?" screen, signing out in its
+/// The menu is just the other profiles, "Manage profiles" and "Settings…". Adding, signing out
+/// and refreshing all live elsewhere: adding on the "Who's watching?" screen, signing out in its
 /// manage mode, and Refresh in the ⌘K palette.
 fn entries(s: &State) -> Vec<Entry> {
     let me = s.session.as_ref().map(|x| x.user_id.clone()).unwrap_or_default();
     let mut out: Vec<Entry> = s.profiles.list().iter().filter(|p| p.user_id != me).map(|p| Entry::Switch(p.user_id.clone())).collect();
     out.push(Entry::Who);
+    out.push(Entry::Settings);
     out
 }
 
@@ -485,6 +591,7 @@ fn pick(s: &mut State, e: Entry, tx: &mut Tx) {
     match e {
         Entry::Switch(id) => switch(s, &id, Some(tx)),
         Entry::Who => manage(s, Some(tx)),
+        Entry::Settings => crate::settings::open_on(s, crate::settings::Section::Accounts, Some(tx)),
     }
 }
 
@@ -561,14 +668,15 @@ pub fn menu(s: &State, ui: &Ui) -> Vec<El> {
         body = body.child(text("Switch to").font(TextStyle::new(11.5, 500.0)).color(muted).px(8.0).pt(4.0).pb(4.0));
     }
     for (i, e) in list.iter().enumerate() {
-        // One group of profiles, then a divider and "Manage profiles" on its own.
-        if i == others && others > 0 { body = body.child(popover::divider(t)); }
+        // One group of profiles, then a divider and "Manage profiles" / "Settings…" on their own.
+        if (i == others && others > 0) || matches!(e, Entry::Settings) { body = body.child(popover::divider(t)); }
         let (label, lead): (String, El) = match e {
             Entry::Switch(id) => {
                 let p = s.profiles.get(id).cloned().unwrap();
                 (p.name.clone(), avatar(s, ui, &p, 22.0))
             }
             Entry::Who => ("Manage profiles".into(), popover::glyph(&PEOPLE, muted)),
+            Entry::Settings => ("Settings…".into(), popover::glyph(&crate::icons::GEAR, muted)),
         };
         let e = e.clone();
         let mut row = popover::option(t, format!("account/row/{i}"), &label, Some(lead), m.lit == Some(i), None,

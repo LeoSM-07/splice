@@ -98,7 +98,7 @@ fn panels(menu: &Menu) -> Vec<&[Item]> {
 /// A panel's height: its rows and the hairlines between groups, inside the surface's inset.
 fn height(rows: &[Item]) -> f32 {
     let breaks = rows.windows(2).filter(|w| w[0].group != w[1].group).count();
-    popover::INSET * 2.0 + rows.len() as f32 * popover::ROW_H + breaks as f32 * (popover::INSET * 2.0 + 1.0)
+    popover::INSET * 2.0 + rows.len() as f32 * popover::ROW_H + breaks as f32 * popover::SEP_H
 }
 
 enum Act { Step(i64), Open(usize), Back, Choose, Close }
@@ -211,11 +211,11 @@ pub fn render(s: &State, ui: &Ui, layer: &mut Vec<El>) {
     let depth = panels.len() - 1;
 
     // Where the root opens: clamped to the window at a pointer point, or against a trigger.
+    let root_w = popover::fit_width(panels[0], menu.width);
     let point = match &menu.anchor {
         Anchor::Point(at) => {
-            let w = menu.width;
             let h = height(panels[0]);
-            Some(Vec2::new(at.x.clamp(8.0, (ui.w - w - 8.0).max(8.0)), at.y.clamp(8.0, (ui.h - h - 8.0).max(8.0))))
+            Some(Vec2::new(at.x.clamp(8.0, (ui.w - root_w - 8.0).max(8.0)), at.y.clamp(8.0, (ui.h - h - 8.0).max(8.0))))
         }
         Anchor::Element { .. } => None,
     };
@@ -231,7 +231,7 @@ pub fn render(s: &State, ui: &Ui, layer: &mut Vec<El>) {
         let mut body = col().w_full();
         for (i, item) in rows.iter().enumerate() {
             if i > 0 && rows[i - 1].group != item.group { body = body.child(popover::divider(t)); }
-            let ink = if item.danger { ui.danger() } else { t.text };
+            let ink = if item.danger { ui.danger() } else { popover::menu_text(t) };
             let has_sub = !item.submenu.is_empty();
             let id = item.id.clone();
             let key = format!("menu/{p}/row/{i}");
@@ -300,7 +300,8 @@ pub fn render(s: &State, ui: &Ui, layer: &mut Vec<El>) {
             if animate { popover::place(surface, key, side, align, gap) }
             else { surface.anchored_fit(key.to_owned(), side, align, gap).anchored_round() }
         };
-        let surface = popover::surface::<State>(&ui.k, t, &format!("menu/{p}"), &menu.label, menu.width).child(body);
+        let width = if p == 0 { root_w } else { popover::fit_width(rows, menu.width) };
+        let surface = popover::surface::<State>(&ui.k, t, &format!("menu/{p}"), &menu.label, width).child(body);
         // An instant menu carries no presence motion, so it is gone in the frame it closes even
         // when a pick animates the page behind it (a card leaving a Home row, say) in the same
         // commit; the default 0.24 s fade would otherwise leave it hanging over that motion.

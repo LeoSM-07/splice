@@ -130,3 +130,16 @@ pub fn trim_images() {
         if std::fs::remove_file(Path::new(&path)).is_ok() { total -= len; }
     }
 }
+
+/// Deletes the API and image caches. The support directory's other files (`profiles.json`, the
+/// downloads index) are not ours to clear: only the two cache folders go.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn clear_disk() {
+    let root = support();
+    let _ = std::fs::remove_dir_all(root.join("cache"));
+    let _ = std::fs::remove_dir_all(root.join("images"));
+}
+
+/// The web has no image cache on disk; the API cache is `cache/…` keys in `localStorage`.
+#[cfg(target_arch = "wasm32")]
+pub fn clear_disk() { crate::store::remove_prefix("cache/"); }

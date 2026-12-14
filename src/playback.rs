@@ -4,10 +4,12 @@
 use crate::api::{self, Playback};
 use crate::mpv::{self, Event, Snapshot};
 use crate::player_api::{self as papi, Meta, QueueEp};
+use crate::player_state::{self as pstate, Notice, TranscodeState};
 use crate::State;
+use rune::time::Instant;
 use rune::{Key, KeyEvent, NativeSurface, Tx, WakeKey};
 use serde_json::json;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub struct Playing {
     instance: u64,
@@ -36,9 +38,12 @@ pub struct Playing {
     pub hover: Option<(f32, f32)>,
     /// Where a drag on the seek bar is: (x, bar width).
     pub drag: Option<(f32, f32)>,
-    /// The speed pill: the speed it announced and when it was last pressed. It leaves itself
-    /// after [`SPEED_NOTICE`].
-    pub speed_notice: Option<(f64, Instant)>,
+    /// The speed pill: the speed it announced and when it was last pressed.
+    pub speed_notice: Option<Notice<f64>>,
+    /// The subtitles "C" pill ("Subtitles: English", "Subtitles off", "No subtitles").
+    pub sub_notice: Option<Notice<String>>,
+    /// The transcode badge's hover card state and latest live session info.
+    pub transcode_state: TranscodeState,
     last_scrub_seek: Instant,
     /// Trickplay sheets asked for, oldest first (a few are kept decoded).
     sheets: Vec<String>,
@@ -52,6 +57,8 @@ pub struct Playing {
     pub transcode: bool,
     /// The streaming cap this playback asked for, in bits/s (0 for Auto).
     pub quality: u32,
+    /// The server's subtitle delivery has been applied (external tracks added, pick selected).
+    subs_applied: bool,
 }
 
 impl Playing {
@@ -78,6 +85,20 @@ impl Playing {
     pub fn chapter_at(&self, secs: f64) -> Option<&str> {
         let ch = &self.meta.as_ref()?.chapters;
         ch.iter().rev().find(|c| c.0 <= secs + 0.01).map(|c| c.1.as_str()).filter(|n| !n.is_empty())
+    }
+
+    /// Direct play, direct stream (repackaging) or transcode, refined by the live session once
+    /// polled.
+    pub fn play_method(&self) -> api::PlayMethod {
+        self.pb.as_ref().map_or(api::PlayMethod::DirectPlay, |pb| self.transcode_state.method(pb))
+    }
+
+    /// The badge text and hover card copy for a converted/repackaged stream; `None` for direct play.
+    pub fn transcode_details(&self) -> Option<papi::TranscodeDetails> {
+        let pb = self.pb.as_ref()?;
+        let q = quality(self.quality);
+        let cap = (q.bits != 0).then_some(q.short);
+        self.transcode_state.details(pb, cap)
     }
 }
 
@@ -172,6 +193,11 @@ pub fn play(s: &mut State, item_id: String, title: String, subtitle: String, res
     start(s, item_id, title, subtitle, resume, None, None, None);
 }
 
+/// [`play`], asking for a particular subtitle stream up front (headless tests).
+pub fn play_sub(s: &mut State, item_id: String, title: String, subtitle: String, resume: f64, sub: i64) {
+    start(s, item_id, title, subtitle, resume, None, Some(sub), None);
+}
+
 /// [`play`], carrying what the player already knew — the selected audio/subtitle stream indices
 /// and the media source — across a restart (a quality change).
 fn start(
@@ -197,9 +223,10 @@ fn start(
         snap: Snapshot { paused: false, speed: 1.0, volume: 100.0, ..Default::default() },
         error: None, scrub: None, vol_scrub: None, active: Instant::now(), full_screen: false,
         meta: None, favorite: false, queue: Vec::new(), queue_open: false, hover: None, drag: None,
-        speed_notice: None, last_scrub_seek: Instant::now(), sheets: Vec::new(),
+        speed_notice: None, sub_notice: None, transcode_state: TranscodeState::default(),
+        last_scrub_seek: Instant::now(), sheets: Vec::new(),
         started: false, last_report: Instant::now(), last_paused: false, local: local.is_some(),
-        transcode: false, quality: cap.bits,
+        transcode: false, quality: cap.bits, subs_applied: false,
     });
     load_meta(s, instance, item_id.clone());
     if let Some((path, media_source_id, subs)) = local {
@@ -207,7 +234,9 @@ fn start(
         let pb = Playback {
             item_id, url: path, media_source_id,
             play_session_id: format!("splice-{instance}-{}", std::process::id()),
-            transcode: false, streams: Vec::new(), default_audio: None, default_subtitle: None,
+            transcode: false, play_method: api::PlayMethod::DirectPlay,
+            transcode_info: api::TranscodeInfo::default(),
+            streams: Vec::new(), default_audio: None, default_subtitle: None,
         };
         begin(s, instance, Ok(pb), subs);
         return;
@@ -256,16 +285,140 @@ pub fn set_quality(s: &mut State, bits: u32) {
 }
 
 /// The Jellyfin indices of the audio and subtitle mpv has selected, matched against the media
-/// source's streams (best-effort by language, title and codec). Only a text subtitle is carried
-/// over: the server can burn that into the transcode, while bitmap subtitles would be dropped.
+/// source's streams. A subtitle is carried over whatever its format: the desktop asks the server
+/// to extract or hand it over rather than burn it in, so bitmap tracks survive a quality change.
 fn picks(p: &Playing) -> (Option<i64>, Option<i64>) {
     let Some(pb) = &p.pb else { return (None, None) };
     let audio = p.snap.tracks.iter().find(|t| t.kind == "audio" && t.selected)
         .and_then(|t| track_index(&pb.streams, "audio", t));
     let sub = p.snap.tracks.iter().find(|t| t.kind == "sub" && t.selected)
-        .and_then(|t| track_index(&pb.streams, "subtitle", t))
-        .filter(|i| pb.streams.iter().any(|s| s.index == *i && s.text));
+        .and_then(|t| subtitle_index(&pb.streams, &p.snap.tracks, t));
     (audio, sub)
+}
+
+/// How closely a media source stream matches a decoder track: the two only share language,
+/// title and codec.
+fn stream_track_score(s: &api::MediaStream, track: &mpv::Track) -> i32 {
+    let norm = |s: &str| s.trim().to_lowercase();
+    let lang = track.lang.as_deref().map(norm).filter(|s| !s.is_empty());
+    let title = track.title.as_deref().map(norm).filter(|s| !s.is_empty());
+    let codec = track.codec.as_deref().map(norm);
+    let mut n = 0;
+    let sl = s.language.as_deref().map(norm).unwrap_or_default();
+    if let Some(l) = &lang && !sl.is_empty() && (sl == *l || sl.starts_with(l.as_str()) || l.starts_with(&sl)) { n += 3; }
+    let st = s.title.as_deref().map(norm).unwrap_or_default();
+    if let Some(t) = &title && !st.is_empty() && (st == *t || st.contains(t.as_str()) || t.contains(&st)) { n += 2; }
+    if let Some(c) = &codec && s.codec.as_deref().is_some_and(|sc| norm(sc) == *c) { n += 1; }
+    n
+}
+
+/// A subtitle stream the server serves as a file (`DeliveryMethod: External` with a URL).
+fn external_subtitle(s: &api::MediaStream) -> bool {
+    s.kind.eq_ignore_ascii_case("Subtitle")
+        && s.delivery.as_deref().is_some_and(|d| d.eq_ignore_ascii_case("External"))
+        && s.delivery_url.is_some()
+}
+
+fn external_subtitles(streams: &[api::MediaStream]) -> Vec<&api::MediaStream> {
+    streams.iter().filter(|s| external_subtitle(s)).collect()
+}
+
+/// An embedded Jellyfin subtitle stream's mpv track: by `ff-index` (the FFmpeg stream index
+/// Jellyfin's `Index` comes from), then by the streams' relative order, then by metadata.
+fn embedded_subtitle_track<'a>(
+    tracks: &'a [mpv::Track],
+    streams: &[api::MediaStream],
+    stream: &api::MediaStream,
+) -> Option<&'a mpv::Track> {
+    let subs: Vec<&mpv::Track> = tracks.iter().filter(|t| t.kind == "sub" && !t.external).collect();
+    if let Some(t) = subs.iter().find(|t| t.ff_index == Some(stream.index)) { return Some(*t); }
+    let embedded: Vec<&api::MediaStream> = streams.iter()
+        .filter(|s| s.kind.eq_ignore_ascii_case("Subtitle") && !external_subtitle(s))
+        .collect();
+    if let Some(t) = embedded.iter().position(|s| s.index == stream.index).and_then(|i| subs.get(i)) {
+        return Some(*t);
+    }
+    let norm = |s: &str| s.trim().to_lowercase();
+    let lang = stream.language.as_deref().map(norm).filter(|s| !s.is_empty());
+    let title = stream.title.as_deref().map(norm).filter(|s| !s.is_empty());
+    let codec = stream.codec.as_deref().map(norm);
+    let mut best: Option<(i32, &mpv::Track)> = None;
+    let mut tied = false;
+    for t in subs {
+        let mut n = 0;
+        let tl = t.lang.as_deref().map(norm).unwrap_or_default();
+        if let Some(l) = &lang && !tl.is_empty() && (tl == *l || tl.starts_with(l.as_str()) || l.starts_with(&tl)) { n += 3; }
+        let tt = t.title.as_deref().map(norm).unwrap_or_default();
+        if let Some(s) = &title && !tt.is_empty() && (tt == *s || tt.contains(s.as_str()) || s.contains(&tt)) { n += 2; }
+        if let Some(c) = &codec && t.codec.as_deref().is_some_and(|tc| norm(tc) == *c) { n += 1; }
+        match best {
+            Some((b, _)) if n == b => tied = true,
+            Some((b, _)) if n < b => continue,
+            _ => { best = Some((n, t)); tied = false; }
+        }
+    }
+    match best {
+        Some((n, t)) if n > 0 && !tied => Some(t),
+        _ => None,
+    }
+}
+
+/// The Jellyfin subtitle index behind one of mpv's subtitle tracks. External files are added in
+/// Jellyfin's order, so their track order maps back to the `External` streams; embedded tracks
+/// map by `ff-index`/order/metadata.
+fn subtitle_index(streams: &[api::MediaStream], tracks: &[mpv::Track], track: &mpv::Track) -> Option<i64> {
+    if track.external {
+        let external = external_subtitles(streams);
+        let pos = tracks.iter().filter(|t| t.kind == "sub" && t.external).position(|t| t.id == track.id)?;
+        return external.get(pos).map(|s| s.index);
+    }
+    let embedded: Vec<&api::MediaStream> = streams.iter()
+        .filter(|s| s.kind.eq_ignore_ascii_case("Subtitle") && !external_subtitle(s))
+        .collect();
+    if let Some(i) = track.ff_index {
+        if let Some(s) = embedded.iter().find(|s| s.index == i) { return Some(s.index); }
+    }
+    if let Some(i) = tracks.iter().filter(|t| t.kind == "sub" && !t.external).position(|t| t.id == track.id)
+        && let Some(s) = embedded.get(i)
+    {
+        return Some(s.index);
+    }
+    track_index(streams, "subtitle", track)
+}
+
+/// Adds every `External` subtitle the server offered through mpv's `sub-add` (the URL already
+/// carries the token) and selects the server's default/requested pick: an external track via
+/// `sub-add ... select`, an embedded one via its mpv track id (`sid`).
+fn apply_startup_subtitles(p: &mut Playing) {
+    let Some(pb) = &p.pb else { return };
+    let Some(player) = &p.player else { return };
+    let debug = api::env_os("SPLICE_DEBUG").is_some();
+    let external = external_subtitles(&pb.streams);
+    let selected = pb.default_subtitle.and_then(|i| pb.streams.iter()
+        .find(|s| s.kind.eq_ignore_ascii_case("Subtitle") && s.index == i));
+    for s in &external {
+        let Some(url) = s.delivery_url.as_deref() else { continue };
+        let select = selected.is_some_and(|sel| sel.index == s.index);
+        if debug { eprintln!("splice: sub-add stream={} url={url} select={select}", s.index); }
+        if select { player.command(&["sub-add", url, "select"]); } else { player.command(&["sub-add", url]); }
+    }
+    let Some(sel) = selected else { return };
+    if debug {
+        eprintln!("splice: subtitle pick stream={} codec={:?} delivery={:?}", sel.index, sel.codec, sel.delivery);
+    }
+    if external_subtitle(sel) { return; }
+    if let Some(track) = embedded_subtitle_track(&p.snap.tracks, &pb.streams, sel) {
+        if debug { eprintln!("splice: sid {} for subtitle stream {}", track.id, sel.index); }
+        player.command(&["set", "sid", &track.id.to_string()]);
+    } else if debug {
+        eprintln!("splice: no embedded mpv track for subtitle stream {}", sel.index);
+    }
+}
+
+fn maybe_apply_subtitles(p: &mut Playing) {
+    if p.subs_applied || p.snap.tracks.is_empty() || p.pb.is_none() || p.player.is_none() { return; }
+    p.subs_applied = true;
+    apply_startup_subtitles(p);
 }
 
 /// mpv's selected track as a Jellyfin stream index. The two only share language, title and
@@ -273,23 +426,10 @@ fn picks(p: &Playing) -> (Option<i64>, Option<i64>) {
 fn track_index(streams: &[api::MediaStream], kind: &str, track: &mpv::Track) -> Option<i64> {
     let same: Vec<&api::MediaStream> = streams.iter().filter(|s| s.kind.eq_ignore_ascii_case(kind)).collect();
     if let [only] = same[..] { return Some(only.index); }
-    let norm = |s: &str| s.trim().to_lowercase();
-    let lang = track.lang.as_deref().map(norm).filter(|s| !s.is_empty());
-    let title = track.title.as_deref().map(norm).filter(|s| !s.is_empty());
-    let codec = track.codec.as_deref().map(norm);
-    let score = |s: &api::MediaStream| {
-        let mut n = 0;
-        let sl = s.language.as_deref().map(norm).unwrap_or_default();
-        if let Some(l) = &lang && !sl.is_empty() && (sl == *l || sl.starts_with(l.as_str()) || l.starts_with(&sl)) { n += 3; }
-        let st = s.title.as_deref().map(norm).unwrap_or_default();
-        if let Some(t) = &title && !st.is_empty() && (st == *t || st.contains(t.as_str()) || t.contains(&st)) { n += 2; }
-        if let Some(c) = &codec && s.codec.as_deref().is_some_and(|sc| norm(sc) == *c) { n += 1; }
-        n
-    };
     let mut best: Option<(i32, i64)> = None;
     let mut tied = false;
     for s in same {
-        let n = score(s);
+        let n = stream_track_score(s, track);
         match best {
             Some((b, _)) if n == b => tied = true,
             Some((b, _)) if n < b => continue,
@@ -298,6 +438,30 @@ fn track_index(streams: &[api::MediaStream], kind: &str, track: &mpv::Track) -> 
     }
     match best {
         Some((n, i)) if n > 0 && !tied => Some(i),
+        _ => None,
+    }
+}
+
+/// The mpv subtitle track corresponding to the server's default/preferred subtitle stream, when
+/// one was picked (and it matches a track the decoder exposes).
+fn preferred_subtitle_id(p: &Playing) -> Option<i64> {
+    let pb = p.pb.as_ref()?;
+    let target = pb.default_subtitle?;
+    let stream = pb.streams.iter().find(|s| s.index == target && s.kind.eq_ignore_ascii_case("Subtitle"))?;
+    let tracks: Vec<&mpv::Track> = p.snap.tracks.iter().filter(|t| t.kind == "sub").collect();
+    if let [only] = tracks[..] { return Some(only.id); }
+    let mut best: Option<(i32, i64)> = None;
+    let mut tied = false;
+    for t in tracks {
+        let n = stream_track_score(stream, t);
+        match best {
+            Some((b, _)) if n == b => tied = true,
+            Some((b, _)) if n < b => continue,
+            _ => { best = Some((n, t.id)); tied = false; }
+        }
+    }
+    match best {
+        Some((n, id)) if n > 0 && !tied => Some(id),
         _ => None,
     }
 }
@@ -325,6 +489,14 @@ fn begin(s: &mut State, instance: u64, r: Result<Playback, String>, sub_files: V
                 Ok(player) => {
                     p.player = Some(player);
                     p.transcode = pb.transcode;
+                    if api::env_os("SPLICE_DEBUG").is_some() {
+                        for s in pb.streams.iter().filter(|s| s.kind.eq_ignore_ascii_case("Subtitle")) {
+                            eprintln!("splice: subtitle stream {} codec={:?} delivery={:?} url={}",
+                                s.index, s.codec, s.delivery, s.delivery_url.as_deref().unwrap_or("-"));
+                        }
+                        eprintln!("splice: play {} default_subtitle={:?}",
+                            if pb.transcode { "transcode" } else { "direct" }, pb.default_subtitle);
+                    }
                     p.pb = Some(pb);
                     apply_sub_prefs(p, &prefs());
                 }
@@ -352,8 +524,8 @@ fn load_meta(s: &mut State, instance: u64, item_id: String) {
         let Some(series) = series else { return };
         match papi::series_episodes(&session, &series) {
             Ok(eps) => h.update(move |s, _| {
-                let urls = eps.iter().filter_map(|e| s.still_url(e.still.as_ref())).collect();
-                s.want_urls(urls, false);
+                let urls: Vec<String> = eps.iter().filter_map(|e| s.still_url_w(e.still.as_ref(), 120.0)).collect();
+                s.request_images(urls, crate::images::TIER_BACKGROUND);
                 let Some(p) = s.playing.as_mut().filter(|p| p.instance == instance) else { return };
                 if p.queue != eps { p.queue = eps; }
             }),
@@ -425,8 +597,8 @@ fn want_sheet(s: &mut State, secs: f64) {
     p.sheets.retain(|u| *u != url);
     p.sheets.push(url.clone());
     let old: Vec<String> = if p.sheets.len() > 3 { p.sheets.drain(..p.sheets.len() - 3).collect() } else { vec![] };
-    for u in old { s.images.remove(&u); s.requested.remove(&u); }
-    s.want_urls(vec![url], true);
+    for u in old { s.forget_image(&u); }
+    s.request_images(vec![url], crate::images::TIER_URGENT);
 }
 
 pub fn sheet_url(s: &State, secs: f64) -> Option<String> {
@@ -464,6 +636,7 @@ fn on_event(s: &mut State, instance: u64, ev: Event, tx: &mut Tx) {
                 eprintln!("splice: t={:.2}/{:.1} paused={} tracks={}", snap.time, snap.duration, snap.paused, snap.tracks.len());
             }
             p.snap = snap;
+            maybe_apply_subtitles(p);
             let what = if !p.started && p.snap.loaded {
                 p.started = true;
                 Some(("Playing", None))
@@ -478,6 +651,7 @@ fn on_event(s: &mut State, instance: u64, ev: Event, tx: &mut Tx) {
         }
         Event::Seeked(snap) => {
             p.snap = snap;
+            maybe_apply_subtitles(p);
             if p.started { report(s, "Playing/Progress", Some("timeupdate")); }
         }
         Event::Ended { eof: true, .. } => {
@@ -526,7 +700,7 @@ fn report(s: &mut State, path: &'static str, event: Option<&str>) {
 /// Leaves the player: reports where it stopped and refreshes resume points.
 pub fn stop(s: &mut State, tx: Option<&mut Tx>) {
     let Some(mut p) = s.playing.take() else { return };
-    for u in p.sheets.drain(..) { s.images.remove(&u); s.requested.remove(&u); }
+    for u in p.sheets.drain(..) { s.forget_image(&u); }
     if p.full_screen && let Some(tx) = tx { tx.set_full_screen(false); }
     let (session, player) = (s.session.clone(), p.player.take());
     // A transcoded stream leaves an HLS job on the server: stop it, best-effort.
@@ -596,40 +770,154 @@ pub fn set_speed(s: &mut State, v: f64) {
         let v = v.clamp(0.5, 3.0);
         p.snap.speed = v;
         // Announce it in the video's corner; pressing again restarts the pill's timer.
-        p.speed_notice = Some((v, Instant::now()));
+        p.speed_notice = Some(Notice::new(v));
         if let Some(m) = &p.player { m.set("speed", &format!("{v}")); }
     })
 }
-/// `kind` is "aid" or "sid"; `id` "no" turns subtitles off.
+/// `kind` is "aid" or "sid"; `id` "no" turns subtitles off. Updates the track list at once so
+/// the controls and the subtitles key see the choice before the decoder's next snapshot, and
+/// remembers the subtitle track for this item.
 pub fn set_track(s: &mut State, kind: &str, id: &str) {
     let (kind, id) = (kind.to_string(), id.to_string());
-    with(s, move |p| if let Some(m) = &p.player { m.set(&kind, &id) })
+    with(s, move |p| {
+        if kind == "sid" {
+            let item_id = p.item_id.clone();
+            if id == "no" {
+                if let Some(t) = p.snap.tracks.iter().find(|t| t.kind == "sub" && t.selected) {
+                    papi::remember_subtitle(&item_id, t.id);
+                }
+                for t in &mut p.snap.tracks { if t.kind == "sub" { t.selected = false; } }
+            } else if let Ok(tid) = id.parse::<i64>() {
+                if p.snap.tracks.iter().any(|t| t.kind == "sub" && t.id == tid) {
+                    papi::remember_subtitle(&item_id, tid);
+                }
+                for t in &mut p.snap.tracks { if t.kind == "sub" { t.selected = t.id == tid; } }
+            }
+        }
+        if let Some(m) = &p.player { m.set(&kind, &id) }
+    })
 }
+
+/// The "C" key: turn the active subtitles off (remembering the track), or turn on the item's
+/// last-used track, else the server's default/preferred one, else the first track available.
+/// Flashes the top-left pill with the outcome, or "No subtitles" when the item has none.
+pub fn toggle_subtitles(s: &mut State) {
+    let Some(p) = s.playing.as_mut() else { return };
+    p.active = Instant::now();
+    let item_id = p.item_id.clone();
+    let tracks: Vec<papi::SubTrack> = p.snap.tracks.iter().filter(|t| t.kind == "sub")
+        .map(|t| papi::SubTrack { id: t.id, label: t.label(), selected: t.selected }).collect();
+    let action = papi::subtitle_toggle(&tracks, papi::last_subtitle(&item_id), preferred_subtitle_id(p));
+    match action {
+        papi::SubtitleToggle::NoTracks => {
+            p.sub_notice = Some(Notice::new("No subtitles".into()));
+        }
+        papi::SubtitleToggle::Off { id } => {
+            papi::remember_subtitle(&item_id, id);
+            for t in &mut p.snap.tracks { if t.kind == "sub" { t.selected = false; } }
+            if let Some(m) = &p.player { m.set("sid", "no"); }
+            p.sub_notice = Some(Notice::new("Subtitles off".into()));
+        }
+        papi::SubtitleToggle::On { id, label } => {
+            papi::remember_subtitle(&item_id, id);
+            for t in &mut p.snap.tracks { if t.kind == "sub" { t.selected = t.id == id; } }
+            if let Some(m) = &p.player { m.set("sid", &id.to_string()); }
+            p.sub_notice = Some(Notice::new(format!("Subtitles: {label}")));
+        }
+    }
+}
+
+/// Hovering the Transcode / Direct stream badge opens its info card and asks for a live
+/// session poll; leaving closes it and stops the polling.
+pub fn hover_transcode(s: &mut State, inside: bool, tx: &mut Tx) {
+    let Some(p) = s.playing.as_mut() else { return };
+    if !p.transcode_state.set_open(inside) { return; }
+    p.active = Instant::now();
+    tx.animated();
+    if inside { poll_transcode(s); }
+}
+
+/// Polls `/Sessions?deviceId=…` once for the live `TranscodingInfo`, updating the card.
+/// Returns whether a synchronous (headless) poll changed the state.
+fn poll_transcode(s: &mut State) -> bool {
+    let Some(session) = s.session.clone() else { return false };
+    let sync = s.sync;
+    let handle = s.handle.clone();
+    let Some(p) = s.playing.as_mut() else { return false };
+    if !p.transcode_state.open || p.transcode_state.in_flight { return false; }
+    let Some(pb) = &p.pb else { return false };
+    if pb.play_method == api::PlayMethod::DirectPlay { return false; }
+    let (item_id, play_session, instance, generation) = (
+        pb.item_id.clone(), pb.play_session_id.clone(), p.instance, p.transcode_state.generation,
+    );
+    if !sync && handle.is_none() { return false; }
+    p.transcode_state.in_flight = true;
+    p.transcode_state.polled = Some(Instant::now());
+    if sync {
+        let r = api::live_transcode(&session, &item_id, &play_session);
+        apply_live_transcode(s, instance, generation, r)
+    } else {
+        if let Some(h) = handle {
+            std::thread::spawn(move || {
+                let r = api::live_transcode(&session, &item_id, &play_session);
+                h.update(move |s, _| { apply_live_transcode(s, instance, generation, r); });
+            });
+        }
+        false
+    }
+}
+
+fn apply_live_transcode(s: &mut State, instance: u64, generation: u32, r: Result<Option<api::LiveTranscode>, String>) -> bool {
+    let Some(p) = s.playing.as_mut().filter(|p| p.instance == instance) else { return false };
+    if !p.transcode_state.open || p.transcode_state.generation != generation { return false; }
+    p.transcode_state.in_flight = false;
+    match r {
+        Ok(Some(live)) => {
+            let changed = p.transcode_state.live.as_ref() != Some(&live);
+            p.transcode_state.live = Some(live);
+            changed
+        }
+        Ok(None) => false,
+        Err(e) => {
+            if api::env_os("SPLICE_DEBUG").is_some() { eprintln!("splice: live transcode: {e}"); }
+            false
+        }
+    }
+}
+
 pub fn poke(s: &mut State) {
     if let Some(p) = s.playing.as_mut() { p.active = Instant::now(); }
 }
 
-/// How long the speed pill stays up after a speed key before it fades away.
-const SPEED_NOTICE: Duration = Duration::from_millis(750);
-/// One key for the pill's expiry wake, so each press replaces the pending deadline.
+/// One key per deadline, so a new press replaces only its own pill's pending wake.
 const SPEED_WAKE: WakeKey = WakeKey::new(0x7370_6c69_6365_7370);
+const SUB_WAKE: WakeKey = WakeKey::new(0x7375_6274_6974_6c65);
+const TRANSCODE_WAKE: WakeKey = WakeKey::new(0x7472_616e_7363_6f64);
 
-/// Runs on every `poll`: retires the speed pill once its time is up (its exit transition fades
-/// it out on the animated commit) and asks the runtime for a wake at that deadline while it is
-/// still up. `set_speed` moves the deadline, so pressing again restarts the timer; the next
-/// poll re-arms the same key.
+/// Runs on every `poll`: retires the speed and subtitles pills once their time is up (their exit
+/// transitions fade out on the animated commit), asks the runtime for wakes at those deadlines,
+/// and polls the live transcode session only while its card is open.
 pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
     let Some(p) = s.playing.as_mut() else { return false };
-    let Some((_, shown)) = p.speed_notice else { return false };
     let now = Instant::now();
-    let due = shown + SPEED_NOTICE;
-    if now >= due {
-        p.speed_notice = None;
-        tx.animated();
-        return true;
+    let mut changed = false;
+    let (speed_left, speed_retired) = pstate::tick_notice(&mut p.speed_notice, pstate::SPEED_NOTICE, now);
+    if speed_retired { changed = true; } else if let Some(d) = speed_left { tx.wake_after_key(SPEED_WAKE, d); }
+    let (sub_left, sub_retired) = pstate::tick_notice(&mut p.sub_notice, pstate::SUB_NOTICE, now);
+    if sub_retired { changed = true; } else if let Some(d) = sub_left { tx.wake_after_key(SUB_WAKE, d); }
+    let poll_now = p.transcode_state.poll_due(now);
+    if p.transcode_state.open && !p.transcode_state.in_flight && !poll_now
+        && let Some(due) = p.transcode_state.polled.map(|t| t + pstate::TRANSCODE_POLL)
+    {
+        tx.wake_after_key(TRANSCODE_WAKE, due.saturating_duration_since(now));
     }
-    tx.wake_after_key(SPEED_WAKE, due - now);
-    false
+    if changed { tx.animated(); }
+    if poll_now {
+        changed |= poll_transcode(s);
+        if changed { tx.animated(); }
+        tx.wake_after_key(TRANSCODE_WAKE, pstate::TRANSCODE_POLL);
+    }
+    changed
 }
 
 pub fn toggle_full_screen(s: &mut State, tx: &mut Tx) {
@@ -639,10 +927,12 @@ pub fn toggle_full_screen(s: &mut State, tx: &mut Tx) {
 /// Speeds step by 0.5× (menu, S and D); R goes back to 1×.
 pub const SPEEDS: [f64; 6] = [0.5, 1.0, 1.5, 2.0, 2.5, 3.0];
 
-/// Player keys: Space, ←/→ (the skip lengths), ↑/↓ (volume), F, M, S/D (speed ∓0.5×), R (1×), Escape.
+/// Player keys: Space, ←/→ (the skip lengths), ↑/↓ (volume), F, M, C (subtitles), S/D (speed
+/// ∓0.5×), R (1×), Q (queue), Shift+N/P (next/previous), Escape. Plain keys never fire while a
+/// text field holds focus.
 pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if api::env_os("SPLICE_DEBUG").is_some() { eprintln!("splice: key {:?}", ev.key); }
-    if s.playing.is_none() || ev.mods.cmd || ev.mods.ctrl { return false; }
+    if s.playing.is_none() || ev.mods.cmd || ev.mods.ctrl || tx.text_focused() { return false; }
     let speed = s.playing.as_ref().map_or(1.0, |p| p.snap.speed);
     let volume = s.playing.as_ref().map_or(100.0, |p| p.snap.volume);
     match &ev.key {
@@ -658,6 +948,7 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Text(t) => match t.to_lowercase().as_str() {
             "f" => toggle_full_screen(s, tx),
             "m" => toggle_mute(s),
+            "c" => toggle_subtitles(s),
             "s" => set_speed(s, speed - 0.5),
             "d" => set_speed(s, speed + 0.5),
             "r" => set_speed(s, 1.0),

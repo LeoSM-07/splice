@@ -43,7 +43,7 @@ pub fn view(s: &State, u: &ui::Frame, d: &Detail) -> El {
     body = body.child(el().h(32.0 + u.bottom));
     col().key("ios/detail").w_full().h_full().fill(u.t.bg)
         .child(col().w_full().pt(u.top).pl(u.left).pr(u.right).child(ui::nav_bar(u, &title, more)))
-        .child(ui::vscroll("ios/detail/scroll").grow(1.0).min_h(0.0).child(body))
+        .child(ui::vscroll("ios/detail/scroll").grow(1.0).min_h(0.0).on_scroll_offset(|pos| crate::images::note_scroll_y(pos.offset[1])).child(body))
 }
 
 fn item(info: &Info) -> Item {
@@ -67,14 +67,14 @@ fn meta(info: &Info, d: &Detail) -> String {
 }
 
 fn hero(s: &State, u: &ui::Frame, d: &Detail, info: &Info) -> El {
-    let backdrop = ui::picture(s, u, s.backdrop_url(info.backdrop.as_ref()), info.backdrop_hash.as_ref(), &info.title, u.w, HERO_H, 0.0);
+    let backdrop = ui::backdrop(s, u, format!("ios/detail/{}/backdrop", info.id), s.backdrop_url_w(info.backdrop.as_ref(), u.w), info.backdrop_hash.as_ref(), &info.title, u.w, HERO_H);
     let scrim = el().key("ios/detail/scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .linear_gradient(std::f32::consts::PI, [
             (0.0, u.t.bg.alpha(0.0)),
             (0.5, u.t.bg.alpha(0.35)),
             (1.0, u.t.bg),
         ]);
-    let mut poster = ui::picture(s, u, s.poster_url(info.poster.as_ref()), info.poster_hash.as_ref(), &info.title, POSTER_W, POSTER_W * 1.5, 10.0);
+    let mut poster = ui::picture(s, u, format!("ios/detail/{}/poster", info.id), s.poster_url_w(info.poster.as_ref(), POSTER_W), info.poster_hash.as_ref(), &info.title, POSTER_W, POSTER_W * 1.5, 10.0);
     poster = poster.key("ios/detail/poster");
     let meta = meta(info, d);
     let genres = info.genres.join(", ");
@@ -123,7 +123,7 @@ fn actions(s: &State, u: &ui::Frame, d: &Detail, info: &Info) -> El {
     let label = if resume > 0.0 { format!("Resume from {}", crate::playback::clock(resume)) } else { "Play".to_string() };
     let target = crate::card_menu::Target::item(&item(info));
     let _ = s;
-    row().w_full().px(MARGIN).pt(16.0).gap(10.0)
+    row().key("ios/detail/actions").w_full().px(MARGIN).pt(16.0).gap(10.0).instant_changes()
         .child(el().key("ios/detail/play").h(50.0).grow(1.0).radius(12.0).center()
             .role("button").label(label.as_str()).focusable(true)
             .fill(u.t.text)
@@ -203,7 +203,7 @@ fn episodes(s: &State, u: &ui::Frame, d: &Detail, info: &Info) -> El {
 fn episode(s: &State, u: &ui::Frame, e: &Episode, info: &Info, season_id: Option<String>) -> El {
     let target = crate::card_menu::Target::episode(e, info, season_id);
     let (id, title, name, resume) = (e.id.clone(), info.title.clone(), e.title.clone(), if e.played { 0.0 } else { e.resume });
-    let mut still = ui::picture(s, u, s.still_url(e.still.as_ref()), e.still_hash.as_ref(), &e.title, STILL_W, STILL_H, 8.0);
+    let mut still = ui::picture(s, u, format!("ios/episode/{}", e.id), s.still_url_w(e.still.as_ref(), STILL_W), e.still_hash.as_ref(), &e.title, STILL_W, STILL_H, 8.0);
     if let Some(p) = e.progress.filter(|_| !e.played) {
         still = still
             .child(el().pin(Some(0.0), None, Some(0.0), Some(0.0)).h(3.0).fill(u.t.edge))
@@ -242,7 +242,7 @@ fn cast(s: &State, u: &ui::Frame, info: &Info) -> El {
     let strip = people.iter().fold(row().gap(14.0), |r, p| {
         let sub = p.role.as_deref().filter(|r| !r.is_empty()).or_else(|| (!p.kind.is_empty()).then_some(p.kind.as_str())).unwrap_or("");
         r.child(col().key(format!("ios/cast/{}:{}", p.id, sub)).w(92.0).gap(4.0).items_center()
-            .child(ui::picture(s, u, s.avatar_url(p.image.as_ref()), None, &p.name, 64.0, 64.0, 32.0))
+            .child(ui::picture(s, u, format!("ios/cast/{}/{}", info.id, p.id), s.avatar_url_w(p.image.as_ref(), 64.0), None, &p.name, 64.0, 64.0, 32.0))
             .child(text(p.name.as_str()).font(SMALL).color(u.t.text).max_lines(2).wrap().center())
             .children((!sub.is_empty()).then(|| text(sub).font(CAPTION).color(u.t.text_secondary).max_lines(1).truncate().center())))
     });
@@ -263,7 +263,7 @@ fn similar(s: &State, u: &ui::Frame, d: &Detail) -> El {
     for it in list {
         let item = it.clone();
         let target = crate::card_menu::Target::item(it);
-        strip = strip.child(ui::poster(s, u, it, w)
+        strip = strip.child(ui::poster(s, u, &format!("similar/{}", d.id), it, w)
             .on_secondary_press(move |s: &mut State, _: rune::PointerPress, _: &mut rune::Tx| {
                 s.ios.sheet = Some(Sheet::Actions(target.clone()));
             })

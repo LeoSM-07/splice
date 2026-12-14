@@ -581,8 +581,16 @@ pub fn add(s: &mut State, new: Vec<Entry>) {
         match s.dl.get_mut(&e.id) {
             Some(old) => if matches!(old.status, Status::Paused | Status::Failed) { old.status = Status::Queued; old.error = None; },
             None => {
-                e.art = [s.poster_url(e.poster.as_ref()), s.still_url(e.still.as_ref()), s.backdrop_low_url(e.backdrop.as_ref()),
-                    s.backdrop_url(e.backdrop.as_ref()), s.logo_url(e.logo.as_ref())].into_iter().flatten().collect();
+                let mut urls: Vec<String> = Vec::new();
+                for url in [
+                    s.poster_url_w(e.poster.as_ref(), 36.0), s.poster_url_w(e.poster.as_ref(), 48.0),
+                    s.poster_url(e.poster.as_ref()), s.still_url_w(e.still.as_ref(), 128.0),
+                    s.still_url(e.still.as_ref()), s.backdrop_low_url(e.backdrop.as_ref()),
+                    s.backdrop_url(e.backdrop.as_ref()), s.logo_url(e.logo.as_ref()),
+                ].into_iter().flatten() {
+                    if !urls.contains(&url) { urls.push(url); }
+                }
+                e.art = urls;
                 art.extend(e.art.iter().cloned());
                 s.dl.entries.push(e);
             }

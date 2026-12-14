@@ -93,6 +93,14 @@ pub struct Info {
     pub logo: Option<(String, String)>,
     /// Seconds to resume from (0 when not started).
     pub resume: f64,
+    /// The user's marks, so a detail page's menu knows which way they toggle.
+    #[serde(default)]
+    pub played: bool,
+    #[serde(default)]
+    pub favorite: bool,
+    /// Whether the server would let this user delete the item.
+    #[serde(default)]
+    pub can_delete: bool,
     #[serde(default)]
     pub poster_hash: Option<String>,
     #[serde(default)]
@@ -334,7 +342,7 @@ pub(crate) fn tag(v: &Value, id: &str, kind: &str) -> Option<(String, String)> {
 }
 
 pub fn info(s: &Session, id: &str) -> Result<Info, String> {
-    let v = get(s, &format!("/Items/{id}?userId={}&Fields=Genres,Overview,ChildCount,People", s.user_id))?;
+    let v = get(s, &format!("/Items/{id}?userId={}&Fields=Genres,Overview,ChildCount,People,CanDelete", s.user_id))?;
     let str_ = |k: &str| v[k].as_str().unwrap_or_default().to_string();
     let kind = str_("Type");
     let year = match (v["ProductionYear"].as_u64(), v["EndDate"].as_str(), v["Status"].as_str()) {
@@ -358,6 +366,9 @@ pub fn info(s: &Session, id: &str) -> Result<Info, String> {
         logo: tag(&v, id, "Logo"),
         backdrop,
         resume: ticks(&v["UserData"]["PlaybackPositionTicks"]),
+        played: v["UserData"]["Played"].as_bool().unwrap_or(false),
+        favorite: v["UserData"]["IsFavorite"].as_bool().unwrap_or(false),
+        can_delete: v["CanDelete"].as_bool().unwrap_or(false),
         poster_hash: v["ImageTags"]["Primary"].as_str().and_then(|t| blur(&v, "Primary", t)),
         backdrop_hash: v["BackdropImageTags"][0].as_str().or(v["ParentBackdropImageTags"][0].as_str()).and_then(|t| blur(&v, "Backdrop", t)),
         people: people(&v),
@@ -466,15 +477,33 @@ pub fn library_page(s: &Session, lib: &Library, start: usize, limit: usize) -> R
     Ok((items(&v), v["TotalRecordCount"].as_u64().unwrap_or(0) as usize))
 }
 
-/// `kind` is Primary, Backdrop or Logo; `width` in pixels.
-pub fn image_url(s: &Session, kind: &str, (id, tag): &(String, String), width: u32) -> String {
-    format!("{}/Items/{id}/Images/{kind}?fillWidth={width}&quality=90&tag={tag}", s.server)
+/// JPEG/WebP quality requested for Jellyfin images. 80 is visually clean at the on-screen
+/// sizes the app asks for and meaningfully smaller than Jellyfin's default 90.
+pub const QUALITY_POSTER: u32 = 80;
+pub const QUALITY_BACKDROP: u32 = 80;
+pub const QUALITY_STILL: u32 = 80;
+pub const QUALITY_AVATAR: u32 = 80;
+pub const QUALITY_LOGO: u32 = 85;
+/// A quick, cheap stand-in decoded while the full backdrop is on its way.
+pub const QUALITY_LOW: u32 = 60;
+
+/// `kind` is Primary, Backdrop or Logo; `width`/`height` are the box in pixels. `fillWidth` +
+/// `fillHeight` let Jellyfin scale and crop server-side to the exact pixels the view draws, and
+/// `tag` keeps the URL stable for the browser/disk cache until the image changes.
+pub fn image_url(s: &Session, kind: &str, (id, tag): &(String, String), width: u32, height: u32, quality: u32) -> String {
+    let size = if height > 0 {
+        format!("fillWidth={width}&fillHeight={height}")
+    } else {
+        format!("fillWidth={width}")
+    };
+    format!("{}/Items/{id}/Images/{kind}?{size}&quality={quality}&tag={tag}", s.server)
 }
 
 pub(crate) fn ticks(v: &Value) -> f64 { v.as_f64().unwrap_or(0.0) / 10_000_000.0 }
 
-/// A media source's streams, enough to map mpv's selected tracks back to Jellyfin's indices, and
-/// for the browser player to build its audio and subtitle menus.
+/// A media source's streams, enough to map mpv's selected tracks back to Jellyfin's indices, for
+/// the browser player to build its audio and subtitle menus, and to describe what the server is
+/// converting.
 #[derive(Clone, Debug)]
 pub struct MediaStream {
     pub index: i64,
@@ -483,12 +512,65 @@ pub struct MediaStream {
     pub language: Option<String>,
     pub title: Option<String>,
     pub codec: Option<String>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub channels: Option<u32>,
+    pub profile: Option<String>,
+    pub video_range: Option<String>,
     /// A text subtitle (mpv's own tracks, and the ones the server can burn in).
     pub text: bool,
     /// How the server delivers a subtitle for this playback ("Hls", "Embed", "Encode",
     /// "External"), when it says. (iOS picks AVFoundation's options from these.)
     #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
     pub delivery: Option<String>,
+    /// Where an `External` subtitle is served, with the API token attached (mpv's `sub-add`).
+    #[cfg_attr(any(target_os = "ios", target_arch = "wasm32"), allow(dead_code))]
+    pub delivery_url: Option<String>,
+}
+
+/// How the server is delivering a stream: direct play (the original file), direct stream (the
+/// container is repackaged around the same video and audio), or a full transcode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PlayMethod {
+    #[default]
+    DirectPlay,
+    DirectStream,
+    Transcode,
+}
+
+/// What the server told us about a converted stream when it answered `PlaybackInfo`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TranscodeInfo {
+    /// Jellyfin's `TranscodeReasons`, by name (from the source, the URL or the live session).
+    pub reasons: Vec<String>,
+    /// The source container, as the server named it (e.g. "mkv").
+    pub source_container: String,
+    /// The output container the server repackages/transcodes into, when it says.
+    pub output_container: Option<String>,
+    /// The output the server's transcoding URL asks for.
+    pub output_video_codec: Option<String>,
+    pub output_audio_codec: Option<String>,
+    pub output_width: Option<u32>,
+    pub output_height: Option<u32>,
+    pub output_audio_channels: Option<u32>,
+    /// Whether the video/audio are copied rather than re-encoded, when we could tell.
+    pub video_direct: Option<bool>,
+    pub audio_direct: Option<bool>,
+}
+
+/// The live `TranscodingInfo` from `/Sessions` while a transcode is playing.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LiveTranscode {
+    pub video_direct: Option<bool>,
+    pub audio_direct: Option<bool>,
+    pub video_codec: Option<String>,
+    pub audio_codec: Option<String>,
+    pub audio_channels: Option<u32>,
+    pub bitrate: Option<u64>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub reasons: Vec<String>,
+    pub hardware_acceleration: Option<String>,
 }
 
 /// How to ask for an item's stream: the quality cap, where to start and the tracks known to be
@@ -516,6 +598,10 @@ pub struct Playback {
     pub play_session_id: String,
     /// The server is transcoding to HLS rather than sending the original file.
     pub transcode: bool,
+    /// Direct play, direct stream (remux) or transcode.
+    pub play_method: PlayMethod,
+    /// Details of the conversion, for the player's transcode badge and info popover.
+    pub transcode_info: TranscodeInfo,
     pub streams: Vec<MediaStream>,
     /// The audio and subtitle streams the server picked from the user's preferences (Jellyfin
     /// indices into `streams`). mpv applies the user's preferences itself; iOS selects these.
@@ -613,6 +699,14 @@ fn device_profile(o: &StreamOpts) -> Value {
 #[cfg(not(target_os = "ios"))]
 fn device_profile(o: &StreamOpts) -> Value {
     let cap = if o.max_bitrate == 0 { NO_BITRATE_LIMIT } else { o.max_bitrate };
+    // mpv renders every subtitle format itself, embedded or sidecar, so the server never needs
+    // to burn one into the video. Text tracks (and PGS, which Jellyfin 10.9+ can extract as
+    // .sup) also come as External files so they survive an HLS transcode for another reason.
+    let text = ["srt", "subrip", "ass", "ssa", "vtt", "webvtt", "mov_text", "ttml", "dfxp", "sub", "microdvd", "smi", "sami"];
+    let embed = [text.as_slice(), &["pgssub", "dvdsub", "dvbsub"]].concat();
+    let external = [text.as_slice(), &["pgssub"]].concat();
+    let mut subtitles: Vec<Value> = embed.iter().map(|f| json!({ "Format": f, "Method": "Embed" })).collect();
+    subtitles.extend(external.iter().map(|f| json!({ "Format": f, "Method": "External" })));
     let mut profile = json!({
         "Name": crate::APP_NAME,
         "MaxStreamingBitrate": cap,
@@ -635,7 +729,8 @@ fn device_profile(o: &StreamOpts) -> Value {
             "MaxAudioChannels": "2",
             "MinSegments": 1,
             "BreakOnNonKeyFrames": true
-        }]
+        }],
+        "SubtitleProfiles": subtitles
     });
     // A resolution cap rides on the h264 codec profile; the server scales the transcode output
     // to fit it (`IsRequired` false, so it never blocks a direct play on its own).
@@ -774,21 +869,89 @@ fn playback_info(s: &Session, item: &str, o: &StreamOpts, profile: Value) -> Res
     let source = &v["MediaSources"][0];
     let ms = source["Id"].as_str().ok_or("This item has nothing to play.")?.to_string();
     let session = v["PlaySessionId"].as_str().unwrap_or_default().to_string();
-    let streams = source["MediaStreams"].as_array().cloned().unwrap_or_default().iter().filter_map(|x| Some(MediaStream {
+    let streams: Vec<MediaStream> = source["MediaStreams"].as_array().cloned().unwrap_or_default().iter().filter_map(|x| Some(MediaStream {
         index: x["Index"].as_i64()?,
         kind: x["Type"].as_str().unwrap_or_default().to_string(),
         language: x["Language"].as_str().filter(|l| !l.is_empty()).map(String::from),
         title: x["Title"].as_str().filter(|t| !t.is_empty()).map(String::from),
         codec: x["Codec"].as_str().map(String::from),
+        width: x["Width"].as_u64().map(|v| v as u32),
+        height: x["Height"].as_u64().map(|v| v as u32),
+        channels: x["Channels"].as_u64().map(|v| v as u32),
+        profile: x["Profile"].as_str().filter(|p| !p.is_empty()).map(String::from),
+        video_range: x["VideoRangeType"].as_str().or_else(|| x["VideoRange"].as_str()).filter(|r| !r.is_empty()).map(String::from),
         text: x["IsTextSubtitleStream"].as_bool().unwrap_or(false),
         delivery: x["DeliveryMethod"].as_str().map(String::from),
+        delivery_url: x["DeliveryUrl"].as_str().filter(|u| !u.is_empty())
+            .map(|u| with_auth(s, absolute(s, u))),
     })).collect();
     let pick = |k: &str| source[k].as_i64().filter(|i| *i >= 0);
     let (default_audio, default_subtitle) = (pick("DefaultAudioStreamIndex"), pick("DefaultSubtitleStreamIndex"));
     let direct = source["SupportsDirectPlay"].as_bool().unwrap_or(false);
-    let transcode_url = source["TranscodingUrl"].as_str().filter(|u| !u.is_empty())
-        .map(|u| with_auth(s, absolute(s, u)));
+    let raw_transcode_url = source["TranscodingUrl"].as_str().filter(|u| !u.is_empty());
+    let transcode_url = raw_transcode_url.map(|u| with_auth(s, absolute(s, u)));
     let transcode = !direct && transcode_url.is_some();
+    let streams_video = streams.iter().find(|m| m.kind.eq_ignore_ascii_case("video"));
+    let streams_audio = streams.iter().find(|m| m.kind.eq_ignore_ascii_case("audio"));
+    let params = raw_transcode_url.map(query_params).unwrap_or_default();
+    let param = |k: &str| params.get(k).map(String::as_str).filter(|v| !v.is_empty());
+    let is_copy = |v: &str| v.eq_ignore_ascii_case("copy");
+    let query_video_copy = param("videocodec").is_some_and(is_copy);
+    let query_audio_copy = param("audiocodec").is_some_and(is_copy);
+    let output_video_codec = param("videocodec").filter(|v| !is_copy(v)).map(String::from);
+    let output_audio_codec = param("audiocodec").filter(|v| !is_copy(v)).map(String::from);
+    let output_width = param("maxwidth").or_else(|| param("width")).and_then(|v| v.parse().ok());
+    let output_height = param("maxheight").or_else(|| param("height")).and_then(|v| v.parse().ok());
+    let output_audio_channels = param("maxaudiochannels").or_else(|| param("audiochannels")).and_then(|v| v.parse().ok());
+    let output_container = source["TranscodingContainer"].as_str().filter(|c| !c.is_empty())
+        .or_else(|| param("segmentcontainer")).map(String::from);
+    let mut reasons = parse_reasons(source.get("TranscodeReasons"));
+    for r in parse_reasons(v.get("TranscodeReasons")) { if !reasons.contains(&r) { reasons.push(r); } }
+    if let Some(rs) = param("transcodereasons") {
+        for r in parse_reason_list(rs) { if !reasons.contains(&r) { reasons.push(r); } }
+    }
+    let video_reason = reasons.iter().any(|r| video_transcode_reason(r));
+    let audio_reason = reasons.iter().any(|r| audio_transcode_reason(r));
+    let mut video_direct = if query_video_copy { Some(true) } else if video_reason { Some(false) } else if !reasons.is_empty() { Some(true) } else { None };
+    let mut audio_direct = if query_audio_copy { Some(true) } else if audio_reason { Some(false) } else if !reasons.is_empty() { Some(true) } else { None };
+    let video_same = match (&output_video_codec, streams_video.and_then(|m| m.codec.as_deref())) {
+        (None, _) => true,
+        (Some(out), Some(src)) => out.eq_ignore_ascii_case(src),
+        _ => false,
+    };
+    let audio_same = match (&output_audio_codec, streams_audio.and_then(|m| m.codec.as_deref())) {
+        (None, _) => true,
+        (Some(out), Some(src)) => out.eq_ignore_ascii_case(src),
+        _ => false,
+    };
+    if transcode && reasons.is_empty() {
+        let supports_direct_stream = source["SupportsDirectStream"].as_bool().unwrap_or(false);
+        let remux = supports_direct_stream && o.max_bitrate == 0 && video_same && audio_same
+            && (query_video_copy || output_video_codec.is_none() || video_same)
+            && (query_audio_copy || output_audio_codec.is_none() || audio_same);
+        if remux {
+            video_direct = Some(true);
+            audio_direct = Some(true);
+        } else {
+            if video_direct.is_none() { video_direct = Some(false); }
+            if audio_direct.is_none() { audio_direct = Some(false); }
+        }
+    }
+    let play_method = if !transcode { PlayMethod::DirectPlay }
+        else if video_direct == Some(true) && audio_direct == Some(true) { PlayMethod::DirectStream }
+        else { PlayMethod::Transcode };
+    let transcode_info = TranscodeInfo {
+        reasons,
+        source_container: source["Container"].as_str().unwrap_or_default().to_string(),
+        output_container,
+        output_video_codec,
+        output_audio_codec,
+        output_width,
+        output_height,
+        output_audio_channels,
+        video_direct,
+        audio_direct,
+    };
     // AVFoundation goes by the URL's extension as well as the MIME type: name the MP4 family.
     #[cfg(target_os = "ios")]
     let stream = if source["Container"].as_str().is_some_and(|c| c.split(',').any(|c| c == "m4v")) { "stream.m4v" } else { "stream.mp4" };
@@ -802,7 +965,141 @@ fn playback_info(s: &Session, item: &str, o: &StreamOpts, profile: Value) -> Res
             s.server, s.device_id, s.token.as_deref().unwrap_or_default()
         ),
     };
-    Ok(Playback { item_id: item.into(), url, media_source_id: ms, play_session_id: session, transcode, streams, default_audio, default_subtitle })
+    Ok(Playback { item_id: item.into(), url, media_source_id: ms, play_session_id: session, transcode, play_method, transcode_info, streams, default_audio, default_subtitle })
+}
+
+/// The query parameters of a server URL, with lower-cased names and percent-decoded values.
+fn query_params(url: &str) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    let Some((_, query)) = url.split_once('?') else { return out };
+    let query = query.split('#').next().unwrap_or(query);
+    for pair in query.split('&') {
+        if pair.is_empty() { continue; }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        out.insert(percent_decode(k).to_ascii_lowercase(), percent_decode(v));
+    }
+    out
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => {
+                let hex = |c: u8| (c as char).to_digit(16);
+                if let (Some(a), Some(b)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                    out.push((a * 16 + b) as u8);
+                    i += 3;
+                } else {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            }
+            b'+' => { out.push(b' '); i += 1; }
+            b => { out.push(b); i += 1; }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// `TranscodeReasons` from a JSON value: an array of names, a comma-separated string, or the
+/// numeric flag values some server versions send.
+fn parse_reasons(v: Option<&Value>) -> Vec<String> {
+    let Some(v) = v else { return Vec::new() };
+    let mut out = Vec::new();
+    let mut push = |r: String| if !r.is_empty() && !out.contains(&r) { out.push(r); };
+    match v {
+        Value::Array(arr) => {
+            for x in arr {
+                if let Some(s) = x.as_str() { for r in parse_reason_list(s) { push(r); } }
+                else if let Some(n) = x.as_u64() { if let Some(r) = reason_from_number(n) { push(r.into()); } }
+            }
+        }
+        Value::String(s) => for r in parse_reason_list(s) { push(r); },
+        Value::Number(n) => if let Some(r) = n.as_u64().and_then(reason_from_number) { push(r.into()); },
+        _ => {}
+    }
+    out
+}
+
+fn parse_reason_list(s: &str) -> Vec<String> {
+    s.split(',').map(str::trim).filter(|r| !r.is_empty()).map(String::from).collect()
+}
+
+fn reason_from_number(n: u64) -> Option<&'static str> {
+    Some(match n {
+        0 => "ContainerNotSupported",
+        1 => "VideoCodecNotSupported",
+        2 => "AudioCodecNotSupported",
+        4 => "VideoProfileNotSupported",
+        8 => "AudioProfileNotSupported",
+        16 => "VideoLevelNotSupported",
+        32 => "AudioLevelNotSupported",
+        64 => "AudioChannelsNotSupported",
+        128 => "VideoResolutionNotSupported",
+        256 => "VideoBitDepthNotSupported",
+        512 => "VideoFramerateNotSupported",
+        1024 => "VideoRotationNotSupported",
+        2048 => "VideoBitrateNotSupported",
+        4096 => "AudioBitrateNotSupported",
+        8192 => "AudioSampleRateNotSupported",
+        16384 => "AudioBitDepthNotSupported",
+        32768 => "ContainerBitrateExceedsLimit",
+        65536 => "VideoCodecTagNotSupported",
+        131072 => "SubtitleCodecNotSupported",
+        262144 => "VideoRangeTypeNotSupported",
+        _ => return None,
+    })
+}
+
+/// Reasons that force the video (or subtitle burn-in) to be encoded again.
+pub(crate) fn video_transcode_reason(r: &str) -> bool {
+    matches!(r,
+        "VideoCodecNotSupported" | "VideoProfileNotSupported" | "VideoLevelNotSupported"
+        | "VideoResolutionNotSupported" | "VideoBitDepthNotSupported" | "VideoFramerateNotSupported"
+        | "VideoRotationNotSupported" | "VideoBitrateNotSupported" | "VideoCodecTagNotSupported"
+        | "VideoRangeTypeNotSupported" | "VideoHdrNotSupported" | "SubtitleCodecNotSupported"
+        | "SubtitleFormatNotSupported" | "ContainerBitrateExceedsLimit")
+}
+
+/// Reasons that force the audio to be encoded again.
+pub(crate) fn audio_transcode_reason(r: &str) -> bool {
+    matches!(r,
+        "AudioCodecNotSupported" | "AudioProfileNotSupported" | "AudioLevelNotSupported"
+        | "AudioChannelsNotSupported" | "AudioBitrateNotSupported" | "AudioSampleRateNotSupported"
+        | "AudioBitDepthNotSupported" | "ContainerBitrateExceedsLimit")
+}
+
+/// The live `TranscodingInfo` for this playback from `/Sessions?deviceId=…`, when the server
+/// has one. Returns `Ok(None)` when the session isn't listed or isn't transcoding yet.
+pub fn live_transcode(s: &Session, item_id: &str, play_session_id: &str) -> Result<Option<LiveTranscode>, String> {
+    let v = get(s, &format!("/Sessions?deviceId={}", s.device_id))?;
+    let Some(sessions) = v.as_array() else { return Ok(None) };
+    let session = sessions.iter().find(|x| {
+        let sid = x["PlaySessionId"].as_str().or_else(|| x["PlayState"]["PlaySessionId"].as_str());
+        if let Some(sid) = sid { return sid == play_session_id; }
+        x["NowPlayingItem"]["Id"].as_str() == Some(item_id)
+    }).or_else(|| sessions.iter().find(|x| {
+        x["DeviceId"].as_str() == Some(s.device_id.as_str())
+            && x["NowPlayingItem"]["Id"].as_str() == Some(item_id)
+    }));
+    let Some(info) = session.and_then(|x| x.get("TranscodingInfo")).filter(|v| v.is_object()) else { return Ok(None) };
+    let codec = |k: &str| info[k].as_str().filter(|s| !s.is_empty()).map(String::from);
+    Ok(Some(LiveTranscode {
+        video_direct: info["IsVideoDirect"].as_bool(),
+        audio_direct: info["IsAudioDirect"].as_bool(),
+        video_codec: codec("VideoCodec"),
+        audio_codec: codec("AudioCodec"),
+        audio_channels: info["AudioChannels"].as_u64().map(|v| v as u32)
+            .or_else(|| info["AudioChannels"].as_str().and_then(|s| s.parse().ok())),
+        bitrate: info["Bitrate"].as_u64().filter(|b| *b > 0),
+        width: info["Width"].as_u64().map(|v| v as u32),
+        height: info["Height"].as_u64().map(|v| v as u32),
+        reasons: parse_reasons(info.get("TranscodeReasons")),
+        hardware_acceleration: codec("HardwareAccelerationType").or_else(|| codec("HardwareAcceleration")),
+    }))
 }
 
 /// A server-relative transcoding URL against the server's base URL.
@@ -1046,7 +1343,7 @@ pub fn me(s: &Session) -> Result<(String, Option<String>), String> {
 
 /// A user's avatar, square, `size` pixels.
 pub fn user_image_url(server: &str, user_id: &str, tag: &str, size: u32) -> String {
-    format!("{server}/Users/{user_id}/Images/Primary?tag={tag}&fillWidth={size}&fillHeight={size}&quality=90")
+    format!("{server}/Users/{user_id}/Images/Primary?tag={tag}&fillWidth={size}&fillHeight={size}&quality={QUALITY_AVATAR}")
 }
 
 #[cfg(test)]
@@ -1058,6 +1355,27 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("splice-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn desktop_profile_never_asks_for_subtitle_encoding() {
+        let p = device_profile(&StreamOpts::default());
+        let subs = p["SubtitleProfiles"].as_array().expect("SubtitleProfiles");
+        let has = |f: &str, m: &str| subs.iter().any(|s| s["Format"] == f && s["Method"] == m);
+        for f in ["srt", "subrip", "ass", "ssa", "vtt", "webvtt", "pgssub", "dvdsub", "dvbsub",
+                  "mov_text", "ttml", "sub", "microdvd", "smi"] {
+            assert!(has(f, "Embed"), "mpv plays embedded {f}");
+        }
+        for f in ["srt", "subrip", "ass", "ssa", "vtt", "webvtt", "mov_text", "ttml",
+                  "sub", "microdvd", "smi", "pgssub"] {
+            assert!(has(f, "External"), "the server can deliver {f} as a file");
+        }
+        assert!(!has("dvdsub", "External") && !has("dvbsub", "External"));
+        assert!(subs.iter().all(|s| s["Method"] != "Encode" && s["Method"] != "Hls"));
+
+        // The browser still burns subtitles into its transcode.
+        let b = browser_device_profile(&StreamOpts::default(), BrowserCaps { hevc: false, av1: false, webm: false, hls: true, page_https: false });
+        assert!(b["SubtitleProfiles"].as_array().unwrap().iter().all(|s| s["Method"] == "Encode"));
     }
 
     #[test]

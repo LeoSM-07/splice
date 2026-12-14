@@ -9,7 +9,7 @@ use crate::api::{Episode, Info, Item};
 use crate::downloads::{self as dl, Entry, Status};
 use crate::icons;
 use crate::popover;
-use crate::view::{BODY, H1, H2, SMALL, STRONG, Ui, button_icon, picture, status};
+use crate::view::{BODY, H2, PAGE_TITLE, SMALL, STRONG, Ui, button_icon, picture, status};
 use crate::State;
 use rune::{Align, Cursor, El, Icon, Side, Tx, col, el, icon, row, text};
 use rune_kit_core::{Button, ButtonVariant, Dialog, ProgressCircle};
@@ -67,14 +67,26 @@ fn ring(ui: &Ui, e: &Entry, size: f32) -> El {
         .help(ring_text(e)).a11y_hidden()
 }
 
-/// The movie's download button, beside Play.
-pub fn movie_button(s: &State, ui: &Ui, info: &Info) -> El {
+/// The movie Download button's width: room for its widest state ("Download Failed", "Paused ·
+/// 100%") and the same on every state, so its neighbours never move as it changes.
+const MOVIE_BUTTON_W: f32 = 180.0;
+
+/// The movie's download button, beside Play. It is rendered from the page's first frame (disabled
+/// until `enabled`) at a fixed width, so the action row's layout never moves when the item's
+/// details arrive or the download's state changes.
+pub fn movie_button(s: &State, ui: &Ui, info: &Info, enabled: bool) -> El {
     let key = "detail/download";
+    let idle = |e: El| e.disabled(true).opacity(0.45).cursor(Cursor::Default).hover_fill(ui.t.control_off);
     let Some(e) = s.dl.get(&info.id) else {
         let info = info.clone();
         // The size isn't known until the server answers PlaybackInfo (once downloading starts).
-        return button_icon(ui, key, Some(&icons::DOWNLOAD), "Download", false).h(40.0).help("Download")
-            .on_press(move |s: &mut State| dl::add(s, vec![dl::movie(&info)]));
+        let b = button_icon(ui, key, Some(&icons::DOWNLOAD), "Download", false)
+            .w(MOVIE_BUTTON_W).h(40.0).help("Download");
+        return if enabled {
+            b.on_press(move |s: &mut State| dl::add(s, vec![dl::movie(&info)]))
+        } else {
+            idle(b)
+        };
     };
     let pct = (e.fraction() * 100.0).floor() as u32;
     let (lead, label): (El, String) = match e.status {
@@ -85,10 +97,15 @@ pub fn movie_button(s: &State, ui: &Ui, info: &Info) -> El {
         Status::Failed => (icon(&icons::DOWNLOAD, 14.0).color(ui.danger()), "Download Failed".into()),
     };
     let (entry, name) = (e.clone(), info.title.clone());
-    el().key(key).role("button").label(format!("Download: {label}")).help(state_text(s, e)).focusable(true)
-        .h(40.0).px(18.0).center().radius(8.0).fill(ui.t.control_off).hover_fill(ui.t.control_track).cursor(Cursor::Pointer)
-        .child(row().gap(8.0).items_center().child(lead).child(text(label).font(STRONG).color(ui.t.text)))
-        .on_press(move |s: &mut State, tx: &mut Tx| menu(s, tx, key, &entry, name.clone()))
+    let b = el().key(key).role("button").label(format!("Download: {label}")).help(state_text(s, e))
+        .focusable(enabled).w(MOVIE_BUTTON_W).h(40.0).px(18.0).center().radius(8.0).fill(ui.t.control_off)
+        .child(row().gap(8.0).items_center().child(lead).child(text(label).font(STRONG).color(ui.t.text)));
+    if enabled {
+        b.hover_fill(ui.t.control_track).cursor(Cursor::Pointer)
+            .on_press(move |s: &mut State, tx: &mut Tx| menu(s, tx, key, &entry, name.clone()))
+    } else {
+        idle(b)
+    }
 }
 
 /// An episode row's download control: a glyph, a progress ring, or a check once downloaded.
@@ -113,6 +130,18 @@ pub fn episode_button(s: &State, ui: &Ui, info: &Info, season: Option<String>, e
         .on_press(move |s: &mut State, tx: &mut Tx| menu(s, tx, &anchor, &entry, name.clone()))
 }
 
+/// The season Download button's fixed width: room for "Download 12 More" and "12 of 24
+/// Downloaded". Its states change in place without moving the rest of the header.
+const SEASON_BUTTON_W: f32 = 200.0;
+
+/// The seasons header's download slot while the picked season's episodes are loading: a disabled
+/// "Download Season" of the real button's width, replaced in place once they arrive.
+pub fn season_button_disabled(ui: &Ui) -> El {
+    button_icon(ui, "season/download", Some(&icons::DOWNLOAD), "Download Season", false)
+        .w(SEASON_BUTTON_W).h(32.0).px(14.0).disabled(true).opacity(0.45)
+        .cursor(Cursor::Default).hover_fill(ui.t.control_off)
+}
+
 /// "Download Season" for the picked season's episodes not downloaded yet.
 pub fn season_button(s: &State, ui: &Ui, info: &Info, season: Option<String>, eps: &[Episode]) -> El {
     let missing: Vec<&Episode> = eps.iter().filter(|e| s.dl.get(&e.id).is_none()).collect();
@@ -120,7 +149,8 @@ pub fn season_button(s: &State, ui: &Ui, info: &Info, season: Option<String>, ep
     if !missing.is_empty() {
         let label = if entries.is_empty() { "Download Season".to_string() } else { format!("Download {} More", missing.len()) };
         let new: Vec<Entry> = missing.iter().map(|e| dl::episode(info, season.clone(), e)).collect();
-        return button_icon(ui, "season/download", Some(&icons::DOWNLOAD), &label, false).h(32.0).px(14.0)
+        return button_icon(ui, "season/download", Some(&icons::DOWNLOAD), &label, false)
+            .w(SEASON_BUTTON_W).h(32.0).px(14.0)
             .help(label.clone())
             .on_press(move |s: &mut State| dl::add(s, new.clone()));
     }
@@ -131,7 +161,8 @@ pub fn season_button(s: &State, ui: &Ui, info: &Info, season: Option<String>, ep
     let help = if done == entries.len() && known > 0 { format!("{label} · {}", dl::size(known)) } else { label.clone() };
     let ids: Vec<String> = entries.iter().map(|e| e.id.clone()).collect();
     let name = format!("{} episodes of {}", ids.len(), info.title);
-    button_icon(ui, "season/download", Some(&icons::DOWNLOADED), &label, false).h(32.0).px(14.0).help(help)
+    button_icon(ui, "season/download", Some(&icons::DOWNLOADED), &label, false)
+        .w(SEASON_BUTTON_W).h(32.0).px(14.0).help(help)
         .on_press(move |s: &mut State, tx: &mut Tx| {
             let rows = vec![popover::Item::new("delete", "Delete Season Downloads…").glyph(&icons::TRASH).danger()];
             let menu = popover::Menu::new(name.clone(), 240.0,
@@ -194,7 +225,7 @@ pub fn page(s: &State, ui: &Ui) -> El {
     {
         let t = &ui.t;
         return col().gap(12.0)
-            .child(text("Downloads").font(H1).color(t.text))
+            .child(text("Downloads").font(PAGE_TITLE).color(t.text))
             .child(text("Downloads aren't available on the web yet. Everything streams from your Jellyfin server while the browser is online.")
                 .font(SMALL).color(t.text_secondary).wrap());
     }
@@ -207,7 +238,7 @@ pub fn page(s: &State, ui: &Ui) -> El {
         if active > 0 { t.push_str(&format!(" · {active} downloading")); }
         t
     };
-    let mut title = col().gap(4.0).child(text("Downloads").font(H1).color(t.text));
+    let mut title = col().gap(3.0).child(text("Downloads").font(PAGE_TITLE).color(t.text));
     if !summary.is_empty() { title = title.child(text(summary).font(SMALL).color(t.text_secondary)); }
     let mut head = row().w_full().items_center().gap(16.0).child(title.grow(1.0));
     // Where the files are, for dragging them elsewhere or opening them by hand.
@@ -250,7 +281,7 @@ pub fn page(s: &State, ui: &Ui) -> El {
         let count = format!("{} {}", eps.len(), if eps.len() == 1 { "episode" } else { "episodes" });
         let header = row().key(format!("downloads/show/{series_id}")).role("link").label(name.as_str()).focusable(true)
             .gap(12.0).items_center().pb(6.0).cursor(Cursor::Pointer)
-            .child(picture(s, ui, s.poster_url(first.poster.as_ref()), None, &name).size(36.0, 54.0).radius(4.0).clip_rounded(4.0))
+            .child(picture(s, ui, format!("downloads/show/{series_id}"), s.poster_url_w(first.poster.as_ref(), 36.0), None, &name).size(36.0, 54.0).radius(4.0).clip_rounded(4.0))
             .child(col().gap(2.0).child(text(name.as_str()).font(H2).color(t.text)).child(text(count).font(SMALL).color(t.text_secondary)))
             .on_press(move |s: &mut State, tx: &mut rune::Tx| crate::open_item(s, &item, Some(tx)));
         c = c.child(eps.iter().fold(col().w_full().gap(6.0).child(header), |col, e| col.child(entry_row(s, ui, e))));
@@ -268,9 +299,9 @@ fn entry_row(s: &State, ui: &Ui, e: &Entry) -> El {
     let t = &ui.t;
     let episode = e.kind == "Episode";
     let thumb = if episode {
-        picture(s, ui, s.still_url(e.still.as_ref()), None, &e.title).size(128.0, 72.0)
+        picture(s, ui, format!("downloads/{}", e.id), s.still_url_w(e.still.as_ref(), 128.0), None, &e.title).size(128.0, 72.0)
     } else {
-        picture(s, ui, s.poster_url(e.poster.as_ref()), None, &e.title).size(48.0, 72.0)
+        picture(s, ui, format!("downloads/{}", e.id), s.poster_url_w(e.poster.as_ref(), 48.0), None, &e.title).size(48.0, 72.0)
     }.radius(6.0).clip_rounded(6.0);
     let title = if episode {
         match e.code() { c if c.is_empty() => e.title.clone(), c => format!("{c} · {}", e.title) }

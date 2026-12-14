@@ -13,10 +13,12 @@ mod downloads_view;
 #[cfg_attr(target_arch = "wasm32", path = "http_web.rs")]
 mod http;
 mod icons;
+mod images;
 mod labs;
 mod menu;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 mod mpv;
+mod notices;
 // macOS plays through libmpv (`playback.rs`), iOS through AVKit (`playback_ios.rs`), the web
 // through the browser's `<video>` (`playback_web.rs`). The player screen is shared by macOS and
 // web; iOS has its own native chrome.
@@ -32,6 +34,7 @@ mod player_view;
 mod popover;
 mod profiles;
 mod servers;
+mod settings;
 mod store;
 mod task;
 mod toast;
@@ -48,7 +51,7 @@ use rune::{App, AppHandle, AppSpec, ColorScheme, Image, ImageCache, TextEdit, Wa
 use rune::time::Instant;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// The edition's product name, as the window title (and the Jellyfin device profile) shows it.
@@ -89,7 +92,17 @@ const TAB_SHORTCUTS: [Tab; 4] = [Tab::Home, Tab::Movies, Tab::Shows, Tab::Downlo
 const TAB_SHORTCUTS: [Tab; 3] = [Tab::Home, Tab::Movies, Tab::Shows];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Screen { Server, Login, Main, Profiles, Servers }
+pub enum Screen {
+    Server,
+    Login,
+    Main,
+    Profiles,
+    Settings,
+    /// The iOS shell's phone-native server manager. The desktop's standalone screen is gone:
+    /// its content lives in Settings > Accounts.
+    #[cfg(target_os = "ios")]
+    Servers,
+}
 
 pub type Rows = Vec<(String, Vec<Item>)>;
 
@@ -216,11 +229,17 @@ impl Search {
     }
 }
 
+/// Which list the ⌘K palette shows: the ordinary commands and search, or the Developer Tools
+/// page pushed from its root row.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PalettePage { Root, Developer }
+
 /// The ⌘K palette: pages and commands, and what the shared search finds.
 pub struct Palette {
     pub search: Search,
     /// The highlighted row.
     pub sel: usize,
+    pub page: PalettePage,
 }
 
 /// The titlebar search's popover: where it sits open, and its highlighted result.
@@ -253,9 +272,10 @@ static SCALE: AtomicU32 = AtomicU32::new(0x4000_0000); // 2.0
 /// Records the scale the view draws at; true when it changed (images are then asked for again).
 pub fn set_scale(scale: f32) -> bool { SCALE.swap(scale.max(1.0).to_bits(), Ordering::Relaxed) != scale.max(1.0).to_bits() }
 pub(crate) fn scale() -> f32 { f32::from_bits(SCALE.load(Ordering::Relaxed)) }
-/// Image widths come in a few sizes so a resize doesn't fetch a new file.
+/// Image widths come in a few coarse sizes so a resize or a different card slot still hits the
+/// same cached file, while still roughly matching the pixels drawn.
 pub(crate) fn bucket(px: f32) -> u32 {
-    [160, 240, 320, 400, 480, 640, 800, 1280, 1920, 2560, 3840].into_iter().find(|b| *b as f32 >= px).unwrap_or(3840)
+    [64, 96, 160, 240, 320, 480, 640, 960, 1280, 1920, 2560].into_iter().find(|b| *b as f32 >= px).unwrap_or(2560)
 }
 
 pub struct State {
@@ -330,17 +350,29 @@ pub struct State {
     sync: bool,
     pub(crate) handle: Option<AppHandle<State>>,
     cache: Option<ImageCache>,
-    image_jobs: Option<Arc<Jobs>>,
-    hero_jobs: Option<Arc<Jobs>>,
-    requested: HashSet<String>,
+    /// Visibility-aware image scheduler (see `images.rs`).
+    watches: HashMap<String, images::Watch>,
+    image_states: HashMap<String, images::ImgState>,
+    image_queue: Vec<images::QueueEntry>,
+    image_inflight: HashSet<String>,
+    image_pins: HashMap<String, images::Pin>,
+    image_seq: u64,
+    #[cfg(not(target_arch = "wasm32"))]
+    image_pool: Option<images::FetchPool>,
     /// Every profile signed in on the current server, and the servers this Mac knows.
     pub profiles: profiles::Profiles,
     /// The server picker and the Servers page.
     pub servers: servers::Servers,
+    /// The Settings screen's section, search and notices.
+    pub settings: settings::Settings,
+    /// The About page's app icon, decoded once after the image cache exists.
+    pub app_icon: Option<Image>,
     /// The account popover, when open.
     pub account: Option<profiles::Menu>,
     /// The sign-in screen is adding a profile (it has Cancel).
     pub adding: bool,
+    /// Where a profile being added from Settings returns: the Settings section to reopen.
+    pub adding_back: Option<settings::Section>,
     /// The sign-in screen is signing in to a server just added from the manager.
     pub adding_server: bool,
     /// "Who's watching?" shows each profile's Sign out.
@@ -401,13 +433,21 @@ impl State {
             sync: handle.is_none(),
             handle,
             cache: None,
-            image_jobs: None,
-            hero_jobs: None,
-            requested: HashSet::new(),
+            watches: HashMap::new(),
+            image_states: HashMap::new(),
+            image_queue: Vec::new(),
+            image_inflight: HashSet::new(),
+            image_pins: HashMap::new(),
+            image_seq: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            image_pool: None,
             profiles,
             servers: servers::Servers::default(),
+            settings: settings::Settings::default(),
+            app_icon: None,
             account: None,
             adding: false,
+            adding_back: None,
             adding_server: false,
             who_manage: false,
             #[cfg(target_os = "ios")]
@@ -507,9 +547,12 @@ impl State {
         true
     }
 
-    /// The view's scale changed (first frame, or the window moved to another display): ask for
-    /// what's on screen at the new size. Called from the view through the app handle.
+    /// The view's scale changed (first frame, or the window moved to another display). In normal
+    /// async rendering the rebuilt view gives every watcher a new URL (the sizes include the
+    /// scale), so its fresh observer nodes request the right-size images on their own. Headless
+    /// scenes still fetch the canonical URLs up front.
     pub fn scale_changed(&self) {
+        if !self.sync { return; }
         let Some(h) = &self.handle else { return };
         h.update(|s, _| {
             let mut items: Vec<Item> = match &s.home { Some(Load::Ready(rows)) => rows.iter().flat_map(|r| r.1.iter().cloned()).collect(), _ => vec![] };
@@ -532,121 +575,125 @@ impl State {
         self.cache.get_or_insert_with(|| ImageCache::new(waker.unwrap_or_else(|| Arc::new(|| {}))))
     }
 
+    /// Create the image decoder cache with a waker that pumps the scheduler and asks Rune to
+    /// rebuild the view when an image finishes decoding. A decoded `Image` only mounts its
+    /// `<image>` element once `view` has seen `is_ready()` turn true, so the decode completion
+    /// has to be a state update (not just a repaint wake), or every image that lands between
+    /// other state changes waits to appear until the next unrelated commit.
+    fn init_image_cache(&mut self, base: Waker) {
+        let handle = self.handle.clone();
+        let waker: Waker = Arc::new(move || {
+            base();
+            if let Some(h) = &handle {
+                h.update(|s, tx| {
+                    s.pump_images();
+                    tx.animated();
+                });
+            }
+        });
+        self.cache = Some(ImageCache::new(waker));
+    }
+
     // ── Image URLs, sized for the screen ────────────────────────────────────────────────
 
-    /// The URL an image is fetched from and keyed by in `images`.
-    pub fn image_url(&self, kind: &str, image: Option<&(String, String)>, width: u32) -> Option<String> {
-        Some(api::image_url(self.session.as_ref()?, kind, image?, width))
+    /// The URL an image is fetched from and keyed by in `images`. `width`/`height` are in
+    /// device pixels already bucketed by the caller.
+    pub fn image_url(&self, kind: &str, image: Option<&(String, String)>, width: u32, height: u32, quality: u32) -> Option<String> {
+        Some(api::image_url(self.session.as_ref()?, kind, image?, width, height, quality))
     }
-    pub fn poster_url(&self, image: Option<&(String, String)>) -> Option<String> { self.image_url("Primary", image, bucket(200.0 * scale())) }
-    pub fn still_url(&self, image: Option<&(String, String)>) -> Option<String> { self.image_url("Primary", image, bucket(240.0 * scale())) }
-    pub fn logo_url(&self, image: Option<&(String, String)>) -> Option<String> { self.image_url("Logo", image, bucket(360.0 * scale())) }
+    /// A 2:3 poster drawn `width_pt` points wide: the bucket is the on-screen width times the
+    /// window's backing scale, so the server sends the pixels the display actually uses.
+    pub fn poster_url_w(&self, image: Option<&(String, String)>, width_pt: f32) -> Option<String> {
+        let w = bucket(width_pt * scale());
+        let h = (w as f32 * 1.5).round() as u32;
+        self.image_url("Primary", image, w, h, api::QUALITY_POSTER)
+    }
+    pub fn poster_url(&self, image: Option<&(String, String)>) -> Option<String> { self.poster_url_w(image, 150.0) }
+    pub fn still_url_w(&self, image: Option<&(String, String)>, width_pt: f32) -> Option<String> {
+        let w = bucket(width_pt * scale());
+        let h = (w as f32 * 9.0 / 16.0).round() as u32;
+        self.image_url("Primary", image, w, h, api::QUALITY_STILL)
+    }
+    pub fn still_url(&self, image: Option<&(String, String)>) -> Option<String> { self.still_url_w(image, 240.0) }
+    pub fn logo_url_w(&self, image: Option<&(String, String)>, width_pt: f32) -> Option<String> {
+        // Logos have varying aspect: fit the width, no forced height.
+        self.image_url("Logo", image, bucket(width_pt * scale()), 0, api::QUALITY_LOGO)
+    }
+    pub fn logo_url(&self, image: Option<&(String, String)>) -> Option<String> { self.logo_url_w(image, 360.0) }
+    /// A 16:9 backdrop drawn `width_pt` points wide.
+    pub fn backdrop_url_w(&self, image: Option<&(String, String)>, width_pt: f32) -> Option<String> {
+        let w = bucket(width_pt * scale());
+        let h = (w as f32 * 9.0 / 16.0).round() as u32;
+        self.image_url("Backdrop", image, w, h, api::QUALITY_BACKDROP)
+    }
     pub fn backdrop_url(&self, image: Option<&(String, String)>) -> Option<String> {
-        self.image_url("Backdrop", image, if scale() >= 1.5 { 2560 } else { 1920 })
+        self.backdrop_url_w(image, images::viewport_w())
     }
     /// A small backdrop that arrives first and stands in until the full one is decoded.
-    pub fn backdrop_low_url(&self, image: Option<&(String, String)>) -> Option<String> { self.image_url("Backdrop", image, 480) }
-    /// A square cast avatar (Jellyfin's Primary image for a person).
-    pub fn avatar_url(&self, image: Option<&(String, String)>) -> Option<String> {
-        let s = self.session.as_ref()?;
-        let (id, tag) = image?;
-        let px = bucket(120.0 * scale());
-        Some(format!("{}/Items/{id}/Images/Primary?tag={tag}&fillWidth={px}&fillHeight={px}&quality=90", s.server))
+    pub fn backdrop_low_url(&self, image: Option<&(String, String)>) -> Option<String> {
+        self.image_url("Backdrop", image, 480, 270, api::QUALITY_LOW)
     }
+    /// A square avatar (Jellyfin's Primary image for a person) drawn `width_pt` across.
+    pub fn avatar_url_w(&self, image: Option<&(String, String)>, width_pt: f32) -> Option<String> {
+        let px = bucket(width_pt * scale());
+        self.image_url("Primary", image, px, px, api::QUALITY_AVATAR)
+    }
+    pub fn avatar_url(&self, image: Option<&(String, String)>) -> Option<String> { self.avatar_url_w(image, 76.0) }
 
-    /// Queues posters for `items`; each lands in `images` when decoded.
+    /// Loads `items`' posters immediately in headless scenes. Normal async rendering lets the
+    /// views' visibility watchers request exactly what is on screen (or next to it).
     fn want_images(&mut self, items: &[Item]) {
+        if !self.sync { return; }
         let urls = items.iter().filter_map(|it| self.poster_url(it.image.as_ref())).collect();
         self.want_urls(urls, false);
     }
 
-    /// Queues the round avatars of an item's people.
+    /// Loads the round avatars of an item's people in headless scenes.
     fn want_people(&mut self, people: &[api::Person]) {
+        if !self.sync { return; }
         let urls = people.iter().filter_map(|p| self.avatar_url(p.image.as_ref())).collect();
         self.want_urls(urls, false);
     }
 
-    /// `hero` images (backdrops, logos) skip the poster queue. Native: bytes are fetched on the
-    /// image pool threads. Web: the browser fetches and decodes (`ImageCache::url`), so nothing
-    /// blocking touches the UI thread and there are no image threads to start.
+    /// Headless scenes run fetches inline (there is no frame loop for the scheduler); normal
+    /// async rendering is driven by `images::attach_watch` and `images::request_images`.
     #[cfg(not(target_arch = "wasm32"))]
-    fn want_urls(&mut self, urls: Vec<String>, hero: bool) {
-        let mut batch = Vec::new();
+    fn want_urls(&mut self, urls: Vec<String>, _hero: bool) {
+        if !self.sync { return; }
         for url in urls {
-            // Avatars may be asked for before the image pool starts: they're asked again later.
-            if !self.sync && self.image_jobs.is_none() { continue; }
-            if self.images.contains_key(&url) || !self.requested.insert(url.clone()) { continue; }
-            if self.sync {
-                let bytes = cache::image_get(&url).or_else(|| downloaded_art(&url)).or_else(|| {
-                    let b = api::bytes(&url).ok()?;
-                    cache::image_put(&url, &b);
-                    Some(b)
-                });
-                if let Some(b) = bytes {
-                    let img = self.image_cache(None).load(b);
-                    let _ = img.wait();
-                    self.images.insert(url, img);
-                }
-            } else {
-                batch.push(url);
+            if self.images.contains_key(&url) || self.image_states.contains_key(&url) { continue; }
+            let bytes = cache::image_get(&url).or_else(|| downloaded_art(&url)).or_else(|| {
+                let b = api::bytes(&url).ok()?;
+                cache::image_put(&url, &b);
+                Some(b)
+            });
+            if let Some(b) = bytes {
+                let img = self.image_cache(None).load(b);
+                let _ = img.wait();
+                self.images.insert(url.clone(), img);
             }
-        }
-        if let Some(q) = if hero { &self.hero_jobs } else { &self.image_jobs } && !batch.is_empty() {
-            q.push(self.generation, batch);
+            self.image_seq += 1;
+            self.image_states.insert(url, images::ImgState::Done);
         }
     }
 
     #[cfg(target_arch = "wasm32")]
     fn want_urls(&mut self, urls: Vec<String>, _hero: bool) {
-        let scale = scale();
+        if !self.sync { return; }
         for url in urls {
-            if self.images.contains_key(&url) || !self.requested.insert(url.clone()) { continue; }
-            // Size and scale only affect SVG rasterization; the browser decodes the rest.
-            let img = self.image_cache(None).url(&url, 320.0, scale);
-            self.images.insert(url, img);
+            if self.images.contains_key(&url) || self.image_states.contains_key(&url) { continue; }
+            let img = self.image_cache(None).url(&url, 320.0, scale());
+            let _ = img.wait();
+            self.images.insert(url.clone(), img);
+            self.image_states.insert(url, images::ImgState::Done);
         }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     fn start_image_pool(&mut self) {
+        if self.image_pool.is_some() { return; }
         let Some(h) = self.handle.clone() else { return };
-        let pool = |threads: usize| {
-            let jobs = Arc::new(Jobs::default());
-            for _ in 0..threads {
-                let (jobs, h) = (jobs.clone(), h.clone());
-                std::thread::spawn(move || loop {
-                    let (generation, url) = jobs.pop();
-                    // Disk first; the network only for what was never fetched.
-                    let bytes = match cache::image_get(&url).or_else(|| downloaded_art(&url)) {
-                        Some(b) => { debug_count(true); b }
-                        None => match api::bytes(&url) {
-                            Ok(b) => { debug_count(false); cache::image_put(&url, &b); b }
-                            // A picture that couldn't reach the server is an outage signal too.
-                            Err(e) => {
-                                if api::unreachable(&e) {
-                                    h.update(|s, tx| {
-                                        if !s.offline && s.screen == Screen::Main && s.session.is_some() {
-                                            tx.animated();
-                                            set_offline(s, true);
-                                        }
-                                    });
-                                }
-                                continue;
-                            }
-                        },
-                    };
-                    h.update(move |s, tx| {
-                        if s.generation != generation { return; }
-                        tx.animated();
-                        let img = s.image_cache(None).load(bytes);
-                        s.images.insert(url, img);
-                    });
-                });
-            }
-            jobs
-        };
-        self.image_jobs = Some(pool(8));
-        self.hero_jobs = Some(pool(3));
+        self.image_pool = Some(images::FetchPool::start(images::MAX_IMAGE_FETCHES, h));
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -684,28 +731,6 @@ fn check_now(_s: &mut State) {}
 fn downloaded_art(url: &str) -> Option<Vec<u8>> { downloads::art_get(url) }
 #[cfg(target_os = "ios")]
 fn downloaded_art(_url: &str) -> Option<Vec<u8>> { None }
-
-/// Image downloads, newest request first: what the person just opened (its batch) is fetched
-/// before what earlier pages asked for, in the order it asked.
-#[derive(Default)]
-pub struct Jobs { batches: Mutex<Vec<(u64, std::collections::VecDeque<String>)>>, ready: std::sync::Condvar }
-
-impl Jobs {
-    fn push(&self, generation: u64, urls: Vec<String>) {
-        self.batches.lock().unwrap().push((generation, urls.into()));
-        self.ready.notify_all();
-    }
-    fn pop(&self) -> (u64, String) {
-        let mut b = self.batches.lock().unwrap();
-        loop {
-            while let Some((generation, last)) = b.last_mut() {
-                if let Some(url) = last.pop_front() { return (*generation, url); }
-                b.pop();
-            }
-            b = self.ready.wait(b).unwrap();
-        }
-    }
-}
 
 /// `SPLICE_DEBUG`: counts image loads from disk vs. network.
 fn debug_count(disk: bool) {
@@ -782,8 +807,10 @@ pub(crate) fn clear(s: &mut State) {
     s.confirm_delete = None;
     s.menu = None;
     s.picked.clear();
-    s.requested.clear();
+    s.reset_images();
     s.account = None;
+    s.adding_back = None;
+    s.settings.notices = false;
     s.servers.menu = None;
     s.servers.add_open = false;
     s.servers.confirm_remove = None;
@@ -913,6 +940,27 @@ pub fn refresh(s: &mut State) {
     }
 }
 
+/// "Clear Cache" from the palette's Developer Tools: drops the on-disk API/JSON and image
+/// caches and the decoded copies in memory, then refetches the current page. `profiles.json`,
+/// the downloads folder and the app's own settings are untouched.
+pub fn clear_caches(s: &mut State) {
+    cache::clear_disk();
+    s.images.clear();
+    s.reset_images();
+    s.fresh.clear();
+    s.index.clear();
+    s.infos.clear();
+    s.seasons.clear();
+    s.episodes.clear();
+    s.similar.clear();
+    s.home = None;
+    s.libs = None;
+    s.grids.clear();
+    s.near_end.clear();
+    load_index(s);
+    refresh(s);
+}
+
 pub fn kind(tab: Tab) -> &'static str { if tab == Tab::Movies { "movies" } else { "tvshows" } }
 
 pub fn libraries_for(s: &State, tab: Tab) -> Vec<Library> {
@@ -1037,10 +1085,11 @@ pub fn retry_more(s: &mut State) {
 
 // ── Detail page ──────────────────────────────────────────────────────────────────────
 
-/// Starts fetching what a card's detail page shows first (hovering a card calls this).
+/// Starts fetching what a card's detail page shows first (hovering a card calls this). Low
+/// priority: anything actually on screen still wins while the pointer rests on a card.
 pub fn prefetch(s: &mut State, it: &Item) {
     let urls = [s.backdrop_low_url(it.backdrop.as_ref()), s.backdrop_url(it.backdrop.as_ref()), s.logo_url(it.logo.as_ref())];
-    s.want_urls(urls.into_iter().flatten().collect(), true);
+    s.request_images(urls.into_iter().flatten(), images::TIER_PREFETCH);
 }
 
 /// What a card already knows, shown until the item itself arrives.
@@ -1053,6 +1102,7 @@ fn seed(it: &Item, id: &str) -> Info {
         year: if it.kind == "Episode" { String::new() } else { it.year.clone() },
         rating: None, score: None, runtime: None, genres: vec![], overview: String::new(),
         poster: it.image.clone(), backdrop: it.backdrop.clone(), logo: it.logo.clone(), resume: 0.0,
+        played: it.played, favorite: it.favorite, can_delete: it.can_delete,
         poster_hash: it.image_hash.clone(), backdrop_hash: it.backdrop_hash.clone(), people: vec![],
     }
 }
@@ -1122,6 +1172,7 @@ pub fn open_from(s: &mut State, it: &Item, from: Option<CardSource>, tx: Option<
 }
 
 fn want_hero(s: &mut State, i: &Info) {
+    if !s.sync { return; }
     let urls = [s.backdrop_low_url(i.backdrop.as_ref()), s.backdrop_url(i.backdrop.as_ref()), s.logo_url(i.logo.as_ref())];
     s.want_urls(urls.into_iter().flatten().collect(), true);
     let poster = s.poster_url(i.poster.as_ref());
@@ -1324,7 +1375,7 @@ pub fn toggle_palette(s: &mut State, tx: &mut rune::Tx) {
         // Only one search is open at a time; the titlebar field keeps its query for later.
         s.nav_search.open = false;
         s.nav_search.search.cancel(&mut s.search);
-        s.palette = Some(Palette { search: Search::new(), sel: 0 });
+        s.palette = Some(Palette { search: Search::new(), sel: 0, page: PalettePage::Root });
         tx.focus_when_shown("palette/input", false);
     } else {
         if let Some(p) = s.palette.as_mut() { p.search.cancel(&mut s.search); }
@@ -1403,12 +1454,50 @@ pub fn nav_on_input_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx) -
     true
 }
 
-/// The palette's query changed: same pipeline, same optimistic rows.
+/// The palette's query changed: same pipeline, same optimistic rows. The Developer Tools page
+/// only filters its two local rows, so it never asks the server.
 pub fn palette_query_changed(s: &mut State) {
     let session = if s.offline { None } else { s.session.clone() };
     let Some(p) = s.palette.as_mut() else { return };
     p.sel = 0;
+    if p.page == PalettePage::Developer {
+        p.search.hits = None;
+        p.search.waiting = false;
+        s.search.cancel();
+        return;
+    }
     p.search.changed(session, &mut s.search);
+}
+
+/// Pushes the palette's Developer Tools page. The swap is an instant commit: no slide, no
+/// crossfade and no shared node with the root list to morph through.
+pub fn palette_push_dev(s: &mut State, tx: &mut rune::Tx) {
+    let Some(p) = s.palette.as_mut() else { return };
+    p.page = PalettePage::Developer;
+    p.search = Search::new();
+    p.sel = 0;
+    s.search.cancel();
+    tx.instant();
+    tx.focus_when_shown("palette/input", false);
+}
+
+/// Back one level in the palette: Developer Tools → root, root → closed. Backspace on an empty
+/// query and Escape both use this, so Escape on the subpage never closes the whole palette.
+pub fn palette_back(s: &mut State, tx: &mut rune::Tx) {
+    if s.palette.as_ref().is_some_and(|p| p.page == PalettePage::Developer) {
+        if let Some(p) = s.palette.as_mut() {
+            p.page = PalettePage::Root;
+            p.search = Search::new();
+            p.sel = 0;
+        }
+        s.search.cancel();
+        tx.instant();
+        tx.focus_when_shown("palette/input", false);
+    } else {
+        s.palette = None;
+        s.search.cancel();
+        tx.instant();
+    }
 }
 
 /// `poll`: a search answer landed, or a notice's timer came due.
@@ -1443,7 +1532,7 @@ fn poll(s: &mut State, _: f64, tx: &mut rune::Tx) -> bool {
     true
 }
 
-pub enum Pick { Tab(Tab), Item(Item), Refresh, SignOut, Profile(String), CheckUpdates, WhatsNew }
+pub enum Pick { Tab(Tab), Item(Item), Refresh, ClearCache, Developer, SignOut, Profile(String), CheckUpdates, WhatsNew, Settings }
 
 /// One row of the palette.
 pub struct Row { pub key: String, pub group: &'static str, pub label: String, pub info: String, pub image: Option<(String, String)>, pub hash: Option<String>, pub pick: Pick, pub enabled: bool }
@@ -1695,6 +1784,7 @@ fn item_rows(s: &State, q: &str, hits: &Option<Result<Vec<Item>, String>>) -> Ve
 pub fn palette_results(s: &State) -> Vec<Row> {
     let Some(p) = &s.palette else { return vec![] };
     let q = p.search.term().to_lowercase();
+    if p.page == PalettePage::Developer { return developer_rows(&q); }
     let mut out: Vec<Row> = Vec::new();
     // Offline, only Downloads is a page (Refresh checks the server, Sign Out still works).
     let mut commands: Vec<(&'static str, Pick)> = Vec::new();
@@ -1709,8 +1799,9 @@ pub fn palette_results(s: &State) -> Vec<Row> {
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
     commands.push(("Downloads", Pick::Tab(Tab::Downloads)));
     commands.extend([
-        ("Refresh", Pick::Refresh),
         ("What's New…", Pick::WhatsNew),
+        ("Settings…", Pick::Settings),
+        ("Developer Tools", Pick::Developer),
     ]);
     // Dev builds have no updater at all, so they do not even offer the row.
     if !edition::DEV {
@@ -1725,6 +1816,13 @@ pub fn palette_results(s: &State) -> Vec<Row> {
         let Some(score) = score else { continue };
         ranked.push((score, label, pick));
     }
+    // The Developer Tools page's actions stay reachable from the root by name, with a subtitle
+    // naming where they live. They are not part of the empty root list.
+    if !q.is_empty() {
+        for (label, pick) in [("Refresh", Pick::Refresh), ("Clear Cache", Pick::ClearCache)] {
+            if let Some(score) = fuzzy_score(label, &q) { ranked.push((score, label, pick)); }
+        }
+    }
     if !q.is_empty() {
         ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
     }
@@ -1734,6 +1832,9 @@ pub fn palette_results(s: &State) -> Vec<Row> {
             Pick::CheckUpdates if updates => s.updates.info(),
             Pick::CheckUpdates => "No update feed".to_owned(),
             Pick::WhatsNew => "Release notes".to_owned(),
+            Pick::Settings => "Accounts".to_owned(),
+            Pick::Developer => "Refresh, clear cache".to_owned(),
+            Pick::Refresh | Pick::ClearCache => "Developer Tools".to_owned(),
             _ => "Command".to_owned(),
         };
         // The update row still says what it would do, dimmed, when no feed is configured.
@@ -1765,6 +1866,22 @@ pub fn palette_results(s: &State) -> Vec<Row> {
     if q.chars().count() < MIN_QUERY { return out; }
     out.extend(item_rows(s, &q, &p.search.hits));
     out
+}
+
+/// The Developer Tools page's rows: Refresh and Clear Cache, filtered by the query while the
+/// palette sits on that page.
+fn developer_rows(q: &str) -> Vec<Row> {
+    let rows = [
+        ("Refresh", "Refetch this page", "dev/refresh", Pick::Refresh),
+        ("Clear Cache", "Image and API caches", "dev/clear-cache", Pick::ClearCache),
+    ];
+    rows.into_iter()
+        .filter(|(label, _, _, _)| q.is_empty() || fuzzy_score(label, q).is_some())
+        .map(|(label, info, key, pick)| Row {
+            key: key.into(), group: "Developer Tools", label: label.into(), info: info.into(),
+            image: None, hash: None, pick, enabled: true,
+        })
+        .collect()
 }
 
 /// The titlebar popover's rows: movies and shows only, from the shared search.
@@ -1803,6 +1920,11 @@ fn choose(s: &mut State, pick: Pick, tx: &mut rune::Tx) {
         update::check(s, tx);
         return;
     }
+    // Developer Tools opens its own page in the palette; it does not close it.
+    if matches!(pick, Pick::Developer) {
+        palette_push_dev(s, tx);
+        return;
+    }
     s.palette = None;
     s.nav_search.open = false;
     s.nav_search.search.cancel(&mut s.search);
@@ -1810,11 +1932,13 @@ fn choose(s: &mut State, pick: Pick, tx: &mut rune::Tx) {
         Pick::Tab(t) => open_tab(s, t),
         Pick::Item(it) => open_item(s, &it, Some(tx)),
         Pick::Refresh => refresh(s),
+        Pick::ClearCache => clear_caches(s),
         Pick::SignOut => sign_out(s),
         // The same path the account menu takes, so the palette closes over a normal switch.
         Pick::Profile(id) => profiles::switch(s, &id, Some(tx)),
         Pick::WhatsNew => changelog::open(s),
-        Pick::CheckUpdates => {}
+        Pick::Settings => settings::open_on(s, settings::Section::Accounts, Some(tx)),
+        Pick::Developer | Pick::CheckUpdates => {}
     }
     let _ = tx;
 }
@@ -1841,8 +1965,15 @@ fn on_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
     // The "What's new" sheet is modal: its Continue button and Escape handle the keys, and no app
     // shortcut (⌘K, a page jump) should reach the page under it.
     if s.whats_new.is_some() && !tx.text_focused() { return false; }
+    // The third-party notices dialog is modal too; its surface owns Escape and the backdrop.
+    if s.settings.notices && !tx.text_focused() { return false; }
     match ev.key {
         rune::Key::Command('k') => { toggle_palette(s, tx); return true; }
+        // ⌘, opens Settings from anywhere in the signed-in app.
+        rune::Key::Command(',') if s.session.is_some() && s.playing.is_none() && s.whats_new.is_none() => {
+            settings::open(s, Some(tx));
+            return true;
+        }
         // ⌘F focuses the titlebar search; a dialog's text field keeps its own keys.
         rune::Key::Command('f') if !tx.text_focused() || nav_focused(tx) => {
             focus_nav_search(s, tx, true);
@@ -1851,12 +1982,13 @@ fn on_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
         _ => {}
     }
     if tx.text_focused() { return false; }
-    // The Servers page's Back: Escape and ⌘[ leave it, as they leave a detail page. A focused
-    // field keeps its own Escape (the add form's, a card's rename).
-    if s.screen == Screen::Servers && s.menu.is_none()
+    // Settings' Back: Escape and ⌘[ leave it, exactly as they leave a detail page. A focused
+    // field keeps its own Escape (the search, a card's rename), and an open card menu closes
+    // first.
+    if s.screen == Screen::Settings && s.menu.is_none()
         && matches!(ev.key, rune::Key::Escape | rune::Key::Command('[')) {
-        servers::close_manage(s);
-        tx.focus_when_shown(servers::TRIGGER, false);
+        settings::close(s);
+        tx.animated();
         return true;
     }
     match ev.key {
@@ -1904,7 +2036,13 @@ fn run_desktop() {
         setup: Some(|s, waker| {
             s.waker = Some(waker.clone());
             s.search.set_waker(waker.clone());
-            s.image_cache(Some(waker));
+            s.init_image_cache(waker);
+            // The About page's icon: decoded once, at the size it shows at. A headless run waits
+            // for it so a snapshot never catches the placeholder.
+            let icon = s.image_cache(None).load_scaled(include_bytes!("../macos/AppIcon-1024.png").as_slice(), 92.0, scale());
+            #[cfg(not(target_arch = "wasm32"))]
+            let _ = icon.wait();
+            s.app_icon = Some(icon);
             s.start_image_pool();
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(h) = s.handle.clone() { downloads::start_probe(h); }
@@ -1953,23 +2091,22 @@ fn run_desktop() {
                 eprintln!("splice: after {}", profiles::describe(s));
             }),
             ("who", |s| { s.sync = true; s.screen = Screen::Profiles; }),
-            // The server picker open, and the Servers page: the two states added with servers.
+            // The server picker open. "Manage servers…" now opens Settings > Accounts.
             ("server-menu", |s| {
                 s.sync = true;
                 s.screen = Screen::Profiles;
                 servers::refresh_reach(s);
                 s.servers.menu = Some(servers::Menu { lit: Some(0) });
             }),
-            ("servers", |s| {
-                s.sync = true;
-                s.screen = Screen::Profiles;
-                servers::open_manage(s);
-            }),
             // What a launch shows before any network: the saved session's cached Home.
             ("cached", |s| { s.sync = true; if s.session.is_some() { s.home = s.cached::<Rows>("home").map(Load::Ready); } }),
             ("palette", |s| {
                 scene_session(s);
-                s.palette = Some(Palette { search: Search::new(), sel: 0 });
+                s.palette = Some(Palette { search: Search::new(), sel: 0, page: PalettePage::Root });
+            }),
+            ("palette-dev", |s| {
+                scene_session(s);
+                s.palette = Some(Palette { search: Search::new(), sel: 0, page: PalettePage::Developer });
             }),
             ("movies", |s| { scene_session(s); open_tab(s, Tab::Movies); }),
             ("shows", |s| { scene_session(s); open_tab(s, Tab::Shows); }),
@@ -1978,6 +2115,28 @@ fn run_desktop() {
                 open_tab(s, Tab::Movies);
                 let f9 = match s.grids.values().next() { Some(Load::Ready(g)) => g.items.iter().find(|i| i.title == "F9").cloned(), _ => None };
                 if let Some(it) = f9 { open_item(s, &it, None); }
+            }),
+            // A movie's page, for its action row and "…" menu (the dev fixture has no F9).
+            ("detail-more", |s| {
+                scene_session(s);
+                open_tab(s, Tab::Movies);
+                let movie = match s.grids.values().next() {
+                    Some(Load::Ready(g)) => g.items.iter().find(|i| i.kind == "Movie").cloned(),
+                    _ => None,
+                };
+                if let Some(it) = movie { open_item(s, &it, None); }
+            }),
+            // The same page opened from its card with the item fetch async (run with --realtime):
+            // the action row from the first frame while the server's details are still arriving.
+            ("detail-more-async", |s| {
+                scene_session(s);
+                open_tab(s, Tab::Movies);
+                let movie = match s.grids.values().next() {
+                    Some(Load::Ready(g)) => g.items.iter().find(|i| i.kind == "Movie").cloned(),
+                    _ => None,
+                };
+                s.sync = false;
+                if let Some(it) = movie { open_item(s, &it, None); }
             }),
             // The series of the first Next Up episode, loading for real (run with --realtime).
             ("detail-async", |s| {
@@ -2040,7 +2199,27 @@ fn run_desktop() {
                 let first = match &s.home { Some(Load::Ready(rows)) => rows.iter().find_map(|r| r.1.first().cloned()), _ => None };
                 let id = api::env_var("SPLICE_TEST_ITEM").or(first.map(|i| i.id));
                 let start = api::env_var("SPLICE_TEST_START").and_then(|v| v.parse().ok()).unwrap_or(0.0);
-                if let Some(id) = id { playback::play(s, id, "Test".into(), String::new(), start); }
+                #[cfg(not(target_arch = "wasm32"))]
+                let sub = api::env_var("SPLICE_TEST_SUB").and_then(|v| v.parse::<i64>().ok());
+                #[cfg(target_arch = "wasm32")]
+                let sub: Option<i64> = None;
+                if let Some(id) = id {
+                    match sub {
+                        Some(sub) => {
+                            #[cfg(not(target_arch = "wasm32"))]
+                            playback::play_sub(s, id, "Test".into(), String::new(), start, sub);
+                        }
+                        None => playback::play(s, id, "Test".into(), String::new(), start),
+                    }
+                }
+                // SPLICE_TEST_SWITCH_SUB: change to that mpv track id two seconds in, as the menu does.
+                #[cfg(not(target_arch = "wasm32"))]
+                if let (Some(track), Some(h)) = (api::env_var("SPLICE_TEST_SWITCH_SUB"), s.handle.clone()) {
+                    crate::task::spawn("test-switch-sub", move || {
+                        rune::task::sleep(Duration::from_secs(2));
+                        h.update(move |s, _| { playback::set_track(s, "sid", &track); playback::poke(s); });
+                    });
+                }
             }),
             // Downloads SPLICE_TEST_ITEM (a movie or an episode): run with --realtime and SPLICE_DEBUG=1.
             #[cfg(not(target_arch = "wasm32"))]
@@ -2080,6 +2259,38 @@ fn run_desktop() {
             ("whats-new", |s| {
                 scene_session(s);
                 changelog::open(s);
+            }),
+            // Settings: About, the unified Accounts section (two servers), its "…" menu.
+            ("settings-about", |s| {
+                scene_session(s);
+                settings::seed_demo(s);
+                settings::open_at(s, settings::Section::About);
+            }),
+            // The picker with a profile signed in but none active: "Manage servers…" from here
+            // must return to the picker on Back, not to a Home screen with no user.
+            ("settings-from-picker", |s| {
+                scene_session(s);
+                s.sync = true;
+                s.session = None;
+                s.screen = Screen::Profiles;
+            }),
+            ("settings-accounts", |s| {
+                scene_session(s);
+                settings::seed_demo(s);
+                settings::open_at(s, settings::Section::Accounts);
+                profiles::want_all_avatars(s);
+            }),
+            ("settings-notices", |s| {
+                scene_session(s);
+                settings::open_at(s, settings::Section::About);
+                s.settings.notices = true;
+            }),
+            ("settings-accounts-menu", |s| {
+                scene_session(s);
+                settings::seed_demo(s);
+                settings::open_at(s, settings::Section::Accounts);
+                servers::refresh_reach(s);
+                settings::open_servers_menu(s, 0);
             }),
         ],
         ..AppSpec::new(APP_NAME, (1100.0, 760.0), || unreachable!(), view::view)

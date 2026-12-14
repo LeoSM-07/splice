@@ -11,7 +11,7 @@ use crate::icons;
 use crate::popover;
 use crate::{Detail, Grid, Load, Screen, State, Tab};
 use rune::tok::{self, TextStyle, Theme};
-use rune::{Align, Color, Cx, El, Icon, IntersectionSpec, ScrollSpec, Side, Span, Spring, SpringPair, SurfaceFit, Transition, Tx, col, el, icon, row, text, text_input};
+use rune::{Align, Color, Cx, El, Icon, IntersectionSpec, PixelsWrap, ScrollSpec, Side, Span, Spring, SpringPair, SurfaceFit, Transition, Tx, col, el, icon, row, text, text_input};
 use rune_kit_core::{IconButton, Kit, Palette, ScrollBar, ScrollBarStyle, SegmentedControl, SegmentedMetrics};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,10 +20,15 @@ pub(crate) const BODY: TextStyle = TextStyle::new(14.0, 400.0);
 pub(crate) const SMALL: TextStyle = TextStyle::new(12.5, 400.0);
 pub(crate) const STRONG: TextStyle = TextStyle::new(14.0, 600.0);
 pub(crate) const H1: TextStyle = TextStyle::new(26.0, 700.0);
+/// A page's title (Movies, Shows, Downloads, a Settings section): H1 scaled down a quarter.
+pub(crate) const PAGE_TITLE: TextStyle = TextStyle::new(19.5, 700.0);
 pub(crate) const H2: TextStyle = TextStyle::new(18.0, 650.0);
 const HERO: TextStyle = TextStyle::new(38.0, 750.0);
 
 pub const BAR_H: f32 = 52.0;
+/// The titlebar's Back control. The detail page and Settings share this key: only one of them is
+/// mounted at a time, and the same key keeps the same hit target and focus return.
+pub(crate) const TITLEBAR_BACK: &str = "titlebar/back";
 /// Whether the titlebar is too narrow for the search field (it then shows just its glyph). The
 /// app's key handler reads this to know which of the two search fields ⌘F should focus.
 static NAV_NARROW: AtomicBool = AtomicBool::new(false);
@@ -162,10 +167,12 @@ pub(crate) fn heart_red() -> Color { Color::srgb(0xE5484D) }
 pub(crate) fn online_green() -> Color { Color::srgb(0x6AD586) }
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
+    crate::images::begin_view();
     // `APPEARANCE` forces dark for now (see `main::forced_dark`); everything below still has
     // both palettes, so returning `None` here restores system matching.
     let dark = crate::forced_dark().unwrap_or_else(|| cx.system_dark());
     let (w, h) = cx.window_size();
+    crate::images::set_viewport(w, h);
     NAV_NARROW.store(w < 860.0, Ordering::Relaxed);
     if crate::set_scale(cx.env().scale) { s.scale_changed(); }
     let t = theme(dark);
@@ -180,9 +187,13 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     };
     let page = match s.screen {
         Screen::Server | Screen::Login => setup(s, &ui),
-        Screen::Main => main(s, &ui, lead, title_room),
+        // Settings lives under the main shell's titlebar: the back button and the two-line
+        // title animate in exactly as they do for a detail page.
+        Screen::Main | Screen::Settings => main(s, &ui, lead, title_room),
         Screen::Profiles => crate::profiles::who(s, &ui),
-        Screen::Servers => crate::servers::page(s, &ui),
+        // Only the iOS shell has this screen; `view` is compiled there too but never mounted.
+        #[cfg(target_os = "ios")]
+        Screen::Servers => el(),
     };
     // The player covers the window; what's under it stays mounted (scroll positions survive).
     let mut root = el().w_full().h_full().fill(ui.t.bg).child(if s.playing.is_some() { page.inert() } else { page });
@@ -199,6 +210,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
     crate::downloads_view::confirm(s, &ui, &mut layer);
     crate::card_menu::confirm(s, &ui.k, &mut layer);
+    // The About pane's third-party notices dialog sits over the page, below What's New.
+    crate::settings::dialog(s, &ui, &mut layer);
     // The "What's new" sheet is the last layer: it opens by itself after an update, and nothing
     // should draw over it.
     crate::changelog::dialog(s, &ui.k, &mut layer);
@@ -211,6 +224,14 @@ pub(crate) fn labelled(glyph: Option<&'static Icon>, label: &str, font: TextStyl
     let mut r = row().gap(7.0).items_center();
     if let Some(g) = glyph { r = r.child(icon(g, 14.0).color(c).a11y_hidden()); }
     r.child(text(label).font(font).color(c))
+}
+
+/// The titlebar's Back: the same control the detail page uses, so Settings leaves exactly the
+/// way a detail page does (same place, same hit target, same ⌘[ / Esc help).
+pub(crate) fn titlebar_back(ui: &Ui, on: impl Fn(&mut State, &mut Tx) + 'static) -> El {
+    IconButton::new(&icons::CHEVRON_LEFT).label("Back").help("Back (⌘[)")
+        .on_press(on).build(&ui.k).key(TITLEBAR_BACK)
+        .transition(Transition::opacity().combined(Transition::offset(-6.0, 0.0)).springs(springs()))
 }
 
 fn button(ui: &Ui, key: &str, label: &str, primary: bool) -> El { button_icon(ui, key, None, label, primary) }
@@ -261,26 +282,70 @@ fn blur_sized(s: &State, hash: Option<&String>, w: u32, h: u32) -> Option<rune::
 /// A square BlurHash for cards, posters and stills.
 pub(crate) fn blur(s: &State, hash: Option<&String>) -> Option<rune::Image> { blur_sized(s, hash, 24, 24) }
 
+/// A Jellyfin backdrop's aspect (16:9). The blur is decoded at it so the focal crop below shows
+/// the same part of the placeholder as of the real picture.
+pub(crate) const BACKDROP_ASPECT: f32 = 16.0 / 9.0;
+
+/// Where the backdrop's focal point sits vertically: 0.0 is the top edge, 0.5 the centre.
+///
+/// The detail hero is a wide, short band (about 2:1 at the default window, wider on a large
+/// screen) drawn over a 16:9 backdrop, so roughly half the picture's height is cropped away. A
+/// centred crop cuts faces and heads in the upper third (the bottom is under the dark scrim
+/// anyway), so the band keeps the picture anchored near its top. Not 0.0: a hard top anchor
+/// wastes the band on sky and headroom.
+pub(crate) const HERO_FOCAL_Y: f32 = 0.2;
+
+/// The rect a backdrop is drawn into to cover `w` × `h` with [`HERO_FOCAL_Y`] of the image.
+///
+/// `El::pixels_wrap` takes an explicit rect, so it can express the fractional anchor that
+/// `surface_anchor`'s `Align` (start, centre or end) cannot. The element clips what hangs out.
+pub(crate) fn backdrop_rect(w: f32, h: f32, (iw, ih): (u32, u32)) -> [f32; 4] {
+    let (iw, ih) = (iw as f32, ih as f32);
+    if iw <= 0.0 || ih <= 0.0 || !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+        return [0.0, 0.0, w.max(0.0), h.max(0.0)];
+    }
+    let k = (w / iw).max(h / ih);
+    let (dw, dh) = (iw * k, ih * k);
+    [-(dw - w) * 0.5, -(dh - h) * HERO_FOCAL_Y, dw, dh]
+}
+
+/// One backdrop layer: `img` drawn to cover `w` × `h` at the hero's focal point. Pinned to its
+/// stage and clipped by it, so overhanging top and bottom never paint outside the band.
+pub(crate) fn backdrop_layer(img: &rune::Image, w: f32, h: f32) -> El {
+    el().pixels_wrap(img.pixels(), backdrop_rect(w, h, img.pixels().size()), PixelsWrap::Extend)
+}
+
+/// A backdrop's BlurHash, decoded at the backdrop's own aspect (so the focal crop below matches
+/// the picture that fades in over it).
+pub(crate) fn backdrop_blur(s: &State, hash: Option<&String>) -> Option<rune::Image> {
+    let h = (24.0 / BACKDROP_ASPECT).round() as u32;
+    blur_sized(s, hash, 24, h)
+}
+
 /// How a decoded picture comes in over its placeholder: a fade, no movement.
 fn image_fade() -> Transition { Transition::opacity().springs(SpringPair::new(Spring::new(0.3, 0.0), Spring::new(0.25, 0.0))) }
 
 /// A picture: its BlurHash at once, the image fading in over it once decoded (a letter when
-/// there's neither).
-pub(crate) fn picture(s: &State, ui: &Ui, url: Option<String>, hash: Option<&String>, fallback: &str) -> El {
+/// there's neither). `id` names its visibility watcher: the body is keyed by the URL so a URL
+/// change (a resize bucket or a new image tag) mounts a fresh observer and schedules right away.
+pub(crate) fn picture(s: &State, ui: &Ui, id: String, url: Option<String>, hash: Option<&String>, fallback: &str) -> El {
     let img = url.as_ref().and_then(|u| s.images.get(u)).filter(|i| i.is_ready());
     let placeholder = blur(s, hash);
-    let mut base = el().fill(ui.t.control_track).center();
+    let mut body = el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(ui.t.control_track).center();
     match &placeholder {
-        Some(b) => base = base.child(el().key("pic/blur").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).pixels_fit(b.pixels(), SurfaceFit::Fill)),
-        None if img.is_none() => base = base.child(text(fallback.chars().next().map(String::from).unwrap_or_default())
+        Some(b) => body = body.child(el().key("pic/blur").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).pixels_fit(b.pixels(), SurfaceFit::Fill)),
+        None if img.is_none() => body = body.child(text(fallback.chars().next().map(String::from).unwrap_or_default())
             .key("pic/letter").font(H1).color(ui.t.text_secondary)),
         None => {}
     }
-    if let (Some(img), Some(url)) = (img, url) {
-        base = base.child(el().key(format!("pic/{url}")).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+    if let (Some(img), Some(url)) = (img, url.clone()) {
+        body = body.child(el().key(format!("pic/{url}")).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
             .pixels_fit(img.pixels(), SurfaceFit::Fill).transition(image_fade()));
     }
-    base
+    if let Some(url) = url {
+        body = crate::images::attach_watch(body, &id, &[url], ui.w, ui.h);
+    }
+    el().child(body)
 }
 
 // ── Setup ────────────────────────────────────────────────────────────────────────────
@@ -351,6 +416,9 @@ fn episode_download(_s: &State, _ui: &Ui, _info: &Info, _season: Option<String>,
 
 fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
     let t = &ui.t;
+    let settings = s.screen == Screen::Settings;
+    // With the tabs hidden, keep the title's measured room stable across frames.
+    let title_room = if settings { (ui.w - 260.0).max(120.0) } else { title_room };
     // Offline the app is just Downloads: one segment, no dead Home / Movies / Shows tabs. (The
     // web build has no downloads, so it never goes offline.)
     let tabs = if crate::DOWNLOADS && s.offline {
@@ -381,26 +449,40 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
             .build(&ui.k)
     };
 
-    // The window's context: only a detail page's title, since the pages carry their own big
-    // titles and needn't repeat them here.
-    let context = match &s.detail {
-        Some(d) => match &d.info { Load::Ready(i) => i.title.clone(), _ => String::new() },
-        None => String::new(),
+    // The window's context: a detail page's title, or the open Settings section. The pages carry
+    // their own big titles and needn't repeat them here.
+    let context = if settings {
+        s.settings.section.label().to_string()
+    } else {
+        match &s.detail {
+            Some(d) => match &d.info { Load::Ready(i) => i.title.clone(), _ => String::new() },
+            None => String::new(),
+        }
     };
-    let has_context = !context.is_empty();
+    let has_context = settings || !context.is_empty();
     // The account button opens the profile switcher (`profiles::menu`).
     let account = crate::profiles::trigger(s, ui);
+    // The same Back control for a detail page and for Settings. Settings closes on the app's
+    // normal spring, so its back + two-line title leave exactly as they arrived.
+    let back = if settings {
+        Some(crate::view::titlebar_back(ui, |s: &mut State, tx: &mut Tx| {
+            crate::settings::close(s);
+            tx.animated();
+        }))
+    } else if s.detail.is_some() {
+        Some(crate::view::titlebar_back(ui, |s: &mut State, _: &mut Tx| crate::close_detail(s)))
+    } else {
+        None
+    };
 
     // The band is the titlebar: it all drags the window but its controls, and starts after the
-    // traffic lights. The pages' control sits in its middle, whatever is either side.
-    let band = el().key("titlebar").w_full().h(BAR_H).window_drag()
+    // traffic lights. The pages' control sits in its middle, whatever is either side. Settings
+    // owns the band (back + title only), so its entrance is the detail page's entrance.
+    let mut band = el().key("titlebar").w_full().h(BAR_H).window_drag()
         // Every child keeps one key, so the chevron coming or going only slides the title over
         // (its layout spring) and never re-creates it; only the subtitle's words crossfade.
         .child(row().key("titlebar/row").w_full().h_full().pl(16f32.max(lead + 10.0)).pr(12.0).items_center().gap(10.0)
-            .children(s.detail.as_ref().map(|_| IconButton::new(&icons::CHEVRON_LEFT).label("Back").help("Back (⌘[)")
-                .on_press(|s: &mut State| crate::close_detail(s)).build(&ui.k)
-                .key("titlebar/back")
-                .transition(Transition::opacity().combined(Transition::offset(-6.0, 0.0)).springs(springs()))))
+            .children(back)
             // Alone, the app's name centres in the bar; with a detail page's title under it the
             // column is centred as a block, so the name rises. The context line comes and goes
             // as a child, and the column's layout spring glides the change.
@@ -411,26 +493,39 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
                 .child(text(crate::edition::DISPLAY_NAME).key("titlebar/app").font(STRONG).color(t.text))
                 .children(has_context.then(|| el().key("titlebar/context").w_full().h(16.0)
                     .transition(Transition::opacity().springs(springs()))
-                    .child(swap(format!("titlebar/context/{context}"), text(context.as_str()).font(SMALL).color(t.text_secondary).truncate())))))
+                    .child(if settings {
+                        // Section switches inside Settings change this one line in place; only
+                        // opening and closing animate the title block.
+                        text(context.as_str()).font(SMALL).color(t.text_secondary).truncate()
+                    } else {
+                        swap(format!("titlebar/context/{context}"), text(context.as_str()).font(SMALL).color(t.text_secondary).truncate())
+                    }))))
             .child(el().key("titlebar/spacer").grow(1.0))
-            .children(offline_badge(s, ui))
-            .child(nav_search(s, ui))
-            .child(account))
-        .child(row().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().child(el().key("titlebar/tabs").child(tabs)));
+            .children((!settings).then(|| offline_badge(s, ui)).flatten())
+            .children((!settings).then(|| nav_search(s, ui)))
+            .children((!settings).then(|| account)));
+    if !settings {
+        band = band.child(row().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().child(el().key("titlebar/tabs").child(tabs)));
+    }
 
     // The browse view stays mounted under an open detail page so its scroll position survives;
     // each page is keyed, so switching crossfades one into the other.
     let mut browse = match s.tab {
         // The rows bare the page's left/right inset themselves (so they can bleed to the panel
         // edges); only the top and bottom inset stays on the page.
-        Tab::Home => page_scroll(ui, col().key("scroll/home").w_full().h_full().scroll(ScrollSpec::default())
-            .child(home(s, ui).w_full().py(PAD))),
+        Tab::Home => crate::images::with_root("scroll/home", || page_scroll(ui, col().key("scroll/home").w_full().h_full().scroll(ScrollSpec::default())
+            .on_scroll_offset(|pos| crate::images::note_scroll_y(pos.offset[1]))
+            .child(home(s, ui).w_full().py(PAD)))),
         #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
-        Tab::Downloads => page_scroll(ui, col().key("scroll/downloads").w_full().h_full().scroll(ScrollSpec::default())
-            .child(crate::downloads_view::page(s, ui).w_full().padding(PAD))),
-        _ => library(s, ui),
+        Tab::Downloads => crate::images::with_root("scroll/downloads", || page_scroll(ui, col().key("scroll/downloads").w_full().h_full().scroll(ScrollSpec::default())
+            .on_scroll_offset(|pos| crate::images::note_scroll_y(pos.offset[1]))
+            .child(crate::downloads_view::page(s, ui).w_full().padding(PAD)))),
+        _ => {
+            let root = format!("scroll/{}", crate::kind(s.tab));
+            crate::images::with_root(&root, || library(s, ui))
+        }
     };
-    if s.detail.is_some() { browse = browse.inert(); }
+    if s.detail.is_some() || settings { browse = browse.inert(); }
     // Key the page by the signed-in user too. Switching profiles keeps the tab, so with only the
     // tab in the key Rune treats it as the same page and just swaps its contents: no entrance.
     // A new key makes the old page leave and the new Home play its transition again. `page_transition`
@@ -441,7 +536,7 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
         .fill(t.card).border(1.0, t.card_border)
         .child(page);
     if let Some(d) = &s.detail {
-        panel = panel.child(detail(s, ui, d));
+        panel = panel.child(crate::images::with_boost(0, || crate::images::with_root("detail/scroll", || detail(s, ui, d))));
     }
     // The shell appears at once and only the keyed page animates. Left on the default fade, a
     // shell that mounts (coming back from "Who's watching?" or sign-in) faded the whole window —
@@ -450,6 +545,12 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
     // full rect instead of riding that card's box out to the window's edges.
     let mut shell = el().key("screen/main").w_full().h_full().transition(Transition::none())
         .child(col().w_full().h_full().child(band).child(panel));
+    // Settings fills the window below the same titlebar. It mounts plainly; the titlebar's back
+    // and context carry the only entrance, identical to the detail page's.
+    if settings {
+        shell = shell.child(crate::settings::page(s, ui)
+            .absolute(0.0, BAR_H).w_full().h(ui.h - BAR_H).transition(Transition::none()));
+    }
     // The bottom-right notice sits over the page, under the palette, the search popover and
     // the account menu (each added below).
     shell = shell.child(crate::toast::layer(s, ui));
@@ -512,7 +613,9 @@ fn nav_search_popover(s: &State, ui: &Ui) -> El {
         search_note(ui, &n.search, has_items, &term, "nav-search", s.offline)
     };
     let dim = n.search.waiting && n.search.hits.is_some() && !has_items;
-    let rows = result_rows(s, ui, &results, n.sel, "nav-search", crate::nav_hover, crate::nav_pick, dim, note);
+    // Surface inset (2) + top pad (4) + header pad (8) + glyph offset (2) matches the 16 pt
+    // left inset (6 + 10), and later group headers sit 6 pt further down to keep the same gap.
+    let rows = result_rows(s, ui, &results, n.sel, "nav-search", crate::nav_hover, crate::nav_pick, dim, note, 4.0, 6.0);
 
     let field = nav_narrow().then(|| {
         row().key("nav-search/field").w_full().px(10.0).py(8.0).gap(8.0).items_center()
@@ -528,7 +631,7 @@ fn nav_search_popover(s: &State, ui: &Ui) -> El {
                 .on_focus_change(|s: &mut State, focused: bool, _: &mut Tx| crate::nav_focus_changed(s, focused)))
     });
 
-    let body = col().w_full().px(6.0).py(6.0).max_h(ui.h * 0.55).scroll(ScrollSpec::default()).child(rows);
+    let body = col().w_full().px(6.0).pt(0.0).pb(6.0).max_h(ui.h * 0.55).scroll(ScrollSpec::default()).child(rows);
     // The surface keeps the field focused on a press anywhere inside it, so a result's click
     // reaches its release (`on_press`) instead of blurring the field and unmounting the popover
     // first. The scrim under it still takes presses outside.
@@ -577,7 +680,7 @@ fn search_note(ui: &Ui, q: &crate::Search, has_items: bool, term: &str, prefix: 
 fn result_rows(
     s: &State, ui: &Ui, results: &[crate::Row], sel: usize, prefix: &str,
     hover: fn(&mut State, usize), pick: fn(&mut State, usize, &mut Tx),
-    dim: bool, note: Option<El>,
+    dim: bool, note: Option<El>, top_pad: f32, group_gap: f32,
 ) -> El {
     let t = &ui.t;
     let mut list = col().key(format!("{prefix}/list")).w_full();
@@ -585,17 +688,24 @@ fn result_rows(
     for (i, r) in results.iter().enumerate() {
         if r.group != group {
             group = r.group;
-            list = list.child(swap(format!("{prefix}/head/{group}"), el().h(PALETTE_HEAD_H).px(10.0).pt(8.0)
+            let gap = if y > 0.0 { group_gap } else { 0.0 };
+            let head_h = PALETTE_HEAD_H + gap;
+            list = list.child(swap(format!("{prefix}/head/{group}"), el().h(head_h).px(10.0).pt(8.0 + gap)
                 .child(text(group).font(TextStyle::new(11.5, 600.0)).color(t.text_secondary))));
-            y += PALETTE_HEAD_H;
+            y += head_h;
         }
         if i == sel { hl_y = Some(y); }
         let thumb: El = match &r.pick {
-            crate::Pick::Item(_) => picture(s, ui, s.poster_url(r.image.as_ref()), r.hash.as_ref(), &r.label).size(26.0, 39.0).radius(4.0).clip_rounded(4.0),
+            crate::Pick::Item(_) => picture(s, ui, format!("{prefix}/{}", r.key), s.poster_url_w(r.image.as_ref(), 26.0), r.hash.as_ref(), &r.label).size(26.0, 39.0).radius(4.0).clip_rounded(4.0),
             crate::Pick::Tab(tab) => el().size(26.0, 26.0).center().child(icon(match tab { Tab::Home => &icons::HOME, Tab::Movies => &icons::FILM, Tab::Shows => &icons::TV, Tab::Downloads => &icons::DOWNLOAD }, 15.0).color(t.text_secondary)),
             // A profile shows the same avatar (or initials) as the account menu.
             crate::Pick::Profile(id) => s.profiles.get(id).map_or_else(|| el().size(26.0, 26.0),
                 |p| crate::profiles::avatar(s, ui, p, 26.0)),
+            crate::Pick::Settings => el().size(26.0, 26.0).center().child(icon(&icons::GEAR, 15.0).color(t.text_secondary)),
+            crate::Pick::WhatsNew => el().size(26.0, 26.0).center().child(icon(&icons::SPARKLES, 15.0).color(t.text_secondary)),
+            crate::Pick::SignOut => el().size(26.0, 26.0).center().child(icon(&icons::SIGN_OUT, 15.0).color(t.text_secondary)),
+            crate::Pick::Developer => el().size(26.0, 26.0).center().child(icon(&icons::WRENCH, 15.0).color(t.text_secondary)),
+            crate::Pick::ClearCache => el().size(26.0, 26.0).center().child(icon(&icons::TRASH, 15.0).color(t.text_secondary)),
             _ => el().size(26.0, 26.0).center().child(icon(&icons::REFRESH, 15.0).color(t.text_secondary)),
         };
         let mut row_el = row().role("option").label(r.label.as_str()).checked(i == sel)
@@ -618,9 +728,9 @@ fn result_rows(
     }
     // Last results stay, dimmed, until the newer ones land.
     if dim { list = list.opacity(0.5); }
-    let mut rows = el().w_full().py(6.0);
+    let mut rows = el().w_full().pt(top_pad).pb(6.0);
     if let Some(y) = hl_y {
-        rows = rows.child(el().key(format!("{prefix}/highlight")).absolute(0.0, y + 6.0).w_full().h(PALETTE_ROW_H).radius(8.0).fill(t.control_track));
+        rows = rows.child(el().key(format!("{prefix}/highlight")).absolute(0.0, y + top_pad).w_full().h(PALETTE_ROW_H).radius(8.0).fill(t.control_track));
     }
     rows.child(col().w_full().child(list).children(note))
 }
@@ -635,17 +745,30 @@ const PALETTE_HEAD_H: f32 = 26.0;
 fn palette(s: &State, ui: &Ui) -> El {
     let t = &ui.t;
     let Some(p) = &s.palette else { return el() };
+    let dev = p.page == crate::PalettePage::Developer;
     let results = crate::palette_results(s);
     let term = p.search.term();
-    let field = text_input(&p.search.query, BODY).key("palette/input").label("Search")
-        .placeholder(if crate::DOWNLOADS && s.offline { "Search your downloads or profiles, or jump to a page…" } else { "Search movies, shows and profiles, or jump to a page…" }, t.text_secondary).color(t.text)
+    let field = text_input(&p.search.query, BODY).key("palette/input")
+        .label(if dev { "Search developer tools" } else { "Search" })
+        .placeholder(if dev {
+            "Refresh or clear cache…"
+        } else if crate::DOWNLOADS && s.offline {
+            "Search your downloads or profiles, or jump to a page…"
+        } else {
+            "Search movies, shows and profiles, or jump to a page…"
+        }, t.text_secondary).color(t.text)
         .single_line().grow(1.0).h(44.0).align_y(rune::Align::Center)
         .on_edit(|s: &mut State| &mut s.palette.as_mut().unwrap().search.query)
         // Typing lands at once in Rune unless asked; the rows it adds and drops should move.
         .on_input_change(|s: &mut State, tx: &mut Tx| { tx.animated(); crate::palette_query_changed(s) })
-        .on_input_key(|s: &mut State, ev: &rune::KeyEvent, _: &mut Tx| match ev.key {
+        .on_input_key(|s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx| match ev.key {
             rune::Key::Down => { crate::palette_move(s, 1); true }
             rune::Key::Up => { crate::palette_move(s, -1); true }
+            rune::Key::Escape => { crate::palette_back(s, tx); true }
+            // On the Developer Tools page, Backspace on an empty query pops back to the root.
+            rune::Key::Backspace if s.palette.as_ref().is_some_and(|p| {
+                p.page == crate::PalettePage::Developer && p.search.query.text.is_empty()
+            }) => { crate::palette_back(s, tx); true }
             _ => false,
         })
         .on_submit(|s: &mut State, tx: &mut Tx| {
@@ -658,19 +781,31 @@ fn palette(s: &State, ui: &Ui) -> El {
     let has_items = results.iter().any(|r| matches!(r.pick, crate::Pick::Item(_) | crate::Pick::Profile(_)));
     let note = search_note(ui, &p.search, has_items, &term, "palette", s.offline);
     let dim = p.search.waiting && p.search.hits.is_some() && !has_items;
-    let rows = result_rows(s, ui, &results, p.sel, "palette", crate::palette_hover, crate::palette_pick, dim, note);
+    let rows = result_rows(s, ui, &results, p.sel, "palette", crate::palette_hover, crate::palette_pick, dim, note, 6.0, 0.0);
+
+    let back = el().key("palette/back").role("button").label("Back").help("Back (Esc)").focusable(true)
+        .size(28.0, 28.0).center().radius(7.0).hover_fill(t.control_off).cursor(rune::Cursor::Pointer)
+        .on_press(|s: &mut State, tx: &mut Tx| crate::palette_back(s, tx))
+        .child(icon(&icons::CHEVRON_LEFT, 14.0).color(t.text_secondary).a11y_hidden());
+    let mut head = row().w_full().px(14.0).gap(10.0).items_center().border_sides([0.0, 0.0, 1.0, 0.0], t.separator);
+    head = if dev {
+        head.child(back)
+            .child(text("Developer Tools").font(TextStyle::new(13.0, 550.0)).color(t.text).shrink())
+    } else {
+        head.child(icon(&icons::SEARCH, 16.0).color(t.text_secondary))
+    };
+    head = head.child(field)
+        .child(el().px(6.0).h(20.0).center().radius(5.0).fill(t.control_off).child(text("esc").font(TextStyle::new(11.0, 500.0)).color(t.text_secondary)));
 
     let card = col().key("palette/card").w(560.0).radius(14.0).fill(t.card).border(1.0, t.card_border)
         .shadow(18.0, 48.0, t.shadow).clip_rounded(14.0)
-        .child(row().w_full().px(14.0).gap(10.0).items_center().border_sides([0.0, 0.0, 1.0, 0.0], t.separator)
-            .child(icon(&icons::SEARCH, 16.0).color(t.text_secondary)).child(field)
-            .child(el().px(6.0).h(20.0).center().radius(5.0).fill(t.control_off).child(text("esc").font(TextStyle::new(11.0, 500.0)).color(t.text_secondary))))
+        .child(head)
         .child(col().w_full().px(6.0).max_h(ui.h * 0.6).scroll(ScrollSpec::default()).child(rows));
-    // A press outside closes it; Escape too.
+    // A press outside closes it; Escape goes back a palette level (and closes the root).
     el().key("palette").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(Color::srgb(0).alpha(if ui.dark { 0.35 } else { 0.12 }))
         .transition(pop_transition())
         .on_press(|s: &mut State| s.palette = None)
-        .on_escape(|s: &mut State, _: &mut Tx| s.palette = None)
+        .on_escape(|s: &mut State, tx: &mut Tx| crate::palette_back(s, tx))
         // Top-aligned, so the card is as tall as its rows and grows and shrinks with them.
         .child(row().w_full().pt(BAR_H + 30.0).justify_center().items_start().child(card.on_press(|_: &mut State| {})))
 }
@@ -733,7 +868,9 @@ fn page_scroll(ui: &Ui, viewport: El) -> El {
 }
 
 fn library(s: &State, ui: &Ui) -> El {
-    let shell = |key: String, body: El| col().key(key).w_full().h_full().scroll(ScrollSpec::default()).child(body.w_full().padding(PAD));
+    let shell = |key: String, body: El| col().key(key).w_full().h_full().scroll(ScrollSpec::default())
+        .on_scroll_offset(|pos| crate::images::note_scroll_y(pos.offset[1]))
+        .child(body.w_full().padding(PAD));
     let kind = crate::kind(s.tab);
     match &s.libs {
         None | Some(Load::Loading) => return shell(format!("scroll/{kind}"), status(ui, "Loading…", false, crate::retry)),
@@ -779,8 +916,8 @@ fn grid(s: &State, ui: &Ui, lib: &crate::api::Library, g: &Grid) -> El {
     // The same page header as the Downloads page: a large title over a small count. Only the
     // count is keyed, so loading another page never re-creates (or moves) the title.
     let count = format!("{} {}", g.total, if g.total == 1 { "title" } else { "titles" });
-    let head = col().gap(4.0)
-        .child(text(lib.name.as_str()).font(H1).color(ui.t.text))
+    let head = col().gap(3.0)
+        .child(text(lib.name.as_str()).font(PAGE_TITLE).color(ui.t.text))
         .child(swap(format!("grid/count/{}/{}", lib.id, count), text(count).font(SMALL).color(ui.t.text_secondary)));
     let mut c = col().w_full().gap(28.0).child(head);
     if g.items.is_empty() {
@@ -811,7 +948,7 @@ fn plaque_id(who: &str, page: &str, card: &str) -> String { format!("plaque/{who
 /// names the shared-element id its picture shares with the item's detail poster; `None` for a
 /// card that must not own one (the rows on a detail page share the tree with its own poster).
 fn poster(s: &State, ui: &Ui, scope: &str, it: &Item, w: f32, page: Option<&str>) -> El {
-    let url = s.poster_url(it.image.as_ref());
+    let url = s.poster_url_w(it.image.as_ref(), w);
     let (card, hover, target) = (it.clone(), it.clone(), crate::card_menu::Target::item(it));
     let place = crate::card_menu::Place::Card(scope == crate::card_menu::CONTINUE_WATCHING);
     let who = s.session.as_ref().map(|x| x.user_id.as_str()).unwrap_or_default();
@@ -834,7 +971,7 @@ fn poster(s: &State, ui: &Ui, scope: &str, it: &Item, w: f32, page: Option<&str>
         el().key(format!("plaque-gap/{}", it.id)).size(w, w * 1.5).radius(8.0).clip_rounded(8.0)
             .fill(ui.t.control_track)
     } else {
-        let pic = picture(s, ui, url, it.image_hash.as_ref(), &it.title)
+        let pic = picture(s, ui, format!("card/{}/{}", page.unwrap_or(scope), it.id), url, it.image_hash.as_ref(), &it.title)
             .key(format!("plaque-pic/{}", it.id)).size(w, w * 1.5).radius(8.0).clip_rounded(8.0)
             // Rune takes a flight's curve from the element that *arrives*: closing, that is this
             // picture, so it names the same spring the page's poster does. On the default reflow
@@ -885,6 +1022,9 @@ const OVERVIEW_LH: f32 = 21.0;
 const OVERVIEW_LINES: usize = 4;
 const PLAY_W: f32 = 300.0;
 const PLAY_H: f32 = 40.0;
+/// The action row's "…" button: square, the Download button's height and corner.
+const MORE_KEY: &str = "detail/more";
+const MORE_SIZE: f32 = 40.0;
 /// The season picker sits in a recessed track of the window's deep background (`Theme::bg`,
 /// what the titlebar band uses): 4 pt of it around the kit's control, with corners that follow
 /// the selected pill's (its radius plus the padding) so the roundings stay concentric.
@@ -923,7 +1063,9 @@ fn detail(s: &State, ui: &Ui, d: &Detail) -> El {
     el().key(format!("detail/{}", d.id)).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(ui.t.card)
         .transition(sheet_transition())
         .on_escape(|s: &mut State, _: &mut Tx| crate::close_detail(s))
-        .child(col().key("detail/scroll").w_full().h_full().scroll(ScrollSpec::default()).child(body.pb(40.0)))
+        .child(col().key("detail/scroll").w_full().h_full().scroll(ScrollSpec::default())
+            .on_scroll_offset(|pos| crate::images::note_scroll_y(pos.offset[1]))
+            .child(body.pb(40.0)))
 }
 
 /// A labelled, horizontally scrolling shelf. The viewport spans the page edge to edge and the
@@ -977,9 +1119,9 @@ fn cast(s: &State, ui: &Ui, info: &Info) -> El {
 
 /// A round avatar with the person's initial when Jellyfin has no picture, their name and role.
 fn person_card(s: &State, ui: &Ui, p: &Person) -> El {
-    let mut c = col().key(format!("cast/{}:{}", p.id, p.role.as_deref().unwrap_or_default()))
-        .w(CAST_W).gap(6.0).items_center();
-    c = c.child(picture(s, ui, s.avatar_url(p.image.as_ref()), None, &p.name)
+    let key = format!("cast/{}:{}", p.id, p.role.as_deref().unwrap_or_default());
+    let mut c = col().key(key.clone()).w(CAST_W).gap(6.0).items_center();
+    c = c.child(picture(s, ui, format!("person/{key}"), s.avatar_url_w(p.image.as_ref(), CAST_D), None, &p.name)
         .size(CAST_D, CAST_D).radius(CAST_D / 2.0).clip_rounded(CAST_D / 2.0));
     c = c.child(text(p.name.as_str()).font(SMALL).color(ui.t.text).wrap().max_lines(2).center());
     let sub = p.role.as_deref().filter(|r| !r.is_empty())
@@ -994,29 +1136,37 @@ fn hero(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
     let t = &ui.t;
     // The same height whether or not a backdrop exists or has arrived.
     let hero_h = (ui.w * 9.0 / 16.0).clamp(320.0, 520.0);
+    // The page sits in the inset panel: the hero runs its full width, not the window's.
+    let hero_w = (ui.w - 2.0 * INSET).max(0.0);
     let ready = |url: Option<String>| url.and_then(|u| s.images.get(&u)).filter(|i| i.is_ready());
     // The full backdrop, else the small one fetched first (or while hovering the card).
-    let full = s.backdrop_url(info.backdrop.as_ref());
+    let full = s.backdrop_url_w(info.backdrop.as_ref(), ui.w);
     let low = s.backdrop_low_url(info.backdrop.as_ref());
+    let logo = s.logo_url_w(info.logo.as_ref(), 360.0);
+    let hero_urls: Vec<String> = [low.clone(), full.clone(), logo.clone()].into_iter().flatten().collect();
     let mut stage = el().key("detail/hero").w_full().h(hero_h).fill(t.control_track);
-    // BlurHash, then the small backdrop, then the full one: each fades in over the last. Decode
-    // the blur at this stage's aspect so its Fill framing matches the arriving image exactly:
-    // the crossfade stays a crossfade, with no apparent zoom from a stretched square blur.
-    let bw = 24u32;
-    let bh = (bw as f32 * hero_h / ui.w).round().max(4.0) as u32;
-    if let Some(b) = blur_sized(s, info.backdrop_hash.as_ref(), bw, bh) {
-        stage = stage.child(el().key("hero/blur").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).pixels_fit(b.pixels(), SurfaceFit::Fill));
+    // BlurHash, then the small backdrop, then the full one: each fades in over the last. The
+    // blur decodes at the backdrop's own aspect and takes the same focal crop as the pictures
+    // arriving over it, so the crossfade stays a crossfade (no apparent zoom or vertical jump).
+    if let Some(b) = backdrop_blur(s, info.backdrop_hash.as_ref()) {
+        stage = stage.child(backdrop_layer(&b, hero_w, hero_h)
+            .key("hero/blur").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)));
     }
-    // Each stage is its own element, pinned to the same box and filled the same way, so the
+    // Each stage is its own element, pinned to the same box and cropped the same way, so the
     // small and full backdrops crossfade in place: the small one stays under the full one until
     // it fades out, and neither ever changes size or position.
     for (stage_key, url) in [("hero/low", low), ("hero/full", full)] {
         if let Some(img) = ready(url.clone()) {
             let url = url.unwrap_or_default();
-            stage = stage.child(el().key(format!("{stage_key}/{url}")).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .pixels_fit(img.pixels(), SurfaceFit::Fill).transition(image_fade()));
+            stage = stage.child(backdrop_layer(img, hero_w, hero_h)
+                .key(format!("{stage_key}/{url}")).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).transition(image_fade()));
         }
     }
+    // The same visibility watcher and priority queue as every other picture: the hero's low,
+    // full and logo images are scheduled when the hero is on screen, at the right sizes.
+    let stage = if hero_urls.is_empty() { stage } else {
+        crate::images::attach_watch(stage, &format!("detail/{}/hero", d.id), &hero_urls, ui.w, ui.h)
+    };
     // The scrim and the poster/title row are keyed: the blurred, small and full backdrops mount
     // between them over the first frames, and unkeyed children are matched by position, so the
     // scrim would be handed an image layer's `image_fade()` transition (and an image layer the
@@ -1027,7 +1177,7 @@ fn hero(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
         .linear_gradient(std::f32::consts::PI, [(0.0, t.card.alpha(0.0)), (0.55, t.card.alpha(0.55)), (1.0, t.card)]);
 
     // Title box: the logo once decoded, else the name, in a box of one height.
-    let title = match ready(s.logo_url(info.logo.as_ref())) {
+    let title = match ready(logo) {
         Some(img) => swap("title/logo".into(), el().w(360.0).h(TITLE_BOX_H).pixels_fit(img.pixels(), SurfaceFit::Fit)
             .surface_anchor(rune::Align::Start, rune::Align::End).label(info.title.as_str())),
         None => swap("title/text".into(), text(info.title.as_str()).font(HERO).color(t.text).wrap().max_lines(2).max_w(720.0)),
@@ -1081,7 +1231,7 @@ fn hero(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
         Some(from) => plaque_id(who, &from.page, &from.card),
         None => plaque_id(who, "-", &d.id),
     };
-    let poster = picture(s, ui, s.poster_url(info.poster.as_ref()), info.poster_hash.as_ref(), &info.title)
+    let poster = picture(s, ui, format!("detail/{}/poster", d.id), s.poster_url_w(info.poster.as_ref(), 140.0), info.poster_hash.as_ref(), &info.title)
         .key("detail/poster")
         .size(140.0, 210.0).radius(8.0).clip_rounded(8.0)
         // The shared id lives on the poster only while it is in the viewport. Scrolled out of
@@ -1096,14 +1246,19 @@ fn hero(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
 
     col().w_full().gap(18.0)
         .child(stage.child(scrim).child(over))
-        .child(row().px(32.0).gap(10.0).items_center().child(play_button(s, ui, d, info))
+        // Every button is mounted from the first frame at its final width, and nothing in the
+        // row animates its layout: the Download button waits disabled while the item's details
+        // (or the connection) arrive, so "…" never slides to make room for it.
+        .child(row().key("detail/actions").px(32.0).gap(10.0).items_center().instant_changes()
+            .child(play_button(s, ui, d, info))
             .children({
                 #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
-                let b = (info.kind != "Series" && !d.partial && !s.offline).then(|| crate::downloads_view::movie_button(s, ui, info));
+                let b = (info.kind != "Series").then(|| crate::downloads_view::movie_button(s, ui, info, !d.partial && !s.offline));
                 #[cfg(any(target_arch = "wasm32", target_os = "ios"))]
                 let b = None;
                 b
-            }))
+            })
+            .child(more_button(ui, info)))
         .child(overview(s, ui, d, info))
 }
 
@@ -1165,6 +1320,19 @@ fn play_button(_s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
             .on_press(move |s: &mut State| crate::playback::play(s, id.clone(), title.clone(), sub.clone(), resume)),
         None => b,
     }
+}
+
+/// The item's own actions as a dropdown: the square "…" after the last action button, in the
+/// Download button's fill, height and corner. The menu shares the cards' rows and actions, with
+/// the card-only navigation and the action row's own Play / Download left out.
+fn more_button(ui: &Ui, info: &Info) -> El {
+    let t = &ui.t;
+    let target = crate::card_menu::Target::detail(info);
+    el().key(MORE_KEY).role("button").label("More actions").help("More actions").focusable(true)
+        .size(MORE_SIZE, MORE_SIZE).center().radius(8.0)
+        .fill(t.control_off).hover_fill(t.control_track).cursor(rune::Cursor::Pointer)
+        .child(icon(&icons::MORE, 16.0).color(t.text).a11y_hidden())
+        .on_press(move |s: &mut State, tx: &mut Tx| crate::card_menu::open_button(s, target.clone(), MORE_KEY, tx))
 }
 
 /// The picked season's episodes, or — while they load — the season shown before (stale).
@@ -1271,7 +1439,17 @@ fn seasons(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
     let season_button = if s.offline { el() } else {
         match (&d.info, d.season.as_ref().and_then(|id| d.episodes.get(id))) {
             (Load::Ready(info), Some(Load::Ready(eps))) if !eps.is_empty() => crate::downloads_view::season_button(s, ui, info, d.season.clone(), eps),
-            _ => el(),
+            // No season to download (failed seasons, an empty show, or an empty season): no slot.
+            (_, Some(Load::Ready(_) | Load::Failed(_))) => el(),
+            (_, None) => match &d.seasons {
+                Some(Load::Failed(_)) => el(),
+                Some(Load::Ready(list)) if list.is_empty() => el(),
+                // Still loading the seasons: hold the button's place with its disabled state
+                // so the real one replaces it in place.
+                _ => crate::downloads_view::season_button_disabled(ui),
+            },
+            // Still loading the picked season's episodes: same disabled slot.
+            _ => crate::downloads_view::season_button_disabled(ui),
         }
     };
     #[cfg(any(target_arch = "wasm32", target_os = "ios"))]
@@ -1284,7 +1462,7 @@ fn seasons(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
     #[cfg(any(target_arch = "wasm32", target_os = "ios"))]
     let offline: Option<El> = None;
     col().w_full().px(32.0).pt(28.0).gap(18.0)
-        .child(row().w_full().min_h(32.0).items_center().gap(12.0)
+        .child(row().key("episodes/actions").w_full().min_h(32.0).items_center().gap(12.0).instant_changes()
             .child(text("Episodes").font(H2).color(t.text).grow(1.0))
             .child(season_button)
             .children(offline))
@@ -1317,7 +1495,7 @@ fn episode(s: &State, ui: &Ui, e: &Episode, info: &Info, season_id: Option<Strin
     let series = info.title.as_str();
     let t = &ui.t;
     let (w, h) = (STILL_W, STILL_H);
-    let still = marks(ui, picture(s, ui, s.still_url(e.still.as_ref()), e.still_hash.as_ref(), &e.title)
+    let still = marks(ui, picture(s, ui, format!("episode/{}", e.id), s.still_url_w(e.still.as_ref(), STILL_W), e.still_hash.as_ref(), &e.title)
         .size(w, h).radius(6.0).clip_rounded(6.0), w, e.played, e.progress);
     let title = match e.number {
         Some(n) => format!("{n}. {}", e.title),
