@@ -188,11 +188,16 @@ fn now() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EP
 
 fn root() -> PathBuf { api::support_dir().join("downloads") }
 
-/// Shows the downloads folder in Finder, creating it first so there's always something to show.
+/// Shows the downloads folder in the system file manager, creating it first so there's always
+/// something to show. Finder on macOS, `xdg-open` on Linux.
 pub fn reveal_in_finder() {
     let dir = root();
     let _ = std::fs::create_dir_all(&dir);
-    let _ = std::process::Command::new("open").arg(dir).spawn();
+    #[cfg(target_os = "linux")]
+    let opener = "xdg-open";
+    #[cfg(not(target_os = "linux"))]
+    let opener = "open";
+    let _ = std::process::Command::new(opener).arg(dir).spawn();
 }
 
 fn user_dir(s: &Session) -> PathBuf {
@@ -640,9 +645,10 @@ pub fn resume(s: &mut State, id: &str) {
 /// Opens the confirmation before deleting `ids`.
 pub fn ask_delete(s: &mut State, ids: Vec<String>, title: String) {
     let done = ids.iter().filter(|id| s.dl.get(id).is_some_and(|e| e.status == Status::Done)).count();
+    let device = if cfg!(target_os = "macos") { "this Mac" } else { "this device" };
     let detail = if done == 0 { "The partly downloaded file will be removed.".into() }
-        else if ids.len() == 1 { "It will be removed from this Mac. You can download it again later.".into() }
-        else { format!("{} files will be removed from this Mac. You can download them again later.", ids.len()) };
+        else if ids.len() == 1 { format!("It will be removed from {device}. You can download it again later.") }
+        else { format!("{} files will be removed from {device}. You can download them again later.", ids.len()) };
     s.dl.confirm = Some(Confirm { ids, title, detail });
 }
 

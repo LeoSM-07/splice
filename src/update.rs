@@ -166,6 +166,11 @@ pub fn config() -> Result<Config, &'static str> {
     if crate::edition::DEV {
         return Err("updates are off in Splice Dev");
     }
+    // Linux desktop builds are distributed through packages (Flatpak, deb/rpm, AppImage) that
+    // update through their own channel; the macOS .app swap helper has no Linux equivalent yet.
+    if cfg!(target_os = "linux") {
+        return Err("updates are managed by your package manager");
+    }
     let feed = setting(FEED_ENV, "SpliceUpdateFeed")
         .ok_or("no update feed configured")?;
     if !(feed.starts_with("https://") || feed.starts_with("file://")) {
@@ -636,8 +641,19 @@ fn install_target() -> Result<PathBuf, String> {
 
 fn cache_root() -> PathBuf {
     if let Some(dir) = std::env::var_os("SPLICE_UPDATE_CACHE") { return PathBuf::from(dir); }
-    PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
-        .join("Library/Caches/Splice/Updates")
+    #[cfg(target_os = "linux")]
+    {
+        let base = std::env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache"));
+        base.join("splice/Updates")
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+            .join("Library/Caches/Splice/Updates")
+    }
 }
 
 /// A manifest string made safe for a path component (the version can carry an arbitrary
@@ -962,6 +978,8 @@ mod tests {
         assert!(!team_change_allowed(None, Some("OTHER")));
     }
 
+    // Archive target selection is platform-specific; these fixtures carry a macOS archive.
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_target_is_chosen_and_validated() {
         let mut assets = BTreeMap::new();
@@ -976,6 +994,7 @@ mod tests {
         assert!(validate_asset(&bad).is_err());
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_signed_manifest_offers_the_archive() {
         // Generated once with `openssl genpkey -algorithm ed25519`; signed with `pkeyutl -rawin`.

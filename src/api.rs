@@ -1486,14 +1486,17 @@ fn new_device_id() -> String {
 
 /// The pre-rename support directory, moved on first use so installs keep their data.
 #[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 const LEGACY_SUPPORT_DIR: &str = "playa-rune";
 
 /// The published app's support directory.
 #[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 const SUPPORT_DIR: &str = "Splice";
 
 /// The dev build's support directory. A dev build must never write to the release app's data.
 #[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 const DEV_SUPPORT_DIR: &str = "Splice Dev";
 
 /// The app's support directory (`SPLICE_HOME` overrides it).
@@ -1508,18 +1511,42 @@ pub fn support_dir() -> PathBuf {
         if let Some(dir) = std::env::var_os("SPLICE_HOME") {
             return PathBuf::from(dir);
         }
-        let support = PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
-            .join("Library/Application Support");
-        let dir = if crate::edition::DEV {
-            let dir = support.join(DEV_SUPPORT_DIR);
-            seed_dev_dir(&support.join(SUPPORT_DIR), &dir);
+        #[cfg(target_os = "linux")]
+        {
+            let base = std::env::var_os("XDG_DATA_HOME")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share"));
+            let dir = if crate::edition::DEV {
+                let dir = base.join("splice-dev");
+                seed_dev_dir(&base.join("splice"), &dir);
+                dir
+            } else {
+                base.join("splice")
+            };
+            // Everything inside (profiles, cache, downloads) is private to this user.
+            let _ = std::fs::create_dir_all(&dir);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+            }
             dir
-        } else {
-            let dir = support.join(SUPPORT_DIR);
-            migrate_dir(&support.join(LEGACY_SUPPORT_DIR), &dir);
-            dir
-        };
-        dir
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let support = PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+                .join("Library/Application Support");
+            if crate::edition::DEV {
+                let dir = support.join(DEV_SUPPORT_DIR);
+                seed_dev_dir(&support.join(SUPPORT_DIR), &dir);
+                dir
+            } else {
+                let dir = support.join(SUPPORT_DIR);
+                migrate_dir(&support.join(LEGACY_SUPPORT_DIR), &dir);
+                dir
+            }
+        }
     }).clone()
 }
 
@@ -1552,6 +1579,7 @@ fn seed_dev_dir(release: &Path, dev: &Path) {
 /// Moves the pre-rename support directory into place, or copies what the new one doesn't have
 /// when a move isn't possible (or the new directory already exists).
 #[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 fn migrate_dir(old: &Path, new: &Path) {
     if !old.is_dir() { return; }
     if let Some(parent) = new.parent() { let _ = std::fs::create_dir_all(parent); }
@@ -1560,6 +1588,7 @@ fn migrate_dir(old: &Path, new: &Path) {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 fn copy_missing(from: &Path, to: &Path) {
     let Ok(entries) = std::fs::read_dir(from) else { return };
     let _ = std::fs::create_dir_all(to);

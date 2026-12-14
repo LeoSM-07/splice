@@ -229,7 +229,7 @@ pub fn after_playback(s: &mut State) {
     request_sync(s, true);
 }
 
-/// Whether the Mac is on AC power (cached briefly; `pmset` missing counts as on power).
+/// Whether this device is on AC power (cached briefly; missing tools/sysfs count as on power).
 fn on_power() -> bool {
     static CACHE: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
     if let Ok(g) = CACHE.lock()
@@ -238,11 +238,61 @@ fn on_power() -> bool {
     {
         return v;
     }
-    let ok = std::process::Command::new("pmset").args(["-g", "batt"]).output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).contains("AC Power")).unwrap_or(true);
+    let ok = power_now();
     if let Ok(mut g) = CACHE.lock() { *g = Some((Instant::now(), ok)); }
     ok
 }
+
+#[cfg(target_os = "macos")]
+fn power_now() -> bool {
+    std::process::Command::new("pmset").args(["-g", "batt"]).output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).contains("AC Power")).unwrap_or(true)
+}
+
+/// Linux: read `/sys/class/power_supply`. An online mains adapter is AC power; a laptop with
+/// only batteries counts as on power while one is charging or full, and on battery otherwise.
+/// No power supplies at all (desktop/VM) stays on power.
+#[cfg(target_os = "linux")]
+fn power_now() -> bool {
+    let Ok(entries) = std::fs::read_dir("/sys/class/power_supply") else { return true };
+    let mut has_battery = false;
+    let mut battery_discharging = false;
+    let mut mains_online = false;
+    let mut any_mains = false;
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        let kind = std::fs::read_to_string(dir.join("type")).unwrap_or_default();
+        match kind.trim() {
+            "Mains" | "USB" | "AC" => {
+                any_mains = true;
+                if std::fs::read_to_string(dir.join("online")).is_ok_and(|v| v.trim() == "1") {
+                    mains_online = true;
+                }
+            }
+            "Battery" => {
+                has_battery = true;
+                // Charging/Full/Not charging (and an unreadable status) mean external power;
+                // only an explicit Discharging battery means we're on battery.
+                if std::fs::read_to_string(dir.join("status")).is_ok_and(|s| s.trim() == "Discharging") {
+                    battery_discharging = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    if mains_online {
+        true
+    } else if has_battery {
+        !battery_discharging
+    } else if any_mains {
+        false
+    } else {
+        true
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn power_now() -> bool { true }
 
 // ── Settings / show rules ─────────────────────────────────────────────────────────────
 

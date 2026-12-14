@@ -1269,9 +1269,23 @@ pub fn ends_at(secs: f64) -> String {
     format!("{}:{m:02} {}", if h % 12 == 0 { 12 } else { h % 12 }, if h < 12 { "AM" } else { "PM" })
 }
 
-#[cfg(unix)]
+// Linux: `libc::localtime_r` uses the target's real `struct tm` (glibc, musl, 32/64-bit and
+// time64 ABIs) instead of a hand-written layout.
+#[cfg(target_os = "linux")]
 fn local_hm(t: i64) -> (i32, i32) {
-    // `struct tm` as Darwin and glibc lay it out.
+    let secs = t as libc::time_t;
+    let mut tm = std::mem::MaybeUninit::<libc::tm>::zeroed();
+    // SAFETY: both pointers are valid for the call; localtime_r fills `tm` and we only read it
+    // after a non-null return.
+    let out = unsafe { libc::localtime_r(&secs, tm.as_mut_ptr()) };
+    if out.is_null() { return ((t / 3600 % 24) as i32, (t / 60 % 60) as i32); }
+    let tm = unsafe { tm.assume_init() };
+    (tm.tm_hour, tm.tm_min)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn local_hm(t: i64) -> (i32, i32) {
+    // `struct tm` as Darwin lays it out.
     #[repr(C)]
     struct Tm {
         sec: i32, min: i32, hour: i32, mday: i32, mon: i32, year: i32, wday: i32, yday: i32, isdst: i32,
