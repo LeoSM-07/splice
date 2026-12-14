@@ -443,7 +443,8 @@ pub struct MediaStream {
     /// A text subtitle (mpv's own tracks, and the ones the server can burn in).
     pub text: bool,
     /// How the server delivers a subtitle for this playback ("Hls", "Embed", "Encode",
-    /// "External"), when it says.
+    /// "External"), when it says. (iOS picks AVFoundation's options from these.)
+    #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
     pub delivery: Option<String>,
 }
 
@@ -474,8 +475,10 @@ pub struct Playback {
     pub transcode: bool,
     pub streams: Vec<MediaStream>,
     /// The audio and subtitle streams the server picked from the user's preferences (Jellyfin
-    /// indices into `streams`).
+    /// indices into `streams`). mpv applies the user's preferences itself; iOS selects these.
+    #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
     pub default_audio: Option<i64>,
+    #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
     pub default_subtitle: Option<i64>,
 }
 
