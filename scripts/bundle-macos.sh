@@ -32,19 +32,6 @@ for f in "$APP/Contents/MacOS/splice" "$APP"/Contents/Frameworks/*.dylib; do
     done
   done
 done
-# Sign with a Developer ID when one is named; ad-hoc otherwise, for local runs.
-IDENTITY=${CODESIGN_IDENTITY:--}
-sign_lib() {
-  if [ "$IDENTITY" = "-" ]; then codesign --force -s - "$@"
-  else codesign --force --timestamp -s "$IDENTITY" "$@"; fi
-}
-sign_app() {
-  if [ "$IDENTITY" = "-" ]; then codesign --force -s - "$@"
-  else codesign --force --options runtime --timestamp -s "$IDENTITY" "$@"; fi
-}
-for lib in "$APP"/Contents/Frameworks/*.dylib; do
-  sign_lib "$lib"
-done
 mkdir -p "$APP/Contents/Resources"
 cp macos/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"  # regenerate with scripts/render-icon.sh
 sed "s/@VERSION@/$VERSION/g" macos/Info.plist > "$APP/Contents/Info.plist"
@@ -70,8 +57,44 @@ if [ -n "$PUBKEY" ]; then set_plist SpliceUpdatePublicKey "$PUBKEY"; fi
 if [ -n "$CHANNEL" ]; then set_plist SpliceUpdateChannel "$CHANNEL"; fi
 plutil -lint "$APP/Contents/Info.plist"
 
-# Inside-out: the executable, then the bundle. --deep is only for verification.
-sign_app "$APP/Contents/MacOS/splice"
-sign_app "$APP"
+# Sign with a Developer ID when one is named; ad-hoc otherwise, for local runs.
+#
+# Signing is inside-out: every Mach-O file in the bundle (the executable and each dylib
+# dylibbundler copied, including LuaJIT) gets the identity, a secure timestamp and the hardened
+# runtime, then the bundle itself. `--deep` is never used to sign, only to verify afterwards.
+# LuaJIT needs the JIT entitlements in macos/Splice.entitlements; no library-validation
+# exception is needed because every bundled Mach-O is signed by the same team.
+IDENTITY=${CODESIGN_IDENTITY:--}
+ENTITLEMENTS=${ENTITLEMENTS:-macos/Splice.entitlements}
+EXE=$(plutil -extract CFBundleExecutable raw "$APP/Contents/Info.plist")
+if [ "$IDENTITY" != "-" ] && [ ! -f "$ENTITLEMENTS" ]; then
+  echo "error: entitlements file $ENTITLEMENTS is missing" >&2
+  exit 1
+fi
+
+sign_one() {
+  if [ "$IDENTITY" = "-" ]; then
+    codesign --force -s - "$1"
+  elif [ "$1" = "$APP/Contents/MacOS/$EXE" ]; then
+    codesign --force --options runtime --timestamp --entitlements "$ENTITLEMENTS" -s "$IDENTITY" "$1"
+  else
+    codesign --force --options runtime --timestamp -s "$IDENTITY" "$1"
+  fi
+}
+
+# Deepest paths first, so nested code is sealed before the bundle that contains it.
+find "$APP/Contents" -type f | while IFS= read -r f; do
+  case "$(file -b "$f")" in
+    Mach-O*) printf '%s\t%s\n' "$(printf '%s' "$f" | awk -F/ '{print NF}')" "$f" ;;
+  esac
+done | sort -rn | cut -f2- | while IFS= read -r f; do
+  sign_one "$f" || exit 1
+done
+
+if [ "$IDENTITY" = "-" ]; then
+  codesign --force -s - "$APP"
+else
+  codesign --force --options runtime --timestamp --entitlements "$ENTITLEMENTS" -s "$IDENTITY" "$APP"
+fi
 codesign --verify --deep --strict --verbose=2 "$APP"
 du -sh "$APP"

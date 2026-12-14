@@ -16,8 +16,11 @@
 # Required secret:
 #   UPDATE_SIGNING_KEY (PKCS#8 Ed25519 private key; signs latest.json and the appcast)
 # Optional `release` environment secrets (Developer ID signing + notarization):
-#   APPLE_CERT_P12, APPLE_CERT_P12_PASSWORD, APPLE_SIGNING_IDENTITY
-#   APPLE_NOTARY_KEY_P8 (base64 .p8), APPLE_NOTARY_KEY_ID, APPLE_NOTARY_ISSUER_ID
+#   MACOS_CERT_P12_BASE64, MACOS_CERT_PASSWORD, APPLE_TEAM_ID
+#     Developer ID Application certificate (.p12, base64) and its password; the identity is
+#     discovered from the certificate's team id, so no separate identity secret is needed.
+#   NOTARY_KEY_P8_BASE64, NOTARY_KEY_ID, NOTARY_ISSUER_ID
+#     App Store Connect API key (base64 .p8) for `notarytool`.
 #   Without them the release is still built, archived, signed at the manifest level, and
 #   published — it is simply ad-hoc signed and not notarized (Gatekeeper will warn).
 #
@@ -47,7 +50,12 @@ permissions:
 env:
   ASSET: Splice
   CHANNEL: stable
+  # CI compiles from a clean cache and never benefits from incremental artifacts.
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
   HOMEBREW_NO_AUTO_UPDATE: "1"
+  HOMEBREW_NO_INSTALL_CLEANUP: "1"
+  HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
 
 jobs:
   build:
@@ -59,7 +67,7 @@ jobs:
       title: ${{ steps.bundle.outputs.title }}
       pubkey: ${{ steps.bundle.outputs.pubkey }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           ref: ${{ inputs.tag || github.ref }}
@@ -76,18 +84,33 @@ jobs:
           # CFBundleShortVersionString is numeric; a -beta tag is a pre-release of that version.
           VERSION="${TAG#v}"
           VERSION="${VERSION%%-*}"
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "TAG=$TAG" >> "$GITHUB_ENV"
-          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          {
+            echo "tag=$TAG"
+            echo "version=$VERSION"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "TAG=$TAG"
+            echo "VERSION=$VERSION"
+          } >> "$GITHUB_ENV"
 
       - name: Free disk space
         run: |
           set -eu
           # The Rune release build is several GB; the runner's Xcode caches are not needed here.
+          # The Homebrew download cache is kept because the next step restores it and `brew install`
+          # then pours the bottles without touching the network.
           sudo rm -rf /Users/runner/Library/Developer/Xcode/DerivedData/* 2>/dev/null || true
-          rm -rf ~/Library/Caches/Homebrew 2>/dev/null || true
           df -h /
+
+      - name: Cache Homebrew bottle downloads
+        uses: actions/cache@v6
+        with:
+          path: ~/Library/Caches/Homebrew/downloads
+          # mpv pulls a large dependency tree (ffmpeg and friends); the bottles are stable, so a
+          # versioned key is enough and a cache hit removes most of the `brew install` time.
+          key: ${{ runner.os }}-${{ runner.arch }}-brew-mpv-v1
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-brew-
 
       - name: Toolchain and packaging tools
         run: |
@@ -95,6 +118,15 @@ jobs:
           rustup toolchain install 1.99.1 --profile minimal
           rustup default 1.99.1
           brew install mpv dylibbundler
+
+      - name: Cache the Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          # Separate from the web (wasm32/Linux) cache: same repository, different target.
+          shared-key: macos-release
+          workspaces: ". -> target"
+          # A failed build should still leave the expensive dependency artifacts for the retry.
+          cache-on-failure: true
 
       - name: Build the bundle
         env:
@@ -123,9 +155,11 @@ jobs:
           [ -n "$APP_PATH" ] || { echo "no .app under target/bundle" >&2; exit 1; }
           BUNDLE_NAME="$(basename "$APP_PATH")"
           PUBKEY="$(plutil -extract SpliceUpdatePublicKey raw "$APP_PATH/Contents/Info.plist")"
-          echo "bundle_name=$BUNDLE_NAME" >> "$GITHUB_OUTPUT"
-          echo "title=${BUNDLE_NAME%.app} ${VERSION}" >> "$GITHUB_OUTPUT"
-          echo "pubkey=$PUBKEY" >> "$GITHUB_OUTPUT"
+          {
+            echo "bundle_name=$BUNDLE_NAME"
+            echo "title=${BUNDLE_NAME%.app} ${VERSION}"
+            echo "pubkey=$PUBKEY"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Archive the app
         run: |
@@ -134,7 +168,7 @@ jobs:
           mkdir -p dist
           ditto -c -k --sequesterRsrc --keepParent "target/bundle/"*.app "dist/$NAME"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: unsigned
           path: dist/
@@ -149,12 +183,13 @@ jobs:
       VERSION: ${{ needs.build.outputs.version }}
       TAG: ${{ needs.build.outputs.tag }}
       TITLE: ${{ needs.build.outputs.title }}
-      # An empty certificate means this checkout has no Developer ID yet: skip Apple signing
-      # and notarization instead of failing the whole release.
-      HAS_APPLE_SIGNING: ${{ secrets.APPLE_CERT_P12 != '' && secrets.APPLE_SIGNING_IDENTITY != '' }}
+      # Signing and notarization are optional: until the secrets exist the build job's ad-hoc
+      # signature is kept and the release still publishes (Gatekeeper will warn).
+      HAS_APPLE_SIGNING: ${{ secrets.MACOS_CERT_P12_BASE64 != '' && secrets.MACOS_CERT_PASSWORD != '' && secrets.APPLE_TEAM_ID != '' }}
+      HAS_NOTARY: ${{ secrets.NOTARY_KEY_P8_BASE64 != '' && secrets.NOTARY_KEY_ID != '' && secrets.NOTARY_ISSUER_ID != '' }}
     steps:
       # No checkout: this job handles the build job's files and never repository code.
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: unsigned
           path: dist
@@ -169,9 +204,11 @@ jobs:
           PLIST="$APP_PATH/Contents/Info.plist"
           BUNDLE_ID="$(plutil -extract CFBundleIdentifier raw "$PLIST")"
           MIN_SYSTEM="$(plutil -extract LSMinimumSystemVersion raw "$PLIST" 2>/dev/null || echo 12.0)"
-          echo "APP_PATH=$APP_PATH" >> "$GITHUB_ENV"
-          echo "BUNDLE_ID=$BUNDLE_ID" >> "$GITHUB_ENV"
-          echo "MIN_SYSTEM=$MIN_SYSTEM" >> "$GITHUB_ENV"
+          {
+            echo "APP_PATH=$APP_PATH"
+            echo "BUNDLE_ID=$BUNDLE_ID"
+            echo "MIN_SYSTEM=$MIN_SYSTEM"
+          } >> "$GITHUB_ENV"
           echo "bundle: $APP_PATH ($BUNDLE_ID, macOS $MIN_SYSTEM)"
           if [ "$HAS_APPLE_SIGNING" = "true" ]; then
             codesign --verify --deep --strict --verbose=2 "$APP_PATH"
@@ -192,8 +229,9 @@ jobs:
       - name: Import the Developer ID identity
         if: env.HAS_APPLE_SIGNING == 'true'
         env:
-          CERT_P12: ${{ secrets.APPLE_CERT_P12 }}
-          CERT_PASSWORD: ${{ secrets.APPLE_CERT_P12_PASSWORD }}
+          CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set -eu
           KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
@@ -201,70 +239,163 @@ jobs:
           security create-keychain -p "$PASSWORD" "$KEYCHAIN"
           security set-keychain-settings -lut 21600 "$KEYCHAIN"
           security unlock-keychain -p "$PASSWORD" "$KEYCHAIN"
-          printf '%s' "$CERT_P12" | openssl base64 -d -A > "$RUNNER_TEMP/cert.p12"
+          printf '%s' "$CERT_P12_BASE64" | openssl base64 -d -A > "$RUNNER_TEMP/cert.p12"
           security import "$RUNNER_TEMP/cert.p12" -k "$KEYCHAIN" -P "$CERT_PASSWORD" \
             -T /usr/bin/codesign -T /usr/bin/security
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$PASSWORD" "$KEYCHAIN"
-          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          EXISTING="$(security list-keychains -d user | tr -d '"')"
+          # shellcheck disable=SC2086 # keychain paths are whitespace/newline separated
+          security list-keychains -d user -s "$KEYCHAIN" $EXISTING
           rm -f "$RUNNER_TEMP/cert.p12"
+
+          # Identify the imported Developer ID Application certificate by its team. The team id
+          # is part of the common name, so no separate identity string needs to be stored.
+          IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN" \
+            | grep -F "Developer ID Application:" | grep -F "($TEAM_ID)" \
+            | sed -n 's/.*"\(.*\)".*/\1/p' | head -1)"
+          if [ -z "$IDENTITY" ]; then
+            echo "no Developer ID Application identity for team $TEAM_ID in $KEYCHAIN" >&2
+            security find-identity -v -p codesigning "$KEYCHAIN" >&2 || true
+            exit 1
+          fi
+          echo "signing as: $IDENTITY"
+          echo "IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
+          echo "KEYCHAIN_PATH=$KEYCHAIN" >> "$GITHUB_ENV"
+
+      - name: Write the App Store Connect API key
+        if: env.HAS_APPLE_SIGNING == 'true' && env.HAS_NOTARY == 'true'
+        env:
+          NOTARY_KEY: ${{ secrets.NOTARY_KEY_P8_BASE64 }}
+        run: |
+          set -eu
+          KEY="$RUNNER_TEMP/AuthKey.p8"
+          printf '%s' "$NOTARY_KEY" | openssl base64 -d -A > "$KEY"
+          chmod 600 "$KEY"
+          echo "NOTARY_KEY_PATH=$KEY" >> "$GITHUB_ENV"
 
       - name: Re-sign inside-out with Developer ID and hardened runtime
         if: env.HAS_APPLE_SIGNING == 'true'
-        env:
-          IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
         run: |
-          set -eu
-          # Every Mach-O in the bundle gets the team identity and a secure timestamp, so
-          # notarization sees no ad-hoc code. The executable and bundle also opt into the
-          # hardened runtime.
-          if [ -d "$APP_PATH/Contents/Frameworks" ]; then
-            find "$APP_PATH/Contents/Frameworks" -name '*.dylib' -print0 \
-              | xargs -0 -n1 codesign --force --timestamp -s "$IDENTITY"
-          fi
+          set -euo pipefail
+          # Homebrew's libmpv links LuaJIT, which needs writable/executable memory for its JIT;
+          # the hardened runtime denies that unless it is entitled. No library-validation
+          # exception: every nested Mach-O is signed by this team below.
+          ENTITLEMENTS="$RUNNER_TEMP/Splice.entitlements"
+          cat > "$ENTITLEMENTS" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+              <key>com.apple.security.cs.allow-jit</key>
+              <true/>
+              <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
+              <true/>
+          </dict>
+          </plist>
+          PLIST
+          plutil -lint "$ENTITLEMENTS"
+
           EXE="$(plutil -extract CFBundleExecutable raw "$APP_PATH/Contents/Info.plist")"
-          codesign --force --options runtime --timestamp -s "$IDENTITY" "$APP_PATH/Contents/MacOS/$EXE"
-          codesign --force --options runtime --timestamp -s "$IDENTITY" "$APP_PATH"
+          # Every Mach-O gets the identity and a secure timestamp, deepest first. The main
+          # executable also gets the entitlements; `--deep` is never used to sign.
+          find "$APP_PATH/Contents" -type f | while IFS= read -r f; do
+            case "$(file -b "$f")" in
+              Mach-O*) printf '%s\t%s\n' "$(printf '%s' "$f" | awk -F/ '{print NF}')" "$f" ;;
+            esac
+          done | sort -rn | cut -f2- | while IFS= read -r f; do
+            if [ "$f" = "$APP_PATH/Contents/MacOS/$EXE" ]; then
+              codesign --force --options runtime --timestamp --entitlements "$ENTITLEMENTS" -s "$IDENTITY" "$f"
+            else
+              codesign --force --options runtime --timestamp -s "$IDENTITY" "$f"
+            fi
+          done
+          codesign --force --options runtime --timestamp --entitlements "$ENTITLEMENTS" -s "$IDENTITY" "$APP_PATH"
           codesign --verify --deep --strict --verbose=2 "$APP_PATH"
           codesign -dv --verbose=4 "$APP_PATH" 2>&1 | grep -E 'Authority|TeamIdentifier|flags'
 
       - name: Notarize and staple the app
-        if: env.HAS_APPLE_SIGNING == 'true'
+        if: env.HAS_APPLE_SIGNING == 'true' && env.HAS_NOTARY == 'true'
         env:
-          NOTARY_KEY: ${{ secrets.APPLE_NOTARY_KEY_P8 }}
-          NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
-          NOTARY_ISSUER: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER: ${{ secrets.NOTARY_ISSUER_ID }}
         run: |
-          set -eu
-          printf '%s' "$NOTARY_KEY" | openssl base64 -d -A > "$RUNNER_TEMP/AuthKey.p8"
-          NAME="${ASSET}-${VERSION}-macos-arm64.zip"
-          rm -f "dist/$NAME"
-          ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" "dist/$NAME"
-          xcrun notarytool submit "dist/$NAME" --key "$RUNNER_TEMP/AuthKey.p8" \
-            --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER" --wait
+          set -euo pipefail
+          notarize() {
+            local file="$1" out id
+            out="$RUNNER_TEMP/notary-$(basename "$file").json"
+            if xcrun notarytool submit "$file" --key "$NOTARY_KEY_PATH" \
+                 --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER" --wait \
+                 --output-format json > "$out"; then
+              cat "$out"
+              return 0
+            fi
+            cat "$out" >&2 || true
+            id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("id",""))' \
+              "$out" 2>/dev/null || true)"
+            if [ -n "$id" ]; then
+              echo "--- notarytool log for $id ---" >&2
+              xcrun notarytool log "$id" --key "$NOTARY_KEY_PATH" \
+                --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER" >&2 || true
+            fi
+            return 1
+          }
+          # notarytool takes an archive; submit a temporary zip, then staple the app itself so
+          # both the updater zip (repacked below) and the DMG contain the stapled app.
+          TMP_ZIP="$RUNNER_TEMP/Splice-notarize.zip"
+          ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" "$TMP_ZIP"
+          notarize "$TMP_ZIP"
+          rm -f "$TMP_ZIP"
           xcrun stapler staple "$APP_PATH"
           xcrun stapler validate "$APP_PATH"
+
+      - name: Repack the updater archive with the signed app
+        if: env.HAS_APPLE_SIGNING == 'true'
+        run: |
+          set -eu
+          NAME="${ASSET}-${VERSION}-macos-arm64.zip"
           rm -f "dist/$NAME"
           ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" "dist/$NAME"
 
       - name: Build, sign, notarize, and staple the DMG
         env:
-          IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          NOTARY_KEY: ${{ secrets.APPLE_NOTARY_KEY_P8 }}
-          NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
-          NOTARY_ISSUER: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER: ${{ secrets.NOTARY_ISSUER_ID }}
         run: |
-          set -eu
+          set -euo pipefail
           DMG="dist/${ASSET}-${VERSION}-macos-arm64.dmg"
           hdiutil create -volname "$TITLE" -srcfolder "$APP_PATH" -ov -format UDZO "$DMG"
-          if [ "$HAS_APPLE_SIGNING" = "true" ]; then
-            codesign --force --timestamp -s "$IDENTITY" "$DMG"
-            xcrun notarytool submit "$DMG" --key "$RUNNER_TEMP/AuthKey.p8" \
-              --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER" --wait
-            xcrun stapler staple "$DMG"
-            xcrun stapler validate "$DMG"
-          else
-            echo "::warning::No Developer ID secrets: the archive is ad-hoc signed and not notarized."
+          if [ "$HAS_APPLE_SIGNING" != "true" ]; then
+            echo "::warning::No Developer ID secrets: the app and DMG are ad-hoc signed and not notarized."
+            exit 0
           fi
+          codesign --force --timestamp -s "$IDENTITY" "$DMG"
+          codesign --verify --strict --verbose=2 "$DMG"
+          if [ "$HAS_NOTARY" != "true" ]; then
+            echo "::warning::Developer ID secrets are set but notarization secrets are not: the DMG is signed but not notarized."
+            exit 0
+          fi
+          notarize() {
+            local file="$1" out id
+            out="$RUNNER_TEMP/notary-$(basename "$file").json"
+            if xcrun notarytool submit "$file" --key "$NOTARY_KEY_PATH" \
+                 --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER" --wait \
+                 --output-format json > "$out"; then
+              cat "$out"
+              return 0
+            fi
+            cat "$out" >&2 || true
+            id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("id",""))' \
+              "$out" 2>/dev/null || true)"
+            if [ -n "$id" ]; then
+              echo "--- notarytool log for $id ---" >&2
+              xcrun notarytool log "$id" --key "$NOTARY_KEY_PATH" \
+                --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER" >&2 || true
+            fi
+            return 1
+          }
+          notarize "$DMG"
+          xcrun stapler staple "$DMG"
+          xcrun stapler validate "$DMG"
 
       - name: Write latest.json and the appcast
         run: |
@@ -358,11 +489,23 @@ jobs:
           shasum -a 256 "${ASSET}"-* latest.json latest.json.sig appcast.xml > SHA256SUMS
           cat SHA256SUMS
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release
           path: dist/
           if-no-files-found: error
+
+      - name: Remove the temporary signing keychain
+        if: always()
+        run: |
+          set -eu
+          if [ -n "${KEYCHAIN_PATH:-}" ]; then
+            security delete-keychain "$KEYCHAIN_PATH" 2>/dev/null || true
+          fi
+          if [ -n "${NOTARY_KEY_PATH:-}" ]; then
+            rm -f "$NOTARY_KEY_PATH"
+          fi
+          rm -f "$RUNNER_TEMP/cert.p12" "$RUNNER_TEMP"/notary-*.json 2>/dev/null || true
 
   publish:
     name: Publish the GitHub release
@@ -371,7 +514,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: release
           path: dist
@@ -392,6 +535,7 @@ jobs:
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             gh release create "$TAG" --draft --title "$TITLE" --generate-notes
           fi
+          # shellcheck disable=SC2086 # the asset list is intentionally word-split
           gh release upload "$TAG" $ASSETS --clobber
           # A tag with a pre-release tail (`v0.2.0-beta.1`) never takes the `latest` pointer.
           case "$TAG" in
