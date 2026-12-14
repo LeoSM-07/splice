@@ -365,8 +365,17 @@ fn pref_selection(p: &mut Playing, pb: &Playback) -> Option<(Option<i64>, Option
         Some(i) if i >= 0 => server_sub != Some(i),
         _ => false,
     };
+    if applied && api::env_os("SPLICE_DEBUG").is_some() {
+        eprintln!("splice: remembered streams for {}: audio={:?} sub={:?} (server {:?}/{:?})",
+            p.item_id, want_audio, want_sub, server_audio, server_sub);
+    }
     p.prefs.mark_tracks();
     p.prefs.maybe_pill(applied);
+    if let Some(pill) = p.prefs.pill()
+        && api::env_os("SPLICE_DEBUG").is_some()
+    {
+        eprintln!("splice: pill {pill}");
+    }
     if need_audio_restart || need_sub_restart {
         let new_audio = if need_audio_restart { want_audio } else { current_audio };
         let new_sub = if need_sub_restart { want_sub } else { p.sub };
@@ -383,8 +392,14 @@ fn apply_speed_pref(p: &mut Playing) {
     let Some(v) = p.prefs.pref_snapshot().and_then(|pr| pr.speed) else { return };
     if let Some(player) = &p.player { player.command("rate", &format!("{v}")); }
     p.snap.speed = v;
+    if api::env_os("SPLICE_DEBUG").is_some() { eprintln!("splice: applied remembered speed {v}"); }
     p.prefs.mark_speed();
     p.prefs.maybe_pill(true);
+    if let Some(pill) = p.prefs.pill()
+        && api::env_os("SPLICE_DEBUG").is_some()
+    {
+        eprintln!("splice: pill {pill}");
+    }
 }
 
 /// Runs after `meta` resolves the series id for a playback that is already running: applies the

@@ -258,6 +258,7 @@ fn match_sub(cands: &[Cand], pref: &SubPref) -> SubPick {
     }
 }
 
+#[allow(dead_code)]
 fn track_cands<'a>(tracks: &'a [Track], kind: &str) -> Vec<Cand<'a>> {
     tracks.iter().filter(|t| t.kind.eq_ignore_ascii_case(kind)).map(|t| Cand {
         id: t.id, lang: t.lang.as_deref(), title: t.title.as_deref(),
@@ -265,6 +266,7 @@ fn track_cands<'a>(tracks: &'a [Track], kind: &str) -> Vec<Cand<'a>> {
     }).collect()
 }
 
+#[allow(dead_code)]
 fn stream_cands<'a>(streams: &'a [MediaStream], kind: &str) -> Vec<Cand<'a>> {
     streams.iter().filter(|s| s.kind.eq_ignore_ascii_case(kind)).map(|s| Cand {
         id: s.index, lang: s.language.as_deref(), title: s.title.as_deref(),
@@ -273,22 +275,26 @@ fn stream_cands<'a>(streams: &'a [MediaStream], kind: &str) -> Vec<Cand<'a>> {
 }
 
 /// The mpv track for a remembered audio choice, or None when nothing matches.
+#[allow(dead_code)]
 pub fn pick_audio(tracks: &[Track], pref: &AudioPref) -> Option<i64> {
     match_audio(&track_cands(tracks, "audio"), pref)
 }
 
 /// The mpv track (or Off) for a remembered subtitle choice.
+#[allow(dead_code)]
 pub fn pick_sub(tracks: &[Track], pref: &SubPref) -> SubPick {
     let SubPref::Track { .. } = pref else { return SubPick::Off };
     match_sub(&track_cands(tracks, "sub"), pref)
 }
 
 /// The Jellyfin stream index for a remembered audio choice.
+#[allow(dead_code)]
 pub fn pick_audio_stream(streams: &[MediaStream], pref: &AudioPref) -> Option<i64> {
     match_audio(&stream_cands(streams, "Audio"), pref)
 }
 
 /// The Jellyfin stream index (or Off / -1 for the browser) for a remembered subtitle choice.
+#[allow(dead_code)]
 pub fn pick_sub_stream(streams: &[MediaStream], pref: &SubPref) -> SubPick {
     let SubPref::Track { .. } = pref else { return SubPick::Off };
     match_sub(&stream_cands(streams, "Subtitle"), pref)
@@ -425,15 +431,6 @@ fn schedule_save(rev: u64) {
     });
 }
 
-/// Loads a profile's remembered pref for an item without creating a playback session (used by
-/// platform helpers that only need the descriptor). `series` is the episode's series id, or
-/// None for a movie.
-pub fn stored(session: &ApiSession, series: Option<&str>, item_id: &str) -> Option<Pref> {
-    let profile = profile_key(session);
-    let key = series.unwrap_or(item_id);
-    load_pref(&profile, key)
-}
-
 // ── Per-playback session ─────────────────────────────────────────────────────────────
 
 fn now_ms() -> f64 {
@@ -559,6 +556,9 @@ impl Session {
         if !self.enabled || !self.resolved { return false; }
         let Some(key) = self.key.clone() else { return false };
         let existed = remove_pref(&self.profile, &key);
+        if existed && std::env::var_os("SPLICE_DEBUG").is_some() {
+            eprintln!("splice: forgot settings for {key}");
+        }
         self.pref = None;
         self.tracks_applied = true;
         self.speed_applied = true;
@@ -574,6 +574,9 @@ impl Session {
         f(&mut pref);
         if pref.has_any() {
             store_pref(&self.profile, &key, pref.clone());
+            if std::env::var_os("SPLICE_DEBUG").is_some() {
+                eprintln!("splice: remember {key}: {}", summary(&pref));
+            }
             self.pref = Some(pref);
         }
     }
