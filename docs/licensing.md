@@ -9,6 +9,7 @@ GPL/LGPL source-availability position for the macOS bundle, and the decisions st
 | Edition | What is distributed | Notices file |
 | --- | --- | --- |
 | Desktop (macOS) | `Splice.app`: `splice` (222 third-party Rust crates + 20 Rune crates), 42 Homebrew components shipping 50 dylibs, 3 shaderc static components (glslang, SPIRV-Tools, SPIRV-Headers), embedded Inter + IBM Plex Mono fonts | `THIRD-PARTY-NOTICES.txt` — also at `Splice.app/Contents/Resources/THIRD-PARTY-NOTICES.txt` (with `LICENSE`) and attached beside the DMG/zip as release assets |
+| Desktop (Windows) | `Splice-<version>-windows-x64.zip`: `splice.exe` + `libmpv-2.dll` from the pinned shinchiro/mpv-winbuild-cmake build (mpv + GPL-enabled FFmpeg and static playback libraries inside the DLL), 217 third-party Rust crates + Rune crates, embedded Inter + IBM Plex Mono fonts | `THIRD-PARTY-NOTICES.windows.txt` — embedded in `splice.exe` (About → Third-party notices), and copied into the zip as `THIRD-PARTY-NOTICES.txt` (with `LICENSE.txt`) |
 | Web (wasm32) | `dist/`: wasm + JS (176 third-party Rust crates + 20 Rune crates), hls.js 1.6.15 (`hls.light.min.js`), embedded/subset Inter + IBM Plex Mono fonts | `THIRD-PARTY-NOTICES.web.txt` — served as `/third-party-notices.txt`; the in-app notices dialog links to it |
 | iOS | 201 third-party Rust crates + 20 Rune crates, embedded Inter + IBM Plex Mono fonts (in progress; no mpv/FFmpeg or hls.js) | `THIRD-PARTY-NOTICES.ios.txt` (in-app/bundle wiring not done yet — see gaps) |
 
@@ -19,10 +20,14 @@ GPL/LGPL source-availability position for the macOS bundle, and the decisions st
   in `scripts/licenses/*.txt`. It fails loudly if a crate selected for an edition has no licence
   expression, references a licence with no full text, or has no resolvable copyright notice, or if a
   bundled dylib is not covered by the native inventory.
-- **Committed output:** `THIRD-PARTY-NOTICES.txt`, `THIRD-PARTY-NOTICES.web.txt`,
-  `THIRD-PARTY-NOTICES.ios.txt`. Re-run `python3 scripts/notices.py` after changing dependencies;
-  `python3 scripts/notices.py --check` verifies the committed files are current. Builds never need
-  the Cargo registry or Homebrew to produce the notices text.
+- **Windows inventory:** the Windows edition reads `scripts/native-libraries-windows.json`
+  (pinned `libmpv-2.dll` build, upstream/source URLs, SHA-256 and GPL/LGPL source-offer statement)
+  and the `x86_64-pc-windows-msvc` crate graph (`windows`, `windows-sys`, `zip`, …).
+- **Committed output:** `THIRD-PARTY-NOTICES.txt`, `THIRD-PARTY-NOTICES.windows.txt`,
+  `THIRD-PARTY-NOTICES.web.txt`, `THIRD-PARTY-NOTICES.ios.txt`. Re-run
+  `python3 scripts/notices.py --edition windows` (or all editions) after changing dependencies or
+  the pinned libmpv build; `python3 scripts/notices.py --check` verifies the committed files are
+  current. Builds never need the Cargo registry or Homebrew to produce the notices text.
 - **In-app dialog:** `src/notices.rs` embeds the edition's generated document (`include_str!`) and
   chunks it into small text blocks; `src/settings.rs`'s notices modal renders the complete document
   in the shared scrollable modal rather than the old hand-written 8-entry summary.
@@ -138,6 +143,29 @@ The desktop bundle contains GPL and LGPL libraries from Homebrew's `mpv` depende
    are currently there for LuaJIT. This is a point to confirm with counsel; adding
    `com.apple.security.cs.disable-library-validation` would ease relinking but weakens hardened
    runtime and is a product/security trade-off (not changed here).
+
+## Windows desktop edition
+
+The Windows build ships `libmpv-2.dll` from the pinned shinchiro/mpv-winbuild-cmake archive
+(`mpv-dev-x86_64-20261210-git-afd386480c.7z`, mpv commit `afd386480c`, SHA-256
+`9f7cb0c52e4e1297aa5ab2e33fe59273b81646a8d93b9361042d8d4c875d3af5`) beside `splice.exe`.
+That DLL statically bundles mpv, GPL-enabled FFmpeg and the other playback libraries and links
+only Windows system DLLs (not redistributed). `scripts/notices.py --edition windows` writes
+`THIRD-PARTY-NOTICES.windows.txt`, which contains:
+
+- the full list of Rust crates compiled for `x86_64-pc-windows-msvc`,
+- the libmpv/FFmpeg entry with licence ids and copyright notices, and
+- a **Source availability for GPL / LGPL components (Windows edition)** section naming the
+  pinned build repository tag, upstream mpv commit, FFmpeg source location and the full licence
+  texts.
+
+`src/notices.rs` embeds that document in the Windows executable (About → Third-party notices)
+and `scripts/bundle-windows.ps1` copies it into the zip as `THIRD-PARTY-NOTICES.txt` alongside
+`LICENSE.txt`. Windows builds are unsigned by choice (no Authenticode certificate); the updater
+trusts the Ed25519-signed manifest + HTTPS + SHA-256, not a binary signature. When the pinned
+libmpv archive changes, update `scripts/native-libraries-windows.json`, the pin in
+`.github/workflows/windows.yml` and `.github/workflows/release.yml`, and regenerate the Windows
+notices.
 
 ## Option: LGPL-only FFmpeg + libmpv build (avoid GPL covering the app)
 

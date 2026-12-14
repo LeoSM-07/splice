@@ -38,12 +38,19 @@ use crate::State;
 use rune::Tx;
 
 /// The detached swap-and-relaunch helper, written to the cache and run with `/bin/sh`.
+#[cfg(not(target_os = "windows"))]
 const HELPER: &str = include_str!("../scripts/install-update.sh");
+
+/// The detached swap-and-relaunch helper for Windows, written to the cache and run with
+/// PowerShell (waits for this process to exit, replaces the app files with rollback, relaunches).
+#[cfg(target_os = "windows")]
+const HELPER_PS1: &str = include_str!("../scripts/install-update.ps1");
 
 /// The app this feed serves; a manifest for anything else is refused.
 const APP_ID: &str = "app.splice.desktop";
 /// The Developer ID team releases are signed with. `SPLICE_TEAM_ID` can override it at build
 /// time; an ad-hoc build may migrate to this team once (the first notarized release).
+#[cfg(not(target_os = "windows"))]
 const EXPECTED_TEAM: &str = match option_env!("SPLICE_TEAM_ID") {
     Some(team) => team,
     None => "YMN3MW57X2",
@@ -54,6 +61,9 @@ const MAX_MANIFEST: u64 = 128 * 1024;
 const MAX_SIGNATURE: u64 = 4 * 1024;
 /// No archive of this app should approach this; a larger one fails closed.
 const MAX_ARCHIVE: u64 = 2 * 1024 * 1024 * 1024;
+/// Cap on the unpacked size of a Windows update archive (zip-bomb guard).
+#[cfg(target_os = "windows")]
+const MAX_EXTRACTED: u64 = 512 * 1024 * 1024;
 
 pub const FEED_ENV: &str = "SPLICE_UPDATE_FEED";
 pub const KEY_ENV: &str = "SPLICE_UPDATE_PUBKEY";
@@ -114,10 +124,13 @@ pub enum Check {
 #[derive(Clone, Debug)]
 pub struct Staged {
     pub version: String,
-    /// The verified `.app` in the running bundle's directory (a dot-name beside the install).
+    /// macOS: the verified `.app` staged beside the install. Windows: the unpacked update files.
     pub new_app: PathBuf,
-    /// The `.app` it replaces.
+    /// macOS: the `.app` it replaces. Windows: the install directory to replace files in.
     pub target: PathBuf,
+    /// Windows: the installed `splice.exe` relaunched after the swap.
+    #[cfg(target_os = "windows")]
+    pub exe: PathBuf,
 }
 
 /// The palette's update row, the last check, and a staged update kept across commits.
@@ -166,10 +179,9 @@ pub fn config() -> Result<Config, &'static str> {
     if crate::edition::DEV {
         return Err("updates are off in Splice Dev");
     }
-    // The updater (`.app` bundle swap, `ditto`, `codesign`, `spctl`) is macOS-only for now.
-    // Windows/Linux builds ship without in-app updates: manual downloads for the preview.
-    // TODO(windows): port the manifest check/download + Authenticode/swappable helper.
-    if cfg!(not(target_os = "macos")) {
+    // macOS uses the `.app` bundle swap/`ditto`/`codesign` path; Windows uses the signed
+    // manifest + zip swap helper in this file. Linux builds have no updater yet.
+    if cfg!(not(any(target_os = "macos", target_os = "windows"))) {
         return Err("updates aren't available on this platform yet");
     }
     let feed = setting(FEED_ENV, "SpliceUpdateFeed")
@@ -191,7 +203,12 @@ pub fn enabled() -> bool { config().is_ok() }
 /// A runtime environment variable wins over the bundle's `Info.plist` and the compile-time value.
 fn setting(env: &str, plist_key: &str) -> Option<String> {
     std::env::var(env).ok().filter(|v| !v.trim().is_empty())
-        .or_else(|| plist_string(plist_key))
+        .or_else(|| {
+            #[cfg(not(target_os = "windows"))]
+            { plist_string(plist_key) }
+            #[cfg(target_os = "windows")]
+            { let _ = plist_key; None }
+        })
         .or_else(|| match env {
             FEED_ENV => option_env!("SPLICE_UPDATE_FEED").map(str::to_owned),
             KEY_ENV => option_env!("SPLICE_UPDATE_PUBKEY").map(str::to_owned),
@@ -202,22 +219,34 @@ fn setting(env: &str, plist_key: &str) -> Option<String> {
 
 // ── The running build ─────────────────────────────────────────────────────────────────
 
-/// Reads the version, build stamp and commit from the app bundle; from Cargo when `cargo run`.
+/// Reads the version, build stamp and commit from the app bundle (macOS) or compile-time
+/// constants (Windows); from Cargo when `cargo run`.
 pub fn running() -> Running {
-    let version = plist_string("CFBundleShortVersionString")
-        .or_else(|| Some(env!("CARGO_PKG_VERSION").into()))
-        .and_then(|v| Version::parse(&v))
-        .unwrap_or(Version::ZERO);
-    Running {
-        version,
-        build: plist_string("CFBundleVersion").unwrap_or_default(),
-        commit: plist_string("SpliceGitCommit")
-            .or_else(|| option_env!("SPLICE_GIT_COMMIT").map(str::to_owned))
-            .unwrap_or_default(),
+    #[cfg(target_os = "windows")]
+    {
+        let version = Version::parse(env!("CARGO_PKG_VERSION")).unwrap_or(Version::ZERO);
+        let build = option_env!("SPLICE_BUILD_NUMBER").unwrap_or("").to_owned();
+        let commit = option_env!("SPLICE_GIT_COMMIT").map(str::to_owned).unwrap_or_default();
+        return Running { version, build, commit };
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let version = plist_string("CFBundleShortVersionString")
+            .or_else(|| Some(env!("CARGO_PKG_VERSION").into()))
+            .and_then(|v| Version::parse(&v))
+            .unwrap_or(Version::ZERO);
+        Running {
+            version,
+            build: plist_string("CFBundleVersion").unwrap_or_default(),
+            commit: plist_string("SpliceGitCommit")
+                .or_else(|| option_env!("SPLICE_GIT_COMMIT").map(str::to_owned))
+                .unwrap_or_default(),
+        }
     }
 }
 
 /// The running `.app`, when the executable lives in `Foo.app/Contents/MacOS/`.
+#[cfg(not(target_os = "windows"))]
 fn running_bundle() -> Option<PathBuf> {
     let exe = fs::canonicalize(std::env::current_exe().ok()?).ok()?;
     let macos = exe.parent()?;
@@ -228,14 +257,17 @@ fn running_bundle() -> Option<PathBuf> {
 }
 
 /// `.../Splice.app/Contents/Info.plist` for the running executable, when there is one.
+#[cfg(not(target_os = "windows"))]
 fn bundle_plist() -> Option<PathBuf> {
     Some(running_bundle()?.join("Contents/Info.plist")).filter(|p| p.is_file())
 }
 
 /// A string from the bundle's XML `Info.plist`. The file is generated by the bundle script and
 /// holds only flat strings, so this stays a small lookup rather than a plist dependency.
+#[cfg(not(target_os = "windows"))]
 fn plist_string(key: &str) -> Option<String> { plist_at(&bundle_plist()?, key) }
 
+#[cfg(not(target_os = "windows"))]
 fn plist_at(plist: &Path, key: &str) -> Option<String> {
     let text = fs::read_to_string(plist).ok()?;
     let marker = format!("<key>{key}</key>");
@@ -246,6 +278,7 @@ fn plist_at(plist: &Path, key: &str) -> Option<String> {
     Some(unescape(value[..end].trim()))
 }
 
+#[cfg(not(target_os = "windows"))]
 fn unescape(s: &str) -> String {
     s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")
 }
@@ -349,6 +382,7 @@ struct Manifest {
     build: String,
     #[serde(default)]
     notes_url: Option<String>,
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
     #[serde(default)]
     minimum_system: Option<String>,
     targets: BTreeMap<String, Asset>,
@@ -406,13 +440,14 @@ fn check_manifest_against(
         let shown = if stamp.is_empty() { running.version.to_string() } else { format!("{} ({stamp})", running.version) };
         return Ok(Outcome::Current(shown));
     }
+    #[cfg(target_os = "macos")]
     if let Some(min) = manifest.minimum_system.as_deref()
         && Version::parse(min).is_some_and(|min| macos_version().is_some_and(|os| os < min))
     {
         return Err(format!("this update needs macOS {min}"));
     }
 
-    let (name, asset) = target(&manifest.targets).ok_or("the update has no archive for this Mac")?;
+    let (name, asset) = target(&manifest.targets).ok_or("the update has no archive for this platform")?;
     validate_asset(asset)?;
     if asset.url.starts_with("file://") && !config.feed.starts_with("file://") {
         return Err("the update archive is not served over HTTPS".into());
@@ -425,9 +460,11 @@ fn check_manifest_against(
     }))
 }
 
-/// This Mac's archives, best first: a native build, then a universal one.
+/// This platform's archives, best first: a native build, then a universal one.
 fn targets() -> &'static [&'static str] {
-    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+    if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+        &["windows-x64"]
+    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         &["macos-arm64", "macos-universal"]
     } else if cfg!(target_os = "macos") {
         &["macos-x64", "macos-universal"]
@@ -451,6 +488,7 @@ fn validate_asset(asset: &Asset) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
 fn macos_version() -> Option<Version> {
     let out = std::process::Command::new("/usr/bin/sw_vers").arg("-productVersion").output().ok()?;
     Version::parse(std::str::from_utf8(&out.stdout).ok()?.trim())
@@ -612,6 +650,7 @@ fn restart(s: &mut State, tx: &mut Tx) {
 }
 
 /// Where a verified update may be installed, or why this copy cannot update itself.
+#[cfg(not(target_os = "windows"))]
 fn install_target() -> Result<PathBuf, String> {
     let bundle = running_bundle()
         .ok_or("updates only apply to the app bundle; this development build can't replace itself")?;
@@ -674,6 +713,7 @@ fn safe_name(text: &str) -> String {
 /// Downloads the archive, checks its size and SHA-256, unpacks it, verifies the bundle, and moves
 /// it beside the running app. Nothing here touches the running bundle; on any failure the
 /// attempt's cache directory is removed and the old app stays exactly as it was.
+#[cfg(not(target_os = "windows"))]
 fn download_stage(
     update: &Update,
     target: &Path,
@@ -758,6 +798,7 @@ fn hex_encode(bytes: &[u8]) -> String {
 }
 
 /// `ditto` preserves xattrs and code signatures, and refuses to flatten a bundle.
+#[cfg(not(target_os = "windows"))]
 fn unpack(zip: &Path, into: &Path, bundle: &Path) -> Result<(), String> {
     fs::create_dir_all(into).map_err(|e| format!("couldn't create the staging folder ({e})"))?;
     let status = Command::new("/usr/bin/ditto").arg("-x").arg("-k").arg(zip).arg(into).status()
@@ -774,6 +815,7 @@ fn unpack(zip: &Path, into: &Path, bundle: &Path) -> Result<(), String> {
 
 /// The checks `docs/updates.md` promises: bundle identity and version, a valid code signature,
 /// an acceptable signing team, and Gatekeeper for every Developer ID update.
+#[cfg(not(target_os = "windows"))]
 fn verify(bundle: &Path, update: &Update, running: &Path) -> Result<(), String> {
     let plist = bundle.join("Contents/Info.plist");
     let plist_err = || "the update has no readable Info.plist".to_owned();
@@ -827,8 +869,10 @@ fn verify(bundle: &Path, update: &Update, running: &Path) -> Result<(), String> 
 /// `spctl` lives in `/usr/sbin`, not `/usr/bin`; use the real path and keep "couldn't run the
 /// check" distinct from "Gatekeeper rejected the bundle" so a missing tool can't masquerade as a
 /// policy failure.
+#[cfg(not(target_os = "windows"))]
 const SPCTL: &str = "/usr/sbin/spctl";
 
+#[cfg(not(target_os = "windows"))]
 fn gatekeeper_assess(program: &Path, bundle: &Path) -> Result<(), String> {
     let out = Command::new(program)
         .args(["--assess", "--type", "execute", "--verbose=4"]).arg(bundle)
@@ -848,12 +892,14 @@ fn gatekeeper_assess(program: &Path, bundle: &Path) -> Result<(), String> {
 /// Developer ID team, which is how the first notarized release reaches existing installs. The
 /// reverse, or a move between teams, is never allowed: a team-signed app cannot be downgraded to
 /// an unsigned one. The manifest's Ed25519 signature remains the root of trust either way.
+#[cfg(not(target_os = "windows"))]
 fn team_change_allowed(running: Option<&str>, update: Option<&str>) -> bool {
     if running == update { return true; }
     matches!((running, update), (None, Some(team)) if team == EXPECTED_TEAM)
 }
 
 /// The Developer ID team that signed `app`, or `None` for an ad-hoc build.
+#[cfg(not(target_os = "windows"))]
 fn team_id(app: &Path) -> Option<String> {
     let out = Command::new("/usr/bin/codesign")
         .args(["-dv", "--verbose=4"]).arg(app)
@@ -866,6 +912,7 @@ fn team_id(app: &Path) -> Option<String> {
 
 /// Moves the verified bundle into the install's directory under a dot-name, so the helper's
 /// final two renames happen on one volume and a failed swap can be rolled back.
+#[cfg(not(target_os = "windows"))]
 fn prepare(bundle: &Path, target: &Path) -> Result<PathBuf, String> {
     let parent = target.parent().ok_or("the app has no install folder")?;
     let name = target.file_name().ok_or("the app has no bundle name")?;
@@ -897,6 +944,7 @@ fn prepare(bundle: &Path, target: &Path) -> Result<PathBuf, String> {
 }
 
 /// Writes the helper and starts it detached; it waits for this pid, then swaps and relaunches.
+#[cfg(not(target_os = "windows"))]
 fn spawn_helper(staged: &Staged) -> Result<(), String> {
     let dir = cache_root().join("helper");
     fs::create_dir_all(&dir).map_err(|e| format!("couldn't create the update folder ({e})"))?;
@@ -912,6 +960,170 @@ fn spawn_helper(staged: &Staged) -> Result<(), String> {
         .arg(&log)
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
         .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("couldn't start the install helper ({e})"))
+}
+
+
+// ── Windows apply: per-user install directory, zip staging, PowerShell swap helper ─────────
+
+#[cfg(target_os = "windows")]
+fn install_target() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("couldn't locate splice.exe ({e})"))?;
+    let dir = exe
+        .parent()
+        .ok_or("splice.exe has no install folder")?
+        .to_path_buf();
+    let probe = dir.join(format!(".splice-write-test-{}", std::process::id()));
+    match fs::OpenOptions::new().write(true).create_new(true).open(&probe) {
+        Ok(file) => {
+            drop(file);
+            let _ = fs::remove_file(&probe);
+        }
+        Err(e) => {
+            return Err(format!(
+                "Splice can't update itself in {} ({e}); move it to a writable folder such as %LOCALAPPDATA%\\Programs\\Splice",
+                dir.display()
+            ));
+        }
+    }
+    Ok(dir)
+}
+
+/// Windows staging: download the signed-feed archive, verify its SHA-256 against the manifest,
+/// unpack it into the local update cache and check it contains the app files. Releases are
+/// unsigned (no Authenticode), so the trust root is the Ed25519-signed manifest over HTTPS plus
+/// the archive's SHA-256.
+#[cfg(target_os = "windows")]
+fn download_stage(
+    update: &Update,
+    target: &Path,
+    mut progress: impl FnMut(u64, u64),
+) -> Result<Staged, String> {
+    let dir = cache_root().join(format!("{}-{}", safe_name(&update.version), safe_name(&update.build)));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).map_err(|e| format!("couldn't create the update folder ({e})"))?;
+    let zip = dir.join("update.zip");
+    let unpacked = dir.join("unpacked");
+    let result = (|| {
+        download_archive(&update.target, &zip, &mut progress)?;
+        unpack_zip(&zip, &unpacked)?;
+        let _ = fs::remove_file(&zip);
+        let exe = target.join("splice.exe");
+        if !unpacked.join("splice.exe").is_file() {
+            return Err("the update archive has no splice.exe".into());
+        }
+        if !unpacked.join("libmpv-2.dll").is_file() {
+            return Err("the update archive has no libmpv-2.dll".into());
+        }
+        Ok(Staged {
+            version: update.version.clone(),
+            new_app: unpacked.clone(),
+            target: target.to_path_buf(),
+            exe,
+        })
+    })();
+    if result.is_err() {
+        // Leave nothing of a failed attempt behind; a successful staged folder is kept for the
+        // helper (and removed by it after a successful swap).
+        let _ = fs::remove_dir_all(&dir);
+    }
+    result
+}
+
+#[cfg(target_os = "windows")]
+fn unpack_zip(zip_path: &Path, into: &Path) -> Result<(), String> {
+    let file = fs::File::open(zip_path)
+        .map_err(|e| format!("couldn't open the update archive ({e})"))?;
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|e| format!("the update archive isn't a valid zip ({e})"))?;
+    fs::create_dir_all(into)
+        .map_err(|e| format!("couldn't create the staging folder ({e})"))?;
+    let mut total: u64 = 0;
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| format!("couldn't read the update archive ({e})"))?;
+        let Some(rel) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
+            return Err("the update archive contains an unsafe path".into());
+        };
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        // Never follow symlinks out of the staging directory; ship regular files/dirs only.
+        if entry
+            .unix_mode()
+            .is_some_and(|m| m & 0o170000 == 0o120000)
+        {
+            return Err("the update archive contains a symlink".into());
+        }
+        let out = into.join(&rel);
+        if entry.is_dir() {
+            fs::create_dir_all(&out)
+                .map_err(|e| format!("couldn't create the staging folder ({e})"))?;
+        } else {
+            total = total.saturating_add(entry.size());
+            if total > MAX_EXTRACTED {
+                return Err("the update archive unpacks to too much data".into());
+            }
+            if let Some(parent) = out.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("couldn't create the staging folder ({e})"))?;
+            }
+            let mut dst = fs::File::create(&out)
+                .map_err(|e| format!("couldn't write the update file ({e})"))?;
+            std::io::copy(&mut entry, &mut dst)
+                .map_err(|e| format!("couldn't unpack the update archive ({e})"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Writes the PowerShell helper and starts it detached, hidden. It waits for this process to
+/// exit, replaces the app files in the install folder with rollback on failure, and relaunches.
+#[cfg(target_os = "windows")]
+fn spawn_helper(staged: &Staged) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let dir = cache_root().join("helper");
+    fs::create_dir_all(&dir).map_err(|e| format!("couldn't create the update folder ({e})"))?;
+    let pid = std::process::id();
+    let script = dir.join(format!("install-{pid}.ps1"));
+    let log = dir.join(format!("install-{pid}.log"));
+    fs::write(&script, HELPER_PS1).map_err(|e| format!("couldn't write the install helper ({e})"))?;
+    let exe_name = staged
+        .exe
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("splice.exe")
+        .to_owned();
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-WindowStyle",
+        "Hidden",
+        "-File",
+    ])
+    .arg(&script)
+    .arg("-ProcessId")
+    .arg(pid.to_string())
+    .arg("-InstallDir")
+    .arg(&staged.target)
+    .arg("-StagedDir")
+    .arg(&staged.new_app)
+    .arg("-ExeName")
+    .arg(exe_name)
+    .arg("-LogPath")
+    .arg(&log)
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
+    .creation_flags(CREATE_NO_WINDOW);
+    cmd.spawn()
         .map(|_| ())
         .map_err(|e| format!("couldn't start the install helper ({e})"))
 }
@@ -949,6 +1161,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(target_os = "windows"))]
     fn gatekeeper_convenience_reports_spawn_failures_distinctly() {
         let err = gatekeeper_assess(Path::new("/no/such/spctl"), Path::new("/tmp")).unwrap_err();
         assert!(err.contains("couldn't run the Gatekeeper check"), "{err}");
@@ -958,6 +1171,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(target_os = "windows"))]
     fn a_developer_id_staged_bundle_passes_verification() {
         // Network/artefact-gated check against a real extracted release bundle:
         // SPLICE_UPDATE_TEST_BUNDLE=/tmp/gk-test/unpacked/Splice.app \
@@ -975,6 +1189,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(target_os = "windows"))]
     fn signing_team_migration_is_one_way() {
         // Same team, and two ad-hoc builds, are fine.
         assert!(team_change_allowed(Some(EXPECTED_TEAM), Some(EXPECTED_TEAM)));
@@ -989,18 +1204,24 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "macos")]
     fn a_target_is_chosen_and_validated() {
+        let Some(first) = targets().first().copied() else { return; };
         let mut assets = BTreeMap::new();
-        assets.insert("macos-arm64".to_owned(), Asset {
+        assets.insert(first.to_owned(), Asset {
             url: "https://example.com/app.zip".into(),
             size: 10,
             sha256: "a".repeat(64),
         });
         assert!(target(&assets).is_some());
-        assert!(validate_asset(&assets["macos-arm64"]).is_ok());
+        assert!(validate_asset(&assets[first]).is_ok());
         let bad = Asset { url: "http://example.com/app.zip".into(), size: 10, sha256: "a".repeat(64) };
         assert!(validate_asset(&bad).is_err());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_selects_the_windows_x64_target() {
+        assert_eq!(targets(), &["windows-x64"]);
     }
 
     #[test]

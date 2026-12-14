@@ -1,10 +1,11 @@
 //! The third-party notices shown in the About dialog and shipped with the app.
 //!
 //! `scripts/notices.py` generates one complete plain-text notice document per edition
-//! from Cargo.lock, the actual crate sources, the pinned Homebrew native inventory and
-//! the full licence texts. Each edition embeds only its own document (desktop includes
-//! the bundled playback libraries; web includes hls.js; both include their crates) and
-//! the exact same file ships in the bundle / web output.
+//! from Cargo.lock, the actual crate sources, the pinned native inventories (Homebrew
+//! for macOS, the pinned libmpv-2.dll build for Windows) and the full licence texts.
+//! Each edition embeds only its own document (macOS/Windows include the bundled playback
+//! libraries; web includes hls.js; all include their crates) and the exact same file
+//! ships in the bundle / web output.
 //!
 //! The dialog does not show the raw markdown-ish file: [`blocks`] parses it once into
 //! structured headings, prose paragraphs, component entries, lists and verbatim licence
@@ -16,7 +17,9 @@ use std::sync::OnceLock;
 pub const TEXT: &str = include_str!("../THIRD-PARTY-NOTICES.web.txt");
 #[cfg(target_os = "ios")]
 pub const TEXT: &str = include_str!("../THIRD-PARTY-NOTICES.ios.txt");
-#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+#[cfg(all(not(target_arch = "wasm32"), target_os = "windows"))]
+pub const TEXT: &str = include_str!("../THIRD-PARTY-NOTICES.windows.txt");
+#[cfg(all(not(target_arch = "wasm32"), not(target_os = "ios"), not(target_os = "windows")))]
 pub const TEXT: &str = include_str!("../THIRD-PARTY-NOTICES.txt");
 
 /// Where the web edition serves the same document as a plain text file.

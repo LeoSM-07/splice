@@ -41,8 +41,10 @@ objc2-media-player = { version = "0.3", default-features = false, features = ["s
 # (Cargo.lock), so Cargo reuses the same crates. The mpv DLL is imported by name with
 # `kind = "raw-dylib"` in `src/mpv/ffi.rs`, so no import library is needed at build time.
 [target.'cfg(target_os = "windows")'.dependencies]
-windows = { version = "0.62", features = ["Foundation", "Media", "Security_Cryptography", "Storage_Streams", "Win32_Foundation", "Win32_System_WinRT"] }
+windows = { version = "0.62", features = ["Foundation", "Media", "Security_Cryptography", "Storage_Streams", "Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Security", "Win32_System_WinRT", "Win32_UI_Shell"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Power", "Win32_System_Time", "Win32_UI_WindowsAndMessaging"] }
+# In-process zip extraction for the Windows self-updater (portable zip updates).
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 # UIKit bridges: the native tab bar and the AVKit player both message UIKit through objc2, with
 # versions matching Rune's own objc2 stack so Cargo reuses the same crates. `rune-core` is Rune's

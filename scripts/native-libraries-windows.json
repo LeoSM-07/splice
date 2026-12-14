@@ -1,0 +1,24 @@
+{
+  "source": "Pinned Windows x64 libmpv development archive from shinchiro/mpv-winbuild-cmake (tag 20261210, mpv git afd386480c), used by .github/workflows/windows.yml and the release Windows build job. Update this file whenever the pinned build changes.",
+  "components": [
+    {
+      "name": "libmpv-2.dll (mpv with FFmpeg and playback libraries)",
+      "version": "mpv git afd386480c (shinchiro winbuild 20261210, windows-x64)",
+      "license": "GPL-2.0-or-later AND LGPL-2.1-or-later AND GPL-3.0-or-later",
+      "copyright": [
+        "Copyright (c) 2000-2026 mpv/MPlayer/mplayer2 projects",
+        "Copyright (c) 2000-2026 the FFmpeg developers and contributors",
+        "Copyright (c) shinchiro/mpv-winbuild-cmake contributors"
+      ],
+      "files": [
+        "libmpv-2.dll"
+      ],
+      "description": "libmpv playback library for Windows: mpv with its D3D11 render backend and WASAPI audio, statically bundling FFmpeg and the other playback libraries from the pinned mpv-winbuild-cmake build. Links only Windows system DLLs (d3d11, dxgi, user32, etc.), which are part of the operating system and not redistributed.",
+      "source": "https://github.com/shinchiro/mpv-winbuild-cmake/releases/tag/20261210 (mpv-dev-x86_64-20261210-git-afd386480c.7z; SHA-256 9f7cb0c52e4e1297aa5ab2e33fe59273b81646a8d93b9361042d8d4c875d3af5); upstream mpv https://github.com/mpv-player/mpv/tree/afd386480c; FFmpeg source https://ffmpeg.org/download.html (pinned snapshot in mpv-winbuild-cmake at tag 20261210)",
+      "notes": "The archive is extracted unmodified and libmpv-2.dll is copied beside splice.exe by scripts/bundle-windows.ps1. The shinchiro build uses GPL-enabled FFmpeg and dependencies; Splice dynamically links libmpv-2.dll under lgpl/gpl terms for mpv/FFmpeg. Corresponding source is available from the upstream URLs and the build repository at the pinned tag.",
+      "upstream_url": "https://github.com/shinchiro/mpv-winbuild-cmake/tree/20261210",
+      "source_url": "https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/20261210/mpv-dev-x86_64-20261210-git-afd386480c.7z",
+      "source_sha256": "9f7cb0c52e4e1297aa5ab2e33fe59273b81646a8d93b9361042d8d4c875d3af5"
+    }
+  ]
+}
