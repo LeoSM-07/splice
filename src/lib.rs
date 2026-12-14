@@ -1334,7 +1334,9 @@ pub fn palette_query_changed(s: &mut State) {
 
 /// `poll`: a search answer landed, or a notice's timer came due.
 fn poll(s: &mut State, _: f64, tx: &mut rune::Tx) -> bool {
-    let changed = toast::tick(s, tx);
+    // The toast's own deadlines and the player's speed pill both expire on the app clock.
+    let mut changed = toast::tick(s, tx);
+    changed |= playback::tick(s, tx);
     let Some((term, result)) = s.search.take() else { return changed };
     // A search that couldn't reach the server is an outage noticed immediately: the shell swaps
     // to Downloads (and either search closes) on the same animated commit.

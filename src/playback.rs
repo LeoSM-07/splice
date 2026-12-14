@@ -5,7 +5,7 @@ use crate::api::{self, Playback};
 use crate::mpv::{self, Event, Snapshot};
 use crate::player_api::{self as papi, Meta, QueueEp};
 use crate::State;
-use rune::{Key, KeyEvent, NativeSurface, Tx};
+use rune::{Key, KeyEvent, NativeSurface, Tx, WakeKey};
 use serde_json::json;
 use std::time::{Duration, Instant};
 
@@ -36,6 +36,9 @@ pub struct Playing {
     pub hover: Option<(f32, f32)>,
     /// Where a drag on the seek bar is: (x, bar width).
     pub drag: Option<(f32, f32)>,
+    /// The speed pill: the speed it announced and when it was last pressed. It leaves itself
+    /// after [`SPEED_NOTICE`].
+    pub speed_notice: Option<(f64, Instant)>,
     last_scrub_seek: Instant,
     /// Trickplay sheets asked for, oldest first (a few are kept decoded).
     sheets: Vec<String>,
@@ -194,7 +197,7 @@ fn start(
         snap: Snapshot { paused: false, speed: 1.0, volume: 100.0, ..Default::default() },
         error: None, scrub: None, vol_scrub: None, active: Instant::now(), full_screen: false,
         meta: None, favorite: false, queue: Vec::new(), queue_open: false, hover: None, drag: None,
-        last_scrub_seek: Instant::now(), sheets: Vec::new(),
+        speed_notice: None, last_scrub_seek: Instant::now(), sheets: Vec::new(),
         started: false, last_report: Instant::now(), last_paused: false, local: local.is_some(),
         transcode: false, quality: cap.bits,
     });
@@ -592,6 +595,8 @@ pub fn set_speed(s: &mut State, v: f64) {
         let v = (v * 100.0).round() / 100.0;
         let v = v.clamp(0.5, 3.0);
         p.snap.speed = v;
+        // Announce it in the video's corner; pressing again restarts the pill's timer.
+        p.speed_notice = Some((v, Instant::now()));
         if let Some(m) = &p.player { m.set("speed", &format!("{v}")); }
     })
 }
@@ -603,6 +608,30 @@ pub fn set_track(s: &mut State, kind: &str, id: &str) {
 pub fn poke(s: &mut State) {
     if let Some(p) = s.playing.as_mut() { p.active = Instant::now(); }
 }
+
+/// How long the speed pill stays up after a speed key before it fades away.
+const SPEED_NOTICE: Duration = Duration::from_millis(750);
+/// One key for the pill's expiry wake, so each press replaces the pending deadline.
+const SPEED_WAKE: WakeKey = WakeKey::new(0x7370_6c69_6365_7370);
+
+/// Runs on every `poll`: retires the speed pill once its time is up (its exit transition fades
+/// it out on the animated commit) and asks the runtime for a wake at that deadline while it is
+/// still up. `set_speed` moves the deadline, so pressing again restarts the timer; the next
+/// poll re-arms the same key.
+pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
+    let Some(p) = s.playing.as_mut() else { return false };
+    let Some((_, shown)) = p.speed_notice else { return false };
+    let now = Instant::now();
+    let due = shown + SPEED_NOTICE;
+    if now >= due {
+        p.speed_notice = None;
+        tx.animated();
+        return true;
+    }
+    tx.wake_after_key(SPEED_WAKE, due - now);
+    false
+}
+
 pub fn toggle_full_screen(s: &mut State, tx: &mut Tx) {
     with(s, |p| { p.full_screen = !p.full_screen; tx.set_full_screen(p.full_screen) })
 }
