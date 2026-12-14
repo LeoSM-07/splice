@@ -232,6 +232,38 @@ def episodes(series):
 ALL_EPISODES = {s["Id"]: episodes(s["Id"]) for s in SERIES}
 EPISODE_IDS = {e["Id"] for eps in ALL_EPISODES.values() for e in eps}
 
+# ── Media segments (intro / recap / credits) ──────────────────────────────────────────────
+# Jellyfin 10.10+ `/MediaSegments/{itemId}` data for the sample items. Every episode except
+# Andor's gets an intro (20–45 s) and credits (270–300 s, the clip is five minutes); Severance's
+# pilot also opens with a recap, and two movies get credits only ("Skip Credits", no next
+# episode). Andor's episodes exercise the older Intro Skipper plugin fallback instead: its
+# MediaSegments 404, `/Episode/{id}/IntroTimestamps` answers for the first, and the newer
+# `/IntroSkipper/Segments` route for the second. The third (and most movies) have nothing.
+def media_segments():
+    segs = {}
+    for sid, eps in ALL_EPISODES.items():
+        if sid == "s3":
+            continue
+        for e in eps:
+            out = []
+            if sid == "s1" and e.get("IndexNumber") == 1:
+                out.append(("Recap", 2.0, 14.0))
+            out.append(("Intro", 20.0, 45.0))
+            out.append(("Outro", 270.0, 300.0))
+            segs[e["Id"]] = out
+    segs["m1"] = [("Outro", 280.0, 300.0)]
+    segs["m2"] = [("Outro", 285.0, 300.0)]
+    return segs
+
+SEGMENTS = media_segments()
+# The legacy plugin's /Episode/{id}/IntroTimestamps answer (seconds, as the old plugin sent).
+LEGACY_INTRO = {"s3-1-1": {"Valid": True, "IntroStart": 20.0, "IntroEnd": 45.0, "CreditsStart": 270.0}}
+# The newer plugin's /IntroSkipper/Segments answer (mixed seconds here).
+PLUGIN_SEGMENTS = {"s3-1-2": {"Items": [
+    {"Type": "Intro", "Start": 20.0, "End": 45.0},
+    {"Type": "Outro", "Start": 270.0, "End": 300.0},
+]}}
+
 def series_item(series_id):
     return next((s for s in SERIES if s["Id"] == series_id), None)
 
@@ -758,6 +790,17 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_empty()
         return self.send_json({})
 
+    def send_segments(self, item_id):
+        """Jellyfin 10.10+ MediaSegments for one item; Andor 404s so the plugin fallback runs."""
+        if item_id.startswith("s3-"):
+            return self.send_json({}, 404)
+        items = [{
+            "Id": f"{item_id}-seg-{n}", "ItemId": item_id, "Type": kind,
+            "StartTicks": int(start * 10_000_000), "EndTicks": int(end * 10_000_000),
+        } for n, (kind, start, end) in enumerate(SEGMENTS.get(item_id, []))]
+        print(f"MediaSegments {item_id}: {[i['Type'] for i in items]}", flush=True)
+        return self.send_json({"Items": items, "TotalRecordCount": len(items)})
+
     def do_GET(self):
         parsed = urlparse(self.path)
         path, query = parsed.path, parse_qs(parsed.query)
@@ -792,6 +835,25 @@ class Handler(BaseHTTPRequestHandler):
             if not term:
                 hits = MOVIES + SERIES
             return self.send_json({"Items": uds(hits[:24]), "TotalRecordCount": len(hits)})
+        m = re.match(r"^/MediaSegments/([^/]+)$", path)
+        if m:
+            return self.send_segments(m.group(1))
+        m = re.match(r"^/Items/([^/]+)/MediaSegments$", path)
+        if m:
+            return self.send_segments(m.group(1))
+        if path == "/IntroSkipper/Segments":
+            iid = (query.get("itemId") or [None])[0]
+            if iid in PLUGIN_SEGMENTS:
+                return self.send_json(PLUGIN_SEGMENTS[iid])
+            return self.send_json({}, 404)
+        m = re.match(r"^/Episode/([^/]+)/IntroTimestamps$", path)
+        if m:
+            iid = m.group(1)
+            if iid in LEGACY_INTRO:
+                return self.send_json({"EpisodeId": iid, **LEGACY_INTRO[iid]})
+            if iid.startswith("s3-"):
+                return self.send_json({"EpisodeId": iid, "Valid": False})
+            return self.send_json({}, 404)
         m = re.match(r"^/Items/([^/]+)/Similar$", path)
         if m:
             return self.send_json({"Items": uds(MOVIES[:6]), "TotalRecordCount": 6})

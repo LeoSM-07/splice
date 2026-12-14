@@ -6,6 +6,7 @@ use crate::audio_modes::{self, Mode, Modes};
 use crate::mpv::{self, Event, Snapshot};
 use crate::player_api::{self as papi, Meta, QueueEp};
 use crate::player_state::{self as pstate, Notice, TranscodeState};
+use crate::skip_segments as seg;
 use crate::State;
 use rune::time::Instant;
 use rune::{Key, KeyEvent, NativeSurface, Tx, WakeKey};
@@ -64,6 +65,8 @@ pub struct Playing {
     pub quality: u32,
     /// The server's subtitle delivery has been applied (external tracks added, pick selected).
     subs_applied: bool,
+    /// Media segments (Labs): Skip Intro / Recap / Credits and the next-episode countdown.
+    pub skip: seg::Skip,
 }
 
 impl Playing {
@@ -124,6 +127,11 @@ pub struct Prefs {
     pub dialogue_boost: bool,
     /// Labs audio modes: compression + loudness normalisation.
     pub night_mode: bool,
+    /// Labs (skip segments): jump over intros / recaps on their own.
+    pub auto_skip_intro: bool,
+    pub auto_skip_recap: bool,
+    /// Labs: play the next episode when an episode's credits segment starts (after a countdown).
+    pub play_next_on_credits: bool,
 }
 
 impl Default for Prefs {
@@ -131,6 +139,7 @@ impl Default for Prefs {
         Prefs {
             skip_back: 10, skip_forward: 30, sub_scale: 1.0, sub_pos: 100, quality: 0,
             dialogue_boost: false, night_mode: false,
+            auto_skip_intro: false, auto_skip_recap: false, play_next_on_credits: true,
         }
     }
 }
@@ -240,16 +249,17 @@ static INSTANCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 
 /// Plays `item_id` from `resume` seconds: from its download when there is one.
 pub fn play(s: &mut State, item_id: String, title: String, subtitle: String, resume: f64) {
-    start(s, item_id, title, subtitle, resume, None, None, None);
+    start(s, item_id, title, subtitle, resume, None, None, None, None);
 }
 
 /// [`play`], asking for a particular subtitle stream up front (headless tests).
 pub fn play_sub(s: &mut State, item_id: String, title: String, subtitle: String, resume: f64, sub: i64) {
-    start(s, item_id, title, subtitle, resume, None, Some(sub), None);
+    start(s, item_id, title, subtitle, resume, None, Some(sub), None, None);
 }
 
 /// [`play`], carrying what the player already knew — the selected audio/subtitle stream indices
-/// and the media source — across a restart (a quality change).
+/// and the media source — across a restart (a quality change). `seed` holds the prefetched
+/// segments of the episode being jumped to (Labs: skip segments), so it isn't fetched again.
 fn start(
     s: &mut State,
     item_id: String,
@@ -259,6 +269,7 @@ fn start(
     audio: Option<i64>,
     sub: Option<i64>,
     source: Option<String>,
+    seed: Option<Vec<seg::Segment>>,
 ) {
     if s.playing.is_some() { stop(s, None); }
     let Some(session) = s.session.clone() else { return };
@@ -268,6 +279,9 @@ fn start(
     let surface = NativeSurface::new();
     if let Some(w) = &s.waker { surface.set_waker(w.clone()); }
     let instance = INSTANCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let lab = seg::enabled(s);
+    let seeded = seed.is_some();
+    let skip = seed.map(seg::Skip::seeded).unwrap_or_default();
     s.playing = Some(Playing {
         instance, item_id: item_id.clone(), title, subtitle, resume, surface, player: None, pb: None,
         snap: Snapshot { paused: false, speed: 1.0, volume: 100.0, ..Default::default() },
@@ -277,9 +291,10 @@ fn start(
         transcode_state: TranscodeState::default(), audio_af: String::new(),
         last_scrub_seek: Instant::now(), sheets: Vec::new(),
         started: false, last_report: Instant::now(), last_paused: false, local: local.is_some(),
-        transcode: false, quality: cap.bits, subs_applied: false,
+        transcode: false, quality: cap.bits, subs_applied: false, skip,
     });
-    load_meta(s, instance, item_id.clone());
+    if lab && !seeded { load_segments(s, instance, item_id.clone()); }
+    load_meta(s, instance, item_id.clone(), lab);
     if let Some((path, media_source_id, subs)) = local {
         if api::env_os("SPLICE_DEBUG").is_some() { eprintln!("splice: playing from disk {path}"); }
         let pb = Playback {
@@ -327,7 +342,7 @@ pub fn set_quality(s: &mut State, bits: u32) {
     let (audio, sub) = picks(p);
     let source = p.pb.as_ref().map(|pb| pb.media_source_id.clone());
     if api::env_os("SPLICE_DEBUG").is_some() { eprintln!("splice: quality {} at {at:.1}s", quality(bits).name); }
-    start(s, item_id, title, subtitle, at, audio, sub, source);
+    start(s, item_id, title, subtitle, at, audio, sub, source, None);
     if let Some(n) = s.playing.as_mut() {
         n.queue = queue;
         n.queue_open = open;
@@ -561,8 +576,22 @@ fn begin(s: &mut State, instance: u64, r: Result<Playback, String>, sub_files: V
 }
 
 
+/// Labs: fetches the item's media segments once, as playback starts.
+fn load_segments(s: &mut State, instance: u64, item_id: String) {
+    let (Some(session), Some(h)) = (s.session.clone(), s.handle.clone()) else { return };
+    std::thread::spawn(move || {
+        let segs = seg::fetch(&session, &item_id, 0.0);
+        if api::env_os("SPLICE_DEBUG").is_some() { eprintln!("splice: segments {item_id}: {segs:?}"); }
+        let _ = h.update(move |s, _| {
+            let Some(p) = s.playing.as_mut().filter(|p| p.instance == instance) else { return };
+            p.skip.set_segments(segs);
+            skip_observe(s);
+        });
+    });
+}
+
 /// Fetches the item's favourite flag, chapters and trickplay, then the series' episodes.
-fn load_meta(s: &mut State, instance: u64, item_id: String) {
+fn load_meta(s: &mut State, instance: u64, item_id: String, lab: bool) {
     let (Some(session), Some(h)) = (s.session.clone(), s.handle.clone()) else { return };
     std::thread::spawn(move || {
         let meta = match papi::meta(&session, &item_id) {
@@ -577,12 +606,31 @@ fn load_meta(s: &mut State, instance: u64, item_id: String) {
         });
         let Some(series) = series else { return };
         match papi::series_episodes(&session, &series) {
-            Ok(eps) => h.update(move |s, _| {
-                let urls: Vec<String> = eps.iter().filter_map(|e| s.still_url_w(e.still.as_ref(), 120.0)).collect();
-                s.request_images(urls, crate::images::TIER_BACKGROUND);
-                let Some(p) = s.playing.as_mut().filter(|p| p.instance == instance) else { return };
-                if p.queue != eps { p.queue = eps; }
-            }),
+            Ok(eps) => {
+                // Labs: prefetch the next queued episode's segments while this one plays.
+                let next = lab.then(|| {
+                    eps.iter().position(|e| e.id == item_id).and_then(|i| eps.get(i + 1)).cloned()
+                }).flatten();
+                if let Some(ep) = next {
+                    let segs = seg::fetch(&session, &ep.id, 0.0);
+                    if api::env_os("SPLICE_DEBUG").is_some() { eprintln!("splice: next segments {}: {segs:?}", ep.id); }
+                    let h2 = h.clone();
+                    let _ = h2.update(move |s, _| {
+                        let Some(p) = s.playing.as_mut().filter(|p| p.instance == instance) else { return };
+                        p.skip.prefetch(ep.id.clone(), segs);
+                    });
+                }
+                h.update(move |s, _| {
+                    let urls: Vec<String> = eps.iter().filter_map(|e| s.still_url_w(e.still.as_ref(), 120.0)).collect();
+                    s.request_images(urls, crate::images::TIER_BACKGROUND);
+                    {
+                        let Some(p) = s.playing.as_mut().filter(|p| p.instance == instance) else { return };
+                        if p.queue != eps { p.queue = eps; }
+                    }
+                    // The queue just arrived: the credits may now know there's a next episode.
+                    if lab { skip_observe(s); }
+                });
+            }
             Err(e) => eprintln!("splice: series episodes: {e}"),
         }
     });
@@ -590,12 +638,17 @@ fn load_meta(s: &mut State, instance: u64, item_id: String) {
 
 /// Plays another episode of the queue, keeping the queue, its panel and full screen.
 pub fn jump(s: &mut State, id: &str) {
-    let Some(p) = s.playing.as_ref() else { return };
-    let Some(ep) = p.queue.iter().find(|e| e.id == id).cloned() else { return };
-    if ep.id == p.item_id { return; }
-    let (queue, open, full, title) = (p.queue.clone(), p.queue_open, p.full_screen, p.title.clone());
+    let lab = seg::enabled(s);
+    let found = {
+        let Some(p) = s.playing.as_mut() else { return };
+        if p.item_id == id { return; }
+        let Some(ep) = p.queue.iter().find(|e| e.id == id).cloned() else { return };
+        let seed = if lab { p.skip.take_prefetched(&ep.id) } else { None };
+        Some((ep, p.queue.clone(), p.queue_open, p.full_screen, p.title.clone(), seed))
+    };
+    let Some((ep, queue, open, full, title, seed)) = found else { return };
     let resume = if ep.played { 0.0 } else { ep.resume };
-    play(s, ep.id.clone(), title, ep.title.clone(), resume);
+    start(s, ep.id.clone(), title, ep.title.clone(), resume, None, None, None, seed);
     if let Some(n) = s.playing.as_mut() {
         n.queue = queue;
         n.queue_open = open;
@@ -704,12 +757,14 @@ fn on_event(s: &mut State, instance: u64, ev: Event, tx: &mut Tx) {
                 None
             };
             if let Some((path, event)) = what { report(s, path, event); }
+            skip_observe(s);
         }
         Event::Seeked(snap) => {
             p.snap = snap;
             maybe_apply_subtitles(p);
             apply_audio_modes(p, &prefs(), lab);
             if p.started { report(s, "Playing/Progress", Some("timeupdate")); }
+            skip_observe(s);
         }
         Event::Ended { eof: true, .. } => {
             if p.snap.duration > 0.0 { p.snap.time = p.snap.duration; }
@@ -951,28 +1006,48 @@ const SPEED_WAKE: WakeKey = WakeKey::new(0x7370_6c69_6365_7370);
 const SUB_WAKE: WakeKey = WakeKey::new(0x7375_6274_6974_6c65);
 const MODE_WAKE: WakeKey = WakeKey::new(0x6175_6469_6f6d_6f64);
 const TRANSCODE_WAKE: WakeKey = WakeKey::new(0x7472_616e_7363_6f64);
+/// The skip prompt's fade deadline and the next-episode countdown's redraw wake.
+const SKIP_WAKE: WakeKey = WakeKey::new(0x736b_6970_7365_6773);
 
 /// Runs on every `poll`: keeps the audio filters in step with the Labs flag (clearing `af` when
 /// the lab is switched off), retires the speed, subtitles and audio-mode pills once their time
-/// is up (their exit transitions fade out on the animated commit), asks the runtime for wakes at
-/// those deadlines, and polls the live transcode session only while its card is open.
+/// is up (their exit transitions fade out on the animated commit), advances the skip prompt's
+/// fade and next-episode countdown, asks the runtime for wakes at those deadlines, and polls the
+/// live transcode session only while its card is open.
 pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
-    let lab = crate::labs::enabled(s, crate::labs::Lab::AudioModes);
-    let Some(p) = s.playing.as_mut() else { return false };
-    apply_audio_modes(p, &prefs(), lab);
+    let audio_lab = crate::labs::enabled(s, crate::labs::Lab::AudioModes);
+    let lab = seg::enabled(s);
     let now = Instant::now();
     let mut changed = false;
-    let (speed_left, speed_retired) = pstate::tick_notice(&mut p.speed_notice, pstate::SPEED_NOTICE, now);
-    if speed_retired { changed = true; } else if let Some(d) = speed_left { tx.wake_after_key(SPEED_WAKE, d); }
-    let (sub_left, sub_retired) = pstate::tick_notice(&mut p.sub_notice, pstate::SUB_NOTICE, now);
-    if sub_retired { changed = true; } else if let Some(d) = sub_left { tx.wake_after_key(SUB_WAKE, d); }
-    let (mode_left, mode_retired) = pstate::tick_notice(&mut p.mode_notice, pstate::MODE_NOTICE, now);
-    if mode_retired { changed = true; } else if let Some(d) = mode_left { tx.wake_after_key(MODE_WAKE, d); }
-    let poll_now = p.transcode_state.poll_due(now);
-    if p.transcode_state.open && !p.transcode_state.in_flight && !poll_now
-        && let Some(due) = p.transcode_state.polled.map(|t| t + pstate::TRANSCODE_POLL)
-    {
-        tx.wake_after_key(TRANSCODE_WAKE, due.saturating_duration_since(now));
+    let mut next = false;
+    let mut skip_wake = None;
+    let mut poll_now = false;
+    if let Some(p) = s.playing.as_mut() {
+        apply_audio_modes(p, &prefs(), audio_lab);
+        let (speed_left, speed_retired) = pstate::tick_notice(&mut p.speed_notice, pstate::SPEED_NOTICE, now);
+        if speed_retired { changed = true; } else if let Some(d) = speed_left { tx.wake_after_key(SPEED_WAKE, d); }
+        let (sub_left, sub_retired) = pstate::tick_notice(&mut p.sub_notice, pstate::SUB_NOTICE, now);
+        if sub_retired { changed = true; } else if let Some(d) = sub_left { tx.wake_after_key(SUB_WAKE, d); }
+        let (mode_left, mode_retired) = pstate::tick_notice(&mut p.mode_notice, pstate::MODE_NOTICE, now);
+        if mode_retired { changed = true; } else if let Some(d) = mode_left { tx.wake_after_key(MODE_WAKE, d); }
+        poll_now = p.transcode_state.poll_due(now);
+        if p.transcode_state.open && !p.transcode_state.in_flight && !poll_now
+            && let Some(due) = p.transcode_state.polled.map(|t| t + pstate::TRANSCODE_POLL)
+        {
+            tx.wake_after_key(TRANSCODE_WAKE, due.saturating_duration_since(now));
+        }
+        if lab {
+            let (duration, chrome) = (p.snap.duration, p.controls_visible());
+            let t = p.skip.tick(now, duration, chrome);
+            changed |= t.changed;
+            next = t.next;
+            skip_wake = t.wake;
+        }
+    }
+    if let Some(wake) = skip_wake { tx.wake_after_key(SKIP_WAKE, wake); }
+    if next {
+        play_next(s);
+        changed = true;
     }
     if changed { tx.animated(); }
     if poll_now {
@@ -985,6 +1060,66 @@ pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
 
 pub fn toggle_full_screen(s: &mut State, tx: &mut Tx) {
     with(s, |p| { p.full_screen = !p.full_screen; tx.set_full_screen(p.full_screen) })
+}
+
+// ── Labs: skip segments ──────────────────────────────────────────────────────────────
+
+fn skip_flags() -> seg::Flags {
+    let p = prefs();
+    seg::Flags { auto_intro: p.auto_skip_intro, auto_recap: p.auto_skip_recap, next_on_credits: p.play_next_on_credits }
+}
+
+/// Feeds the playhead to the segment state; seeks over an auto-skipped intro/recap, or starts
+/// the next episode when the credits countdown runs out.
+fn skip_observe(s: &mut State) {
+    if !seg::enabled(s) { return; }
+    let action = {
+        let Some(p) = s.playing.as_mut() else { return };
+        let next = p.next().map(|e| e.id.clone());
+        let (time, duration) = (p.snap.time, p.snap.duration);
+        p.skip.observe(time, duration, skip_flags(), next.as_deref(), Instant::now())
+    };
+    match action {
+        Some(seg::Action::Seek(at)) => seek_to(s, at),
+        Some(seg::Action::Next) => play_next(s),
+        None => {}
+    }
+}
+
+/// The Skip Intro / Recap / Credits button was pressed.
+pub fn skip_prompt(s: &mut State) {
+    let at = {
+        let Some(p) = s.playing.as_mut() else { return };
+        let (time, duration) = (p.snap.time, p.snap.duration);
+        p.skip.skip_prompt(time, duration)
+    };
+    if let Some(at) = at { seek_to(s, at); }
+}
+
+/// "Watch credits" on the Next Episode card: let the episode play out.
+pub fn dismiss_credits(s: &mut State) {
+    if let Some(p) = s.playing.as_mut() { p.skip.dismiss_credits(); }
+}
+
+/// Return/Enter while the prompt is up: skips the offered segment, or plays the next episode
+/// when the Next Episode card is showing.
+pub fn activate_prompt(s: &mut State) -> bool {
+    let counting = {
+        let Some(p) = s.playing.as_mut() else { return false };
+        p.skip.counting_down()
+    };
+    if counting { play_next(s); return true; }
+    let at = {
+        let Some(p) = s.playing.as_mut() else { return false };
+        let chrome = p.controls_visible();
+        if !p.skip.prompt_visible(Instant::now(), chrome) { return false; }
+        let (time, duration) = (p.snap.time, p.snap.duration);
+        p.skip.skip_prompt(time, duration)
+    };
+    match at {
+        Some(at) => { seek_to(s, at); true }
+        None => false,
+    }
 }
 
 /// Speeds step by 0.5× (menu, S and D); R goes back to 1×.
@@ -1008,6 +1143,7 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Escape => {
             if s.playing.as_ref().is_some_and(|p| p.full_screen) { toggle_full_screen(s, tx); } else { stop(s, Some(tx)); }
         }
+        Key::Enter if seg::enabled(s) && activate_prompt(s) => {}
         Key::Text(t) => match t.to_lowercase().as_str() {
             "f" => toggle_full_screen(s, tx),
             "m" => toggle_mute(s),

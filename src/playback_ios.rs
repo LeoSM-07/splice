@@ -20,12 +20,14 @@
 use crate::api::{self, Playback, Session};
 use crate::ios::player::{self, Snap};
 use crate::player_api::{self as papi, QueueEp};
+use crate::skip_segments as seg;
 use crate::State;
+use rune::time::Instant;
 use rune::{AppHandle, KeyEvent, Tx};
 use serde_json::json;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// `State`'s marker: a playback is up (on screen or in Picture in Picture).
 pub struct Playing {
@@ -53,6 +55,10 @@ struct Active {
     last_paused: bool,
     /// The series' episodes (empty for a movie, or until they arrive), for the next episode.
     queue: Vec<QueueEp>,
+    /// Labs (skip segments) is on for this playback.
+    lab: bool,
+    /// Media segments: auto-skip intros/recaps and play on when the credits start.
+    skip: seg::Skip,
 }
 
 impl Active {
@@ -83,7 +89,8 @@ fn debug() -> bool { api::env_os("SPLICE_DEBUG").is_some() }
 /// spinner), asks the server how to play it, then loads the stream.
 pub fn play(s: &mut State, item_id: String, title: String, subtitle: String, resume: f64) {
     let (Some(session), Some(handle)) = (s.session.clone(), s.handle.clone()) else { return };
-    if !start(session, handle, item_id.clone(), title, subtitle, resume) {
+    let lab = seg::enabled(s);
+    if !start(session, handle, item_id.clone(), title, subtitle, resume, lab, None) {
         crate::toast::play_failed(s);
         return;
     }
@@ -91,7 +98,10 @@ pub fn play(s: &mut State, item_id: String, title: String, subtitle: String, res
 }
 
 /// [`play`] without `State`: also how the next episode starts, from the tick.
-fn start(session: Session, handle: AppHandle<State>, item_id: String, title: String, subtitle: String, resume: f64) -> bool {
+fn start(
+    session: Session, handle: AppHandle<State>, item_id: String, title: String, subtitle: String,
+    resume: f64, lab: bool, seed: Option<Vec<seg::Segment>>,
+) -> bool {
     // Another item while one plays (the next episode): report the old one and keep the
     // controller that's on screen.
     let had = CURRENT.with(|c| c.borrow().is_some());
@@ -99,20 +109,34 @@ fn start(session: Session, handle: AppHandle<State>, item_id: String, title: Str
     if !player::open() { return false; }
     let instance = INSTANCE.fetch_add(1, Ordering::Relaxed);
     if debug() { eprintln!("splice: play {item_id} from {resume:.1}s"); }
+    let seeded = seed.is_some();
+    let skip = seed.map(seg::Skip::seeded).unwrap_or_default();
     CURRENT.with(|c| *c.borrow_mut() = Some(Active {
         instance, item_id: item_id.clone(), title, subtitle, resume, session: session.clone(), handle,
         pb: None, snap: Snap::default(), begun: false, started: false,
-        last_report: Instant::now(), last_paused: false, queue: Vec::new(),
+        last_report: Instant::now(), last_paused: false, queue: Vec::new(), lab, skip,
     }));
     let opts = api::StreamOpts { start: resume, ..Default::default() };
     std::thread::spawn(move || {
         let r = api::playback(&session, &item_id, &opts);
         let art = r.as_ref().ok().and_then(|_| artwork(&session, &item_id));
         player::on_main(move || begin(instance, r, art));
+        if lab && !seeded {
+            // Labs: fetch the item's media segments once.
+            let segs = seg::fetch(&session, &item_id, 0.0);
+            player::on_main(move || { with(instance, |p| p.skip.set_segments(segs)); });
+        }
         // The series' episodes, for playing on into the next one.
         let Ok(meta) = papi::meta(&session, &item_id) else { return };
         let Some(series) = meta.series_id else { return };
         if let Ok(eps) = papi::series_episodes(&session, &series) {
+            let next = lab.then(|| {
+                eps.iter().position(|e| e.id == item_id).and_then(|i| eps.get(i + 1)).cloned()
+            }).flatten();
+            if let Some(ep) = next {
+                let segs = seg::fetch(&session, &ep.id, 0.0);
+                player::on_main(move || { with(instance, |p| p.skip.prefetch(ep.id.clone(), segs)); });
+            }
             player::on_main(move || { with(instance, |p| p.queue = eps); });
         }
     });
@@ -157,7 +181,7 @@ fn fail(e: &str) {
 /// an error or the user closing the player.
 fn watch(instance: u64) {
     let Some(snap) = player::snapshot() else { return };
-    enum Next { Nothing, Close, Fail(String), Ended }
+    enum Next { Nothing, Close, Fail(String), Ended, PlayNext }
     let next = with(instance, |p| {
         if debug() && (snap.paused != p.snap.paused || !p.started || snap.closed) {
             eprintln!("splice: t={:.1}/{:.1} paused={} ready={} ended={} closed={} pip={}",
@@ -200,6 +224,17 @@ fn watch(instance: u64) {
         } else if seeked || p.last_report.elapsed() >= REPORT_EVERY {
             report(p, "Playing/Progress", Some("timeupdate"));
         }
+        // Labs: skip segments (AVKit has no iOS skip button — contextualActions is tvOS and
+        // visionOS only — so only the preferences' auto-skip and play-next act here).
+        if p.lab {
+            let now = Instant::now();
+            let next_id = p.next().map(|e| e.id.clone());
+            if let Some(seg::Action::Seek(at)) = p.skip.observe(p.snap.time, p.snap.duration, seg::saved_flags(), next_id.as_deref(), now) {
+                player::seek(at);
+            }
+            let t = p.skip.tick(now, p.snap.duration, true);
+            if t.next { return Next::PlayNext; }
+        }
         Next::Nothing
     });
     match next {
@@ -209,6 +244,7 @@ fn watch(instance: u64) {
         }
         Some(Next::Fail(e)) => fail(&e),
         Some(Next::Ended) => { player::clear_ended(); play_on(instance); }
+        Some(Next::PlayNext) => play_on(instance),
         _ => {}
     }
 }
@@ -254,15 +290,16 @@ fn debug_drive(duration: f64) {
 fn play_on(instance: u64) {
     let next = with(instance, |p| {
         let next = p.next().cloned()?;
-        Some((next, p.session.clone(), p.handle.clone(), p.title.clone(), p.queue.clone()))
+        let seed = p.skip.take_prefetched(&next.id);
+        Some((next, p.session.clone(), p.handle.clone(), p.title.clone(), p.queue.clone(), p.lab, seed))
     }).flatten();
-    let Some((next, session, handle, title, queue)) = next else {
+    let Some((next, session, handle, title, queue, lab, seed)) = next else {
         finish(false);
         return;
     };
     let resume = if next.played { 0.0 } else { next.resume };
     let id = next.id.clone();
-    if start(session, handle.clone(), id.clone(), title, episode_line(&next), resume) {
+    if start(session, handle.clone(), id.clone(), title, episode_line(&next), resume, lab, seed) {
         CURRENT.with(|c| if let Some(p) = c.borrow_mut().as_mut() { p.queue = queue });
         handle.update(move |s, _| if let Some(p) = s.playing.as_mut() { p.item_id = id });
     } else {

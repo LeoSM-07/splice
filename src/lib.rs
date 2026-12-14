@@ -37,6 +37,7 @@ mod popover;
 mod profiles;
 mod servers;
 mod settings;
+mod skip_segments;
 mod store;
 mod switch;
 mod task;

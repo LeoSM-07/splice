@@ -94,6 +94,12 @@ pub fn player(s: &State, p: &Playing, lead: f32, ui: &Ui) -> El {
         stage = stage.child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().child(spinner()));
     }
     if visible { stage = stage.child(top_bar(p, lead)).child(bottom_bar(s, p)); }
+    // Labs: the Skip Intro / Recap / Credits button and the Next Episode countdown card.
+    if crate::skip_segments::enabled(s)
+        && let Some(card) = crate::skip_segments::overlay::build(s, &p.skip, p.next(), visible, ui)
+    {
+        stage = stage.child(card);
+    }
     // The speed, subtitles and audio-mode keys' pills stay up whatever the chrome is doing,
     // above the bars; several at once stack downward from the same corner.
     let mut pill_top = 80.0f32;
