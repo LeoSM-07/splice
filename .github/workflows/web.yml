@@ -1,0 +1,61 @@
+# Build the Splice web (wasm32) MVP and publish it to Cloudflare Workers.
+#
+# Every push to main replaces the deployment behind https://splice.leomindlin.xyz.
+# The Worker name, assets directory and custom domain come from wrangler.jsonc.
+#
+# Required repository secret:
+#   CLOUDFLARE_API_TOKEN   scoped token: Workers Scripts:Edit, Workers Routes:Edit (zone),
+#                          Zone:Read (zone), Account Settings:Read
+#
+# The macOS release pipeline lives in release.yml and is unrelated to this workflow.
+
+name: Web
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: web-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    name: Build and deploy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Rust 1.99.1 with the wasm32 target
+        run: |
+          set -eu
+          rustup toolchain install 1.99.1 --profile minimal --target wasm32-unknown-unknown
+          rustup default 1.99.1
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+
+      - name: wasm-bindgen-cli matching Cargo.lock
+        run: |
+          set -eu
+          version="$(python3 -c 'import tomllib; print(next(p["version"] for p in tomllib.load(open("Cargo.lock","rb"))["package"] if p["name"] == "wasm-bindgen"))')"
+          echo "wasm-bindgen $version"
+          if ! curl -LsSf "https://github.com/rustwasm/wasm-bindgen/releases/download/${version}/wasm-bindgen-${version}-x86_64-unknown-linux-musl.tar.gz" \
+              | tar -xz --strip-components=1 -C "$HOME/.cargo/bin"; then
+            cargo install wasm-bindgen-cli --version "$version" --locked
+          fi
+          wasm-bindgen --version
+
+      - name: Build dist/
+        run: scripts/web-build.sh
+
+      - name: Deploy to Cloudflare Workers
+        uses: cloudflare/wrangler-action@v4
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          command: deploy
