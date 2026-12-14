@@ -26,6 +26,8 @@ on:
       - "build.rs"
       - "scripts/web-build.sh"
       - "scripts/web-deploy.sh"
+      - "THIRD-PARTY-NOTICES.web.txt"
+      - "src/notices.rs"
       - "cloudflare.config.ts"
       - "wrangler.config.ts"
       - "package.json"

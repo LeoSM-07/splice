@@ -20,12 +20,14 @@
 use crate::api::{self, Playback, Session};
 use crate::ios::player::{self, Snap};
 use crate::player_api::{self as papi, QueueEp};
+use crate::skip_segments as seg;
 use crate::State;
+use rune::time::Instant;
 use rune::{AppHandle, KeyEvent, Tx};
 use serde_json::json;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// `State`'s marker: a playback is up (on screen or in Picture in Picture).
 pub struct Playing {
@@ -53,6 +55,12 @@ struct Active {
     last_paused: bool,
     /// The series' episodes (empty for a movie, or until they arrive), for the next episode.
     queue: Vec<QueueEp>,
+    /// Labs (skip segments) is on for this playback.
+    lab: bool,
+    /// Media segments: auto-skip intros/recaps and play on when the credits start.
+    skip: seg::Skip,
+    /// Remembered per-series/per-movie choices (Labs; audio/subtitles only on iOS).
+    prefs: crate::series_prefs::Session,
 }
 
 impl Active {
@@ -83,7 +91,9 @@ fn debug() -> bool { api::env_os("SPLICE_DEBUG").is_some() }
 /// spinner), asks the server how to play it, then loads the stream.
 pub fn play(s: &mut State, item_id: String, title: String, subtitle: String, resume: f64) {
     let (Some(session), Some(handle)) = (s.session.clone(), s.handle.clone()) else { return };
-    if !start(session, handle, item_id.clone(), title, subtitle, resume) {
+    let lab = seg::enabled(s);
+    let choices = crate::labs::enabled(s, crate::labs::Lab::SeriesChoices);
+    if !start(session, handle, item_id.clone(), title, subtitle, resume, lab, choices, None) {
         crate::toast::play_failed(s);
         return;
     }
@@ -91,7 +101,10 @@ pub fn play(s: &mut State, item_id: String, title: String, subtitle: String, res
 }
 
 /// [`play`] without `State`: also how the next episode starts, from the tick.
-fn start(session: Session, handle: AppHandle<State>, item_id: String, title: String, subtitle: String, resume: f64) -> bool {
+fn start(
+    session: Session, handle: AppHandle<State>, item_id: String, title: String, subtitle: String,
+    resume: f64, lab: bool, choices: bool, seed: Option<Vec<seg::Segment>>,
+) -> bool {
     // Another item while one plays (the next episode): report the old one and keep the
     // controller that's on screen.
     let had = CURRENT.with(|c| c.borrow().is_some());
@@ -99,20 +112,41 @@ fn start(session: Session, handle: AppHandle<State>, item_id: String, title: Str
     if !player::open() { return false; }
     let instance = INSTANCE.fetch_add(1, Ordering::Relaxed);
     if debug() { eprintln!("splice: play {item_id} from {resume:.1}s"); }
+    let seeded = seed.is_some();
+    let skip = seed.map(seg::Skip::seeded).unwrap_or_default();
+    let prefs = crate::series_prefs::Session::new(choices, &session, &item_id, &title);
     CURRENT.with(|c| *c.borrow_mut() = Some(Active {
         instance, item_id: item_id.clone(), title, subtitle, resume, session: session.clone(), handle,
         pb: None, snap: Snap::default(), begun: false, started: false,
-        last_report: Instant::now(), last_paused: false, queue: Vec::new(),
+        last_report: Instant::now(), last_paused: false, queue: Vec::new(), lab, skip, prefs,
     }));
     let opts = api::StreamOpts { start: resume, ..Default::default() };
     std::thread::spawn(move || {
+        // The item's metadata first: its SeriesId decides which remembered choices apply.
+        let meta = papi::meta(&session, &item_id).ok();
+        let series = meta.as_ref().and_then(|m| m.series_id.clone());
         let r = api::playback(&session, &item_id, &opts);
         let art = r.as_ref().ok().and_then(|_| artwork(&session, &item_id));
-        player::on_main(move || begin(instance, r, art));
+        let update_series = series.clone();
+        player::on_main(move || {
+            with(instance, |p| { p.prefs.resolve(update_series); });
+            begin(instance, r, art);
+        });
+        if lab && !seeded {
+            // Labs: fetch the item's media segments once.
+            let segs = seg::fetch(&session, &item_id, 0.0);
+            player::on_main(move || { with(instance, |p| p.skip.set_segments(segs)); });
+        }
         // The series' episodes, for playing on into the next one.
-        let Ok(meta) = papi::meta(&session, &item_id) else { return };
-        let Some(series) = meta.series_id else { return };
+        let Some(series) = series else { return };
         if let Ok(eps) = papi::series_episodes(&session, &series) {
+            let next = lab.then(|| {
+                eps.iter().position(|e| e.id == item_id).and_then(|i| eps.get(i + 1)).cloned()
+            }).flatten();
+            if let Some(ep) = next {
+                let segs = seg::fetch(&session, &ep.id, 0.0);
+                player::on_main(move || { with(instance, |p| p.skip.prefetch(ep.id.clone(), segs)); });
+            }
             player::on_main(move || { with(instance, |p| p.queue = eps); });
         }
     });
@@ -157,7 +191,7 @@ fn fail(e: &str) {
 /// an error or the user closing the player.
 fn watch(instance: u64) {
     let Some(snap) = player::snapshot() else { return };
-    enum Next { Nothing, Close, Fail(String), Ended }
+    enum Next { Nothing, Close, Fail(String), Ended, PlayNext }
     let next = with(instance, |p| {
         if debug() && (snap.paused != p.snap.paused || !p.started || snap.closed) {
             eprintln!("splice: t={:.1}/{:.1} paused={} ready={} ended={} closed={} pip={}",
@@ -167,7 +201,7 @@ fn watch(instance: u64) {
         if let Some(e) = snap.error.clone() { return Next::Fail(e); }
         if snap.ready && !p.begun && p.pb.is_some() {
             p.begun = true;
-            if let Some(pb) = &p.pb { pick_tracks(pb); }
+            if let Some(pb) = p.pb.clone() { pick_tracks(p, &pb); }
             if p.resume > 1.0 { player::seek(p.resume); }
             player::play();
             return Next::Nothing;
@@ -200,6 +234,17 @@ fn watch(instance: u64) {
         } else if seeked || p.last_report.elapsed() >= REPORT_EVERY {
             report(p, "Playing/Progress", Some("timeupdate"));
         }
+        // Labs: skip segments (AVKit has no iOS skip button — contextualActions is tvOS and
+        // visionOS only — so only the preferences' auto-skip and play-next act here).
+        if p.lab {
+            let now = Instant::now();
+            let next_id = p.next().map(|e| e.id.clone());
+            if let Some(seg::Action::Seek(at)) = p.skip.observe(p.snap.time, p.snap.duration, seg::saved_flags(), next_id.as_deref(), now) {
+                player::seek(at);
+            }
+            let t = p.skip.tick(now, p.snap.duration, true);
+            if t.next { return Next::PlayNext; }
+        }
         Next::Nothing
     });
     match next {
@@ -209,26 +254,67 @@ fn watch(instance: u64) {
         }
         Some(Next::Fail(e)) => fail(&e),
         Some(Next::Ended) => { player::clear_ended(); play_on(instance); }
+        Some(Next::PlayNext) => play_on(instance),
         _ => {}
     }
 }
 
-/// Selects the audio and subtitles the server chose from the user's Jellyfin preferences
-/// (`DefaultAudioStreamIndex` / `DefaultSubtitleStreamIndex`), when AVFoundation has them as
-/// options: an HLS WebVTT rendition or an embedded track. Burned-in subtitles need nothing, and
-/// AVKit's own menus change either afterwards.
-fn pick_tracks(pb: &Playback) {
+/// Selects the remembered audio/subtitle choice for this series (Labs) when it matches one of
+/// the item's streams, else the server-picked defaults (`DefaultAudioStreamIndex` /
+/// `DefaultSubtitleStreamIndex`), through AVMediaSelection. Burned-in subtitles need nothing,
+/// and AVKit's own menus change either afterwards (those manual choices aren't recorded on iOS).
+fn pick_tracks(p: &mut Active, pb: &Playback) {
     let stream = |i: Option<i64>| i.and_then(|i| pb.streams.iter().find(|s| s.index == i));
+    let remember = p.prefs.enabled() && p.prefs.is_resolved();
+    let pref = p.prefs.pref_snapshot().cloned().unwrap_or_default();
+    let mut applied = false;
+    let mut audio_done = false;
+    if remember && let Some(ap) = &pref.audio {
+        if let Some(i) = crate::series_prefs::pick_audio_stream(&pb.streams, ap) {
+            if let Some(a) = stream(Some(i)) {
+                let ok = player::select(player::Media::Audio, a.language.as_deref(), a.title.as_deref());
+                if debug() { eprintln!("splice: audio (remembered) {:?} {:?}: {ok}", a.language, a.title); }
+                applied |= ok;
+                audio_done = ok;
+            }
+        }
+    }
     let audios = pb.streams.iter().filter(|s| s.kind == "Audio").count();
-    if audios > 1 && let Some(a) = stream(pb.default_audio) {
+    if !audio_done && audios > 1 && let Some(a) = stream(pb.default_audio) {
         let ok = player::select(player::Media::Audio, a.language.as_deref(), a.title.as_deref());
         if debug() { eprintln!("splice: audio {:?} {:?}: {ok}", a.language, a.title); }
     }
-    if let Some(s) = stream(pb.default_subtitle)
+    let mut sub_done = false;
+    if remember && let Some(sp) = &pref.subtitle {
+        match crate::series_prefs::pick_sub_stream(&pb.streams, sp) {
+            crate::series_prefs::SubPick::Off => {
+                let ok = player::deselect(player::Media::Subtitles);
+                if debug() { eprintln!("splice: subtitles off: {ok}"); }
+                applied |= ok;
+                sub_done = true;
+            }
+            crate::series_prefs::SubPick::Track(i) => {
+                if let Some(s) = stream(Some(i))
+                    && matches!(s.delivery.as_deref(), None | Some("Hls") | Some("Embed"))
+                {
+                    let ok = player::select(player::Media::Subtitles, s.language.as_deref(), s.title.as_deref());
+                    if debug() { eprintln!("splice: subtitles (remembered) {:?} {:?}: {ok}", s.language, s.title); }
+                    applied |= ok;
+                    sub_done = ok;
+                }
+            }
+            crate::series_prefs::SubPick::Unmatched => {}
+        }
+    }
+    if !sub_done && let Some(s) = stream(pb.default_subtitle)
         && matches!(s.delivery.as_deref(), None | Some("Hls") | Some("Embed"))
     {
         let ok = player::select(player::Media::Subtitles, s.language.as_deref(), s.title.as_deref());
         if debug() { eprintln!("splice: subtitles {:?} {:?}: {ok}", s.language, s.title); }
+    }
+    if remember && p.prefs.needs_tracks() {
+        p.prefs.mark_tracks();
+        p.prefs.maybe_pill(applied);
     }
 }
 
@@ -254,15 +340,16 @@ fn debug_drive(duration: f64) {
 fn play_on(instance: u64) {
     let next = with(instance, |p| {
         let next = p.next().cloned()?;
-        Some((next, p.session.clone(), p.handle.clone(), p.title.clone(), p.queue.clone()))
+        let seed = p.skip.take_prefetched(&next.id);
+        Some((next, p.session.clone(), p.handle.clone(), p.title.clone(), p.queue.clone(), p.lab, p.prefs.enabled(), seed))
     }).flatten();
-    let Some((next, session, handle, title, queue)) = next else {
+    let Some((next, session, handle, title, queue, lab, choices, seed)) = next else {
         finish(false);
         return;
     };
     let resume = if next.played { 0.0 } else { next.resume };
     let id = next.id.clone();
-    if start(session, handle.clone(), id.clone(), title, episode_line(&next), resume) {
+    if start(session, handle.clone(), id.clone(), title, episode_line(&next), resume, lab, choices, seed) {
         CURRENT.with(|c| if let Some(p) = c.borrow_mut().as_mut() { p.queue = queue });
         handle.update(move |s, _| if let Some(p) = s.playing.as_mut() { p.item_id = id });
     } else {

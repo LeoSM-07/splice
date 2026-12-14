@@ -226,8 +226,8 @@ pub fn run() {
         setup: Some(|s, waker| {
             s.waker = Some(waker.clone());
             s.search.set_waker(waker.clone());
-            s.init_image_cache(waker);
-            s.start_image_pool();
+            s.filters.set_waker(waker.clone());
+            s.init_image_cache(waker);            s.start_image_pool();
             #[cfg(not(target_arch = "wasm32"))]
             std::thread::spawn(crate::cache::trim_images);
         }),

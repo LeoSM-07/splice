@@ -297,6 +297,7 @@ fn patch(s: &mut State, id: &str, f: impl Fn(&mut Marks)) {
     for g in s.grids.values_mut() {
         if let Load::Ready(g) = g { g.items.iter_mut().for_each(&mut on_item); }
     }
+    s.filters.patch_cached(&mut on_item);
     let on_episode = |e: &mut Episode| {
         if e.id != id { return; }
         let mut m = Marks { played: e.played, favorite: e.favorite, position: e.resume, progress: e.progress };
@@ -332,6 +333,7 @@ fn write(s: &mut State, method: &'static str, path: String, body: Option<serde_j
     s.run(move || api::send(&session, method, &path, body), |s, r| {
         if let Err(e) = r { eprintln!("splice: {e}"); }
         s.fresh.clear();
+        crate::filters::invalidate(s);
         crate::load_home(s, true);
         if s.tab != Tab::Home { crate::load_grid(s, true); }
         crate::refresh_after_playback(s);

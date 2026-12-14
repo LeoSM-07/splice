@@ -113,6 +113,13 @@ if [[ ! -f $hls_cache ]] || [[ $(sha256_file "$hls_cache") != "$hls_sha256" ]]; 
     fi
 fi
 cp "$hls_cache" "$out/hls.light.min.js"
+# Serve the generated web-edition notices as plain text (the in-app dialog links to it).
+cp THIRD-PARTY-NOTICES.web.txt "$out/third-party-notices.txt"
+
+# Third-party notices, served at /THIRD-PARTY-NOTICES.txt; absent until the notices file is generated.
+if [[ -f THIRD-PARTY-NOTICES.txt ]]; then
+    cp THIRD-PARTY-NOTICES.txt "$out/THIRD-PARTY-NOTICES.txt"
+fi
 
 cat > "$out/index.html" <<'HTML'
 <!doctype html>

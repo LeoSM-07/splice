@@ -172,6 +172,12 @@ MOVIES = [
     item("m12", "Movie", "The Zone of Interest", 2023, Overview="A commandant's family builds a life beside Auschwitz.", RunTimeTicks=63000000000, Genres=["Drama", "History"]),
     # Subtitle fixture: embedded ASS + PGS and an external SRT; a bitrate cap transcodes it.
     item("m13", "Movie", "Subtitle Test", 2024, Overview="Embedded ASS and PGS tracks plus an external SRT.", RunTimeTicks=3000000000, Bitrate=20000000, Genres=["Drama"]),
+    # Search ranking fixtures: weak fuzzy movie hits that must sit below the show "Nathan for You".
+    item("m14", "Movie", "Willy Wonka & the Chocolate Factory", 1971, Overview="A poor boy wins a tour of a magical candy factory.", RunTimeTicks=60000000000, Genres=["Family", "Fantasy"]),
+    item("m15", "Movie", "Birds of Prey", 2020, Overview="Harley Quinn and a team of unlikely heroes take on a crime lord.", RunTimeTicks=65400000000, Genres=["Action", "Crime"]),
+    item("m16", "Movie", "Fantastic Four", 2015, Overview="Four young outsiders gain extraordinary powers.", RunTimeTicks=60000000000, Genres=["Action", "Science Fiction"]),
+    item("m17", "Movie", "The Language of the Unknown", 2021, Overview="A translator untangles a disappearing language.", RunTimeTicks=54000000000, Genres=["Drama"]),
+    item("m18", "Movie", "King Arthur: Legend of the Sword", 2017, Overview="Arthur rises from the streets to claim his birthright.", RunTimeTicks=75600000000, Genres=["Action", "Adventure"]),
 ]
 
 SERIES = [
@@ -188,6 +194,9 @@ SERIES = [
          Overview="A flu pandemic ends the world as we know it.", Genres=["Drama", "Science Fiction"], ChildCount=1),
     item("s6", "Series", "Twin Peaks", 1990, Status="Ended", EndDate="2017-09-03T00:00:00.0000000Z",
          Overview="An FBI agent investigates a murder in a small town.", Genres=["Mystery", "Drama"], ChildCount=2),
+    # Search ranking fixture: an exact/prefix show match that must outrank fuzzy movie matches.
+    item("s7", "Series", "Nathan for You", 2013, Status="Ended", EndDate="2017-11-16T00:00:00.0000000Z",
+         Overview="Nathan Fielder helps small businesses with absurd strategies.", Genres=["Comedy", "Documentary"], ChildCount=1),
 ]
 
 SEASONS = {
@@ -197,6 +206,7 @@ SEASONS = {
     "s4": [("se8", "Season 1"), ("se9", "Season 2"), ("se10", "Season 3")],
     "s5": [("se11", "Season 1")],
     "s6": [("se12", "Season 1"), ("se13", "Season 2")],
+    "s7": [("se14", "Season 1")],
 }
 
 EPISODE_TITLES = {
@@ -206,6 +216,7 @@ EPISODE_TITLES = {
     "s4": ["Secrets", "Lies", "Past and Present"],
     "s5": ["Wheel of Fire"],
     "s6": ["Pilot", "Traces to Nowhere"],
+    "s7": ["Yogurt Shop", "The Claw"],
 }
 
 def episodes(series):
@@ -230,7 +241,82 @@ def episodes(series):
     return out
 
 ALL_EPISODES = {s["Id"]: episodes(s["Id"]) for s in SERIES}
+
+# Episodes of Severance (s1) carry several audio and subtitle streams, with the stream order
+# alternating between episodes so a client can't rely on stream indices: odd-numbered episodes
+# list English audio first and the full subtitle before the forced one; even-numbered episodes
+# list Spanish audio first and the forced subtitle before the full one. Two matching MKVs are
+# generated from the test clip (see make_multi_media) so mpv really sees those tracks.
+MULTI_ITEMS = {e["Id"] for e in ALL_EPISODES["s1"]}
+
+def multi_variant(item_id):
+    """0 for the Spanish-first ordering, 1 for the English-first ordering."""
+    try:
+        number = int(item_id.rsplit("-", 1)[-1])
+    except ValueError:
+        number = 1
+    return number % 2
+
+def multi_file(item_id):
+    return "clip_multi_a.mkv" if multi_variant(item_id) else "clip_multi_b.mkv"
+
+def multi_streams(item_id):
+    """Jellyfin MediaStreams for a multi-track episode, matching the generated MKV order."""
+    a = multi_variant(item_id) == 1
+    def aud(index, lang, title):
+        return {"Index": index, "Type": "Audio", "Codec": "aac", "Channels": 2, "Language": lang, "Title": title}
+    def sub(index, lang, title, forced=False, hearing=False):
+        return {"Index": index, "Type": "Subtitle", "Codec": "subrip", "Language": lang, "Title": title,
+                "IsTextSubtitleStream": True, "IsExternal": False, "IsForced": forced,
+                "IsHearingImpaired": hearing}
+    video = {"Index": 0, "Type": "Video", "Codec": "h264", "Width": 1280, "Height": 720, "IsDefault": True}
+    if a:
+        return [video, aud(1, "eng", "English"), aud(2, "spa", "Spanish"),
+                sub(3, "eng", "English"), sub(4, "eng", "English (Forced)", forced=True),
+                sub(5, "eng", "English SDH", hearing=True)]
+    return [video, aud(1, "spa", "Spanish"), aud(2, "eng", "English"),
+            sub(3, "eng", "English (Forced)", forced=True), sub(4, "eng", "English"),
+            sub(5, "eng", "English SDH", hearing=True)]
+
+def multi_default_audio(item_id):
+    return 1 if multi_variant(item_id) == 1 else 2
+
+def multi_full_sub(item_id):
+    return 3 if multi_variant(item_id) == 1 else 4
+
 EPISODE_IDS = {e["Id"] for eps in ALL_EPISODES.values() for e in eps}
+
+# ── Media segments (intro / recap / credits) ──────────────────────────────────────────────
+# Jellyfin 10.10+ `/MediaSegments/{itemId}` data for the sample items. Every episode except
+# Andor's gets an intro (20–45 s) and credits (270–300 s, the clip is five minutes); Severance's
+# pilot also opens with a recap, and two movies get credits only ("Skip Credits", no next
+# episode). Andor's episodes exercise the older Intro Skipper plugin fallback instead: its
+# MediaSegments 404, `/Episode/{id}/IntroTimestamps` answers for the first, and the newer
+# `/IntroSkipper/Segments` route for the second. The third (and most movies) have nothing.
+def media_segments():
+    segs = {}
+    for sid, eps in ALL_EPISODES.items():
+        if sid == "s3":
+            continue
+        for e in eps:
+            out = []
+            if sid == "s1" and e.get("IndexNumber") == 1:
+                out.append(("Recap", 2.0, 14.0))
+            out.append(("Intro", 20.0, 45.0))
+            out.append(("Outro", 270.0, 300.0))
+            segs[e["Id"]] = out
+    segs["m1"] = [("Outro", 280.0, 300.0)]
+    segs["m2"] = [("Outro", 285.0, 300.0)]
+    return segs
+
+SEGMENTS = media_segments()
+# The legacy plugin's /Episode/{id}/IntroTimestamps answer (seconds, as the old plugin sent).
+LEGACY_INTRO = {"s3-1-1": {"Valid": True, "IntroStart": 20.0, "IntroEnd": 45.0, "CreditsStart": 270.0}}
+# The newer plugin's /IntroSkipper/Segments answer (mixed seconds here).
+PLUGIN_SEGMENTS = {"s3-1-2": {"Items": [
+    {"Type": "Intro", "Start": 20.0, "End": 45.0},
+    {"Type": "Outro", "Start": 270.0, "End": 300.0},
+]}}
 
 def series_item(series_id):
     return next((s for s in SERIES if s["Id"] == series_id), None)
@@ -239,11 +325,23 @@ def series_item(series_id):
 
 CLIP_SECONDS = 300
 CLIP_TICKS = CLIP_SECONDS * 10_000_000
+# Trickplay: two resolutions so the client picks by display scale (~240 px x scale), sheets of
+# 5x3 thumbnails every 10 s (15 per sheet, 30 thumbnails = 2 full sheets).
+TRICKPLAY_WIDTHS = [(320, 180), (480, 270)]
+TRICKPLAY_INTERVAL = 10
+TRICKPLAY_TILE = (5, 3)
+# Chapter markers every minute, with a thumbnail taken from the clip at its start.
+CHAPTERS = [("Opening", 0), ("The Search", 60), ("The Arrival", 120), ("The Truth", 180), ("Finale", 240)]
 # A file the server can't read: its stream 404s, so a client's error path can be tried.
 BROKEN_ITEMS = {"m12"}
 # Fake containers: these need a remux for AVPlayer (HLS); everything else is an MP4.
 MKV_ITEMS = {"m2", "m13"} | {e["Id"] for e in ALL_EPISODES["s3"]}
 LOCK = threading.Lock()
+# Favourites/watchlist for travel mode's third priority (Movies and Series ids).
+FAVORITES = {"m3", "m9", "s2"}
+# Multiplier for the MediaSource Size PlaybackInfo reports (--scale-sizes), so travel-mode
+# plans can be exercised against realistic gigabyte budgets with the tiny test clip.
+SIZE_SCALE = 1.0
 # item id -> (position ticks, played). Seeded with the two in-progress episodes the fixture
 # always had, plus a movie, so Continue Watching has something to resume.
 USERDATA = {
@@ -253,6 +351,317 @@ USERDATA = {
 }
 # Most recently played first, as Continue Watching orders it.
 ORDER = [ALL_EPISODES["s1"][0]["Id"], ALL_EPISODES["s2"][1]["Id"], "m1"]
+
+# ── A varied, deterministic library for the filter bar ──────────────────────────────────────
+# The 12 handcrafted movies and 6 shows above stay as they are for Home / detail scenes; the
+# rest of the movies (1487 total) and shows (148 total) are generated deterministically with
+# varied genres, decades, scores, content ratings, runtimes, studios and 4K/HD/HDR streams, so
+# genre/year/rating/length/quality/studio filters all have something to chew on.
+
+GENRE_POOL = [
+    "Drama", "Comedy", "Horror", "Action", "Science Fiction", "Thriller", "Romance",
+    "Animation", "Documentary", "Mystery", "Adventure", "Fantasy", "Crime", "Family",
+    "Western", "History", "Music", "War",
+]
+STUDIO_POOL = [
+    "A24", "Neon", "Universal Pictures", "Warner Bros.", "Paramount Pictures", "Sony Pictures",
+    "Walt Disney Pictures", "20th Century Studios", "MUBI", "Criterion", "Lionsgate", "Focus Features",
+]
+NETWORK_POOL = ["HBO", "Netflix", "AMC", "FX", "BBC", "Apple TV+", "Showtime", "Hulu", "Prime Video", "Disney+"]
+ADJECTIVES = [
+    "Silent", "Last", "Hidden", "Burning", "Quiet", "Distant", "Golden", "Broken", "Midnight",
+    "Wandering", "Frozen", "Gentle", "Electric", "Hollow", "Scarlet", "Wandering", "Secret",
+    "Endless", "Fading", "Northern", "Paper", "Crimson", "Sleeping", "Restless", "Silver",
+    "Wild", "Forgotten", "Lonely", "Bright", "Velvet", "Iron", "Summer", "Winter", "Velvet",
+    "Crooked", "Perfect", "Strange", "Dusty", "Neon", "Pale",
+]
+NOUNS = [
+    "Harbor", "Garden", "City", "River", "Hotel", "Country", "Frontier", "Island", "Road",
+    "Mirror", "Promise", "Signal", "Season", "House", "Station", "Journey", "Wedding", "Letter",
+    "Mountain", "Forest", "Ocean", "Orchard", "Village", "Theater", "Kingdom", "Border",
+    "Summer", "Winter", "Echo", "Shadow", "Horizon", "Archive", "Garden", "Express", "Empire",
+    "Melody", "Theory", "Coast", "Valley", "Machine",
+]
+DECADE_WEIGHTS = (
+    [2020] * 30 + [2010] * 25 + [2000] * 18 + [1990] * 12
+    + [1980] * 8 + [1970] * 4 + [1960] * 2 + [1950] * 1
+)
+CONTENT_RATINGS = ["PG-13", "R", "PG", "G", "R", "PG-13", "R", "PG-13", "PG", "G", None]
+TV_RATINGS = ["TV-MA", "TV-14", "TV-PG", "TV-MA", "TV-14", "TV-G"]
+
+FAVORITES.update(["m3", "m9", "s2"])
+
+
+def video_streams(height, hdr):
+    return [
+        {"Index": 0, "Type": "Video", "Codec": "hevc" if (height >= 2160 or hdr) else "h264",
+         "Width": int(round(height * 16 / 9)), "Height": height,
+         "VideoRange": "HDR" if hdr else "SDR", "VideoRangeType": "HDR10" if hdr else "SDR",
+         "IsDefault": True},
+        {"Index": 1, "Type": "Audio", "Codec": "aac", "Channels": 2, "Language": "eng", "IsDefault": True},
+    ]
+
+
+def studio(name):
+    return {"Name": name, "Id": "studio-" + re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")}
+
+
+def item_height(x):
+    height, hdr = 0, False
+    for st in x.get("MediaStreams") or []:
+        if st.get("Type") == "Video":
+            height = max(height, int(st.get("Height") or 0))
+            vt = str(st.get("VideoRangeType") or "").lower()
+            vr = str(st.get("VideoRange") or "").lower()
+            if vr == "hdr" or "hdr" in vt or "dovi" in vt or vt == "hlg":
+                hdr = True
+    return height, hdr
+
+
+# Fill in the handcrafted movies' optional filter fields without changing their identity.
+ORIGINAL_MOVIE_EXTRAS = {
+    "m1": ("Paramount Pictures", 1080, False, "PG-13", 7.9, "R"),
+    "m2": ("Warner Bros.", 2160, True, "R", 8.0, "R"),
+    "m3": ("Warner Bros.", 2160, True, "PG-13", 8.0, "PG-13"),
+    "m4": ("A24", 1080, False, "PG-13", 7.8, "PG-13"),
+    "m5": ("A24", 1080, False, "R", 7.4, "R"),
+    "m6": ("Criterion", 1080, False, "R", 7.6, "R"),
+    "m7": ("Focus Features", 1080, False, "R", 7.4, "R"),
+    "m8": ("A24", 1080, False, "PG-13", 7.1, "PG-13"),
+    "m9": ("MUBI", 1080, False, "PG", 7.9, "PG"),
+    "m10": ("MUBI", 1080, False, "R", 7.3, "R"),
+    "m11": ("A24", 1080, False, "R", 7.8, "R"),
+    "m12": ("A24", 1080, False, "PG-13", 7.4, "PG-13"),
+    "m13": ("A24", 1080, False, "PG-13", 7.0, "PG-13"),
+}
+for _i, _m in enumerate(MOVIES):
+    studio_name, height, hdr, content_rating, score, _ = ORIGINAL_MOVIE_EXTRAS[_m["Id"]]
+    _m.setdefault("OfficialRating", content_rating)
+    _m.setdefault("CommunityRating", score)
+    _m["Studios"] = [studio(studio_name)]
+    _m["MediaStreams"] = video_streams(height, hdr)
+    _m["DateCreated"] = f"2024-{(1 + _i % 12):02d}-{(1 + _i % 27):02d}T00:00:00Z"
+    _m["PremiereDate"] = f"{_m.get('ProductionYear') or 2000:04d}-{(1 + _i % 12):02d}-{(1 + _i % 27):02d}T00:00:00Z"
+
+# 1475 generated movies → 1487 total, so the "X of 1487 titles" header has the real scale.
+_gen_movies = []
+for _i in range(1475):
+    _a = _i % len(ADJECTIVES)
+    _n = (_i // len(ADJECTIVES)) % len(NOUNS)
+    _title = f"The {ADJECTIVES[_a]} {NOUNS[_n]}"
+    _decade = DECADE_WEIGHTS[_i % len(DECADE_WEIGHTS)]
+    _year = _decade + ((_i * 7 + _i // 3) % 10) if _decade != 2020 else 2020 + (_i % 6)
+    _genres = [GENRE_POOL[_i % len(GENRE_POOL)], GENRE_POOL[(_i * 5 + 3) % len(GENRE_POOL)]]
+    if _i % 3 == 0:
+        _third = GENRE_POOL[(_i * 11 + 7) % len(GENRE_POOL)]
+        if _third not in _genres:
+            _genres.append(_third)
+    _rating = CONTENT_RATINGS[_i % len(CONTENT_RATINGS)]
+    _score = round(5.0 + ((_i * 29) % 50) / 10.0, 1)
+    _len_bucket = _i % 10
+    if _len_bucket < 3:
+        _minutes = 76 + (_i % 14)          # 76–89 min
+    elif _len_bucket < 7:
+        _minutes = 92 + (_i % 27)          # 92–118 min
+    else:
+        _minutes = 124 + (_i % 55)         # 124–178 min
+    _ticks = _minutes * 60 * 10_000_000
+    if _i % 13 == 0:
+        _height, _hdr = 480, False
+    elif _i % 5 == 0:
+        _height, _hdr = 2160, True
+    elif _i % 7 == 0:
+        _height, _hdr = 1080, True
+    else:
+        _height, _hdr = 1080, False
+    _studios = [studio(STUDIO_POOL[_i % len(STUDIO_POOL)])]
+    if _i % 4 == 0:
+        _second = STUDIO_POOL[(_i * 3 + 5) % len(STUDIO_POOL)]
+        if _second != _studios[0]["Name"]:
+            _studios.append(studio(_second))
+    _extra = dict(
+        RunTimeTicks=_ticks, CommunityRating=_score,
+        Genres=_genres, Studios=_studios, MediaStreams=video_streams(_height, _hdr),
+        DateCreated=f"{2020 + (_i % 6):04d}-{(1 + _i % 12):02d}-{(1 + _i % 27):02d}T00:00:00Z",
+        PremiereDate=f"{_year:04d}-{(1 + _i % 12):02d}-{(1 + _i % 27):02d}T00:00:00Z",
+        Overview=f"{_title} — a sample title generated for the filter bar fixture.",
+    )
+    if _rating is not None:
+        _extra["OfficialRating"] = _rating
+    _gen_movies.append(item(f"m{len(MOVIES) + _i + 1}", "Movie", _title, _year, **_extra))
+    if _i % 9 == 0:
+        USERDATA[_gen_movies[-1]["Id"]] = (0, True)
+    elif _i % 17 == 0:
+        USERDATA[_gen_movies[-1]["Id"]] = (max(1, _ticks // 3), False)
+    if _i % 11 == 0:
+        FAVORITES.add(_gen_movies[-1]["Id"])
+MOVIES.extend(_gen_movies)
+USERDATA["m3"] = (0, True)
+USERDATA["m5"] = (0, True)
+USERDATA["m8"] = (0, True)
+for _fav in ("m1", "m4", "m9"):
+    FAVORITES.add(_fav)
+
+# Fill in the handcrafted shows' ratings, networks and scores.
+ORIGINAL_SERIES_EXTRAS = {
+    "s1": ("Apple TV+", "TV-MA", 8.7), "s2": ("FX", "TV-MA", 8.5), "s3": ("Disney+", "TV-14", 8.2),
+    "s4": ("Netflix", "TV-MA", 8.7), "s5": ("HBO", "TV-MA", 7.8), "s6": ("Showtime", "TV-MA", 8.8),
+}
+for _s in SERIES:
+    _network, _rating, _score = ORIGINAL_SERIES_EXTRAS[_s["Id"]]
+    _s.setdefault("OfficialRating", _rating)
+    _s.setdefault("CommunityRating", _score)
+    _s["Studios"] = [studio(_network)]
+    _s["DateCreated"] = "2023-06-15T00:00:00Z"
+    _s["PremiereDate"] = f"{_s.get('ProductionYear') or 2000:04d}-01-10T00:00:00Z"
+FAVORITES.add("s1")
+USERDATA["s3"] = (0, True)
+
+# 142 generated shows → 148 total.
+_gen_series = []
+for _i in range(142):
+    _a = _i % len(ADJECTIVES)
+    _n = (_i // len(ADJECTIVES)) % len(NOUNS)
+    _title = f"{ADJECTIVES[_a]} {NOUNS[_n]}"
+    _decade = DECADE_WEIGHTS[_i % len(DECADE_WEIGHTS)]
+    _year = _decade + ((_i * 3 + _i // 2) % 10) if _decade != 2020 else 2020 + (_i % 6)
+    _status = "Continuing" if _i % 4 != 0 else "Ended"
+    _genres = [GENRE_POOL[_i % len(GENRE_POOL)], GENRE_POOL[(_i * 5 + 2) % len(GENRE_POOL)]]
+    _extra = dict(
+        Status=_status, EndDate=f"{_year + 1}-05-01T00:00:00.0000000Z",
+        CommunityRating=round(6.0 + ((_i * 23) % 36) / 10.0, 1),
+        OfficialRating=TV_RATINGS[_i % len(TV_RATINGS)], Genres=_genres,
+        Studios=[studio(NETWORK_POOL[_i % len(NETWORK_POOL)])], ChildCount=1 + _i % 4,
+        DateCreated=f"{2020 + (_i % 6):04d}-{(1 + _i % 12):02d}-{(1 + _i % 27):02d}T00:00:00Z",
+        PremiereDate=f"{_year:04d}-{(1 + _i % 12):02d}-{(1 + _i % 27):02d}T00:00:00Z",
+        Overview=f"{_title} — a sample show generated for the filter bar fixture.",
+    )
+    _gen_series.append(item(f"s{len(SERIES) + _i + 1}", "Series", _title, _year, **_extra))
+    if _i % 7 == 0:
+        FAVORITES.add(_gen_series[-1]["Id"])
+    if _i % 5 == 0:
+        USERDATA[_gen_series[-1]["Id"]] = (0, True)
+SERIES.extend(_gen_series)
+
+# Query helpers that mirror Jellyfin's `/Items` filters and sorts for the fixture.
+def qarg(query, name, default=None):
+    for k, v in query.items():
+        if k.lower() == name.lower():
+            return v[0] if v else default
+    return default
+
+
+def qbool(query, name):
+    raw = qarg(query, name)
+    if raw is None or raw == "":
+        return None
+    return str(raw).lower() == "true"
+
+
+def split_pipe(raw):
+    if not raw:
+        return []
+    if "|" in raw:
+        return [p.strip() for p in raw.split("|") if p.strip()]
+    return [p.strip() for p in raw.split(",") if p.strip()]
+
+
+def split_comma(raw):
+    if not raw:
+        return []
+    return [p.strip() for p in raw.split(",") if p.strip()]
+
+
+def query_items(pool, query):
+    genres = [g.lower() for g in split_pipe(qarg(query, "genres"))]
+    years = set(int(y) for y in split_comma(qarg(query, "years")) if y.lstrip("-").isdigit())
+    ratings = [r.lower() for r in split_pipe(qarg(query, "officialratings"))]
+    min_cr_raw = qarg(query, "mincommunityrating")
+    min_cr = float(min_cr_raw) if min_cr_raw not in (None, "") else None
+    filters = [f.lower() for f in split_comma(qarg(query, "filters"))]
+    is_played = qbool(query, "isplayed")
+    is_favorite = qbool(query, "isfavorite")
+    is_4k = qbool(query, "is4k")
+    is_hd = qbool(query, "ishd")
+    studios = [s.lower() for s in split_pipe(qarg(query, "studios"))]
+    statuses = [s.lower() for s in split_comma(qarg(query, "seriesstatus"))]
+
+    matched = []
+    for x in pool:
+        with LOCK:
+            pos, played = USERDATA.get(x["Id"], (0, False))
+        fav = x["Id"] in FAVORITES
+        xgenres = [g.lower() for g in x.get("Genres", [])]
+        if genres and not any(g in xgenres for g in genres):
+            continue
+        if years and x.get("ProductionYear") not in years:
+            continue
+        if ratings and (x.get("OfficialRating") or "").lower() not in ratings:
+            continue
+        if min_cr is not None and (x.get("CommunityRating") or 0) < min_cr:
+            continue
+        if is_played is not None and played != is_played:
+            continue
+        if is_favorite is not None and fav != is_favorite:
+            continue
+        ok = True
+        for tok in filters:
+            if tok in ("isunplayed", "unplayed") and played:
+                ok = False
+            elif tok == "isplayed" and not played:
+                ok = False
+            elif tok == "isresumable" and not (pos > 0 and not played):
+                ok = False
+            elif tok == "isfavorite" and not fav:
+                ok = False
+        if not ok:
+            continue
+        height, _hdr = item_height(x)
+        if is_4k is not None and (height >= 2160) != is_4k:
+            continue
+        if is_hd is not None and (height >= 720) != is_hd:
+            continue
+        if studios:
+            xstudios = [(st.get("Name") or "").lower() for st in x.get("Studios", [])]
+            if not any(s in xstudios for s in studios):
+                continue
+        if statuses and (x.get("Status") or "").lower() not in statuses:
+            continue
+        matched.append(x)
+
+    sort_by = (qarg(query, "sortby") or "SortName").split(",")[0].strip().lower()
+    order = (qarg(query, "sortorder") or "Ascending").split(",")[0].strip().lower()
+    def sort_key(x):
+        if sort_by in ("sortname", "name"):
+            v = x["Name"].lower()
+        elif sort_by == "datecreated":
+            v = x.get("DateCreated") or ""
+        elif sort_by in ("premieredate", "startdate"):
+            v = x.get("PremiereDate") or ""
+        elif sort_by == "communityrating":
+            v = float(x.get("CommunityRating") or 0)
+        elif sort_by == "runtime":
+            v = int(x.get("RunTimeTicks") or 0)
+        elif sort_by == "productionyear":
+            v = int(x.get("ProductionYear") or 0)
+        else:
+            v = x["Name"].lower()
+        return (v, x["Id"])
+    if sort_by == "random":
+        import random
+        matched.sort(key=lambda x: x["Id"])
+        random.Random(len(matched)).shuffle(matched)
+    else:
+        matched.sort(key=sort_key, reverse=(order == "descending"))
+
+    total = len(matched)
+    start_raw = qarg(query, "startindex")
+    start = int(start_raw) if start_raw not in (None, "") else 0
+    limit_raw = qarg(query, "limit")
+    limit = int(limit_raw) if limit_raw not in (None, "") else 0
+    page_items = matched[start:start + limit] if limit > 0 else matched[start:]
+    return page_items, total
+
 
 def find(item_id):
     for x in MOVIES + SERIES:
@@ -270,7 +679,7 @@ def ud(x):
     with LOCK:
         pos, played = USERDATA.get(x["Id"], (0, False))
     total = x.get("RunTimeTicks") or CLIP_TICKS
-    x["UserData"] = {"Played": played, "IsFavorite": False, "PlaybackPositionTicks": pos}
+    x["UserData"] = {"Played": played, "IsFavorite": x["Id"] in FAVORITES, "PlaybackPositionTicks": pos}
     if pos and total:
         x["UserData"]["PlayedPercentage"] = round(100.0 * pos / total, 1)
     return x
@@ -437,6 +846,132 @@ def make_media(media):
             "-metadata:s:s:0", "language=eng", "-metadata:s:s:0", "title=English ASS",
             "-metadata:s:s:1", "language=eng", "-metadata:s:s:1", "title=English PGS", mkv], check=True)
 
+    make_trickplay(media, clip)
+    make_chapter_images(media, clip)
+    make_multi_media(media)
+
+def make_multi_media(media):
+    """Two multi-track MKVs (English-first and Spanish-first) with full, forced and SDH English
+    subtitles, used by Severance's episodes to exercise track matching across different indices."""
+    if not shutil.which("ffmpeg"):
+        return
+    clip = os.path.join(media, "clip.mp4")
+    if not os.path.exists(clip):
+        return
+    wanted = [(v, os.path.join(media, f"clip_multi_{v}.mkv")) for v in ("a", "b")]
+    missing = [(v, p) for v, p in wanted if not os.path.exists(p)]
+    if not missing:
+        return
+    print("dev-jellyfin: generating multi-track test clips…", flush=True)
+    subs = {}
+    for key, title in (("full", "English"), ("forced", "English (Forced)"), ("sdh", "English SDH")):
+        path = os.path.join(media, f"sub_{key}.srt")
+        if not os.path.exists(path):
+            def stamp(sec):
+                return f"{sec // 3600:02d}:{sec // 60 % 60:02d}:{sec % 60:02d},000"
+            with open(path, "w") as f:
+                f.write("\n".join(
+                    f"{i + 1}\n{stamp(t)} --> {stamp(t + 5)}\n{title} at {t // 60}:{t % 60:02d}\n"
+                    for i, t in enumerate(range(0, CLIP_SECONDS, 10))))
+        subs[key] = path
+    for variant, out in missing:
+        part = out + ".part.mkv"
+        if variant == "a":
+            # video, audio eng, audio spa, sub full, sub forced, sub sdh
+            maps = ["-map", "0:v", "-map", "0:a", "-map", "1:a", "-map", "2", "-map", "3", "-map", "4"]
+            meta_a = ["-metadata:s:a:0", "language=eng", "-metadata:s:a:0", "title=English",
+                      "-metadata:s:a:1", "language=spa", "-metadata:s:a:1", "title=Spanish"]
+            meta_s = ["-metadata:s:s:0", "language=eng", "-metadata:s:s:0", "title=English",
+                      "-metadata:s:s:1", "language=eng", "-metadata:s:s:1", "title=English (Forced)",
+                      "-metadata:s:s:2", "language=eng", "-metadata:s:s:2", "title=English SDH"]
+            disp = ["-disposition:a:0", "default", "-disposition:a:1", "0", "-disposition:s:0", "0",
+                    "-disposition:s:1", "forced", "-disposition:s:2", "0"]
+            sub_inputs = ["-i", subs["full"], "-i", subs["forced"], "-i", subs["sdh"]]
+        else:
+            # video, audio spa, audio eng, sub forced, sub full, sub sdh
+            maps = ["-map", "0:v", "-map", "1:a", "-map", "0:a", "-map", "3", "-map", "2", "-map", "4"]
+            meta_a = ["-metadata:s:a:0", "language=spa", "-metadata:s:a:0", "title=Spanish",
+                      "-metadata:s:a:1", "language=eng", "-metadata:s:a:1", "title=English"]
+            meta_s = ["-metadata:s:s:0", "language=eng", "-metadata:s:s:0", "title=English (Forced)",
+                      "-metadata:s:s:1", "language=eng", "-metadata:s:s:1", "title=English",
+                      "-metadata:s:s:2", "language=eng", "-metadata:s:s:2", "title=English SDH"]
+            disp = ["-disposition:a:0", "0", "-disposition:a:1", "default", "-disposition:s:0", "forced",
+                    "-disposition:s:1", "0", "-disposition:s:2", "0"]
+            sub_inputs = ["-i", subs["full"], "-i", subs["forced"], "-i", subs["sdh"]]
+        subprocess.run([
+            "ffmpeg", "-loglevel", "error", "-y",
+            "-i", clip, "-f", "lavfi", "-i", f"sine=frequency=660:sample_rate=48000:duration={CLIP_SECONDS}",
+            *sub_inputs, *maps,
+            "-c:v", "copy", "-c:a", "aac", "-b:a", "64k", "-c:s", "srt",
+            *meta_a, *meta_s, *disp, part], check=True)
+        os.replace(part, out)
+
+def make_trickplay(media, clip):
+    """Generate the trickplay tile sheets from the sample clip (cached under --media)."""
+    root = os.path.join(media, "trickplay")
+    if all(os.path.exists(os.path.join(root, str(w), "0.jpg")) for w, _ in TRICKPLAY_WIDTHS):
+        return
+    if not shutil.which("ffmpeg"):
+        return
+    print("dev-jellyfin: generating trickplay sheets…", flush=True)
+    cols, rows = TRICKPLAY_TILE
+    for width, height in TRICKPLAY_WIDTHS:
+        folder = os.path.join(root, str(width))
+        os.makedirs(folder, exist_ok=True)
+        subprocess.run([
+            "ffmpeg", "-loglevel", "error", "-y", "-i", clip,
+            "-vf", f"fps=1/{TRICKPLAY_INTERVAL},scale={width}:{height},tile={cols}x{rows}",
+            "-q:v", "4", "-start_number", "0", os.path.join(folder, "%d.jpg"),
+        ], check=True)
+
+def make_chapter_images(media, clip):
+    """A 320x180 still from the clip at each chapter's start."""
+    folder = os.path.join(media, "chapters")
+    need = [os.path.join(folder, f"{i}.jpg") for i in range(len(CHAPTERS))]
+    if all(os.path.exists(f) for f in need):
+        return
+    if not shutil.which("ffmpeg"):
+        return
+    print("dev-jellyfin: generating chapter thumbnails…", flush=True)
+    os.makedirs(folder, exist_ok=True)
+    subprocess.run([
+        "ffmpeg", "-loglevel", "error", "-y", "-i", clip,
+        "-vf", "fps=1/60,scale=320:180", "-frames:v", str(len(CHAPTERS)),
+        "-q:v", "4", "-start_number", "0", os.path.join(folder, "%d.jpg"),
+    ], check=True)
+
+def chapters_meta(item_id):
+    return [
+        {"StartPositionTicks": start * 10_000_000, "Name": name,
+         "ImageTag": f"{item_id}-ch{i}", "IndexNumber": i}
+        for i, (name, start) in enumerate(CHAPTERS)
+    ]
+
+def trickplay_meta(item_id):
+    cols, rows = TRICKPLAY_TILE
+    count = CLIP_SECONDS // TRICKPLAY_INTERVAL
+    return {
+        item_id: {
+            str(width): {
+                "Width": width, "Height": height,
+                "TileWidth": cols, "TileHeight": rows,
+                "ThumbnailCount": count, "Interval": TRICKPLAY_INTERVAL * 1000,
+                "Bandwidth": 0,
+            }
+            for width, height in TRICKPLAY_WIDTHS
+        }
+    }
+
+def add_fields(out, item_id, query):
+    """Jellyfin returns Chapters/Trickplay only when the request asks for them."""
+    raw = next((v[0] for k, v in query.items() if k.lower() == "fields"), "")
+    fields = {f.strip().lower() for f in raw.split(",") if f.strip()}
+    if "chapters" in fields:
+        out["Chapters"] = chapters_meta(item_id)
+    if "trickplay" in fields:
+        out["Trickplay"] = trickplay_meta(item_id)
+    return out
+
 def direct_plays(profile, container):
     """Whether the client's DeviceProfile direct plays an H.264/AAC file in `container`."""
     for p in (profile or {}).get("DirectPlayProfiles") or []:
@@ -536,7 +1071,8 @@ def playback_info(item_id, body):
     with LOCK:
         SESSIONS[0] += 1
         session = f"dev-{SESSIONS[0]}"
-    mkv = item_id in MKV_ITEMS
+    multi = item_id in MULTI_ITEMS
+    mkv = multi or item_id in MKV_ITEMS
     container = "mkv" if mkv else "mov,mp4,m4a,3gp,3g2,mj2"
     profile = body.get("DeviceProfile") or {}
     direct = direct_plays(profile, "mkv" if mkv else "mp4")
@@ -556,6 +1092,9 @@ def playback_info(item_id, body):
             {"Index": 4, "Type": "Subtitle", "Codec": "subrip", "Language": "eng", "Title": "English (external SRT)",
              "IsTextSubtitleStream": True, "IsExternal": True, "SupportsExternalStream": True},
         ]
+    elif multi:
+        media_file = os.path.join(MEDIA or "", multi_file(item_id))
+        streams = multi_streams(item_id)
     else:
         media_file = clip
         streams = [
@@ -566,16 +1105,25 @@ def playback_info(item_id, body):
         ]
     source = {
         "Id": item_id, "Name": x["Name"], "Container": container, "Protocol": "File",
-        "RunTimeTicks": CLIP_TICKS, "Size": os.path.getsize(media_file) if os.path.exists(media_file) else 0,
+        "RunTimeTicks": CLIP_TICKS, "Size": int((os.path.getsize(media_file) if os.path.exists(media_file) else 0) * SIZE_SCALE),
         "SupportsDirectPlay": direct, "SupportsDirectStream": direct, "SupportsTranscoding": True,
         "MediaStreams": streams,
     }
+    explicit_audio = body.get("AudioStreamIndex")
+    if multi:
+        # The user's Jellyfin preferences: English audio, and for transcode-only clients English
+        # full subtitles. Explicit stream indices from the client win.
+        source["DefaultAudioStreamIndex"] = explicit_audio if explicit_audio is not None else multi_default_audio(item_id)
+    elif explicit_audio is not None:
+        source["DefaultAudioStreamIndex"] = explicit_audio
     play_method = "DirectPlay" if direct else "Transcode"
     output_container = container if direct else "ts"
     sub_protocol = None if direct else "hls"
     explicit_sub = body.get("SubtitleStreamIndex")
     if explicit_sub is not None:
         selected_sub = explicit_sub if explicit_sub >= 0 else None
+    elif multi:
+        selected_sub = None if direct else multi_full_sub(item_id)
     elif item_id == "m13":
         selected_sub = 4  # external SRT
     elif not direct:
@@ -605,7 +1153,8 @@ def playback_info(item_id, body):
     subs = ",".join(f"{i}:{m}" for i, m in deliveries.items())
     print(f"PlaybackInfo {item_id} container={container.split(',')[0]} -> "
           f"{'DirectPlay' if direct else 'Transcode (HLS)'} start={start:.1f}s "
-          f"selected_sub={selected_sub} [{subs}] session={session}", flush=True)
+          f"selected_sub={selected_sub} [{subs}] session={session} "
+          f"audio={source.get('DefaultAudioStreamIndex')} sub={source.get('DefaultSubtitleStreamIndex')}", flush=True)
     return {"MediaSources": [source], "PlaySessionId": session}
 
 class Handler(BaseHTTPRequestHandler):
@@ -689,6 +1238,8 @@ class Handler(BaseHTTPRequestHandler):
                 return True
             if m.group(1) == "m13" and os.path.exists(os.path.join(MEDIA, "m13.mkv")):
                 self.send_file(os.path.join(MEDIA, "m13.mkv"), "video/x-matroska", head)
+            elif m.group(1) in MULTI_ITEMS and os.path.exists(os.path.join(MEDIA, multi_file(m.group(1)))):
+                self.send_file(os.path.join(MEDIA, multi_file(m.group(1))), "video/x-matroska", head)
             else:
                 self.send_file(os.path.join(MEDIA, "clip.mp4"), "video/mp4", head)
             return True
@@ -738,6 +1289,16 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         if parsed.path.lower() == "/videos/activeencodings":
             print(f"stop encoding {parsed.query}", flush=True)
+        m = re.match(r"^/UserPlayedItems/([^/]+)$", parsed.path)
+        if m:
+            with LOCK:
+                if find(m.group(1)):
+                    USERDATA[m.group(1)] = (0, False)
+            return self.send_json({})
+        m = re.match(r"^/UserFavoriteItems/([^/]+)$", parsed.path)
+        if m:
+            FAVORITES.discard(m.group(1))
+            return self.send_json({})
         self.send_json({})
 
     def do_POST(self):
@@ -756,7 +1317,28 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/Sessions/Playing", "/Sessions/Playing/Progress", "/Sessions/Playing/Stopped"):
             reported(path, body)
             return self.send_empty()
+        m = re.match(r"^/UserPlayedItems/([^/]+)$", path)
+        if m:
+            with LOCK:
+                if find(m.group(1)):
+                    USERDATA[m.group(1)] = (0, True)
+            return self.send_json({})
+        m = re.match(r"^/UserFavoriteItems/([^/]+)$", path)
+        if m:
+            FAVORITES.add(m.group(1))
+            return self.send_json({})
         return self.send_json({})
+
+    def send_segments(self, item_id):
+        """Jellyfin 10.10+ MediaSegments for one item; Andor 404s so the plugin fallback runs."""
+        if item_id.startswith("s3-"):
+            return self.send_json({}, 404)
+        items = [{
+            "Id": f"{item_id}-seg-{n}", "ItemId": item_id, "Type": kind,
+            "StartTicks": int(start * 10_000_000), "EndTicks": int(end * 10_000_000),
+        } for n, (kind, start, end) in enumerate(SEGMENTS.get(item_id, []))]
+        print(f"MediaSegments {item_id}: {[i['Type'] for i in items]}", flush=True)
+        return self.send_json({"Items": items, "TotalRecordCount": len(items)})
 
     def do_GET(self):
         parsed = urlparse(self.path)
@@ -782,16 +1364,63 @@ class Handler(BaseHTTPRequestHandler):
                 {"Id": "lib-movies", "Name": "Movies", "CollectionType": "movies"},
                 {"Id": "lib-shows", "Name": "Shows", "CollectionType": "tvshows"},
             ]})
+        if path in ("/Items/Filters", "/Items/Filters2"):
+            parent = qarg(query, "parentid")
+            types = (qarg(query, "includeitemtypes") or "").lower()
+            if parent == "lib-movies" or (not parent and "movie" in types):
+                pool = MOVIES
+            elif parent == "lib-shows" or (not parent and "series" in types):
+                pool = SERIES
+            else:
+                pool = MOVIES + SERIES
+            genres = sorted({g for x in pool for g in x.get("Genres", [])}, key=str.lower)
+            ratings = sorted({x["OfficialRating"] for x in pool if x.get("OfficialRating")}, key=str.lower)
+            years = sorted({x["ProductionYear"] for x in pool if x.get("ProductionYear")})
+            if path == "/Items/Filters2":
+                return self.send_json({"Genres": [{"Name": g, "Id": f"genre-{i}"} for i, g in enumerate(genres)], "Tags": []})
+            return self.send_json({"Genres": genres, "OfficialRatings": ratings, "Years": years, "Tags": []})
         if path == "/Items":
-            if query.get("ParentId", [None])[0] == "lib-movies":
-                return self.send_json({"Items": uds(MOVIES), "TotalRecordCount": len(MOVIES)})
-            if query.get("ParentId", [None])[0] == "lib-shows":
-                return self.send_json({"Items": SERIES, "TotalRecordCount": len(SERIES)})
+            filters = (qarg(query, "filters") or "").lower()
+            if "isfavorite" in filters:
+                favs = [x for x in MOVIES + SERIES if x["Id"] in FAVORITES]
+                return self.send_json({"Items": uds(favs), "TotalRecordCount": len(favs)})
+            parent = qarg(query, "parentid")
+            if parent == "lib-movies":
+                page_items, total = query_items(MOVIES, query)
+                return self.send_json({"Items": uds(page_items), "TotalRecordCount": total})
+            if parent == "lib-shows":
+                page_items, total = query_items(SERIES, query)
+                return self.send_json({"Items": uds(page_items), "TotalRecordCount": total})
             term = (query.get("searchTerm") or [""])[0].lower()
             hits = [x for x in MOVIES + SERIES if term in x["Name"].lower()]
             if not term:
                 hits = MOVIES + SERIES
-            return self.send_json({"Items": uds(hits[:24]), "TotalRecordCount": len(hits)})
+            try:
+                limit = int((query.get("Limit") or ["0"])[0])
+            except ValueError:
+                limit = 0
+            if limit > 0:
+                hits = hits[:limit]
+            return self.send_json({"Items": uds(hits), "TotalRecordCount": len(hits)})
+        m = re.match(r"^/MediaSegments/([^/]+)$", path)
+        if m:
+            return self.send_segments(m.group(1))
+        m = re.match(r"^/Items/([^/]+)/MediaSegments$", path)
+        if m:
+            return self.send_segments(m.group(1))
+        if path == "/IntroSkipper/Segments":
+            iid = (query.get("itemId") or [None])[0]
+            if iid in PLUGIN_SEGMENTS:
+                return self.send_json(PLUGIN_SEGMENTS[iid])
+            return self.send_json({}, 404)
+        m = re.match(r"^/Episode/([^/]+)/IntroTimestamps$", path)
+        if m:
+            iid = m.group(1)
+            if iid in LEGACY_INTRO:
+                return self.send_json({"EpisodeId": iid, **LEGACY_INTRO[iid]})
+            if iid.startswith("s3-"):
+                return self.send_json({"EpisodeId": iid, "Valid": False})
+            return self.send_json({}, 404)
         m = re.match(r"^/Items/([^/]+)/Similar$", path)
         if m:
             return self.send_json({"Items": uds(MOVIES[:6]), "TotalRecordCount": 6})
@@ -816,12 +1445,20 @@ class Handler(BaseHTTPRequestHandler):
                             {"Id": "p1", "Name": "Amy Adams", "Type": "Actor", "Role": "Louise Banks"},
                             {"Id": "p2", "Name": "Denis Villeneuve", "Type": "Director"},
                         ])
-                        return self.send_json(out)
+                        return self.send_json(add_fields(out, wanted, query))
             for series_id, eps in ALL_EPISODES.items():
                 for e in eps:
                     if e["Id"] == wanted:
-                        return self.send_json(ud(e))
+                        return self.send_json(add_fields(ud(e), wanted, query))
             return self.send_json({}, 404)
+        m = re.match(r"^/Videos/([^/]+)/Trickplay/(\d+)/(\d+)\.jpg$", path, re.I)
+        if m:
+            file = os.path.join(MEDIA or "", "trickplay", m.group(2), f"{m.group(3)}.jpg")
+            return self.send_file(file, "image/jpeg")
+        m = re.match(r"^/Items/([^/]+)/Images/Chapter/(\d+)$", path, re.I)
+        if m:
+            file = os.path.join(MEDIA or "", "chapters", f"{m.group(2)}.jpg")
+            return self.send_file(file, "image/jpeg")
         m = re.match(r"^/(?:Items|Users)/([^/]+)/Images/([^/]+)$", path)
         if m:
             if IMAGE_DELAY_MS > 0:
@@ -895,6 +1532,11 @@ if __name__ == "__main__":
     IMAGE_REAL = args.real_images or IMAGE_RATE_BPS > 0
     if IMAGE_RATE_BPS > 0:
         LIMITER = BandwidthLimiter(args.slow)
+    parser.add_argument("--scale-sizes", type=float, default=1.0,
+                        help="multiply the MediaSource Size PlaybackInfo reports (travel-budget testing)")
+    args = parser.parse_args()
+    MEDIA = args.media
+    SIZE_SCALE = args.scale_sizes
     make_media(MEDIA)
     print(f"Splice dev Jellyfin on http://{args.bind}:{args.port} (any username/password); media in {MEDIA}",
           flush=True)

@@ -263,6 +263,9 @@ pub fn open() -> bool {
         // UIModalPresentationFullScreen
         let _: () = msg_send![&*vc, setModalPresentationStyle: 0isize];
         let _: () = msg_send![&*vc, setAllowsPictureInPicturePlayback: Bool::YES];
+        // AVKit publishes the item's externalMetadata (title, episode line, artwork) to Now
+        // Playing and routes media keys itself; set explicitly to document the default.
+        let _: () = msg_send![&*vc, setUpdatesNowPlayingInfoCenter: Bool::YES];
         if !crate::ios::host::present(&vc, true) {
             audio_session(false);
             return false;
@@ -402,6 +405,25 @@ pub fn select(kind: Media, language: Option<&str>, title: Option<&str>) -> bool 
                 if score > 0 && best.is_none_or(|(b, _)| score > b) { best = Some((score, opt)); }
             }
             let Some((_, opt)) = best else { return false };
+            let _: () = msg_send![&**item, selectMediaOption: opt, inMediaSelectionGroup: group];
+            true
+        }
+    })
+}
+
+/// Clears the selected audio or subtitle option (e.g. subtitles off).
+pub fn deselect(kind: Media) -> bool {
+    ACTIVE.with(|a| {
+        let a = a.borrow();
+        let Some(item) = a.as_ref().and_then(|n| n.item.as_ref()) else { return false };
+        // SAFETY: main-thread AVFoundation calls on the loaded item and its asset.
+        unsafe {
+            let asset: *mut AnyObject = msg_send![&**item, asset];
+            if asset.is_null() { return false; }
+            let ch = match kind { Media::Audio => AVMediaCharacteristicAudible, Media::Subtitles => AVMediaCharacteristicLegible };
+            let group: *mut AnyObject = msg_send![asset, mediaSelectionGroupForMediaCharacteristic: ch];
+            if group.is_null() { return false; }
+            let opt = ptr::null::<AnyObject>();
             let _: () = msg_send![&**item, selectMediaOption: opt, inMediaSelectionGroup: group];
             true
         }

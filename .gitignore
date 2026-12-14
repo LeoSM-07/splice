@@ -5,3 +5,7 @@
 /.cloudflare
 /node_modules
 macos/*.iconset/
+
+# Python bytecode from scripts/ helpers
+__pycache__/
+*.pyc

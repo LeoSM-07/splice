@@ -57,6 +57,80 @@ function describeMediaError(p) {
     }
 }
 
+// ── Labs audio modes: Web Audio on the <video> ───────────────────────────────────────
+// Created lazily the first time a mode is switched on: routing a media element through a
+// MediaElementAudioSourceNode takes its audio away from the default output, so an untouched
+// player never builds a graph (and toggling both modes off rewires source → destination).
+// Jellyfin answers with CORS headers and videoCreate sets crossOrigin="anonymous" (required
+// anyway for the canvas surface), so the source isn't CORS-tainted.
+function audioContextCtor() {
+    return globalThis.AudioContext || globalThis.webkitAudioContext;
+}
+
+function ensureAudio(p) {
+    if (p.audio) return p.audio;
+    const Ctx = audioContextCtor();
+    if (typeof Ctx !== 'function') return null;
+    try {
+        const ctx = new Ctx();
+        const source = ctx.createMediaElementSource(p.video);
+        // Night mode: compressor with a gentle makeup gain (+4 dB), mirroring the desktop's
+        // acompressor settings (threshold -24 dB, ratio 4, 10 ms attack, 300 ms release).
+        const comp = ctx.createDynamicsCompressor();
+        comp.threshold.value = -24;
+        comp.knee.value = 18;
+        comp.ratio.value = 4;
+        comp.attack.value = 0.010;
+        comp.release.value = 0.300;
+        const makeup = ctx.createGain();
+        makeup.gain.value = Math.pow(10, 4 / 20);
+        // Dialogue boost: slight low cut and +4 dB presence peak over the speech band.
+        const hp = ctx.createBiquadFilter();
+        hp.type = 'highpass';
+        hp.frequency.value = 120;
+        hp.Q.value = 0.707;
+        const peak = ctx.createBiquadFilter();
+        peak.type = 'peaking';
+        peak.frequency.value = 2500;
+        peak.Q.value = 0.7;
+        peak.gain.value = 4;
+        source.connect(ctx.destination);
+        p.audio = { ctx, source, comp, makeup, hp, peak, night: false, dialogue: false };
+        return p.audio;
+    } catch (e) {
+        // No Web Audio for this element: report the failure rather than silencing playback.
+        return null;
+    }
+}
+
+function setAudioModes(p, night, dialogue) {
+    if (!night && !dialogue && !p.audio) return '';
+    const a = ensureAudio(p);
+    if (!a) return 'Audio modes are not available in this browser.';
+    if (a.ctx.state === 'suspended') {
+        const r = a.ctx.resume();
+        if (r && typeof r.catch === 'function') r.catch(() => {});
+    }
+    a.night = !!night;
+    a.dialogue = !!dialogue;
+    for (const node of [a.source, a.comp, a.makeup, a.hp, a.peak]) {
+        try { node.disconnect(); } catch (e) {}
+    }
+    let tail = a.source;
+    if (a.night) {
+        tail.connect(a.comp);
+        a.comp.connect(a.makeup);
+        tail = a.makeup;
+    }
+    if (a.dialogue) {
+        tail.connect(a.hp);
+        a.hp.connect(a.peak);
+        tail = a.peak;
+    }
+    tail.connect(a.ctx.destination);
+    return '';
+}
+
 function pushFrame(p) {
     if (!p || p.disposed) return;
     const v = p.video;
@@ -173,7 +247,13 @@ export function videoCreate(surfaceId) {
     video.addEventListener('loadeddata', () => pushFrame(p));
     video.addEventListener('seeked', () => { pushFrame(p); });
     // A resume after a pause re-arms the frame pump: the loop stops while paused.
-    video.addEventListener('playing', () => pump(p));
+    video.addEventListener('playing', () => {
+        if (p.audio && p.audio.ctx.state === 'suspended') {
+            const r = p.audio.ctx.resume();
+            if (r && typeof r.catch === 'function') r.catch(() => {});
+        }
+        pump(p);
+    });
     video.addEventListener('ended', () => pushFrame(p));
     video.addEventListener('error', () => { p.error = describeMediaError(p); });
     players.set(id, p);
@@ -308,6 +388,14 @@ export function videoCommand(id, name, value) {
                 break;
             }
             case 'mute': v.muted = value === '1' || value === 'true'; break;
+            case 'audiomodes': {
+                const parts = String(value).split(':');
+                const night = parts[0] === '1' || parts[0] === 'true';
+                const dialogue = parts[1] === '1' || parts[1] === 'true';
+                const err = setAudioModes(p, night, dialogue);
+                if (err) return err;
+                break;
+            }
             default: return 'Unknown player command: ' + name;
         }
     } catch (e) {
@@ -329,6 +417,10 @@ export function videoDispose(id) {
         p.rvfc = 0;
     }
     clearHls(p);
+    if (p.audio) {
+        try { p.audio.ctx.close(); } catch (e) {}
+        p.audio = null;
+    }
     try {
         p.video.pause();
         p.video.removeAttribute('src');
@@ -355,5 +447,127 @@ export function videoCaps() {
         hevc: can('video/mp4; codecs="hvc1.1.6.L93.B0"') || mse('video/mp4; codecs="hvc1.1.6.L93.B0"'),
         hls: hlsNative || mse(h264),
         pageHttps: location.protocol === 'https:',
+        audioModes: typeof audioContextCtor() === 'function',
     };
 }
+
+// ── Now Playing (Media Session API) and Screen Wake Lock ────────────────────────────────
+//
+// Rust pushes a small info object whenever playback state changes (not every frame) and a
+// wake-lock request while video is actively playing. Hardware media keys and OS Now Playing
+// controls call the action handlers, which route back into Rune's state through the app-handle
+// hook installed by now_playing.rs, so pause/seek/next behave exactly like the in-app controls.
+
+let mediaState = null;
+let mediaCommandHook = null;
+let wakeLock = null;
+let wakeWanted = false;
+let wakePending = false;
+
+export function nowPlayingSetCommandHook(cb) {
+    mediaCommandHook = cb;
+}
+
+function sendMediaCommand(name, value) {
+    if (typeof mediaCommandHook !== 'function') return;
+    try { mediaCommandHook(name, Number.isFinite(Number(value)) ? Number(value) : 0); } catch (e) {}
+}
+
+function installMediaSessionHandlers() {
+    if (!('mediaSession' in navigator) || !navigator.mediaSession) return;
+    const ms = navigator.mediaSession;
+    const set = (action, handler) => {
+        try { ms.setActionHandler(action, handler); } catch (e) {}
+    };
+    set('play', () => sendMediaCommand('play', 0));
+    set('pause', () => sendMediaCommand('pause', 0));
+    set('seekbackward', (details) => sendMediaCommand('seekbackward', (details && details.seekOffset) || (mediaState && mediaState.skipBack) || 10));
+    set('seekforward', (details) => sendMediaCommand('seekforward', (details && details.seekOffset) || (mediaState && mediaState.skipForward) || 30));
+    set('seekto', (details) => {
+        if (details && Number.isFinite(details.seekTime)) sendMediaCommand('seekto', details.seekTime);
+    });
+    set('previoustrack', () => { if (!mediaState || mediaState.hasPrev) sendMediaCommand('previoustrack', 0); });
+    set('nexttrack', () => { if (!mediaState || mediaState.hasNext) sendMediaCommand('nexttrack', 0); });
+}
+
+export function nowPlayingUpdate(json) {
+    let info;
+    try { info = JSON.parse(json); } catch (e) { return; }
+    mediaState = info;
+    if (!('mediaSession' in navigator) || !navigator.mediaSession) return;
+    const ms = navigator.mediaSession;
+    try {
+        const artwork = info.artworkUrl ? [{ src: info.artworkUrl }] : [];
+        ms.metadata = new MediaMetadata({
+            title: info.title || '',
+            artist: info.artist || '',
+            album: info.album || '',
+            artwork,
+        });
+    } catch (e) {
+        // MediaMetadata may be unavailable in older browsers; the controls still work.
+    }
+    try {
+        ms.playbackState = info.playing ? 'playing' : (info.paused || info.error ? 'paused' : 'none');
+    } catch (e) {}
+    try {
+        if (Number.isFinite(info.duration) && info.duration > 0 && Number.isFinite(info.position)) {
+            const position = Math.min(Math.max(info.position, 0), info.duration);
+            const playbackRate = Number.isFinite(info.rate) && info.rate > 0 ? info.rate : 1;
+            ms.setPositionState({ duration: info.duration, position, playbackRate });
+        }
+    } catch (e) {
+        // setPositionState throws for non-finite values in some engines; ignore.
+    }
+}
+
+export function nowPlayingClear() {
+    mediaState = null;
+    if (!('mediaSession' in navigator) || !navigator.mediaSession) return;
+    const ms = navigator.mediaSession;
+    try { ms.metadata = null; } catch (e) {}
+    try { ms.playbackState = 'none'; } catch (e) {}
+    try { ms.setPositionState(); } catch (e) {}
+}
+
+function requestWakeLock() {
+    if (!wakeWanted || wakeLock || wakePending) return;
+    if (!('wakeLock' in navigator) || !navigator.wakeLock) return;
+    if (document.visibilityState !== 'visible') return;
+    wakePending = true;
+    try {
+        navigator.wakeLock.request('screen').then((lock) => {
+            wakePending = false;
+            if (!wakeWanted) {
+                try { lock.release(); } catch (e) {}
+                return;
+            }
+            wakeLock = lock;
+            lock.addEventListener('release', () => {
+                if (wakeLock === lock) wakeLock = null;
+            });
+        }).catch((err) => {
+            wakePending = false;
+            if (globalThis.SPLICE_DEBUG) console.warn('splice: wake lock request failed', err);
+        });
+    } catch (e) {
+        wakePending = false;
+    }
+}
+
+export function nowPlayingWake(want) {
+    wakeWanted = !!want;
+    if (wakeWanted) {
+        requestWakeLock();
+    } else if (wakeLock) {
+        const lock = wakeLock;
+        wakeLock = null;
+        try { lock.release(); } catch (e) {}
+    }
+}
+
+document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && wakeWanted) requestWakeLock();
+});
+
+installMediaSessionHandlers();

@@ -11,9 +11,11 @@
 //! are honest placeholders.
 
 use crate::icons;
+use crate::labs;
 use crate::popover;
 use crate::profiles::{self, Profile};
 use crate::servers;
+use crate::switch;
 use crate::view::{BODY, PAGE_TITLE, SMALL, STRONG, Ui};
 use crate::{Screen, State};
 use rune::tok::TextStyle;
@@ -30,6 +32,7 @@ const CONTENT_W: f32 = 680.0;
 const NAV: TextStyle = TextStyle::new(13.0, 450.0);
 const NAV_ON: TextStyle = TextStyle::new(13.0, 550.0);
 const GROUP: TextStyle = TextStyle::new(11.0, 600.0);
+const LAB_TITLE: TextStyle = TextStyle::new(14.0, 500.0);
 
 const RUNE_URL: &str = "https://github.com/anomalyco/rune";
 const WEBSITE_URL: &str = "https://splice.leomindlin.xyz";
@@ -37,11 +40,12 @@ const WEBSITE_URL: &str = "https://splice.leomindlin.xyz";
 // ── Sections ────────────────────────────────────────────────────────────────────────
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Section { About, Accounts, Preferences, Appearance, Playback, Downloads, Shortcuts }
+pub enum Section { Labs, About, Accounts, Preferences, Appearance, Playback, Downloads, Shortcuts }
 
 impl Section {
     fn key(self) -> &'static str {
         match self {
+            Section::Labs => "labs",
             Section::About => "about",
             Section::Accounts => "accounts",
             Section::Preferences => "preferences",
@@ -54,6 +58,7 @@ impl Section {
 
     pub(crate) fn label(self) -> &'static str {
         match self {
+            Section::Labs => "Labs",
             Section::About => "About",
             Section::Accounts => "Accounts",
             Section::Preferences => "Preferences",
@@ -66,6 +71,7 @@ impl Section {
 
     fn subtitle(self) -> &'static str {
         match self {
+            Section::Labs => "Try experimental features",
             Section::About => "Version, credits and third-party notices.",
             Section::Accounts => "Servers and the people signed in on them.",
             Section::Preferences => "How Splice behaves.",
@@ -78,6 +84,7 @@ impl Section {
 
     fn group(self) -> &'static str {
         match self {
+            Section::Labs => "Help",
             Section::About => "App",
             Section::Accounts => "Connections",
             Section::Preferences | Section::Appearance | Section::Playback | Section::Downloads => "Preferences",
@@ -87,6 +94,7 @@ impl Section {
 
     fn icon(self) -> &'static Icon {
         match self {
+            Section::Labs => &icons::FLASK,
             Section::About => &icons::INFO,
             Section::Accounts => &profiles::PEOPLE,
             Section::Preferences => &icons::SLIDERS,
@@ -100,6 +108,7 @@ impl Section {
     /// The extra words a search should find this row by.
     fn keywords(self) -> &'static str {
         match self {
+            Section::Labs => "experimental labs features flags",
             Section::About => "version build commit credits licence license updates what's new trademark",
             Section::Accounts => "servers profiles users jellyfin connection address url rename remove add switch sign out account",
             Section::Preferences => "general settings",
@@ -119,7 +128,8 @@ fn all() -> Vec<Section> {
     ];
     if crate::DOWNLOADS { out.push(Section::Downloads); }
     out.push(Section::Shortcuts);
-    // The app's own group sits at the very bottom.
+    // Labs sits near the bottom, directly above the app's own group.
+    out.push(Section::Labs);
     out.push(Section::About);
     out
 }
@@ -297,7 +307,9 @@ fn content(s: &State, ui: &Ui, section: Section) -> El {
         _ => None,
     };
     let body = match section {
+        Section::Labs => labs_section(s, ui),
         Section::Accounts => accounts_section(s, ui),
+        Section::Playback => playback_section(s, ui),
         _ => coming_soon(section, ui),
     };
     content_shell(ui, section.label(), section.subtitle(), action, body)
@@ -317,7 +329,7 @@ fn content_shell(ui: &Ui, title: &str, subtitle: &str, action: Option<El>, body:
         .child(el().w_full().h(1.0).fill(t.separator))
         .child(col().w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default())
             .child(col().w_full().items_center()
-                .child(body.w_full().max_w(CONTENT_W).pt(28.0).pb(36.0))))
+                .child(col().w_full().max_w(CONTENT_W).pt(28.0).pb(36.0).child(body.w_full()))))
 }
 
 fn no_results(s: &State, ui: &Ui) -> El {
@@ -393,52 +405,143 @@ fn close_notices(s: &mut State, tx: &mut Tx) {
     tx.focus_when_shown("settings/about/notices", false);
 }
 
-/// The third-party notices dialog, drawn into the window's overlay layer. It uses the shared
-/// popover surface (flat #242424, ring and soft elevation) and a dimmed backdrop.
+/// The third-party notices dialog, drawn into the window's overlay layer. Renders the complete
+/// generated notice document for this edition as compact preformatted text blocks in the shared
+/// scrollable modal.
 pub fn dialog(s: &State, ui: &Ui, layer: &mut Vec<El>) {
     if !s.settings.notices { return; }
     let t = &ui.t;
-    let w = 920.0f32.min((ui.w - 48.0).max(320.0));
-    let max_h = (ui.h * 0.7).max(240.0);
-    let close = el().key("settings/notices/close").role("button").label("Close").help("Close (Esc)").focusable(true)
-        .size(28.0, 28.0).center().radius(7.0).hover_fill(t.control_off).cursor(rune::Cursor::Pointer)
-        .on_press(close_notices)
-        .child(text("×").font(TextStyle::new(20.0, 400.0)).color(t.text_secondary));
-    let head = row().w_full().px(24.0).pt(20.0).pb(14.0).gap(16.0).items_start()
-        .child(col().gap(4.0).grow(1.0).shrink().min_w(0.0)
-            .child(text("Third-party notices").font(TextStyle::new(15.0, 500.0)).color(t.text))
-            .child(text("Splice includes the following open source software.").font(TextStyle::new(12.0, 400.0)).color(t.text_secondary)))
-        .child(close);
-    let mut body = col().w_full().px(24.0).pt(16.0).pb(20.0).gap(24.0);
-    for section in crate::notices::sections() {
-        let mut group = col().w_full().gap(12.0)
-            .child(text(section.title).font(TextStyle::new(13.0, 500.0)).color(t.text));
-        for entry in section.entries {
-            let mut name = text(entry.name).font(TextStyle::new(13.0, 400.0)).color(t.text);
-            if let Some(url) = entry.url {
-                name = name.role("link").label(entry.name).help(url).focusable(true)
-                    .cursor(rune::Cursor::Pointer).hover_brightness(1.25)
-                    .on_press(move |_: &mut State, tx: &mut Tx| { let _ = tx.open_url(url); });
-            }
-            group = group.child(col().w_full().gap(3.0)
-                .child(row().w_full().gap(12.0).items_baseline()
-                    .child(name.grow(1.0).shrink().min_w(0.0))
-                    .child(text(entry.license).font(TextStyle::new(12.0, 400.0)).color(t.text_secondary).shrink()))
-                .child(text(entry.detail).font(TextStyle::new(12.0, 400.0)).color(t.text_secondary).wrap()));
-        }
-        body = body.child(group);
+    let heading = TextStyle::new(14.0, 600.0).lh(19.0);
+    let subheading = TextStyle::new(12.5, 600.0).lh(17.0);
+    let prose = TextStyle::new(11.0, 400.0).lh(16.5).mono();
+    let mut body = col().w_full().gap(10.0);
+    for block in crate::notices::blocks() {
+        let (style, color) = match block.kind {
+            crate::notices::Kind::Heading => (heading, t.text),
+            crate::notices::Kind::Subheading => (subheading, t.text),
+            crate::notices::Kind::Body => (prose, t.text_secondary),
+        };
+        body = body.child(text(block.text.clone()).font(style).color(color).wrap().selectable(true).selection_color(t.text.alpha(0.22)));
     }
-    let body = body.max_h((max_h - 130.0).max(160.0)).scroll(ScrollSpec::default());
-    let surface = popover::surface::<State>(&ui.k, t, "settings/notices", "Third-party notices", w)
-        .max_h(max_h).focusable(true).on_escape(close_notices)
-        .child(head)
-        .child(el().w_full().h(1.0).fill(t.separator))
-        .child(body);
-    layer.push(el().key("settings/notices/backdrop").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .fill(Color::srgb(0).alpha(0.45))
-        .on_press(|s: &mut State, tx: &mut Tx| close_notices(s, tx))
-        .on_escape(close_notices)
-        .child(row().w_full().h_full().center().child(surface)));
+    if let Some(url) = crate::notices::WEB_NOTICES_URL {
+        body = body.child(text("Open third-party-notices.txt").font(TextStyle::new(12.0, 500.0))
+            .color(t.text).role("link").label("Open third-party-notices.txt").help(url).focusable(true)
+            .cursor(rune::Cursor::Pointer).hover_brightness(1.25)
+            .on_press(move |_: &mut State, tx: &mut Tx| { let _ = tx.open_url(url); }));
+    }
+    layer.push(crate::dialog_modal::build(ui, crate::dialog_modal::Modal {
+        key: "settings/notices",
+        title: "Third-party notices".into(),
+        subtitle: Some("Splice includes the following open source software.".into()),
+        width: 920.0,
+        max_height: ui.h * 0.78,
+        body,
+        footer: None,
+        on_close: close_notices,
+    }));
+}
+
+// ── Playback ────────────────────────────────────────────────────────────────────────
+
+/// The Playback pane: the defaults the Labs expose, each row shown only while its lab is on.
+fn playback_section(s: &State, ui: &Ui) -> El {
+    #[cfg(target_os = "ios")]
+    {
+        return coming_soon(Section::Playback, ui);
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        let t = &ui.t;
+        let prefs = crate::playback::prefs();
+        let mut groups: Vec<El> = Vec::new();
+        if labs::enabled(s, labs::Lab::SkipSegments) {
+            let rows = vec![
+                pref_row(ui, "auto-skip-intro", "Auto-skip intros",
+                    "Jump past the intro as soon as it starts.", prefs.auto_skip_intro,
+                    |s, on| crate::playback::set_prefs(s, |p| p.auto_skip_intro = on)),
+                pref_row(ui, "auto-skip-recap", "Auto-skip recaps",
+                    "Jump past the \"previously on\" recap as soon as it starts.", prefs.auto_skip_recap,
+                    |s, on| crate::playback::set_prefs(s, |p| p.auto_skip_recap = on)),
+                pref_row(ui, "play-next-on-credits", "Play next episode after credits",
+                    "Start the next episode when the credits roll, after a short countdown.", prefs.play_next_on_credits,
+                    |s, on| crate::playback::set_prefs(s, |p| p.play_next_on_credits = on)),
+            ];
+            groups.push(pref_group(ui, "Skip segments", rows));
+        }
+        if labs::enabled(s, labs::Lab::AudioModes) {
+            let rows = vec![
+                pref_row(ui, "dialogue-boost", "Dialogue boost",
+                    "Lift speech and centre-channel dialogue over the rest of the mix.", prefs.dialogue_boost,
+                    |s, on| crate::playback::set_prefs(s, |p| p.dialogue_boost = on)),
+                pref_row(ui, "night-mode", "Night mode",
+                    "Compress loud moments and even out the volume for quiet listening.", prefs.night_mode,
+                    |s, on| crate::playback::set_prefs(s, |p| p.night_mode = on)),
+            ];
+            groups.push(pref_group(ui, "Audio modes", rows));
+        }
+        if groups.is_empty() {
+            return col().w_full().max_w(CONTENT_W).gap(10.0)
+                .child(text("Playback defaults come from Labs").font(STRONG).color(t.text))
+                .child(text("Turn on Skip segments or Audio modes in Labs to set their defaults here.")
+                    .font(BODY).color(t.text_secondary).wrap());
+        }
+        col().w_full().max_w(CONTENT_W).gap(18.0).children(groups)
+    }
+}
+
+/// One grouped card of preference rows, with a quiet heading above it like the Labs pane.
+fn pref_group(ui: &Ui, title: &str, rows: Vec<El>) -> El {
+    let t = &ui.t;
+    let mut card = col().w_full().max_w(CONTENT_W).radius(12.0).clip_rounded(12.0)
+        .fill(popover::menu_bg(t)).border(1.0, t.card_border);
+    for (i, row) in rows.into_iter().enumerate() {
+        if i > 0 { card = card.child(el().w_full().h(1.0).fill(t.separator).mx(16.0)); }
+        card = card.child(row);
+    }
+    col().w_full().gap(8.0)
+        .child(text(title.to_owned()).font(GROUP).color(t.text_secondary).px(2.0))
+        .child(card)
+}
+
+fn pref_row(
+    ui: &Ui, key: &'static str, title: &str, detail: &str, on: bool,
+    toggle: impl Fn(&mut State, bool) + 'static,
+) -> El {
+    let t = &ui.t;
+    row().key(format!("settings/playback/{key}")).w_full().px(16.0).py(20.0).gap(14.0).items_center()
+        .child(col().gap(4.0).grow(1.0).shrink().min_w(0.0)
+            .child(text(title.to_owned()).font(LAB_TITLE).color(t.text).wrap())
+            .child(text(detail.to_owned()).font(SMALL).color(t.text_secondary).wrap()))
+        .child(switch::switch(ui, format!("settings/playback/toggle/{key}"), on, title, toggle))
+}
+
+// ── Labs ────────────────────────────────────────────────────────────────────────────
+
+fn labs_section(s: &State, ui: &Ui) -> El {
+    let t = &ui.t;
+    let available: Vec<labs::Lab> = labs::Lab::ALL.into_iter().filter(|lab| lab.available()).collect();
+    if available.is_empty() {
+        return col().w_full().max_w(CONTENT_W)
+            .child(text("No labs are available on this platform.").font(SMALL).color(t.text_secondary));
+    }
+    let mut card = col().w_full().max_w(CONTENT_W).radius(12.0).clip_rounded(12.0)
+        .fill(popover::menu_bg(t)).border(1.0, t.card_border);
+    for (i, lab) in available.into_iter().enumerate() {
+        if i > 0 { card = card.child(el().w_full().h(1.0).fill(t.separator).mx(16.0)); }
+        card = card.child(lab_row(s, ui, lab));
+    }
+    card
+}
+
+fn lab_row(s: &State, ui: &Ui, lab: labs::Lab) -> El {
+    let t = &ui.t;
+    let on = labs::enabled(s, lab);
+    row().key(format!("labs/{}", lab.id())).w_full().px(16.0).py(20.0).gap(14.0).items_center()
+        .child(col().gap(4.0).grow(1.0).shrink().min_w(0.0)
+            .child(text(lab.title()).font(LAB_TITLE).color(t.text).wrap())
+            .child(text(lab.description()).font(SMALL).color(t.text_secondary).wrap()))
+        .child(switch::switch(ui, format!("labs/toggle/{}", lab.id()), on, lab.title(),
+            move |s: &mut State, on: bool| labs::set(s, lab, on)))
 }
 
 // ── Accounts ────────────────────────────────────────────────────────────────────────
@@ -466,7 +569,7 @@ fn account_card(s: &State, ui: &Ui, i: usize, server: &profiles::Server) -> El {
         || s.servers.editing_url.as_deref() == Some(server.url.as_str());
     if transient { return head; }
     let mut card = col().key(format!("settings/account-card/{}", server.url)).w_full()
-        .radius(12.0).clip_rounded(12.0).fill(t.card).border(1.0, t.card_border)
+        .radius(12.0).clip_rounded(12.0).fill(popover::menu_bg(t)).border(1.0, t.card_border)
         .child(head);
     if server.list.is_empty() {
         card = card.child(text("No accounts signed in.").font(SMALL).color(t.text_secondary).px(16.0).pb(14.0));

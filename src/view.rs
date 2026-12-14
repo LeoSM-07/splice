@@ -202,6 +202,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         root = root.child(crate::player_view::player(s, p, lead, &ui).transition(pop_transition()));
     }
     let mut layer = Vec::new();
+    // The library filter bar's popover (scrim + anchored panel), built on the shared popover
+    // surface like the menus below it.
+    layer.extend(crate::filters::overlay(s, &ui));
     // Every context menu (cards, downloads, the player's) is one in-app popover, not a native
     // one: its scrim and surface sit above the page, below any confirmation it asks for.
     crate::menu::render(s, &ui, &mut layer);
@@ -209,12 +212,17 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     layer.extend(crate::servers::menu(s, &ui));
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
     crate::downloads_view::confirm(s, &ui, &mut layer);
+    // Travel mode's plan dialog (only ever open when the Smart Downloads lab is on).
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+    if crate::labs::enabled(s, crate::labs::Lab::SmartDownloads) {
+        crate::smart_downloads::dialog(s, &ui, &mut layer);
+    }
     crate::card_menu::confirm(s, &ui.k, &mut layer);
     // The About pane's third-party notices dialog sits over the page, below What's New.
     crate::settings::dialog(s, &ui, &mut layer);
     // The "What's new" sheet is the last layer: it opens by itself after an update, and nothing
     // should draw over it.
-    crate::changelog::dialog(s, &ui.k, &mut layer);
+    crate::changelog::dialog(s, &ui, &mut layer);
     for e in layer { root = root.child(e); }
     root
 }
@@ -910,20 +918,51 @@ fn grid(s: &State, ui: &Ui, lib: &crate::api::Library, g: &Grid) -> El {
     // The page is this grid's page scope for the poster↔detail handover (`poster`); a library
     // switch changes it, so the new grid's cards never match the old page's poster.
     let page = format!("grid/{}", lib.id);
-    let posters = g.items.iter().fold(row().w_full().gap(GAP).flex_wrap(), |r, it| {
-        r.child(poster(s, ui, &lib.id, it, card_w, Some(&page)))
-    });
+    // FLIP-style reflow: every card is keyed by its item id, so Rune matches the same item in
+    // the new grid and glides only it to its own new position; remaining cards fade/scale in,
+    // removed ones fade/scale out from where they stood, and nothing morphs between items.
+    let motion = crate::filters::grid_move_motion(ui);
+    let presence = crate::filters::poster_motion(ui);
+    let posters = g.items.iter().fold(
+        row().key(format!("grid/posters/{}", lib.id)).w_full().gap(GAP).flex_wrap()
+            .child_exit(presence),
+        |r, it| {
+            let card = poster(s, ui, &lib.id, it, card_w, Some(&page))
+                .motion(motion)
+                .transition(presence);
+            r.child(card)
+        },
+    );
     // The same page header as the Downloads page: a large title over a small count. Only the
-    // count is keyed, so loading another page never re-creates (or moves) the title.
-    let count = format!("{} {}", g.total, if g.total == 1 { "title" } else { "titles" });
+    // count is keyed, so loading another page never re-creates (or moves) the title. With
+    // filters active the count reads "214 of 1487 titles" (filtered of whole library).
+    let lf = s.filters.for_lib(&lib.id);
+    let active = lf.is_active();
+    let all_total = s.filters.base_total(&lib.id).unwrap_or(g.total).max(g.total);
+    let count = if active {
+        format!("{} of {} {}", g.total, all_total, if all_total == 1 { "title" } else { "titles" })
+    } else {
+        format!("{} {}", g.total, if g.total == 1 { "title" } else { "titles" })
+    };
     let head = col().gap(3.0)
-        .child(text(lib.name.as_str()).font(PAGE_TITLE).color(ui.t.text))
-        .child(swap(format!("grid/count/{}/{}", lib.id, count), text(count).font(SMALL).color(ui.t.text_secondary)));
-    let mut c = col().w_full().gap(28.0).child(head);
+        .child(text(lib.name.as_str()).font(PAGE_TITLE).color(ui.t.text))        .child(swap(format!("grid/count/{}/{}", lib.id, count), text(count).font(SMALL).color(ui.t.text_secondary)));
+    let bar = crate::filters::bar(s, ui, lib);
+    let mut c = col().w_full().gap(20.0)
+        .child(col().w_full().gap(15.0).child(head).child(bar));
+    // Keep the grid row mounted when a filter leaves nothing, so departing cards play their
+    // exit while the empty note fades in. The previous results stay visible (dimmed) while a
+    // debounced query is on its way.
+    let dim = s.filters.is_dim_loading(&lib.id);
+    let body = el().w_full().opacity(if dim { 0.55 } else { 1.0 })
+        .transition(Transition::opacity().springs(springs()))
+        .child(posters);
     if g.items.is_empty() {
-        return c.child(status(ui, "This library is empty.", false, crate::retry));
+        c = c.child(body);
+        return c.child(if active { crate::filters::empty(s, ui, lib) } else {
+            status(ui, "This library is empty.", false, crate::retry)
+        });
     }
-    c = c.child(posters);
+    c = c.child(body);
     if g.items.len() < g.total {
         let tail = match &g.more {
             Some(Load::Failed(e)) => row().gap(12.0).items_center()
@@ -1263,8 +1302,10 @@ fn hero(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
 }
 
 /// Four lines tall whatever is known: grey lines until the text arrives, then the text,
-/// clamped. A press opens the rest (the only time the page below it moves). Offline an unsaved
-/// overview isn't waited for: the block is left out.
+/// clamped and selectable (drag, double-click, ⌘C). "Show more"/"Show less" below the paragraph
+/// opens the rest (the only time the page below it moves); the paragraph itself is not a click
+/// target, so selecting a word never toggles it. Offline an unsaved overview isn't waited for:
+/// the block is left out.
 fn overview(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
     let t = &ui.t;
     if s.offline && info.overview.is_empty() { return el(); }
@@ -1276,16 +1317,20 @@ fn overview(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
         for w in [0.95f32, 0.9, 0.97, 0.6] { lines = lines.child(bar(ui, 700.0 * w, 10.0)); }
         swap("overview/wait".into(), lines)
     } else {
-        let mut txt = text(info.overview.as_str()).font(BODY.lh(OVERVIEW_LH)).color(t.text).wrap().w_full();
+        let mut txt = text(info.overview.as_str()).font(BODY.lh(OVERVIEW_LH)).color(t.text).wrap().w_full()
+            .selectable(true).selection_color(t.text.alpha(0.22));
         if !d.overview_open { txt = txt.max_lines(OVERVIEW_LINES); }
         swap(format!("overview/{}", info.overview.len()), txt)
     };
-    // Long enough to be clamped: offer the rest.
-    let long = !d.partial && info.overview.len() > 380;
-    let mut c = boxed.child(content);
-    if long {
-        c = c.role("button").label(if d.overview_open { "Show less" } else { "Show more" }).cursor(rune::Cursor::Pointer)
-            .on_press(|s: &mut State| crate::toggle_overview(s));
+    let mut c = col().w_full().max_w(820.0 + 64.0).gap(6.0).child(boxed.child(content));
+    // Long enough to be clamped: offer the rest as its own button, so the selectable paragraph
+    // keeps the I-beam and a click on it never presses anything.
+    if !d.partial && info.overview.len() > 380 {
+        let label = if d.overview_open { "Show less" } else { "Show more" };
+        c = c.child(row().px(32.0).child(text(label).key("detail/overview/more")
+            .role("button").label(label).focusable(true).cursor(rune::Cursor::Pointer)
+            .font(SMALL).color(t.text_secondary).hover_brightness(1.25)
+            .on_press(|s: &mut State| crate::toggle_overview(s))));
     }
     c
 }
@@ -1454,6 +1499,15 @@ fn seasons(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
     };
     #[cfg(any(target_arch = "wasm32", target_os = "ios"))]
     let season_button = el();
+    // Smart Downloads opt-in for this show, beside Download Season (lab-gated, online only).
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+    let smart_button = if s.offline || !crate::labs::enabled(s, crate::labs::Lab::SmartDownloads) {
+        el()
+    } else {
+        crate::smart_downloads::detail_button(s, ui, info)
+    };
+    #[cfg(any(target_arch = "wasm32", target_os = "ios"))]
+    let smart_button = el();
     // Offline the list is only what's downloaded, so the header says so: the titlebar's badge
     // without its Refresh (that stays in the titlebar and on the Downloads page).
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
@@ -1464,6 +1518,7 @@ fn seasons(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
     col().w_full().px(32.0).pt(28.0).gap(18.0)
         .child(row().key("episodes/actions").w_full().min_h(32.0).items_center().gap(12.0).instant_changes()
             .child(text("Episodes").font(H2).color(t.text).grow(1.0))
+            .child(smart_button)
             .child(season_button)
             .children(offline))
         .child(picker)

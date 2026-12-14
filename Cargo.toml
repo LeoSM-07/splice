@@ -1,6 +1,6 @@
 [package]
 name = "splice"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2024"
 
 [lib]
@@ -24,6 +24,17 @@ ring = "0.17"
 # The downloads folder is watched for files deleted or moved out from under the app
 # (FSEvents on macOS). Downloads don't exist on the web, so this stays native-only.
 notify = "9"
+
+# macOS system integration: MediaPlayer's Now Playing centre, remote command centre and
+# MPMediaItemArtwork for Control Center / lock screen / media keys, plus AppKit's NSImage to hand
+# it the artwork already in the image cache. Versions match Rune's own objc2 stack (Cargo.lock).
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSImage"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFString", "CFCGTypes", "objc2"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSData", "NSDictionary", "NSGeometry", "NSObject", "NSString", "NSValue"] }
+objc2-media-player = { version = "0.3", default-features = false, features = ["std", "MPMediaItem", "MPNowPlayingInfoCenter", "MPRemoteCommand", "MPRemoteCommandCenter", "MPRemoteCommandEvent", "block2", "objc2-app-kit", "objc2-core-foundation"] }
 
 # UIKit bridges: the native tab bar and the AVKit player both message UIKit through objc2, with
 # versions matching Rune's own objc2 stack so Cargo reuses the same crates. `rune-core` is Rune's

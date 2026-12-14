@@ -94,14 +94,29 @@ pub fn player(s: &State, p: &Playing, lead: f32, ui: &Ui) -> El {
         stage = stage.child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().child(spinner()));
     }
     if visible { stage = stage.child(top_bar(p, lead)).child(bottom_bar(s, p)); }
-    // The speed and subtitles keys' pills stay up whatever the chrome is doing, above the bars.
-    let (speed_up, sub_up) = (p.speed_notice.is_some(), p.sub_notice.is_some());
-    if let Some(speed) = &p.speed_notice {
-        stage = stage.child(speed_pill(speed.value, if sub_up { 112.0 } else { 80.0 }));
+    // Labs: the Skip Intro / Recap / Credits button and the Next Episode countdown card.
+    if crate::skip_segments::enabled(s)
+        && let Some(card) = crate::skip_segments::overlay::build(s, &p.skip, p.next(), visible, ui)
+    {
+        stage = stage.child(card);
     }
+    // The speed, subtitles and audio-mode keys' pills stay up whatever the chrome is doing,
+    // above the bars; several at once stack downward from the same corner.
+    let mut pill_top = 80.0f32;
     if let Some(notice) = &p.sub_notice {
         let label = notice.value.as_str();
-        stage = stage.child(notice_pill("player/sub-notice", label, label, if speed_up { 112.0 } else { 80.0 }));
+        stage = stage.child(notice_pill("player/sub-notice", label, label, pill_top));
+        pill_top += 32.0;
+    }
+    if let Some(speed) = &p.speed_notice {
+        stage = stage.child(speed_pill(speed.value, pill_top));
+        pill_top += 32.0;
+    }
+    if let Some(notice) = &p.mode_notice {
+        stage = stage.child(mode_pill(notice.value, pill_top));
+    }
+    if let Some(msg) = p.prefs.pill() {
+        stage = stage.child(pref_pill(msg, pill_top));
     }
     // The transcode badge's info card: mounted while the badge is hovered, polled only then.
     if visible && p.transcode_state.open && let Some(details) = p.transcode_details() {
@@ -113,6 +128,7 @@ pub fn player(s: &State, p: &Playing, lead: f32, ui: &Ui) -> El {
     let mut root = row().key("player").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(black(1.0))
         .motion(Spring::new(0.3, 0.0)).child(stage);
     if !p.queue.is_empty() { root = root.child(queue_panel(p, ui.accent())); }
+    if crate::trickplay::has_chapters(s) { root = root.child(crate::trickplay::chapters_panel(s, p, ui.accent())); }
     root
 }
 
@@ -144,6 +160,17 @@ fn notice_pill(key: &str, label: &str, status: &str, top: f32) -> El {
 fn speed_pill(speed: f64, top: f32) -> El {
     let label = format!("{}×", trim(speed));
     notice_pill("player/speed", &label, &format!("Speed {label}"), top)
+}
+
+/// The audio-mode announcement ("Night mode on") in the same top-left slot as the speed pill.
+fn mode_pill(label: &str, top: f32) -> El {
+    notice_pill("player/mode", label, label, top)
+}
+
+/// The remembered-settings pill ("Using your Modern Family settings: English · Subtitles off ·
+/// 1.25×"): shown once per playback when the series choices lab applies saved choices.
+fn pref_pill(msg: &str, top: f32) -> El {
+    notice_pill("player/choices", msg, msg, top)
 }
 
 /// The transcode badge's hover card: the menu rows' exact type (regular weight throughout; the
@@ -233,6 +260,11 @@ fn bottom_bar(s: &State, p: &Playing) -> El {
         .child(round("player/mute", vol_icon, if p.snap.muted { "Unmute" } else { "Mute" }, 22.0)
             .on_press(|s: &mut State| pb::toggle_mute(s)))
         .child(volume.mr(6.0));
+    if crate::trickplay::has_chapters(s) {
+        right = right.child(round("player/chapters", &ic::CHAPTERS, if p.chapters_open { "Hide Chapters" } else { "Chapters" }, 22.0)
+            .fill(if p.chapters_open { white(0.16) } else { black(0.0) })
+            .on_press(|s: &mut State, tx: &mut Tx| pb::toggle_chapters(s, tx)));
+    }
     if !p.queue.is_empty() {
         right = right.child(round("player/queue", &ic::QUEUE, if p.queue_open { "Hide Queue" } else { "Queue" }, 22.0)
             .fill(if p.queue_open { white(0.16) } else { black(0.0) })
@@ -278,44 +310,15 @@ fn seek_bar(s: &State, p: &Playing) -> El {
             pb::drag_seek(s, d.x, d.w, d.phase == Phase::Up, d.cancelled());
         });
     // Chapter marks.
-    if let Some(m) = &p.meta && dur > 0.0 {
-        for (at, _) in m.chapters.iter().filter(|c| c.0 > 0.5) {
-            let x = (at / dur).clamp(0.0, 1.0) as f32;
+    if crate::labs::enabled(s, crate::labs::Lab::Trickplay) {
+        for x in crate::trickplay::chapter_marks(p) {
             bar = bar.child(el().absolute_frac(x, 0.5).w(2.0).h(thick).offset(-1.0, -thick / 2.0).fill(black(0.55)).inert());
         }
     }
     if let Some((x, w)) = p.drag.or(p.hover) && dur > 0.0 {
-        bar = bar.child(scrub_tip(s, p, x, w));
+        bar = bar.child(crate::trickplay::scrub_tip(s, p, x, w));
     }
     bar
-}
-
-fn scrub_tip(s: &State, p: &Playing, x: f32, w: f32) -> El {
-    let secs = (x / w.max(1.0)).clamp(0.0, 1.0) as f64 * p.snap.duration;
-    let mut tip = col().items_center().gap(6.0);
-    let mut width = 120.0;
-    if let Some(thumb) = trickplay_thumb(s, p, secs) { width = 176.0; tip = tip.child(thumb); }
-    let mut label = col().items_center().gap(1.0).px(8.0).py(4.0).radius(6.0).fill(black(0.82)).max_w(width)
-        .child(text(clock(secs)).font(TIME).color(white(1.0)));
-    if let Some(ch) = p.chapter_at(secs) { label = label.child(text(ch).font(TINY).color(white(0.75)).truncate()); }
-    tip = tip.child(label);
-    let left = (x - width / 2.0).clamp(-12.0, (w - width + 12.0).max(-12.0));
-    col().key("player/scrub-tip").w(width).pin(Some(left), None, None, Some(24.0)).items_center().inert().child(tip)
-}
-
-/// The trickplay tile at `secs`, cut out of its sheet: the sheet drawn whole, offset, inside a
-/// clip the size of one tile.
-fn trickplay_thumb(s: &State, p: &Playing, secs: f64) -> Option<El> {
-    let tp = p.meta.as_ref()?.trickplay.as_ref()?;
-    let url = pb::sheet_url(s, secs)?;
-    let img = s.images.get(&url).filter(|i| i.is_ready())?;
-    let (sheet, c, r) = tp.locate(secs);
-    let tw = 176.0f32;
-    let th = tw * tp.height as f32 / tp.width as f32;
-    let sheet_w = tw * tp.cols as f32;
-    let sheet_h = th * tp.rows_in(sheet) as f32;
-    Some(el().w(tw).h(th).radius(6.0).clip_rounded(6.0).fill(black(1.0))
-        .child(el().absolute(-(c as f32) * tw, -(r as f32) * th).w(sheet_w).h(sheet_h).pixels_fit(img.pixels(), SurfaceFit::Fill)))
 }
 
 // ── Queue ────────────────────────────────────────────────────────────────────────────
@@ -506,6 +509,12 @@ fn settings_menu(s: &mut State, tx: &mut Tx) {
         popover::Item::new("sub:speed", format!("Speed: {}×", trim(p.snap.speed))).submenu(speed),
     ];
     if !audio.is_empty() { rows.push(popover::Item::new("sub:audio", "Audio").submenu(audio)); }
+    // Labs: dialogue boost and night mode, as two toggles in the audio group. Absent entirely
+    // while the lab is off (or the platform can't apply them).
+    if crate::labs::enabled(s, crate::labs::Lab::AudioModes) && pb::audio_modes_supported() {
+        rows.push(popover::Item::new("dialogue:1", "Dialogue Boost").checked(prefs.dialogue_boost));
+        rows.push(popover::Item::new("night:1", "Night Mode").checked(prefs.night_mode));
+    }
     rows.extend([
         popover::Item::new("sub:back", format!("Skip Back: {} s", prefs.skip_back)).group(1).submenu(back),
         popover::Item::new("sub:fwd", format!("Skip Forward: {} s", prefs.skip_forward)).group(1).submenu(fwd),
@@ -515,6 +524,10 @@ fn settings_menu(s: &mut State, tx: &mut Tx) {
         popover::Item::new("sub:size", "Subtitle Size").group(2).submenu(size),
         popover::Item::new("sub:place", "Subtitle Position").group(2).submenu(place),
     ]);
+    if p.prefs.can_forget() {
+        let label = if p.prefs.series_id().is_some() { "Forget settings for this show" } else { "Forget settings for this movie" };
+        rows.push(popover::Item::new("forget", label).group(3));
+    }
     let menu = popover::Menu::new("Settings", 260.0,
         popover::Anchor::Element { key: "player/settings".into(), side: Side::Top, align: Align::End }, rows).instant();
     crate::menu::open(s, menu, crate::menu::Action::Settings, tx);
@@ -522,6 +535,7 @@ fn settings_menu(s: &mut State, tx: &mut Tx) {
 
 /// A settings row (`speed:1.5`, `aid:<id>`, `back:30`, …) applied to the player.
 pub fn settings_pick(s: &mut State, id: &str) {
+    if id == "forget" { pb::forget_prefs(s); return; }
     let Some((k, v)) = id.split_once(':') else { return };
     match k {
         "speed" => if let Ok(v) = v.parse() { pb::set_speed(s, v) },
@@ -531,6 +545,8 @@ pub fn settings_pick(s: &mut State, id: &str) {
         "fwd" => if let Ok(n) = v.parse() { pb::set_prefs(s, |p| p.skip_forward = n) },
         "subscale" => if let Ok(x) = v.parse() { pb::set_prefs(s, |p| p.sub_scale = x) },
         "subpos" => if let Ok(n) = v.parse() { pb::set_prefs(s, |p| p.sub_pos = n) },
+        "dialogue" => pb::toggle_audio_mode(s, crate::audio_modes::Mode::Dialogue),
+        "night" => pb::toggle_audio_mode(s, crate::audio_modes::Mode::Night),
         _ => {}
     }
 }

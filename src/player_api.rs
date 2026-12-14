@@ -5,44 +5,26 @@ use crate::api::{LiveTranscode, MediaStream, PlayMethod, Playback, Session, auth
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
-
-/// Trickplay tiles at one width: sheets of `cols × rows` thumbnails, one every `interval` s.
-#[derive(Clone, Debug)]
-pub struct Trickplay {
-    pub source: String,
-    pub width: u32,
-    pub height: u32,
-    pub cols: u32,
-    pub rows: u32,
-    pub count: u32,
-    pub interval: f64,
-}
-
-impl Trickplay {
-    /// The sheet holding the thumbnail at `secs`, and the thumbnail's column and row in it.
-    pub fn locate(&self, secs: f64) -> (u32, u32, u32) {
-        let i = ((secs.max(0.0) / self.interval) as u32).min(self.count.saturating_sub(1));
-        let per = (self.cols * self.rows).max(1);
-        let within = i % per;
-        (i / per, within % self.cols, within / self.cols)
-    }
-
-    /// Rows in `sheet` (the last one may be short).
-    pub fn rows_in(&self, sheet: u32) -> u32 {
-        let per = (self.cols * self.rows).max(1);
-        let left = self.count.saturating_sub(sheet * per).min(per);
-        left.div_ceil(self.cols.max(1)).max(1)
-    }
-}
+pub use crate::trickplay::{Chapter, Trickplay, TrickplaySet};
 
 #[derive(Clone, Debug, Default)]
 pub struct Meta {
     pub favorite: bool,
     pub series_id: Option<String>,
-    /// (start seconds, name), in order.
-    pub chapters: Vec<(f64, String)>,
-    pub trickplay: Option<Trickplay>,
-}
+    /// The item's own title ("Name": a movie's title or an episode's name).
+    pub name: String,
+    /// Jellyfin's item type: "Movie", "Episode"; an episode carries the fields below too.
+    pub kind: String,
+    /// An episode's series title, season and episode numbers (None/empty for movies).
+    pub series_name: Option<String>,
+    pub season: Option<u64>,
+    pub number: Option<u64>,
+    /// Primary image reference (id, tag): poster for a movie, still (or the series' poster
+    /// when the episode has no still) for an episode.
+    pub image: Option<(String, String)>,
+    /// Chapters in order, with their image tags.
+    pub chapters: Vec<Chapter>,
+    pub trickplay: Option<TrickplaySet>,}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct QueueEp {
@@ -59,39 +41,31 @@ pub struct QueueEp {
     pub runtime: f64,
 }
 
+#[allow(dead_code)]
 pub fn meta(s: &Session, id: &str) -> Result<Meta, String> {
-    let v = get(s, &format!("/Items/{id}?userId={}&Fields=Chapters,Trickplay", s.user_id))?;
-    let chapters = v["Chapters"].as_array().map(|c| c.iter().map(|x| {
-        (ticks(&x["StartPositionTicks"]), x["Name"].as_str().unwrap_or_default().to_string())
-    }).collect()).unwrap_or_default();
+    meta_with(s, id, false)
+}
+
+/// The item's favourite flag and series; with `extras`, also chapters and trickplay.
+pub fn meta_with(s: &Session, id: &str, extras: bool) -> Result<Meta, String> {
+    let fields = if extras { "&Fields=Chapters,Trickplay" } else { "" };
+    let v = get(s, &format!("/Items/{id}?userId={}{fields}", s.user_id))?;
+    let own = v["ImageTags"]["Primary"].as_str().map(|t| (id.to_string(), t.to_string()));
+    let series_poster = match (v["SeriesId"].as_str(), v["SeriesPrimaryImageTag"].as_str()) {
+        (Some(sid), Some(t)) => Some((sid.to_string(), t.to_string())),
+        _ => None,
+    };
     Ok(Meta {
         favorite: v["UserData"]["IsFavorite"].as_bool().unwrap_or(false),
         series_id: v["SeriesId"].as_str().map(String::from),
-        chapters,
-        trickplay: trickplay(&v["Trickplay"]),
-    })
-}
-
-/// `{ sourceId: { "320": { Width, Height, TileWidth, TileHeight, ThumbnailCount, Interval } } }`:
-/// the width closest to 320.
-fn trickplay(v: &Value) -> Option<Trickplay> {
-    let (source, widths) = v.as_object()?.iter().next()?;
-    let mut best: Option<Trickplay> = None;
-    for info in widths.as_object()?.values() {
-        let n = |k: &str| info[k].as_u64().unwrap_or(0) as u32;
-        let t = Trickplay {
-            source: source.clone(), width: n("Width"), height: n("Height"), cols: n("TileWidth"), rows: n("TileHeight"),
-            count: n("ThumbnailCount"), interval: info["Interval"].as_f64().unwrap_or(10_000.0) / 1000.0,
-        };
-        if t.width == 0 || t.height == 0 || t.cols == 0 || t.rows == 0 || t.count == 0 || t.interval <= 0.0 { continue; }
-        if best.as_ref().is_none_or(|b| t.width.abs_diff(320) < b.width.abs_diff(320)) { best = Some(t); }
-    }
-    best
-}
-
-pub fn trickplay_url(s: &Session, item: &str, t: &Trickplay, sheet: u32) -> String {
-    format!("{}/Videos/{item}/Trickplay/{}/{sheet}.jpg?MediaSourceId={}&api_key={}",
-        s.server, t.width, t.source, s.token.as_deref().unwrap_or_default())
+        name: v["Name"].as_str().unwrap_or_default().to_string(),
+        kind: v["Type"].as_str().unwrap_or_default().to_string(),
+        series_name: v["SeriesName"].as_str().filter(|s| !s.is_empty()).map(String::from),
+        season: v["ParentIndexNumber"].as_u64(),
+        number: v["IndexNumber"].as_u64(),
+        image: own.or(series_poster),
+        chapters: if extras { crate::trickplay::parse_chapters(&v["Chapters"]) } else { Vec::new() },
+        trickplay: if extras { TrickplaySet::parse(&v["Trickplay"]) } else { None },    })
 }
 
 /// Every episode of a series, in order.

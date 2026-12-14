@@ -1,0 +1,191 @@
+# Licensing and third-party notices
+
+Splice's own code is MIT-licensed (`LICENSE`, © 2026 Léo Mindlin). This document records how the
+third-party components shipped with each edition are inventoried, where their notices live, the
+GPL/LGPL source-offer position for the macOS bundle, and the decisions still needed.
+
+## What is shipped, and where the notices are
+
+| Edition | What is distributed | Notices file |
+| --- | --- | --- |
+| Desktop (macOS) | `Splice.app`: `splice` (222 third-party Rust crates + 20 Rune crates), 42 Homebrew components shipping 50 dylibs, 3 shaderc static components (glslang, SPIRV-Tools, SPIRV-Headers), embedded Inter + IBM Plex Mono fonts | `THIRD-PARTY-NOTICES.txt` — also at `Splice.app/Contents/Resources/THIRD-PARTY-NOTICES.txt` (with `LICENSE`) and attached beside the DMG/zip as release assets |
+| Web (wasm32) | `dist/`: wasm + JS (176 third-party Rust crates + 20 Rune crates), hls.js 1.6.15 (`hls.light.min.js`), embedded/subset Inter + IBM Plex Mono fonts | `THIRD-PARTY-NOTICES.web.txt` — served as `/third-party-notices.txt`; the in-app notices dialog links to it |
+| iOS | 201 third-party Rust crates + 20 Rune crates, embedded Inter + IBM Plex Mono fonts (in progress; no mpv/FFmpeg or hls.js) | `THIRD-PARTY-NOTICES.ios.txt` (in-app/bundle wiring not done yet — see gaps) |
+
+- **Generator:** `scripts/notices.py`. It reads `Cargo.lock` + `cargo metadata` + a target-filtered
+  `cargo tree --target <triple> --edges normal,build` for each edition, reads each crate's real
+  licence files and copyright lines from the Cargo registry / Rune git checkout, reads the pinned
+  Homebrew inventory in `scripts/native-libraries.json`, and uses the canonical full licence texts
+  in `scripts/licenses/*.txt`. It fails loudly if a crate selected for an edition has no licence
+  expression, references a licence with no full text, or has no resolvable copyright notice, or if a
+  bundled dylib is not covered by the native inventory.
+- **Committed output:** `THIRD-PARTY-NOTICES.txt`, `THIRD-PARTY-NOTICES.web.txt`,
+  `THIRD-PARTY-NOTICES.ios.txt`. Re-run `python3 scripts/notices.py` after changing dependencies;
+  `python3 scripts/notices.py --check` verifies the committed files are current. Builds never need
+  the Cargo registry or Homebrew to produce the notices text.
+- **In-app dialog:** `src/notices.rs` embeds the edition's generated document (`include_str!`) and
+  chunks it into small text blocks; `src/settings.rs`'s notices modal renders the complete document
+  in the shared scrollable modal rather than the old hand-written 8-entry summary.
+- **Inventory of bundled macOS dylibs (50, from `Splice.app/Contents/Frameworks`):** libarchive,
+  libass, libavcodec, libavdevice, libavfilter, libavformat, libavutil, libb2, libbluray,
+  libbrotlicommon, libbrotlidec, libcrypto, libdav1d, libfontconfig, libfreetype, libfribidi,
+  libglib-2.0.0, libgraphite2, libharfbuzz, libintl, libjpeg, liblcms2, libluajit, liblz4, liblzma,
+  libmp3lame, libmpg123, libmpv, libmujs, libopus, libpcre2-8, libplacebo, libpng16, librubberband,
+  libsamplerate, libshaderc_shared, libssl, libSvtAv1Enc, libswresample, libswscale, libuchardet,
+  libudfread, libunibreak, libvmaf, libvpx, libvulkan, libx264, libx265, libzimg, libzstd.
+  MoltenVK and VapourSynth are **not** copied into the bundle (libmpv's optional VapourSynth filter
+  dlopens it if present; the Vulkan loader is shipped without MoltenVK).
+- **Rune's embedded assets:** Rune `d81a070` embeds Inter + IBM Plex Mono (SIL OFL 1.1) and
+  Chromium Windows cursor bitmaps (BSD-3-Clause, listed in the notices). Rune's math/KaTeX/RaTeX
+  assets are not enabled. No Hunspell dictionaries or `spell.wasm` are shipped: desktop uses macOS
+  `NSSpellChecker`, and `scripts/web-build.sh` does not copy Rune's `spell.wasm` or `spell/*.aff/.dic`.
+- **hls.js:** Apache-2.0, Copyright (c) 2017 Dailymotion and (c) 2013-2015 Brightcove; the full
+  Apache-2.0 text and both notices are in the web notice document. `scripts/web-build.sh` copies
+  `THIRD-PARTY-NOTICES.web.txt` to `dist/third-party-notices.txt`.
+
+## GPL / LGPL obligations for the macOS desktop bundle
+
+The desktop bundle contains GPL and LGPL libraries from Homebrew's `mpv` dependency tree. They are
+**not** relicensed by Splice's MIT licence.
+
+### Software under GPL (the strong copyleft part)
+
+| Component | Version | Shipped dylibs | Licence | Corresponding source (SHA-256 / commit) |
+| --- | --- | --- | --- | --- |
+| FFmpeg (Homebrew `ffmpeg`) | 9.1 | libavcodec 63.24.100, libavdevice 63.5.100, libavfilter 12.8.100, libavformat 63.16.100, libavutil 61.19.100, libswresample 7.6.100, libswscale 10.5.100 | GPL-3.0-or-later (Homebrew builds `--enable-gpl --enable-version3`) | https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz — `1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433` |
+| mpv / libmpv | 0.42.0_1 (rev 1) | libmpv.2.dylib | GPL-2.0-or-later AND LGPL-2.1-or-later | https://github.com/mpv-player/mpv/archive/refs/tags/v0.42.0.tar.gz — `bcfebbfa2b65a6d88dc97ea18117831072373e38b5785a2afb874ed4df5070dd` |
+| Rubber Band | 4.0.0 | librubberband.3.dylib | GPL-2.0-or-later | https://breakfastquay.com/files/releases/rubberband-4.0.0.tar.bz2 — `af050313ee63bc18b35b2e064e5dce05b276aaf6d1aa2b8a82ced1fe2f8028e9` |
+| x264 | r3222 | libx264.165.dylib | GPL-2.0-or-later | https://code.videolan.org/videolan/x264.git — commit `b35605ace3ddf7c1a5d67a2eb553f034aef41d55` |
+| x265 | 4.3 | libx265.217.dylib | GPL-2.0-or-later | https://github.com/Multicorewareinc/x265/releases/download/4.3/x265_4.3.tar.gz — `83c53e4c8bbb8f1e33ed59e10a7d621d1d7801ca853910c3eb41f038b8ffb121` |
+
+### Software under LGPL / MPL (weak copyleft)
+
+- **LGPL-2.1-or-later:** libplacebo 7.387.0, libbluray 1.5.0, libudfread 1.2.0, glib 2.90.2, gettext
+  1.0 (`libintl.8.dylib`), fribidi 1.0.18 (formula also lists GPL-2.0-or-later for tools).
+- **LGPL-2.1-only:** mpg123 1.33.7.
+- **LGPL-2.0-or-later:** lame 4.0 (`libmp3lame.0.dylib`).
+- **MPL-1.1 OR GPL-2.0-or-later OR LGPL-2.1-or-later:** uchardet 0.0.8 (Splice relies on the
+  MPL-1.1 option; MPL-1.1 full text is included).
+- **GPL-2.0-or-later OR LGPL-2.1-or-later OR MPL-1.1+:** graphite2 1.3.15 (its upstream LICENSE
+  additionally offers MPL-2.0 and MIT).
+- The complete upstream URLs/checksums, exact Homebrew versions, recipes and patch descriptions for
+  every copyleft component are generated into the “Written offer and source availability” section at
+  the top of `THIRD-PARTY-NOTICES.txt` (and entries in “Desktop playback”).
+
+### Exact recipes, flags and source availability
+
+- The exact Homebrew `.brew/<formula>.rb` recipes used for the 42 bundled components (including
+  patches and all configure/meson/cmake flags) are copied into `scripts/third-party-formulae/` and
+  hashed in `scripts/native-libraries.json`.
+- **FFmpeg 9.1** configure flags (from the shipped binary / recipe):
+  `--enable-shared --enable-pthreads --enable-version3 --enable-ffplay --enable-gpl
+  --enable-libsvtav1 --enable-libopus --enable-libx264 --enable-libmp3lame --enable-libdav1d
+  --enable-libvmaf --enable-libvpx --enable-libx265 --enable-openssl --enable-videotoolbox
+  --enable-audiotoolbox --disable-libxcb --disable-xlib --enable-neon` (with macOS build defaults;
+  see `scripts/third-party-formulae/ffmpeg-9.1.rb`).
+- **mpv 0.42.0_1** meson flags (from the shipped binary / recipe): `-Dbuildtype=release
+  -Dsysconfdir=/opt/homebrew/etc -Dhtml-build=enabled -Djavascript=enabled -Dlibmpv=true
+  -Dlua=luajit -Dlibarchive=enabled -Duchardet=enabled -Dvulkan=enabled` (Homebrew `std_meson_args`;
+  this build enables the `gpl`, `rubberband`, `vapoursynth`, `vulkan`, `libplacebo`, `libbluray`,
+  `uchardet`, `zimg`, `lcms2`, `luajit`, `mujs`, `libarchive`, `avfoundation` features).
+- **rubberband 4.0.0** flags: `-Dresampler=libsamplerate` plus Homebrew `std_meson_args`.
+- **x264 r3222** flags: `--disable-lsmash --disable-swscale --disable-ffms --enable-shared
+  --enable-static --enable-strip`; **x265 4.3**: see recipe copy; **libplacebo 7.387.0**:
+  `-Dlcms=enabled -Dshaderc=enabled -Dvulkan=enabled` plus Homebrew `std_meson_args`; **glib 2.90.2**
+  has the `hardcoded-paths.diff` patch, **libsamplerate 0.2.2** has two upstream backport patches,
+  **mujs 1.3.11** has one upstream patch, **libb2 0.98.1** has `configure-big_sur.diff`, and
+  **libvpx 1.17.0** has an inline `patch :DATA`; all are recorded in the recipe copies and the
+  source-offer section of the notices.
+- **Written offer:** `THIRD-PARTY-NOTICES.txt` (desktop) contains a written offer for at least three
+  years from distribution to supply the complete corresponding source for every GPL/LGPL/MPL
+  component on request, plus the upstream URLs and checksums and the recipes in this repository
+  (`scripts/third-party-formulae/`). Splice's wrapper/packaging script is `scripts/bundle-macos.sh`
+  in this repository (release tag `v<version>`).
+
+### What you must do when distributing a macOS release
+
+1. Publish the GitHub release from a tag in this repository so the MIT source (including
+   `scripts/third-party-formulae/`, `scripts/native-libraries.json`, `scripts/notices.py`) is
+   available, and keep the release assets `THIRD-PARTY-NOTICES.txt` and `LICENSE` attached (the
+   release workflow does this; `bundle-macos.sh` also copies both into `Resources/`).
+2. Keep the notices matching the exact Homebrew versions actually bundled. `bundle-macos.sh` now
+   runs `python3 scripts/notices.py --verify-bundle "$APP"`, which fails if a bundled dylib is not
+   in the pinned inventory. When Homebrew updates a dependency (different dylib version filenames),
+   you must update `scripts/native-libraries.json` (formula/version/recipe/licences) and regenerate
+   the notices before releasing. If you need reproducible bottles across CI runs, build the bottle
+   set in a pinned container/runner or commit the bottle hashes and source/recipes alongside the
+   release.
+3. Keep the GPL/LGPL source available: the written offer and upstream URLs/checksums are in the
+   notices; the exact Homebrew recipes/patches are in the repository at the release tag. If you
+   publish a source tarball/mirror of the upstream tarballs, archive it with the release or ensure
+   the written offer remains honoured for three years. If you patch any GPL/LGPL library, publish
+   the patched source too.
+4. Do not add licence terms, DRM, or distribution restrictions that conflict with GPL/LGPL.
+   In particular, **Mac App Store distribution of the current desktop bundle is not compatible with
+   GPLv3** (Apple's store terms impose additional restrictions/DRM and do not permit the required
+   source/relinking freedoms). The web and iOS editions do not contain mpv/FFmpeg or the GPL
+   libraries, so they do not have this GPL issue (they still carry their own Rust/font/hls.js
+   notices).
+5. LGPL relinking: the LGPL libraries are separate dylibs under `Contents/Frameworks`, and the
+   corresponding source/recipes are provided. Note that the Developer ID hardened-runtime signature
+   currently relies on Apple's library validation (all Mach-Os signed by the same Team ID); a user
+   replacing an LGPL dylib with a self-compiled modified one must re-sign it consistently (or
+   rebuild/re-sign the app), and the `allow-jit` / `allow-unsigned-executable-memory` entitlements
+   are currently there for LuaJIT. This is a point to confirm with counsel; adding
+   `com.apple.security.cs.disable-library-validation` would ease relinking but weakens hardened
+   runtime and is a product/security trade-off (not changed here).
+
+## Option: LGPL-only FFmpeg + libmpv build (avoid GPL covering the app)
+
+- **Feasibility:** Technically feasible. Build a custom FFmpeg with `--disable-gpl` (no
+  `--enable-gpl`/`--enable-version3`, no x264/x265/rubberband/GPL filters; keep LGPL-compatible
+  decoders such as dav1d, libvpx, SVT-AV1, opus, lame, mpg123, openssl, VideoToolbox/AudioToolbox)
+  and build libmpv with `-Dgpl=false` without GPL-only dependencies (e.g. disable rubberband or
+  build mpv's built-in alternatives; note `-Dgpl=false` is a build switch, not a licence grant —
+  audit all sources and linked libraries). Most of the remaining native dylibs are permissive or
+  LGPL/MPL (libplacebo, libbluray, libudfread, glib, fribidi, gettext/libintl, mpg123, lame);
+  FFmpeg's own `--enable-openssl` is LGPL-compatible per FFmpeg's LICENSE notes.
+- **Effort:** Medium-high: add a reproducible from-source build script for FFmpeg + mpv (and
+  disable/minimize the Homebrew dependency tree), verify playback/codec coverage and HDR/audio
+  paths, update CI caching/signing/bundle scripts, and maintain the build. Expect fewer dylibs if
+  built minimal, which also shrinks the notices and attack surface.
+- **Recommendation:** For the current release, keep the Homebrew bundle and comply via the source
+  offer/notices shipped now (fast, proven playback). If you want to distribute through the Mac App
+  Store or want to avoid the GPL combined-work analysis entirely, plan the LGPL-only build as a
+  follow-up; it still leaves LGPL/MPL obligations (source, notices, relinking) but removes the GPL
+  libraries and the “whole app effectively GPL” concern.
+
+## Open questions for the user / remaining gaps
+
+- **Splice's own licence vs the bundled GPL work:** Splice's source is MIT (GPL-compatible, so it
+  can be conveyed as part of a GPLv3 combined work while keeping MIT notices). Decide whether to
+  state in the README/release notes that the **macOS binary distribution as a whole** is under
+  GPLv3-compatible terms because it links libmpv + GPL FFmpeg/rubberband/x264/x265, or to move to
+  the LGPL-only build above. (Not legal advice — have counsel review before a public release.)
+- **Mac App Store / notarized distribution:** GPLv3 is incompatible with Mac App Store terms;
+  Developer ID DMG/zip is fine with the source offer. If App Store is a goal, do the LGPL-only build.
+- **iOS bundle/in-app notices:** `THIRD-PARTY-NOTICES.ios.txt` is generated and committed, but
+  wiring it into the iOS bundle (Rune's `scripts/ios-app` bundler) and an iOS notices sheet was not
+  done in this pass; add it before distributing iOS builds. No GPL/FFmpeg/mpv is in iOS.
+- **Homebrew drift / reproducibility:** `scripts/native-libraries.json` and
+  `scripts/third-party-formulae/` are pinned to the versions installed on this Mac on 2026-12-14
+  (FFmpeg 9.1, mpv 0.42.0_1, x265 4.3, etc.). Release CI currently installs current Homebrew
+  `mpv`; if bottles move, `scripts/bundle-macos.sh` fails at `--verify-bundle` until the inventory
+  and notices are regenerated. Pin the bottle versions/runner image or regenerate in CI before
+  release.
+- **Source tarballs are not mirrored in this repo:** the written offer + upstream URLs/checksums +
+  recipe copies satisfy the source-availability statement for now, but for a durable public
+  release consider attaching a source tarball/bundle (or ensuring the written offer remains
+  honoured for three years).
+- **Crates without packaged LICENSE files:** a few crates (e.g. objc2 family, `serde_json`,
+  `pin-project-*`, `portable-atomic`, `webpki-roots`) ship no copyright line in their crate
+  tarball; their entries use the authors field or a verified fallback notice in
+  `scripts/notices.py`. The script fails loudly if a new crate has neither.
+- **Minor licence nuances recorded in the notices:** PCRE2's own LICENCE.md is
+  `BSD-3-Clause WITH PCRE2-exception` (full text included); libarchive has BSD-3/CC0/OpenSSL/Apache
+  and public-domain portions noted in its COPYING; xz's shipped `liblzma` is 0BSD while Homebrew
+  lists GPL-2.0-or-later for tools; zstd is offered under BSD-3-Clause OR GPL-2.0-only; graphite2
+  upstream also offers MPL-2.0/MIT; freetype is used under the FTL option (full FTL text fetched
+  from FreeType 2.15.0 `docs/FTL.TXT` and included in `scripts/licenses/FTL.txt`).
+- **LGPL relinking / hardened runtime:** see item 5 under distribution obligations — confirm
+  whether `disable-library-validation` or a documented re-sign workflow is needed.

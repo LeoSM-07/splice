@@ -76,6 +76,12 @@ if [ ! -f "$ICON" ]; then
   exit 1
 fi
 cp "$ICON" "$APP/Contents/Resources/AppIcon.icns"
+# Compliance: ship the full third-party notices and Splice's own licence inside the bundle, and
+# verify that every bundled dylib is covered by the pinned inventory the notices were generated
+# from (fails loudly if Homebrew upgraded a dependency without regenerating scripts/notices.py).
+cp THIRD-PARTY-NOTICES.txt "$APP/Contents/Resources/THIRD-PARTY-NOTICES.txt"
+cp LICENSE "$APP/Contents/Resources/LICENSE"
+python3 scripts/notices.py --verify-bundle "$APP"
 PLIST="$APP/Contents/Info.plist"
 sed "s/@VERSION@/$VERSION/g" macos/Info.plist > "$PLIST"
 # CFBundleVersion names the exact build: BUILD (a release's numeric run) when given, else the
