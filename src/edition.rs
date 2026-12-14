@@ -15,17 +15,8 @@ pub const DEV: bool = cfg!(splice_dev);
 /// bundle name).
 pub const DISPLAY_NAME: &str = if DEV { "Splice Dev" } else { "Splice" };
 
-/// The git branch and short commit this binary was built from, stamped by `build.rs`. These are
-/// empty for a build made outside a git checkout.
-pub const GIT_BRANCH: &str = match option_env!("SPLICE_GIT_BRANCH") {
-    Some(branch) => branch,
-    None => "",
-};
-pub const GIT_COMMIT: &str = match option_env!("SPLICE_GIT_COMMIT") {
-    Some(commit) => commit,
-    None => "",
-};
-/// `branch@commit`, with `-dirty` when the tree had uncommitted changes at build time.
+/// `branch@commit` (with `-dirty` for uncommitted changes), stamped by `build.rs`. Empty for a
+/// build made outside a git checkout.
 pub const DEV_BUILD: &str = match option_env!("SPLICE_DEV_BUILD") {
     Some(build) => build,
     None => "",
