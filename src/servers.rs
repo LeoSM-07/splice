@@ -25,9 +25,9 @@ pub const TRIGGER: &str = "server/trigger";
 const MENU: &str = "server/menu";
 const SCRIM: &str = "server/scrim";
 /// A picker row's height: one line, or a line and its subtitle.
-const ROW_H: f32 = 32.0;
-const ROW_H_SUB: f32 = 44.0;
-const LABEL: TextStyle = TextStyle::new(13.0, 440.0).lh(16.0).tracking(-0.04);
+const ROW_H: f32 = 28.0;
+const ROW_H_SUB: f32 = 40.0;
+const LABEL: TextStyle = TextStyle::new(13.0, 400.0).lh(16.0).tracking(-0.04);
 
 /// Whether a server answered the last time it was checked. Kept in memory only: it is about the
 /// network now, not something to trust from last launch.
@@ -301,12 +301,12 @@ pub fn menu(s: &State, ui: &Ui) -> Vec<El> {
 fn server_row(ui: &Ui, key: String, i: usize, name: &str, sub: Option<&str>, reach: Reach, current: bool, lit: bool) -> El {
     let t = &ui.t;
     let mut ink = col().gap(1.0).grow(1.0).shrink().min_w(0.0)
-        .child(text(name.to_owned()).font(LABEL).color(t.text).truncate());
+        .child(text(name.to_owned()).font(LABEL).color(popover::menu_text(t)).truncate());
     if let Some(sub) = sub {
         ink = ink.child(text(sub.to_owned()).font(TextStyle::new(11.5, 400.0)).color(ui.danger()).truncate());
     }
     let mut r = row().key(key).role("menuitem").label(format!("Server {name}")).h(if sub.is_some() { ROW_H_SUB } else { ROW_H })
-        .mx(popover::INSET).px(popover::ROW_PX).gap(9.0).items_start().radius(popover::ROW_R)
+        .mx(popover::INSET).pl(popover::ROW_PX).pr(popover::ROW_PR).gap(8.0).items_start().radius(popover::ROW_R)
         .fill(if lit { popover::hover_bg(t) } else { Color::TRANSPARENT })
         .hover_fill(popover::hover_bg(t))
         .transition(Transition::none()).cursor(rune::Cursor::Pointer)
@@ -324,7 +324,7 @@ fn server_row(ui: &Ui, key: String, i: usize, name: &str, sub: Option<&str>, rea
         .on_press(move |s: &mut State, tx: &mut Tx| pick(s, i, tx))
         .child(dot_slot(ui, reach))
         .child(ink);
-    if current { r = r.child(el().h(18.0).center().child(icon(&icons::CHECK, 14.0).color(t.text_secondary).a11y_hidden())); }
+    if current { r = r.child(el().h(18.0).center().child(icon(&icons::CHECK, 16.0).color(t.text_secondary).a11y_hidden())); }
     r
 }
 
