@@ -8,7 +8,7 @@ use crate::player_api::{self as papi, Meta, QueueEp};
 use crate::player_state::{self as pstate, Notice, TranscodeState};
 use crate::skip_segments as seg;
 use crate::State;
-use rune::time::Instant;
+use crate::capture::Instant;
 use rune::{Key, KeyEvent, NativeSurface, Tx, WakeKey};
 use serde_json::json;
 use std::time::Duration;
@@ -71,9 +71,39 @@ pub struct Playing {
     pub skip: seg::Skip,
     /// Remembered per-series/per-movie audio, subtitle and speed choices (Labs).
     pub prefs: crate::series_prefs::Session,
+    /// Release-video capture (`crate::capture`): the playhead mpv is stepped to, frame by frame.
+    cap: Option<CapPlay>,
+}
+
+/// The release video's playhead: at clock `clock0` the video was at `media0`, and it moves on
+/// with Rune's logical clock unless paused. mpv sits paused on `frame` (at `fps`); `wait` is the
+/// step on its way: (frames rendered, seeks finished, whether it was a seek) when it was sent.
+#[derive(Clone, Copy, Debug)]
+struct CapPlay { media0: f64, clock0: f64, paused: bool, frame: i64, fps: f64, wait: Option<(u64, u64, bool)> }
+
+impl CapPlay {
+    fn at(&self, clock: f64) -> f64 { if self.paused { self.media0 } else { self.media0 + (clock - self.clock0) } }
+    /// Re-anchors the playhead at `secs` now; the next step seeks there exactly.
+    fn jump(&mut self, secs: f64) {
+        self.media0 = secs.max(0.0);
+        self.clock0 = crate::capture::clock();
+        self.frame = -1;
+    }
+    fn arrived(&self, m: &mpv::Player) -> bool {
+        self.wait.is_none_or(|(r, s, seek)| m.rendered() > r && (!seek || m.restarts() > s))
+    }
 }
 
 impl Playing {
+    /// Capture mode: mpv sits paused and seeks every frame, so what the controls show comes
+    /// from the stepped playhead instead (time, playing, never buffering).
+    fn capture_overrides(&mut self) {
+        let Some(c) = self.cap else { return };
+        self.snap.time = c.at(crate::capture::clock()).min(self.snap.duration.max(0.0));
+        self.snap.paused = c.paused;
+        self.snap.buffering = false;
+    }
+
     /// Playing a downloaded file from disk, so there is no second quality to offer.
     pub fn local(&self) -> bool { self.local }
 
@@ -298,6 +328,9 @@ fn start(
         transcode_state: TranscodeState::default(), audio_af: String::new(),
         last_scrub_seek: Instant::now(), sheets: Vec::new(),        started: false, last_report: Instant::now(), last_paused: false, local: local.is_some(),
         transcode: false, quality: cap.bits, subs_applied: false, skip, prefs,
+        cap: crate::capture::active().then(|| CapPlay {
+            media0: resume, clock0: crate::capture::clock(), paused: false, frame: -1, fps: 0.0, wait: None,
+        }),
     });
     crate::now_playing::sync(s);
     if lab && !seeded { load_segments(s, instance, item_id.clone()); }
@@ -323,13 +356,14 @@ fn start(
         source_id: source,
     };
     let handle = s.handle.clone();
+    let pending = crate::capture::work();
     std::thread::spawn(move || {
         if api::env_os("SPLICE_DEBUG").is_some() {
             eprintln!("splice: playback info {item_id} cap={} start={resume:.1}", opts.max_bitrate);
         }
         let r = api::playback(&session, &item_id, &opts);
         let Some(h) = handle else { return };
-        h.update(move |s, _| begin(s, instance, r, vec![]));
+        h.update(move |s, _| { let _pending = pending; begin(s, instance, r, vec![]) });
     });
 }
 
@@ -610,6 +644,7 @@ fn begin(s: &mut State, instance: u64, r: Result<Playback, String>, sub_files: V
                 title: p.title.clone(),
                 silent: api::env_os("SPLICE_TEST_SILENT").is_some(),
                 sub_files,
+                paused: p.cap.is_some(),
             };
             let started = mpv::Player::start(opts, p.surface.clone(), move |ev| {
                 h.update(move |s, tx| on_event(s, instance, ev, tx));
@@ -643,10 +678,12 @@ fn begin(s: &mut State, instance: u64, r: Result<Playback, String>, sub_files: V
 /// Labs: fetches the item's media segments once, as playback starts.
 fn load_segments(s: &mut State, instance: u64, item_id: String) {
     let (Some(session), Some(h)) = (s.session.clone(), s.handle.clone()) else { return };
+    let pending = crate::capture::work();
     std::thread::spawn(move || {
         let segs = seg::fetch(&session, &item_id, 0.0);
         if api::env_os("SPLICE_DEBUG").is_some() { eprintln!("splice: segments {item_id}: {segs:?}"); }
         let _ = h.update(move |s, _| {
+            let _pending = pending;
             let Some(p) = s.playing.as_mut().filter(|p| p.instance == instance) else { return };
             p.skip.set_segments(segs);
             skip_observe(s);
@@ -658,6 +695,7 @@ fn load_segments(s: &mut State, instance: u64, item_id: String) {
 fn load_meta(s: &mut State, instance: u64, item_id: String, lab: bool) {
     let (Some(session), Some(h)) = (s.session.clone(), s.handle.clone()) else { return };
     let extras = crate::labs::enabled(s, crate::labs::Lab::Trickplay);
+    let (pending, pending_queue) = (crate::capture::work(), crate::capture::work());
     std::thread::spawn(move || {
         let meta = match papi::meta_with(&session, &item_id, extras) {
             Ok(m) => m,
@@ -666,6 +704,7 @@ fn load_meta(s: &mut State, instance: u64, item_id: String, lab: bool) {
         let series = meta.series_id.clone();
         let meta_series = series.clone();
         h.update(move |s, _| {
+            let _pending = pending;
             let Some(p) = s.playing.as_mut().filter(|p| p.instance == instance) else { return };
             p.favorite = meta.favorite;
             p.meta = Some(meta);
@@ -691,6 +730,7 @@ fn load_meta(s: &mut State, instance: u64, item_id: String, lab: bool) {
                     });
                 }
                 h.update(move |s, _| {
+                    let _pending = pending_queue;
                     let urls: Vec<String> = eps.iter().filter_map(|e| s.still_url_w(e.still.as_ref(), 120.0)).collect();
                     s.request_images(urls, crate::images::TIER_BACKGROUND);
                     {
@@ -783,7 +823,10 @@ pub fn drag_seek(s: &mut State, x: f32, w: f32, up: bool, cancelled: bool) {
     p.drag = Some((x, w));
     if p.last_scrub_seek.elapsed() >= Duration::from_millis(120) {
         p.last_scrub_seek = Instant::now();
-        p.cmd(&["seek", &format!("{at:.3}"), "absolute+keyframes"]);
+        match p.cap.as_mut() {
+            Some(c) => { c.jump(at); c.paused = true; }
+            None => p.cmd(&["seek", &format!("{at:.3}"), "absolute+keyframes"]),
+        }
     }
     crate::trickplay::want_sheet(s, at);
 }
@@ -797,6 +840,7 @@ fn on_event(s: &mut State, instance: u64, ev: Event, tx: &mut Tx) {
                 eprintln!("splice: t={:.2}/{:.1} paused={} tracks={}", snap.time, snap.duration, snap.paused, snap.tracks.len());
             }
             p.snap = snap;
+            p.capture_overrides();
             maybe_apply_subtitles(p);
             apply_audio_modes(p, &prefs(), lab);
             apply_show_prefs(p);
@@ -815,6 +859,7 @@ fn on_event(s: &mut State, instance: u64, ev: Event, tx: &mut Tx) {
         }
         Event::Seeked(snap) => {
             p.snap = snap;
+            p.capture_overrides();
             maybe_apply_subtitles(p);
             apply_audio_modes(p, &prefs(), lab);
             if p.started { report(s, "Playing/Progress", Some("timeupdate")); }
@@ -920,15 +965,35 @@ fn with(s: &mut State, f: impl FnOnce(&mut Playing)) {
 }
 
 pub fn toggle_pause(s: &mut State) {
-    with(s, |p| { p.snap.paused = !p.snap.paused; p.cmd(&["cycle", "pause"]) });
+    with(s, |p| {
+        p.snap.paused = !p.snap.paused;
+        // Capture mode keeps mpv paused and pauses its own playhead instead.
+        if let Some(c) = p.cap.as_mut() {
+            let at = c.at(crate::capture::clock());
+            c.paused = p.snap.paused;
+            c.media0 = at;
+            c.clock0 = crate::capture::clock();
+        } else {
+            p.cmd(&["cycle", "pause"])
+        }
+    });
     crate::now_playing::sync(s);
 }
 pub fn seek_by(s: &mut State, secs: f64) {
-    with(s, |p| p.cmd(&["seek", &format!("{secs}"), "relative+exact"]));
+    with(s, |p| match p.cap.as_mut() {
+        Some(c) => { let at = c.at(crate::capture::clock()) + secs; c.jump(at) }
+        None => p.cmd(&["seek", &format!("{secs}"), "relative+exact"]),
+    });
     crate::now_playing::sync(s);
 }
 pub fn seek_to(s: &mut State, secs: f64) {
-    with(s, |p| { p.snap.time = secs; p.cmd(&["seek", &format!("{secs:.3}"), "absolute+exact"]) });
+    with(s, |p| {
+        p.snap.time = secs;
+        match p.cap.as_mut() {
+            Some(c) => c.jump(secs),
+            None => p.cmd(&["seek", &format!("{secs:.3}"), "absolute+exact"]),
+        }
+    });
     crate::now_playing::sync(s);
 }
 
@@ -1286,3 +1351,44 @@ fn local_hm(t: i64) -> (i32, i32) {
 
 #[cfg(not(unix))]
 fn local_hm(t: i64) -> (i32, i32) { ((t / 3600 % 24) as i32, (t / 60 % 60) as i32) }
+
+// ── Release-video capture ──────────────────────────────────────────────────────────────
+
+/// Capture mode, every `poll`: once the last step is on screen, steps mpv to the playhead at
+/// the current logical clock (`frame-step` to the next frame, an exact seek for any jump).
+pub fn capture_step(s: &mut State) {
+    let clock = crate::capture::clock();
+    let Some(p) = s.playing.as_mut() else { return };
+    let (Some(mut c), Some(m)) = (p.cap, p.player.as_ref()) else { return };
+    if !p.snap.loaded { return; }
+    if !c.arrived(m) { return; }
+    c.wait = None;
+    if c.fps <= 0.0 {
+        c.fps = m.get("container-fps").and_then(|v| v.parse::<f64>().ok()).filter(|f| *f > 0.0).unwrap_or(30.0);
+    }
+    let end = (p.snap.duration - 1.0 / c.fps).max(0.0);
+    let at = c.at(clock).clamp(0.0, end);
+    let frame = (at * c.fps).round() as i64;
+    if frame != c.frame {
+        let (r, sk) = (m.rendered(), m.restarts());
+        if frame == c.frame + 1 {
+            m.command(&["frame-step"]);
+            c.wait = Some((r, sk, false));
+        } else {
+            m.command(&["seek", &format!("{:.6}", frame as f64 / c.fps), "absolute+exact"]);
+            c.wait = Some((r, sk, true));
+        }
+        c.frame = frame;
+    }
+    p.cap = Some(c);
+    p.capture_overrides();
+}
+
+/// Capture mode: the player (if any) has its video loaded and the last step on screen.
+pub fn capture_ready(s: &State) -> bool {
+    let Some(p) = &s.playing else { return true };
+    let Some(c) = p.cap else { return true };
+    if p.error.is_some() { return true; }
+    let Some(m) = &p.player else { return false };
+    p.snap.loaded && c.frame >= 0 && c.arrived(m)
+}

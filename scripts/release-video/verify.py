@@ -13,8 +13,12 @@
 import argparse
 import hashlib
 import json
+import os
 import subprocess
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import progress  # noqa: E402
 
 
 def probe(path):
@@ -33,7 +37,7 @@ def packet_steps(path):
     return [b - a for a, b in zip(pts, pts[1:])]
 
 
-def frame_hashes(path):
+def frame_hashes(path, bar=None):
     p = subprocess.Popen(["ffmpeg", "-loglevel", "error", "-i", path, "-f", "framemd5", "-"],
                          stdout=subprocess.PIPE, text=True)
     hashes = []
@@ -41,7 +45,11 @@ def frame_hashes(path):
         if line.startswith("#"):
             continue
         hashes.append(line.rsplit(",", 1)[-1].strip())
+        if bar is not None and len(hashes) % 12 == 0:
+            bar.update(len(hashes))
     p.wait()
+    if bar is not None:
+        bar.update(len(hashes))
     return hashes
 
 
@@ -71,7 +79,9 @@ def main():
     print(f"packets: {len(steps) + 1}, timestamp step {one} ticks; irregular steps: {len(bad)}")
     if bad:
         ok = False
-    hashes = frame_hashes(args.video)
+    bar = progress.Bar("verifying frames", n)
+    hashes = frame_hashes(args.video, bar)
+    bar.close("hashed")
     holds = [tuple(map(int, r.split(":"))) for r in args.holds.split(",") if r]
     runs, i = [], 0
     while i < len(hashes):

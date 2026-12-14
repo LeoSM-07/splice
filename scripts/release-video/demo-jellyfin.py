@@ -260,6 +260,21 @@ def home(enable_resumable=True):
 dev.home = home
 
 
+_playback_info = dev.playback_info
+
+
+def playback_info(item_id, body):
+    """dev-jellyfin's answer without its test subtitle tracks: the demo plays clean."""
+    out = _playback_info(item_id, body)
+    for src in out.get("MediaSources", []):
+        src["MediaStreams"] = [st for st in src.get("MediaStreams", []) if st.get("Type") != "Subtitle"]
+        src.pop("DefaultSubtitleStreamIndex", None)
+    return out
+
+
+dev.playback_info = playback_info
+
+
 def similar(item_id):
     x = dev.find(item_id)
     if not x:

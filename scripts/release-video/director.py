@@ -30,9 +30,11 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 sys.path.insert(0, HERE)
+import progress  # noqa: E402
 import shots  # noqa: E402
 
 FPS = 120
+FRAME_MARK = "splice-capture: frame "
 SERVER = os.environ.get("SPLICE_TEST_SERVER", "http://127.0.0.1:18197")
 BIN = os.environ.get("SPLICE_BIN", os.path.join(REPO, "target", "debug", "splice"))
 
@@ -47,8 +49,16 @@ def smootherstep(x):
     return x * x * x * (x * (x * 6 - 15) + 10)
 
 
-def run(shot, script, out_dir, extra, label):
-    """Runs Splice headlessly on `shot`'s scene with `script` and Rune flags `extra`."""
+class _Done:
+    def __init__(self, returncode, stderr):
+        self.returncode, self.stderr = returncode, stderr
+
+
+def run(shot, script, out_dir, extra, label, bar=None):
+    """Runs Splice headlessly on `shot`'s scene with `script` and Rune flags `extra`.
+
+    With a `bar`, the app's per-frame lines (`splice-capture: frame K`) advance it while the
+    take records."""
     home = os.path.join(out_dir, "home", f"{shot.name}-{label}")
     shutil.rmtree(home, ignore_errors=True)
     os.makedirs(home)
@@ -60,10 +70,29 @@ def run(shot, script, out_dir, extra, label):
                RUNE_PERF_WARN="0", **shot.env)
     cmd = [BIN, "--scene", shot.scene, "--size", f"{shot.size[0]}x{shot.size[1]}", "--settle",
            "--script", path, *extra]
-    r = subprocess.run(cmd, env=env, capture_output=True, text=True)
-    if r.returncode != 0:
-        sys.exit(f"{shot.name}: splice failed ({r.returncode}):\n{r.stderr[-3000:]}")
-    return r
+    if bar is None:
+        r = subprocess.run(cmd, env=env, capture_output=True, text=True)
+        if r.returncode != 0:
+            sys.exit(f"{shot.name}: splice failed ({r.returncode}):\n{r.stderr[-3000:]}")
+        return _Done(r.returncode, r.stderr + r.stdout)
+    # Streamed: count the app's capture-frame lines for the progress bar, keep the rest.
+    proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            text=True, bufsize=1)
+    kept = []
+    for line in proc.stdout:
+        if line.startswith(FRAME_MARK):
+            try:
+                bar.update(int(line[len(FRAME_MARK):].strip()) + 1)
+            except ValueError:
+                pass
+        else:
+            kept.append(line.rstrip("\n"))
+    rc = proc.wait()
+    stderr = "\n".join(kept)
+    if rc != 0:
+        bar.close()
+        sys.exit(f"{shot.name}: splice failed ({rc}):\n{stderr[-3000:]}")
+    return _Done(rc, stderr)
 
 
 def elements(tree_path):
@@ -86,9 +115,9 @@ def find(els, target):
 
 
 def resolve_point(shot, events, t, target, out_dir, cache):
-    """Where `target` is at time t, given the events before it."""
+    """Where `target` is at time t, given the events before it, and the element's box (points)."""
     if isinstance(target, tuple):
-        return target
+        return target, None
     key = hashlib.sha1(json.dumps([shot.scene, shot.size, shot.env, events, round(t, 4)]).encode()).hexdigest()[:16]
     tree = os.path.join(out_dir, "trees", f"{shot.name}-{key}.json")
     if key not in cache:
@@ -98,23 +127,35 @@ def resolve_point(shot, events, t, target, out_dir, cache):
         cache[key] = elements(tree)
     e = find(cache[key], target)
     x, y, w, h = e["rect"]
-    return (x + w * target.ax + target.dx, y + h * target.ay + target.dy)
+    return (x + w * target.ax + target.dx, y + h * target.ay + target.dy), (x, y, w, h)
 
 
 def direct(shot, out_dir):
     """Turns a shot's steps into a frame-exact script and the pointer's per-frame path."""
     events, cache = [], {}
-    pointer = []                     # per frame: [x, y, pressed]
+    pointer = []                     # per frame: [x, y, pressed, cursor]
     marks = {}
     k = 0                            # current frame
     pos = shot.pointer
     pressed_until = -1
+    # The cursor macOS would show: the target's own (the hand over something clickable, the
+    # I-beam over a text field) while the pointer is inside the box it was sent to, else the
+    # arrow. `box` is that box; a click that replaces the page under it ends it.
+    box, box_cursor = None, "arrow"
     events.append({"t": 0.0, "type": "move", "x": pos[0], "y": pos[1]})
+
+    def cursor_at(p):
+        if box and box[0] <= p[0] <= box[0] + box[2] and box[1] <= p[1] <= box[1] + box[3]:
+            return box_cursor
+        return "arrow"
+
+    def push(p):
+        pointer.append([round(p[0], 3), round(p[1], 3), k < pressed_until, cursor_at(p)])
 
     def hold_to(k_end):
         nonlocal k
         while k < k_end:
-            pointer.append([pos[0], pos[1], k < pressed_until])
+            push(pos)
             k += 1
 
     for step in shot.steps:
@@ -126,7 +167,11 @@ def direct(shot, out_dir):
         elif kind == "move":
             _, target, dur, arc = step
             n = max(1, round(dur * FPS))
-            dest = resolve_point(shot, list(events), (k + n) / FPS, target, out_dir, cache)
+            dest, rect = resolve_point(shot, list(events), (k + n) / FPS, target, out_dir, cache)
+            if rect is not None:
+                box, box_cursor = rect, target.cursor
+            else:
+                box = None
             p0 = pos
             dx, dy = dest[0] - p0[0], dest[1] - p0[1]
             dist = math.hypot(dx, dy)
@@ -136,16 +181,19 @@ def direct(shot, out_dir):
                 bend = arc * dist * math.sin(math.pi * s)
                 p = (p0[0] + dx * s + nx * bend, p0[1] + dy * s + ny * bend)
                 events.append({"t": frame_t(k + 1), "type": "move", "x": round(p[0], 3), "y": round(p[1], 3)})
-                pointer.append([pos[0], pos[1], k < pressed_until])
+                push(pos)
                 pos = p
                 k += 1
             pos = dest
         elif kind == "click":
-            hold = round(step[1] * FPS)
+            _, hold, leaves = step
+            hold = round(hold * FPS)
             events.append({"t": frame_t(k), "type": "down", "x": pos[0], "y": pos[1]})
             events.append({"t": frame_t(k + hold), "type": "up", "x": pos[0], "y": pos[1]})
             pressed_until = k + hold
             hold_to(k + hold)
+            if leaves:
+                box = None
         elif kind == "key":
             _, name, mods = step
             events.append({"t": frame_t(k), "type": "key", "name": name, **mods})
@@ -164,11 +212,11 @@ def direct(shot, out_dir):
                 events.append({"t": frame_t(k + 1), "type": "wheel", "x": pos[0], "y": pos[1],
                                "dx": 0, "dy": -round(want - done, 4), "precise": True})
                 done = want
-                pointer.append([pos[0], pos[1], k < pressed_until])
+                push(pos)
                 k += 1
         else:
             sys.exit(f"{shot.name}: unknown step {step!r}")
-    pointer.append([pos[0], pos[1], False])
+    push(pos)
     return events, pointer, marks, k + 1
 
 
@@ -178,10 +226,13 @@ def capture(shot, out_dir):
     cap = os.path.join(out_dir, "capture")
     os.makedirs(cap, exist_ok=True)
     video = os.path.join(cap, f"{shot.name}.mp4")
-    print(f"{shot.name}: recording {frames} frames ({frames / FPS:.2f} s)", flush=True)
-    r = run(shot, events, out_dir, ["--fps", str(FPS), "--frames", str(frames), "--video", video, "--crf", "6"], "capture")
+    bar = progress.Bar(f"capturing {shot.name}", frames)
+    r = run(shot, events, out_dir, ["--fps", str(FPS), "--frames", str(frames), "--video", video, "--crf", "6"],
+            "capture", bar=bar)
     wall = [l for l in r.stderr.splitlines() if "wall" in l or "timed out" in l]
-    print("  " + "\n  ".join(wall), flush=True)
+    bar.close((wall[0].removeprefix("rune: ") if wall else ""))
+    for l in wall[1:]:
+        print("  " + l, flush=True)
     with open(os.path.join(cap, f"{shot.name}.json"), "w") as f:
         json.dump({"frames": frames, "fps": FPS, "size": shot.size, "scale": 2, "pointer": pointer, "marks": marks}, f)
 

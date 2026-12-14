@@ -11,7 +11,7 @@
 //! on iOS) and the seeking / next-episode commands; everything else lives here in [`Skip`].
 
 use crate::api::Session;
-use rune::time::Instant;
+use crate::capture::Instant;
 use serde_json::Value;
 use std::time::Duration;
 
@@ -418,7 +418,7 @@ pub mod overlay {
     use crate::player_api::QueueEp;
     use crate::player_icons as ic;
     use crate::view::Ui;
-    use rune::time::Instant;
+    use crate::capture::Instant;
     use rune::tok::TextStyle;
     use rune::{Color, Cursor, El, Spring, SpringPair, SurfaceFit, Transition, col, el, icon, row, text};
 

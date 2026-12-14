@@ -364,6 +364,13 @@ impl State {
         best
     }
 
+    /// Capture mode (`crate::capture::settled`): no wanted picture is queued or loading. Sync
+    /// scenes load their pictures inline, so the queue a hover prefetch fills is never pumped
+    /// there and doesn't count as pending work.
+    pub(crate) fn images_idle(&self) -> bool {
+        self.sync || (self.image_queue.is_empty() && !self.image_states.values().any(|s| matches!(s, ImgState::Inflight)))
+    }
+
     pub(crate) fn pump_images(&mut self) {
         if self.sync { return; }
         let active = active_ids();

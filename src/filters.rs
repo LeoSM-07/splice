@@ -481,6 +481,8 @@ impl Filters {
     fn index_failed(&self, id: &str) -> bool { matches!(self.index.get(id), Some(Load::Failed(_))) }
 
     pub fn take_answer(&self) -> Option<Answer> { self.latest.take() }
+    /// A filter query is debouncing, running, or answered and not yet taken.
+    pub fn busy(&self) -> bool { self.latest.is_busy() }
 
     pub fn facets_state(&self, id: &str) -> Option<&Load<LibraryFacets>> { self.facets.get(id) }
     pub fn index_state(&self, id: &str) -> Option<&Load<Arc<LibIndex>>> { self.index.get(id) }

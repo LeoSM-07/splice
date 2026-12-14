@@ -15,7 +15,7 @@ use rune::NativeSurface;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_void};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
@@ -43,6 +43,10 @@ pub struct Player {
     events: Option<JoinHandle<()>>,
     wake_render: Arc<(Mutex<bool>, Condvar)>,
     pub surface: NativeSurface,
+    /// Frames handed to the surface, and seeks finished (`PLAYBACK_RESTART`): the release
+    /// video's capture mode waits on these to know a stepped frame is on screen.
+    rendered: Arc<AtomicU64>,
+    restarts: Arc<AtomicU64>,
 }
 
 pub struct Options {
@@ -53,6 +57,8 @@ pub struct Options {
     pub silent: bool,
     /// External subtitle files to load beside the video (saved with a download).
     pub sub_files: Vec<String>,
+    /// Open paused (the release video's capture mode steps the frames itself).
+    pub paused: bool,
 }
 
 fn cstr(s: &str) -> CString { CString::new(s).unwrap_or_default() }
@@ -96,6 +102,7 @@ impl Player {
         }
         if !opts.sub_files.is_empty() { set("sub-files", &opts.sub_files.join(":")); }
         if opts.start > 1.0 { set("start", &format!("{:.3}", opts.start)); }
+        if opts.paused { set("pause", "yes"); }
         let rc = unsafe { mpv_initialize(raw) };
         if rc < 0 { unsafe { mpv_terminate_destroy(raw) }; return Err(format!("mpv: {}", error(rc))); }
 
@@ -106,10 +113,11 @@ impl Player {
         let quit = Arc::new(AtomicBool::new(false));
         let wake_render = Arc::new((Mutex::new(false), Condvar::new()));
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        let (rendered, restarts) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
         let render = {
-            let (mpv, quit, wake, surface) = (mpv.clone(), quit.clone(), wake_render.clone(), surface.clone());
+            let (mpv, quit, wake, surface, count) = (mpv.clone(), quit.clone(), wake_render.clone(), surface.clone(), rendered.clone());
             std::thread::Builder::new().name("mpv-render".into())
-                .spawn(move || render_thread(mpv, quit, wake, surface, ready_tx)).map_err(|e| e.to_string())?
+                .spawn(move || render_thread(mpv, quit, wake, surface, ready_tx, count)).map_err(|e| e.to_string())?
         };
         if let Err(e) = ready_rx.recv().unwrap_or_else(|_| Err("mpv render thread exited".into())) {
             quit.store(true, Ordering::SeqCst);
@@ -118,14 +126,19 @@ impl Player {
             return Err(e);
         }
         let events = {
-            let (mpv, quit) = (mpv.clone(), quit.clone());
+            let (mpv, quit, count) = (mpv.clone(), quit.clone(), restarts.clone());
             std::thread::Builder::new().name("mpv-events".into())
-                .spawn(move || event_thread(mpv, quit, on_event)).map_err(|e| e.to_string())?
+                .spawn(move || event_thread(mpv, quit, count, on_event)).map_err(|e| e.to_string())?
         };
-        let player = Player { mpv, quit, render: Some(render), events: Some(events), wake_render, surface };
+        let player = Player { mpv, quit, render: Some(render), events: Some(events), wake_render, surface, rendered, restarts };
         player.command(&["loadfile", &opts.url, "replace"]);
         Ok(player)
     }
+
+    /// Frames rendered to the surface so far.
+    pub fn rendered(&self) -> u64 { self.rendered.load(Ordering::SeqCst) }
+    /// Seeks (and the initial load) finished so far.
+    pub fn restarts(&self) -> u64 { self.restarts.load(Ordering::SeqCst) }
 
     pub fn command(&self, args: &[&str]) {
         let owned: Vec<CString> = args.iter().map(|a| cstr(a)).collect();
@@ -216,7 +229,7 @@ fn snapshot(mpv: &Handle) -> Snapshot {
     }
 }
 
-fn event_thread(mpv: Arc<Handle>, quit: Arc<AtomicBool>, on_event: impl Fn(Event)) {
+fn event_thread(mpv: Arc<Handle>, quit: Arc<AtomicBool>, restarts: Arc<AtomicU64>, on_event: impl Fn(Event)) {
     let mut last_sent = std::time::Instant::now() - std::time::Duration::from_secs(1);
     let mut dirty = false;
     while !quit.load(Ordering::SeqCst) {
@@ -224,7 +237,7 @@ fn event_thread(mpv: Arc<Handle>, quit: Arc<AtomicBool>, on_event: impl Fn(Event
         match ev.event_id {
             MPV_EVENT_SHUTDOWN => break,
             MPV_EVENT_PROPERTY_CHANGE | MPV_EVENT_FILE_LOADED => dirty = true,
-            MPV_EVENT_PLAYBACK_RESTART => { on_event(Event::Seeked(snapshot(&mpv))); dirty = false; last_sent = std::time::Instant::now(); }
+            MPV_EVENT_PLAYBACK_RESTART => { restarts.fetch_add(1, Ordering::SeqCst); on_event(Event::Seeked(snapshot(&mpv))); dirty = false; last_sent = std::time::Instant::now(); }
             MPV_EVENT_END_FILE => {
                 let end = unsafe { &*(ev.data as *const mpv_event_end_file) };
                 let error = (end.reason == MPV_END_FILE_REASON_ERROR).then(|| error(end.error));
@@ -297,6 +310,7 @@ fn render_thread(
     wake: Arc<(Mutex<bool>, Condvar)>,
     surface: NativeSurface,
     ready: std::sync::mpsc::Sender<Result<(), String>>,
+    rendered: Arc<AtomicU64>,
 ) {
     unsafe {
         let attrs = [kCGLPFAOpenGLProfile, kCGLOGLPVersion_3_2_Core, kCGLPFAAccelerated, kCGLPFAAllowOfflineRenderers, 0];
@@ -394,6 +408,7 @@ fn render_thread(
             if let Ok(buf) = rune::native_surface::macos::PixelBuffer::from_raw(pb) {
                 let _ = surface.push(buf, frame_id);
             }
+            rendered.fetch_add(1, Ordering::SeqCst);
             CVPixelBufferRelease(pb);
             mpv_render_context_report_swap(rctx);
         }

@@ -139,21 +139,92 @@ def affine(scale, cx, cy, fw, fh):
     return np.array([[scale, 0, cx - fw * scale / 2], [0, scale, cy - fh * scale / 2]], np.float32)
 
 
+def _sdf_cov(xs, ys, x0, y0, x1, y1, r, ss=4):
+    """Supersampled coverage of the rounded rect (x0, y0)-(x1, y1), radius r, over the pixels
+    whose left/top edges are xs/ys (output pixel units)."""
+    off = (np.arange(ss, dtype=np.float32) + 0.5) / ss
+    sx = (xs[:, None] + off[None, :]).reshape(-1)
+    sy = (ys[:, None] + off[None, :]).reshape(-1)
+    cx, cy, hx, hy = (x0 + x1) / 2, (y0 + y1) / 2, (x1 - x0) / 2, (y1 - y0) / 2
+    qx = np.abs(sx - cx) - hx + r
+    qy = np.abs(sy - cy) - hy + r
+    ox, oy = np.maximum(qx[None, :], 0), np.maximum(qy[:, None], 0)
+    d = np.sqrt(ox * ox + oy * oy) + np.minimum(np.maximum(qx[None, :], qy[:, None]), 0) - r
+    cov = np.clip(0.5 - d * ss, 0, 1)
+    return cov.reshape(len(ys), ss, len(xs), ss).mean(axis=(1, 3))
+
+
+def rrect_out(x0, y0, x1, y1, r, roi):
+    """Coverage (float32) of an axis-aligned rounded rect over the output pixels in roi =
+    (X0, Y0, X1, Y1), drawn where it lands every frame rather than resampled: the straight
+    edges are exact box-filter coverage (separable), the corners 4x supersampled from the same
+    signed distance. A hairline drawn as the difference of two of these keeps the same weight
+    at any fractional scale or position."""
+    X0, Y0, X1, Y1 = roi
+    xs = np.arange(X0, X1, dtype=np.float32)
+    ys = np.arange(Y0, Y1, dtype=np.float32)
+    cx = np.clip(np.minimum(xs + 1 - x0, x1 - xs), 0, 1)
+    cy = np.clip(np.minimum(ys + 1 - y0, y1 - ys), 0, 1)
+    cov = cy[:, None] * cx[None, :]
+    k = int(math.ceil(r)) + 2
+    for (ax, ay) in ((x0, y0), (x1 - k, y0), (x0, y1 - k), (x1 - k, y1 - k)):
+        px0, py0 = int(math.floor(ax)) - 1, int(math.floor(ay)) - 1
+        px1, py1 = px0 + k + 3, py0 + k + 3
+        qx0, qy0, qx1, qy1 = max(px0, X0), max(py0, Y0), min(px1, X1), min(py1, Y1)
+        if qx1 <= qx0 or qy1 <= qy0:
+            continue
+        cov[qy0 - Y0:qy1 - Y0, qx0 - X0:qx1 - X0] = _sdf_cov(
+            np.arange(qx0, qx1, dtype=np.float32), np.arange(qy0, qy1, dtype=np.float32), x0, y0, x1, y1, r)
+    return cov
+
+
 def composite_window(out, frame, m, opacity=1.0, radius_pt=theme.WINDOW_R):
-    """Draws `frame` (float32 RGB, app pixels) as a window card onto `out` with matrix `m`."""
+    """Draws `frame` (float32 RGB, app pixels at 2x) as a window card onto `out`, where `m` is
+    the axis-aligned frame-to-output matrix (scale m[0,0], offset m[:,2], corner-aligned).
+
+    The soft shadow is pre-rendered and warped (it has no edge to shimmer). The window's
+    corners, its half-point ring and its top highlight are computed where they land, at output
+    resolution, every frame. The picture is area-averaged to the nearest whole size, then
+    placed at its fractional size and position with Lanczos, so text keeps one sharpness
+    while the camera moves."""
     fh, fw = frame.shape[:2]
-    fill, white, sh, pad = window_layers(fw, fh, int(radius_pt * 2))
-    lin = cv2.INTER_LINEAR
-    # The padded layers' matrix: the same transform, starting `pad` px earlier.
-    mp = m.copy()
-    mp[:, 2] -= (m[:, 0] * pad + m[:, 1] * pad)
-    a = cv2.warpAffine(sh, mp, (W, H), flags=lin, borderValue=0)[..., None] * opacity
+    s = float(m[0, 0])
+    x0, y0 = float(m[0, 2]), float(m[1, 2])
+    w, h = fw * s, fh * s
+    x1, y1 = x0 + w, y0 + h
+    unit = 2.0 * s                      # output px per app point
+    r = radius_pt * unit
+    # Shadow (pre-rendered at the frame's resolution, warped with it).
+    fill0, _, sh, pad = window_layers(fw, fh, int(radius_pt * 2))
+    mp = np.array([[s, 0, x0 - pad * s], [0, s, y0 - pad * s]], np.float32)
+    a = cv2.warpAffine(sh, mp, (W, H), flags=cv2.INTER_LINEAR, borderValue=0)[..., None] * opacity
     out *= (1 - a)
-    wa = cv2.warpAffine(white, mp, (W, H), flags=lin, borderValue=0)[..., None] * opacity
-    out[:] = out * (1 - wa) + wa
-    cov = cv2.warpAffine(fill, mp, (W, H), flags=lin, borderValue=0)[..., None] * opacity
-    img = cv2.warpAffine(frame, m, (W, H), flags=cv2.INTER_CUBIC if m[0, 0] > 0.999 else lin, borderMode=cv2.BORDER_REPLICATE)
-    out[:] = out * (1 - cov) + img * cov
+    # Where the window and its ring land.
+    ring_px = theme.RING["spread"] * unit
+    lift = -theme.TOP_HIGHLIGHT["y"] * unit
+    X0, Y0 = max(0, int(math.floor(x0 - ring_px - lift)) - 2), max(0, int(math.floor(y0 - ring_px - lift)) - 2)
+    X1, Y1 = min(W, int(math.ceil(x1 + ring_px)) + 2), min(H, int(math.ceil(y1 + ring_px)) + 2)
+    if X1 <= X0 or Y1 <= Y0:
+        return out
+    roi = (X0, Y0, X1, Y1)
+    cov = rrect_out(x0, y0, x1, y1, r, roi)
+    grown = rrect_out(x0 - ring_px, y0 - ring_px, x1 + ring_px, y1 + ring_px, r + ring_px, roi)
+    lifted = rrect_out(x0, y0 - lift, x1, y1 - lift, r, roi)
+    # The ring and the highlight cover their own slivers of a pixel, beside the window's: their
+    # light is added for exactly that area (over what was there before the window), so a pixel
+    # the edge crosses gets the same total however the edge falls in it.
+    white = np.clip(grown - cov, 0, 1) * theme.RING["alpha"] + np.clip(lifted - grown, 0, 1) * theme.TOP_HIGHLIGHT["alpha"]
+    region = out[Y0:Y1, X0:X1]
+    under = region.copy()
+    # The picture: area-averaged to a whole size, then Lanczos to the exact fraction.
+    iw, ih = max(1, int(math.ceil(w))), max(1, int(math.ceil(h)))
+    small = cv2.resize(frame, (iw, ih), interpolation=cv2.INTER_AREA) if (iw, ih) != (fw, fh) else frame
+    sx, sy = w / iw, h / ih
+    # Corner-aligned: output pixel centre (i + 0.5) = scale * (source centre (j + 0.5)) + offset.
+    m2 = np.array([[sx, 0, x0 - X0 + 0.5 * sx - 0.5], [0, sy, y0 - Y0 + 0.5 * sy - 0.5]], np.float32)
+    img = cv2.warpAffine(small, m2, (X1 - X0, Y1 - Y0), flags=cv2.INTER_LANCZOS4, borderMode=cv2.BORDER_REPLICATE)
+    ca = (cov * opacity)[..., None]
+    region[:] = region * (1 - ca) + np.clip(img, 0, 1) * ca + (white * opacity)[..., None] * (1 - under)
     return out
 
 
@@ -220,19 +291,60 @@ def caption_card(title, sub, unit=2.5):
     return np.dstack([rgb_, alpha]), (w + 2 * pad, h + 2 * pad)
 
 
-def blit(out, sprite, cx, cy, opacity=1.0, dy=0.0):
-    """Premultiplied RGBA sprite centred at (cx, cy + dy) with subpixel placement."""
+def blit(out, sprite, cx, cy, opacity=1.0, dy=0.0, scale=1.0):
+    """Premultiplied RGBA sprite centred at (cx, cy + dy), scaled, with subpixel placement."""
     h, w = sprite.shape[:2]
-    m = np.array([[1, 0, cx - w / 2], [0, 1, cy - h / 2 + dy]], np.float32)
-    x0, y0 = int(math.floor(cx - w / 2)) - 1, int(math.floor(cy - h / 2 + dy)) - 1
-    x1, y1 = x0 + w + 3, y0 + h + 3
+    sw, sh_ = w * scale, h * scale
+    m = np.array([[scale, 0, cx - sw / 2], [0, scale, cy - sh_ / 2 + dy]], np.float32)
+    x0, y0 = int(math.floor(cx - sw / 2)) - 1, int(math.floor(cy - sh_ / 2 + dy)) - 1
+    x1, y1 = x0 + int(sw) + 4, y0 + int(sh_) + 4
     x0c, y0c, x1c, y1c = max(x0, 0), max(y0, 0), min(x1, W), min(y1, H)
     if x1c <= x0c or y1c <= y0c:
         return out
     m[0, 2] -= x0c
     m[1, 2] -= y0c
-    warped = cv2.warpAffine(sprite, m, (x1c - x0c, y1c - y0c), flags=cv2.INTER_LINEAR, borderValue=0)
+    warped = cv2.warpAffine(sprite, m, (x1c - x0c, y1c - y0c), flags=cv2.INTER_LINEAR if scale >= 0.999 else cv2.INTER_AREA, borderValue=0)
     a = warped[..., 3:4] * opacity
     region = out[y0c:y1c, x0c:x1c]
     region[:] = region * (1 - a) + warped[..., :3] * opacity
     return out
+
+
+# ── Cards for the intro and the end ──────────────────────────────────────────────────────────
+
+@functools.lru_cache(maxsize=None)
+def text_sprite(s, weight, size, color, tracking=0.0):
+    """One line of Inter as a premultiplied RGBA sprite, drawn 2x and area-averaged."""
+    ss = 2
+    f = _font(weight, size * ss)
+    tw = int(math.ceil(text_width(s, weight, size * ss, tracking))) + 8 * ss
+    a, d = f.getmetrics()
+    img = Image.new("RGBA", (tw, a + d + 8 * ss), (0, 0, 0, 0))
+    draw_text(ImageDraw.Draw(img), (4 * ss, 4 * ss), s, weight, size * ss, tuple(color) + (255,), tracking)
+    img = img.resize((img.width // ss, img.height // ss), Image.Resampling.LANCZOS)
+    arr = np.asarray(img, dtype=np.float32) / 255.0
+    return np.dstack([arr[..., :3] * arr[..., 3:4], arr[..., 3]])
+
+
+@functools.lru_cache(maxsize=None)
+def icon_sprite(path, size):
+    """The app icon at `size` px (premultiplied RGBA, its own shadow included)."""
+    img = Image.open(path).convert("RGBA").resize((size, size), Image.Resampling.LANCZOS)
+    arr = np.asarray(img, dtype=np.float32) / 255.0
+    return np.dstack([arr[..., :3] * arr[..., 3:4], arr[..., 3]])
+
+
+@functools.lru_cache(maxsize=None)
+def surface_card(w, h, radius_pt, unit=2.5):
+    """An empty card on the menu surface (#242424) with the popover's ring, top highlight and
+    floating elevation, `unit` px a point; premultiplied RGBA, padded 60 px."""
+    pad = 60
+    r = radius_pt * unit
+    sh, ring, hi, fill = elevation(w, h, r, pad, unit, [dict(e) for e in theme.ELEVATION])
+    white = ring + hi
+    rgb_ = np.zeros(fill.shape + (3,), np.float32)
+    rgb_ = rgb_ * (1 - white[..., None]) + white[..., None]
+    alpha = sh * (1 - white) + white
+    rgb_ = rgb_ * (1 - fill[..., None]) + rgb(theme.SURFACE)[None, None, :] * fill[..., None]
+    alpha = alpha * (1 - fill) + fill
+    return np.dstack([rgb_, alpha])

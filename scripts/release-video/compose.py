@@ -14,6 +14,7 @@ Frames are rendered by N worker processes in contiguous chunks, each encoded str
 import argparse
 import json
 import math
+import multiprocessing
 import os
 import subprocess
 import sys
@@ -27,6 +28,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import edit as edits  # noqa: E402
 import look  # noqa: E402
+import progress  # noqa: E402
 import theme  # noqa: E402
 
 FPS = 120
@@ -47,9 +49,11 @@ class Reader:
         self.w, self.h = size
         self.k = start
         self.last = None
-        vf = f"select='gte(n\\,{start})'" if start else "null"
+        # Accurate input seeking: decoding starts at the keyframe before and drops what precedes
+        # frame `start` (its timestamp is start/FPS; a quarter frame earlier is unambiguous).
+        seek = ["-ss", f"{max(0.0, (start - 0.25) / FPS):.6f}"] if start else []
         self.proc = subprocess.Popen(
-            ["ffmpeg", "-loglevel", "error", "-i", path, "-vf", vf, "-fps_mode", "passthrough",
+            ["ffmpeg", "-loglevel", "error", *seek, "-i", path, "-fps_mode", "passthrough",
              "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
     def read(self, k):
@@ -107,70 +111,78 @@ def camera(clip, t, fw, fh):
     return M
 
 
-# ── Pointer ──────────────────────────────────────────────────────────────────────────────────
+# ── Pointer ──────────────────────────────────────────────────────────────────────────────
 
-_CURSORS = {}
-
-
-def cursor_sprite(scale):
-    """macOS's arrow: black with a white rim and a soft shadow, drawn 4x supersampled from its
-    outline at `scale` px a point (cached in 2% steps). Returns (premultiplied RGBA, scale, tip
-    offset in px)."""
-    scale = round(scale * 50) / 50
-    if scale in _CURSORS:
-        return _CURSORS[scale]
-    from PIL import Image, ImageDraw, ImageFilter
-    ss, tip = 4, 3.0 * scale
-    arrow = [(0, 0), (0, 16.2), (3.9, 12.5), (6.4, 18.3), (8.9, 17.2), (6.5, 11.6), (11.6, 11.6)]
-    size = int(26 * scale)
-    big = size * ss
-
-    def poly(grow, dy=0.0):
-        cx, cy = 4.5, 11.0
-        out = []
-        for x, y in arrow:
-            dx, dyy = x - cx, y - cy
-            d = math.hypot(dx, dyy) or 1
-            out.append(((x + dx / d * grow) * scale * ss + tip * ss, (y + dyy / d * grow + dy) * scale * ss + tip * ss))
-        return out
-
-    shadow = Image.new("L", (big, big), 0)
-    ImageDraw.Draw(shadow).polygon(poly(1.3, dy=1.0), fill=120)
-    shadow = shadow.filter(ImageFilter.GaussianBlur(1.5 * scale * ss))
-    img = Image.new("RGBA", (big, big), (0, 0, 0, 0))
-    img.putalpha(shadow)
-    d = ImageDraw.Draw(img)
-    d.polygon(poly(1.25), fill=(255, 255, 255, 255))
-    d.polygon(poly(0.0), fill=(0, 0, 0, 255))
-    img = img.resize((size, size), Image.Resampling.LANCZOS)
-    a = np.asarray(img, dtype=np.float32) / 255.0
-    _CURSORS[scale] = (np.dstack([a[..., :3] * a[..., 3:4], a[..., 3]]), scale, tip)
-    return _CURSORS[scale]
+_CURSOR_ART = {}
+_CURSOR_SIZED = {}
 
 
-def draw_cursor(out, M, p, pressed, opacity):
+def cursor_art(kind):
+    """macOS's own cursor artwork (export-cursors.swift): premultiplied RGBA at its export
+    scale, with its size and hotspot in points."""
+    if kind not in _CURSOR_ART:
+        d = os.path.join(edits.LIBRARY, "cursors")
+        with open(os.path.join(d, "cursors.json")) as f:
+            meta = json.load(f)[kind]
+        img = cv2.imread(os.path.join(d, f"cursor-{kind}.png"), cv2.IMREAD_UNCHANGED).astype(np.float32) / 255.0
+        rgba = cv2.cvtColor(img, cv2.COLOR_BGRA2RGBA)
+        rgba[..., :3] *= rgba[..., 3:4]
+        _CURSOR_ART[kind] = (rgba, meta)
+    return _CURSOR_ART[kind]
+
+
+def cursor_sprite(kind, unit):
+    """The cursor area-averaged to `unit` output px a point (cached in 1% steps): a pointer is
+    the same size beside the window as on a Mac, whatever the camera does."""
+    q = round(unit * 100) / 100
+    key = (kind, q)
+    if key not in _CURSOR_SIZED:
+        rgba, meta = cursor_art(kind)
+        f = q / meta["scale"]
+        w, h = max(1, round(rgba.shape[1] * f)), max(1, round(rgba.shape[0] * f))
+        _CURSOR_SIZED[key] = (cv2.resize(rgba, (w, h), interpolation=cv2.INTER_AREA), (w / rgba.shape[1]) * meta["scale"], meta)
+    return _CURSOR_SIZED[key]
+
+
+def draw_cursor(out, M, p, kind, opacity, ox=0, oy=0):
+    """The cursor with its hotspot at app point p (points). `out` may be a part of the frame
+    whose top-left sits at (ox, oy)."""
     if opacity <= 0.001:
         return
-    # The pointer is the size macOS draws it beside this window at this zoom; a press nudges it.
-    want = M[0, 0] * 2 * (0.93 if pressed else 1.0)
-    sprite, scale, tip = cursor_sprite(want)
-    s = want / scale
-    x = M[0, 0] * p[0] * 2 + M[0, 2]
-    y = M[1, 1] * p[1] * 2 + M[1, 2]
+    unit = M[0, 0] * 2
+    sprite, px_per_pt, meta = cursor_sprite(kind, unit)
+    x = M[0, 0] * p[0] * 2 + M[0, 2] - meta["hotX"] * px_per_pt - ox
+    y = M[1, 1] * p[1] * 2 + M[1, 2] - meta["hotY"] * px_per_pt - oy
     h, w = sprite.shape[:2]
-    x0, y0 = int(math.floor(x - tip * s)) - 2, int(math.floor(y - tip * s)) - 2
-    x1, y1 = x0 + int(w * s) + 6, y0 + int(h * s) + 6
-    x0c, y0c, x1c, y1c = max(x0, 0), max(y0, 0), min(x1, W), min(y1, H)
-    if x1c <= x0c or y1c <= y0c:
+    s = unit / px_per_pt
+    OH, OW = out.shape[:2]
+    X0, Y0 = max(0, int(math.floor(x)) - 2), max(0, int(math.floor(y)) - 2)
+    X1, Y1 = min(OW, int(math.ceil(x + w * s)) + 3), min(OH, int(math.ceil(y + h * s)) + 3)
+    if X1 <= X0 or Y1 <= Y0:
         return
-    m = np.array([[s, 0, x - tip * s - x0c], [0, s, y - tip * s - y0c]], np.float32)
-    warped = cv2.warpAffine(sprite, m, (x1c - x0c, y1c - y0c), flags=cv2.INTER_LINEAR, borderValue=0)
+    m = np.array([[s, 0, x - X0 + 0.5 * s - 0.5], [0, s, y - Y0 + 0.5 * s - 0.5]], np.float32)
+    warped = cv2.warpAffine(sprite, m, (X1 - X0, Y1 - Y0), flags=cv2.INTER_LINEAR, borderValue=0)
     a = warped[..., 3:4] * opacity
-    region = out[y0c:y1c, x0c:x1c]
+    region = out[Y0:Y1, X0:X1]
     region[:] = region * (1 - a) + warped[..., :3] * opacity
 
 
+def pointer_at(meta, fk):
+    """The pointer at fractional frame fk: position interpolated between captured frames."""
+    ptr = meta["pointer"]
+    k0 = int(math.floor(fk))
+    k0 = max(0, min(k0, len(ptr) - 1))
+    k1 = min(k0 + 1, len(ptr) - 1)
+    u = min(max(fk - k0, 0.0), 1.0)
+    a, b = ptr[k0], ptr[k1]
+    return (a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u), a[3] if len(a) > 3 else "arrow"
+
+
 # ── Frames ───────────────────────────────────────────────────────────────────────────────────
+
+SHUTTER = 0.5        # 180°: each frame sees half the time to the next
+BLUR_PX = 1.0        # motion under this (output px across the shutter) is drawn sharp
+
 
 class Renderer:
     def __init__(self, out_dir, edit):
@@ -179,56 +191,96 @@ class Renderer:
         self.shots = {c.shot: load_shot(out_dir, c.shot) for c in edit.clips if c.shot}
         self.readers = {}
 
-    def frame_of(self, ci, clip, t_clip):
-        """Clip `ci` composited alone at clip time t_clip (seconds), onto a fresh background."""
-        out = look.background().copy()
-        if clip.draw is not None:
-            clip.draw(out, t_clip)
-            return out
+    def app_frame(self, ci, clip, k):
         meta = self.shots[clip.shot]
-        k = min(meta["frames"] - 1, clip.src_in + int(round(t_clip * FPS)))
         reader = self.readers.get(ci)
         if reader is None or reader.k > k + 1:
             if reader:
                 reader.close()
-            fw, fh = meta["size"][0] * 2, meta["size"][1] * 2
-            reader = self.readers[ci] = Reader(meta["video"], (fw, fh), start=k)
+            reader = self.readers[ci] = Reader(meta["video"], (meta["size"][0] * 2, meta["size"][1] * 2), start=k)
         frame = reader.read(k)
-        look.put_lights(frame)
+        return look.put_lights(frame)
+
+    def frame_of(self, ci, clip, t):
+        """Clip `ci` composited alone at clip time t (seconds), onto a fresh background.
+
+        The app frame is the captured one for this instant, always sharp. The camera and the
+        pointer are sampled across a 180° shutter, and only when they move more than a pixel
+        in it are they drawn several times and averaged: a little motion blur on fast moves,
+        none at rest."""
+        if clip.draw is not None:
+            out = look.background().copy()
+            clip.draw(out, t)
+            return out
+        meta = self.shots[clip.shot]
+        k = min(meta["frames"] - 1, clip.src_in + int(round(t * FPS)))
+        frame = self.app_frame(ci, clip, k)
         fh, fw = frame.shape[:2]
-        M = camera(clip, t_clip, fw, fh)
-        look.composite_window(out, frame, M)
-        px, py, pressed = meta["pointer"][min(k, len(meta["pointer"]) - 1)]
-        draw_cursor(out, M, (px, py), pressed, clip.cursor_opacity(t_clip))
-        if clip.caption:
-            title, sub = clip.caption
-            u_in = smootherstep((t_clip - clip.caption_in) / 0.45)
-            u_out = smootherstep((clip.duration - clip.caption_out - t_clip) / 0.45)
+        dt = SHUTTER / FPS
+        Ma, Mb = camera(clip, t - dt / 2, fw, fh), camera(clip, t + dt / 2, fw, fh)
+        corners = lambda M: np.array([M[0, 2], M[1, 2], M[0, 2] + M[0, 0] * fw, M[1, 2] + M[1, 1] * fh])  # noqa: E731
+        cam_px = float(np.abs(corners(Ma) - corners(Mb)).max())
+        n_cam = 1 if cam_px < BLUR_PX else min(4, 1 + int(math.ceil(cam_px / BLUR_PX)))
+        times = [t] if n_cam == 1 else [t + dt * (i / (n_cam - 1) - 0.5) for i in range(n_cam)]
+        acc = None
+        for ts in times:
+            out = look.background().copy()
+            M = camera(clip, ts, fw, fh)
+            look.composite_window(out, frame, M)
+            self.draw_pointer(out, M, meta, clip, k + (ts - t) * FPS, t)
+            acc = out if acc is None else acc + out
+        out = acc / len(times)
+        self.draw_captions(out, clip, t)
+        return out
+
+    def draw_pointer(self, out, M, meta, clip, fk, t):
+        op = clip.cursor_opacity(t)
+        (pa, kind), (pb, _) = pointer_at(meta, fk - SHUTTER / 2), pointer_at(meta, fk + SHUTTER / 2)
+        px = math.hypot(pa[0] - pb[0], pa[1] - pb[1]) * M[0, 0] * 2
+        n = 1 if px < BLUR_PX else min(6, 1 + int(math.ceil(px / BLUR_PX)))
+        if n == 1:
+            draw_cursor(out, M, pointer_at(meta, fk)[0], kind, op)
+            return
+        # The pointer's blur: the same cursor along its path across the shutter, averaged, in
+        # the patch of the frame it sweeps.
+        unit = M[0, 0] * 2
+        xs = [M[0, 0] * q[0] * 2 + M[0, 2] for q in (pa, pb)]
+        ys = [M[1, 1] * q[1] * 2 + M[1, 2] for q in (pa, pb)]
+        X0, Y0 = max(0, int(min(xs) - 40 * unit)), max(0, int(min(ys) - 40 * unit))
+        X1, Y1 = min(W, int(max(xs) + 40 * unit)), min(H, int(max(ys) + 40 * unit))
+        if X1 <= X0 or Y1 <= Y0:
+            return
+        base = out[Y0:Y1, X0:X1].copy()
+        acc = np.zeros_like(base)
+        for i in range(n):
+            layer = base.copy()
+            draw_cursor(layer, M, pointer_at(meta, fk + SHUTTER * (i / (n - 1) - 0.5))[0], kind, op, X0, Y0)
+            acc += layer
+        out[Y0:Y1, X0:X1] = acc / n
+
+    def draw_captions(self, out, clip, t):
+        for c in clip.captions:
+            u_in = smootherstep((t - c[0]) / 0.3)
+            u_out = smootherstep((c[1] - t) / 0.3)
             u = min(u_in, u_out)
             if u > 0.001:
-                sprite, _ = look.caption_card(title, sub)
-                look.blit(out, sprite, W / 2, edits.CAPTION_Y, opacity=u, dy=(1 - u) * 14)
-        return out
+                sprite, _ = look.caption_card(c[2], c[3])
+                look.blit(out, sprite, W / 2, edits.CAPTION_Y, opacity=u, dy=(1 - u) * 12)
 
     def render(self, n):
         """Output frame n."""
-        layers = []
+        out = None
         for ci, (start, clip) in enumerate(self.edit.timeline()):
             t = (n - start) / FPS
             if -1e-9 <= t < clip.duration + 1e-9:
-                layers.append((ci, clip, t))
-        if not layers:
-            return look.background().copy()
-        out = None
-        for ci, clip, t in layers:
-            img = self.frame_of(ci, clip, t)
-            a = clip.opacity(t)
-            out = img if out is None else out * (1 - a) + img * a
-        return out
+                img = self.frame_of(ci, clip, t)
+                a = clip.opacity(t)
+                out = img if out is None else out * (1 - a) + img * a
+        return look.background().copy() if out is None else out
 
 
 def render_chunk(args):
-    out_dir, edit_name, a, b, path, crf = args
+    out_dir, edit_name, a, b, path, crf, done, done_lock = args
     os.environ["RELEASE_VIDEO_OUT"] = out_dir
     edit = edits.EDITS[edit_name]
     r = Renderer(out_dir, edit)
@@ -245,6 +297,8 @@ def render_chunk(args):
         img = r.render(n)
         img = img * 255.0 + dither
         enc.stdin.write(np.clip(img + 0.5, 0, 255).astype(np.uint8).tobytes())
+        with done_lock:
+            done.value += 1
     enc.stdin.close()
     enc.wait()
     for rd in r.readers.values():
@@ -261,9 +315,12 @@ def main():
     ap.add_argument("--out", default=None)
     ap.add_argument("--crf", type=int, default=14)
     ap.add_argument("--still", type=int, default=None, help="write one frame as PNG and stop")
+    ap.add_argument("--library", default=None, help="fetch-library.py's directory (default: OUT_DIR/../library)")
     args = ap.parse_args()
     out_dir = os.path.abspath(args.out_dir)
     os.environ["RELEASE_VIDEO_OUT"] = out_dir  # edit.py reads the shots' marks from here
+    library = os.path.abspath(args.library or os.path.join(os.path.dirname(out_dir), "library"))
+    os.environ["RELEASE_VIDEO_LIBRARY"] = edits.LIBRARY = library
     edit = edits.EDITS[args.edit]
     total = edit.total_frames()
     if args.still is not None:
@@ -278,12 +335,23 @@ def main():
     os.makedirs(parts_dir, exist_ok=True)
     # Chunks of whole seconds (multiples of the 240-frame GOP).
     step = max(240, ((b - a) // (args.jobs * 2) // 240 + 1) * 240)
-    jobs = [(out_dir, args.edit, s, min(b, s + step), os.path.join(parts_dir, f"{args.edit}-{s:06d}.mp4"), args.crf)
-            for s in range(a, b, step)]
     t0 = time.time()
-    print(f"{args.edit}: {b - a} frames ({(b - a) / FPS:.2f} s) in {len(jobs)} chunks on {args.jobs} workers", flush=True)
-    with ProcessPoolExecutor(args.jobs) as pool:
-        parts = list(pool.map(render_chunk, jobs))
+    print(f"{args.edit}: {b - a} frames ({(b - a) / FPS:.2f} s) in "
+          f"{len(range(a, b, step))} chunks on {args.jobs} workers", flush=True)
+    bar = progress.Bar(f"composing {args.edit}", b - a)
+    with multiprocessing.Manager() as manager:
+        done, done_lock = manager.Value("i", 0), manager.Lock()
+        jobs = [(out_dir, args.edit, s, min(b, s + step), os.path.join(parts_dir, f"{args.edit}-{s:06d}.mp4"),
+                 args.crf, done, done_lock) for s in range(a, b, step)]
+        with ProcessPoolExecutor(args.jobs) as pool:
+            futs = [pool.submit(render_chunk, job) for job in jobs]
+            while True:
+                bar.update(done.value, f"{len(jobs)} chunks, {args.jobs} workers")
+                if all(f.done() for f in futs):
+                    break
+                time.sleep(0.1)
+            parts = [f.result() for f in futs]
+    bar.close("encoding")
     lst = os.path.join(parts_dir, f"{args.edit}.txt")
     with open(lst, "w") as f:
         f.writelines(f"file '{p}'\n" for p in parts)

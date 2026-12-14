@@ -520,11 +520,13 @@ impl State {
         match (&self.handle, self.sync) {
             (Some(h), false) => {
                 let h = h.clone();
+                let pending = capture::work();
                 crate::task::spawn("request", move || {
                     let r = work();
                     // Background answers swap in on their springs (Rune lands commits no input
                     // caused at once unless asked).
                     h.update(move |s, tx| {
+                        let _pending = pending;
                         tx.animated();
                         if s.generation == generation {
                             note_reach(s, &r);
@@ -541,6 +543,9 @@ impl State {
     }
 
     fn cached<T: serde::de::DeserializeOwned>(&self, key: &str) -> Option<T> { self.store.as_ref()?.read(key) }
+
+    /// The palette's server search is debouncing, running, or answered and not yet taken.
+    pub(crate) fn search_busy(&self) -> bool { self.search.is_busy() }
 
     /// Stale-while-revalidate: fetches `key` in the background (writing it to disk there) unless
     /// it was fetched in the last few minutes, then hands the answer to `apply`. Returns whether
@@ -1473,7 +1478,14 @@ pub fn palette_back(s: &mut State, tx: &mut rune::Tx) {
 }
 
 /// `poll`: a search answer landed, or a notice's timer came due.
-fn poll(s: &mut State, _: f64, tx: &mut rune::Tx) -> bool {
+fn poll(s: &mut State, clock: f64, tx: &mut rune::Tx) -> bool {
+    // Release-video capture: the player's timers follow this clock, and mpv is stepped to it
+    // every frame while something plays.
+    capture::set_clock(clock);
+    if capture::active() && s.playing.is_some() {
+        playback::capture_step(s);
+        tx.wake_after(Duration::ZERO);
+    }
     // The toast's own deadlines and the player's speed pill both expire on the app clock.
     let mut changed = toast::tick(s, tx);
     changed |= playback::tick(s, tx);
@@ -2571,6 +2583,22 @@ fn run_desktop() {
                 settings::open_at(s, settings::Section::About);
                 s.settings.notices = true;
             }),
+            // The release video's scenes (scripts/release-video, run with SPLICE_CAPTURE=1): Home
+            // signed in inline, then everything on the normal async paths, which capture mode's
+            // settle predicate waits on frame by frame.
+            #[cfg(debug_assertions)]
+            ("video-home", |s| { scene_session(s); s.sync = false; }),
+            // SPLICE_TEST_ITEM playing from SPLICE_TEST_START, titled SPLICE_TEST_TITLE / _SUBTITLE.
+            #[cfg(all(debug_assertions, not(any(target_arch = "wasm32", target_os = "ios"))))]
+            ("video-player", |s| {
+                scene_session(s);
+                s.sync = false;
+                let id = api::env_var("SPLICE_TEST_ITEM").unwrap_or_default();
+                let start = api::env_var("SPLICE_TEST_START").and_then(|v| v.parse().ok()).unwrap_or(0.0);
+                let title = api::env_var("SPLICE_TEST_TITLE").unwrap_or_default();
+                let sub = api::env_var("SPLICE_TEST_SUBTITLE").unwrap_or_default();
+                playback::play(s, id, title, sub, start);
+            }),
             ("settings-accounts-menu", |s| {
                 scene_session(s);
                 settings::seed_demo(s);
@@ -2585,6 +2613,8 @@ fn run_desktop() {
     // of them through `Cx::chrome_insets`. `APPEARANCE` also pins the native appearance, so the
     // titlebar, traffic lights and native menus share the palette the view draws with.
     let app = App::new(spec).color_scheme(APPEARANCE).titlebar(rune::Titlebar::new(view::BAR_H));
+    // Release-video capture: each captured frame waits for whatever the app has on its way.
+    let app = if capture::active() { app.settle_ready(Duration::from_secs(15), capture::settled) } else { app };
     let handle = app.handle();
     now_playing::init(handle.clone());
     let ready = handle.clone();
