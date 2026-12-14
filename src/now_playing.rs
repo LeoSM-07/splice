@@ -148,7 +148,11 @@ fn presentation(s: &State) -> Option<Presentation> {
     let snap = &p.snap;
     let queue_index = p.queue_index();
     let ep = p.meta.as_ref().filter(|m| m.kind.eq_ignore_ascii_case("Episode"))
-        .map(|m| (m.name.as_str(), m.series_name.as_deref(), m.season, m.number, m.image.as_ref()))
+        .map(|m| {
+            let queued = queue_index.and_then(|i| p.queue.get(i));
+            (m.name.as_str(), m.series_name.as_deref(), m.season.or(queued.and_then(|e| e.season)),
+             m.number.or(queued.and_then(|e| e.number)), m.image.as_ref().or(queued.and_then(|e| e.still.as_ref())))
+        })
         .or_else(|| {
             let i = queue_index?;
             let e = p.queue.get(i)?;
@@ -178,8 +182,15 @@ fn presentation(s: &State) -> Option<Presentation> {
         };
         (title, p.subtitle.clone(), String::new(), false, None, None, image)
     };
+    // Now Playing artwork at a fixed, sensible resolution rather than the on-screen card size:
+    // 16:9 episode stills (640x360) and 2:3 movie posters (480x720). `prepare_artwork` reads the
+    // image cache first and fetches this URL once when it isn't cached yet.
     let artwork_url = if image.is_some() {
-        if is_episode { s.still_url_w(image, 120.0) } else { s.poster_url_w(image, 150.0) }
+        if is_episode {
+            s.image_url("Primary", image, 640, 360, crate::api::QUALITY_STILL)
+        } else {
+            s.image_url("Primary", image, 480, 720, crate::api::QUALITY_POSTER)
+        }
     } else { None };
     let prefs = crate::playback::prefs();
     let error = p.error.is_some();
@@ -768,21 +779,35 @@ mod mac {
                 objects.artwork_image = None;
                 objects.artwork = None;
             }
-            if objects.artwork.is_none() && objects.artwork_attempted.as_deref() != Some(url.as_str()) {
+            if objects.artwork.is_none() {
+                let debug = crate::api::env_os("SPLICE_DEBUG").is_some();
                 if let Some(bytes) = cached_bytes(&url) {
+                    // A previous fetch (or the image scheduler) put the bytes on disk: decode
+                    // them now, even if a fetch for this same URL was the one that landed.
+                    if debug { eprintln!("splice: artwork cache hit {url} {} bytes", bytes.len()); }
                     if let Some((image, artwork)) = make_artwork(&bytes) {
+                        if debug { eprintln!("splice: artwork image size {:?}", image.size()); }
                         objects.artwork_image = Some(image);
                         objects.artwork = Some(artwork);
+                    } else {
+                        // Undecodable bytes: remember the attempt so every sync doesn't retry.
+                        objects.artwork_attempted = Some(url.clone());
+                        if debug { eprintln!("splice: artwork NSImage decode failed for {url}"); }
                     }
-                } else {
+                } else if objects.artwork_attempted.as_deref() != Some(url.as_str()) {
+                    if debug { eprintln!("splice: artwork cache miss {url}, fetching"); }
                     objects.artwork_attempted = Some(url.clone());
                     let handle = HANDLE.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     std::thread::spawn(move || {
-                        if let Ok(bytes) = crate::api::bytes(&url) {
-                            crate::cache::image_put(&url, &bytes);
-                            if let Some(h) = handle {
-                                h.update(|s, _| crate::now_playing::sync(s));
+                        match crate::api::bytes(&url) {
+                            Ok(bytes) => {
+                                if debug { eprintln!("splice: artwork fetched {url} {} bytes", bytes.len()); }
+                                crate::cache::image_put(&url, &bytes);
+                                if let Some(h) = handle {
+                                    h.update(|s, _| crate::now_playing::sync(s));
+                                }
                             }
+                            Err(e) => if debug { eprintln!("splice: artwork fetch failed {url}: {e}"); },
                         }
                     });
                 }
