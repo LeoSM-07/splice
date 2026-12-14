@@ -30,7 +30,7 @@ const ROW_LABEL: TextStyle = TextStyle::new(13.5, 450.0);
 const HEAD_LABEL: TextStyle = TextStyle::new(11.5, 600.0);
 const HINT_LABEL: TextStyle = TextStyle::new(11.5, 400.0);
 const POPOVER_W: f32 = 220.0;
-const LIST_MAX_H: f32 = 420.0;
+const LIST_MAX_H: f32 = 320.0;
 const GRID_MOVE: Spring = Spring::new(0.24, 0.08);
 const POPOVER_HOVER: Spring = Spring::new(0.12, 0.0);
 
@@ -494,6 +494,23 @@ impl Filters {
     }
 }
 
+/// A server mutation (favourite, watched, progress, delete) landed: every cached filter set
+/// might now have different membership or marks. Drop all of them and the pending filter
+/// request so the next query for any filter set comes from the server.
+pub fn invalidate(s: &mut State) {
+    s.filters.latest.cancel();
+    s.filters.cache.clear();
+    s.filters.loading.clear();
+    s.filters.deferred.clear();
+    if let Some(store) = s.store.as_ref() {
+        let mut ids: HashSet<String> = s.grids.keys().cloned().collect();
+        if let Some(Load::Ready(libs)) = &s.libs {
+            ids.extend(libs.iter().map(|l| l.id.clone()));
+        }
+        for id in ids { store.remove(&format!("grid-{id}")); }
+    }
+}
+
 fn build_studio_list(ix: &LibIndex) -> Vec<String> {
     let mut counts: HashMap<&str, usize> = HashMap::new();
     for row in ix.rows.values() {
@@ -582,35 +599,42 @@ fn install_cached(s: &mut State, lib: &Library, lf: &LibraryFilters, key: &str) 
     true
 }
 
-fn apply_loaded(s: &mut State, lib_id: &str, lf: &LibraryFilters, key: &str, loaded: Loaded, limit: usize) -> bool {
-    let existing_len = match s.grids.get(lib_id) {
-        Some(Load::Ready(g)) if g.query == key => g.items.len(),
-        _ => 0,
-    };
-    let (cache_items, grid_items, total, complete) = if loaded.full {
+/// The prepared cache/grid form of a query answer. Server-paged answers replace the grid with
+/// the freshly fetched prefix — never appending an old tail: an item that no longer matches
+/// (a removed favourite, an unwatched/watched change) can sit exactly there, and carrying it
+/// over kept it in both the visible grid and its cached filter set.
+struct Prepared {
+    cache_items: Vec<Item>,
+    grid_items: Vec<Item>,
+    total: usize,
+    complete: bool,
+    full: Option<Vec<Item>>,
+}
+
+fn prepare_loaded(loaded: Loaded, existing_len: usize, limit: usize) -> Prepared {
+    if loaded.full {
         let full = loaded.items;
         let total = full.len();
         let want = if existing_len > 0 { existing_len.max(limit).min(total) } else { limit.min(total) };
         let prefix = full[..want].to_vec();
         let complete = want >= total;
-        s.filters.cache.insert(key.to_string(), Cached { lf: lf.clone(), items: prefix.clone(), total, all: Some(full), complete });
-        (prefix.clone(), prefix, total, complete)
+        Prepared { cache_items: prefix.clone(), grid_items: prefix, total, complete, full: Some(full) }
     } else {
-        let mut items = loaded.items;
-        let mut total = loaded.total;
-        if existing_len > 0 {
-            if let Some(Load::Ready(old)) = s.grids.get(lib_id) {
-                let seen: HashSet<&str> = items.iter().map(|i| i.id.as_str()).collect();
-                let tail: Vec<Item> = old.items.iter().skip(items.len()).filter(|i| !seen.contains(i.id.as_str())).cloned().collect();
-                items.extend(tail);
-                total = total.max(items.len());
-            }
-        }
+        let items = loaded.items;
+        let total = loaded.total.max(items.len());
         let complete = items.len() >= total;
-        s.filters.cache.insert(key.to_string(), Cached { lf: lf.clone(), items: items.clone(), total, all: None, complete });
-        (items.clone(), items, total, complete)
+        Prepared { cache_items: items.clone(), grid_items: items, total, complete, full: None }
+    }
+}
+
+fn apply_loaded(s: &mut State, lib_id: &str, lf: &LibraryFilters, key: &str, loaded: Loaded, limit: usize) -> bool {
+    let existing_len = match s.grids.get(lib_id) {
+        Some(Load::Ready(g)) if g.query == key => g.items.len(),
+        _ => 0,
     };
-    let _ = complete;
+    let prepared = prepare_loaded(loaded, existing_len, limit);
+    let Prepared { cache_items, grid_items, total, complete, full } = prepared;
+    s.filters.cache.insert(key.to_string(), Cached { lf: lf.clone(), items: cache_items.clone(), total, all: full, complete });
     s.fresh.insert(format!("query:{key}"), rune::time::Instant::now());
     if lf.filter.is_empty() { s.filters.base_totals.insert(lib_id.to_string(), total); }
 
@@ -703,6 +727,11 @@ pub fn load(s: &mut State, lib: &Library, force: bool) {
         s.filters.loading.remove(&lib_id);
         s.filters.deferred.remove(&lib_id);
         s.filters.latest.cancel();
+        // A filtered refresh doesn't rewrite the default grid cache; drop it rather than leave
+        // a stale default grid (watched/favourite marks) for the next launch.
+        if key != default_key(&lib_id) && let Some(store) = s.store.as_ref() {
+            store.remove(&format!("grid-{lib_id}"));
+        }
     }
     let disk_key = format!("grid-{lib_id}");
     if key == default_key(&lib_id) && !s.filters.cache.contains_key(&key) && !force {
@@ -914,12 +943,6 @@ impl Panel {
         }
     }
     fn searchable(self) -> bool { matches!(self, Panel::Genre | Panel::Studio) }
-    fn hint(self) -> &'static str {
-        match self {
-            Panel::Watched | Panel::Sort => "Combines with the active filters",
-            _ => "Any selected · AND with other filters",
-        }
-    }
 }
 
 fn open_panel(s: &mut State, tx: &mut Tx, lib: Library, panel: Panel) {
@@ -1418,7 +1441,6 @@ fn panel_body(s: &State, ui: &Ui, lib: &Library, lf: &LibraryFilters, panel: Pan
     if panel.searchable() {
         body = body.child(
             row().w_full().h(38.0).px(10.0).gap(8.0).items_center()
-                .border_sides([0.0, 0.0, 1.0, 0.0], popover::sep_color(t))
                 .child(icon(&crate::icons::SEARCH, 14.0).color(t.text_secondary).a11y_hidden())
                 .child(text_input(&s.filters.search, TextStyle::new(13.5, 420.0)).key("filter/search")
                     .label("Search").placeholder(if panel == Panel::Genre { "Search genres" } else { "Search studios" }, t.text_secondary)
@@ -1454,21 +1476,25 @@ fn panel_body(s: &State, ui: &Ui, lib: &Library, lf: &LibraryFilters, panel: Pan
     if let Some(status) = data.status {
         list = list.child(text(status).key("filter/status").font(HINT_LABEL).color(t.text_secondary).px(12.0).py(8.0));
     }
-    let list_scroll = el().key("filter/scroll").w_full().max_h(LIST_MAX_H).scroll(ScrollSpec::default()).child(list);
+    // A column viewport: Rune measures a vertical scroll range from a column child's own
+    // height, not a row's, so the list scrolls by wheel/trackpad while the search field above
+    // stays put.
+    let list_scroll = col().key("filter/scroll").w_full().max_h(LIST_MAX_H).scroll(ScrollSpec::default()).child(list);
     body = body.child(list_scroll);
-    // Footer: the OR-within / AND-across reminder, and a quiet Clear for this group.
-    let hint = if panel == Panel::Sort && lf.sort.key == SortKey::Random { "Random ignores direction" } else { panel.hint() };
-    let mut footer = row().w_full().px(12.0).pt(6.0).pb(5.0).gap(8.0).items_center()
-        .border_sides([1.0, 0.0, 0.0, 0.0], popover::sep_color(t).alpha(0.6))
-        .child(text(hint).font(HINT_LABEL).color(t.text_secondary.alpha(0.85)).grow(1.0).shrink().min_w(0.0).truncate());
+    // Keep only a quiet, right-aligned Clear for a group with a selection (no divider, no hint).
     if panel != Panel::Sort && group_active(&lf.filter, panel) {
         let lib_clear = lib.clone();
-        footer = footer.child(text("Clear").key(format!("filter/cleargroup/{}", panel.id())).role("link")
-            .label(format!("Clear {}", panel.title())).font(TextStyle::new(11.5, 550.0)).color(t.text)
-            .cursor(Cursor::Pointer)
-            .on_press(move |s: &mut State, tx: &mut Tx| clear_panel(s, tx, &lib_clear, panel)));
+        body = body.child(
+            row().w_full().justify_end().px(9.0).pt(1.0).pb(5.0)
+                .child(row().key(format!("filter/cleargroup/{}", panel.id())).role("link")
+                    .label(format!("Clear {}", panel.title())).focusable(true)
+                    .px(8.0).py(3.0).radius(5.0).cursor(Cursor::Pointer)
+                    .hover_fill(popover::hover_bg(t))
+                    .on_press(move |s: &mut State, tx: &mut Tx| clear_panel(s, tx, &lib_clear, panel))
+                    .child(text("Clear").font(TextStyle::new(11.5, 550.0)).color(t.text_secondary))),
+        );
     }
-    body.child(footer)
+    body
 }
 
 /// The popover layer (window scrim + anchored panel), mounted above the page like the menus.
@@ -1659,6 +1685,24 @@ mod tests {
         assert!(active);
         assert_eq!(label, "8+ · G +2");
         assert_eq!(full, "8+, G, PG-13, R");
+    }
+
+    #[test]
+    fn refresh_drops_removed_tail_items_instead_of_resurrecting_them() {
+        let mk = |id: &str, favorite: bool| Item { id: id.into(), favorite, ..Default::default() };
+        // Old Favorites grid had 4 items [a, b, c, d] (d was the removed favourite and sat at the
+        // tail). The fresh server answer has 3 items [a, b, c].
+        let old = vec![mk("a", true), mk("b", true), mk("c", true), mk("d", true)];
+        let loaded = Loaded { items: vec![mk("a", true), mk("b", true), mk("c", true)], total: 3, full: false };
+        let p = prepare_loaded(loaded, old.len(), 100);
+        assert_eq!(p.grid_items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), vec!["a", "b", "c"]);
+        assert_eq!(p.total, 3);
+        assert!(p.complete);
+        // Same when the fresh answer is shorter than the old grid for a full/client query.
+        let loaded = Loaded { items: vec![mk("a", true), mk("b", true), mk("c", true)], total: 3, full: true };
+        let p = prepare_loaded(loaded, old.len(), 100);
+        assert_eq!(p.grid_items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), vec!["a", "b", "c"]);
+        assert_eq!(p.total, 3);
     }
 
     #[test]

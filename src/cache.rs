@@ -81,6 +81,17 @@ impl Store {
             crate::store::write(&self.key(key), &bytes);
         }
     }
+
+    /// Forgets a cached answer (used when a mutation makes a stale grid cache unsafe to show).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn remove(&self, key: &str) {
+        let _ = std::fs::remove_file(self.path(key));
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn remove(&self, key: &str) {
+        crate::store::remove(&self.key(key));
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]

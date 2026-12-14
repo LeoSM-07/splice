@@ -333,6 +333,7 @@ fn write(s: &mut State, method: &'static str, path: String, body: Option<serde_j
     s.run(move || api::send(&session, method, &path, body), |s, r| {
         if let Err(e) = r { eprintln!("splice: {e}"); }
         s.fresh.clear();
+        crate::filters::invalidate(s);
         crate::load_home(s, true);
         if s.tab != Tab::Home { crate::load_grid(s, true); }
         crate::refresh_after_playback(s);
