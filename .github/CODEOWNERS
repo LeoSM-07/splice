@@ -1,0 +1,10 @@
+# CI, build, and deployment plumbing requires review from the maintainer.
+/.github/ @LeoSM-07
+/scripts/ @LeoSM-07
+/build.rs @LeoSM-07
+/Cargo.toml @LeoSM-07
+/Cargo.lock @LeoSM-07
+/package.json @LeoSM-07
+/package-lock.json @LeoSM-07
+/cloudflare.config.ts @LeoSM-07
+/wrangler.config.ts @LeoSM-07
