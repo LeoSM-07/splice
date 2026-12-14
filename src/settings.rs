@@ -325,11 +325,11 @@ fn content_shell(ui: &Ui, title: &str, subtitle: &str, action: Option<El>, body:
             .child(text(subtitle.to_owned()).font(SMALL).color(t.text_secondary).wrap()))
         .children(action);
     col().w_full().h_full()
-        .child(col().w_full().items_center().child(head))
-        .child(col().w_full().items_center().child(el().w_full().max_w(CONTENT_W).h(1.0).fill(t.separator)))
+        .child(head)
+        .child(el().w_full().h(1.0).fill(t.separator))
         .child(col().w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default())
             .child(col().w_full().items_center()
-                .child(body.w_full().max_w(CONTENT_W).pt(28.0).pb(36.0))))
+                .child(col().w_full().max_w(CONTENT_W).pt(28.0).pb(36.0).child(body.w_full()))))
 }
 
 fn no_results(s: &State, ui: &Ui) -> El {
@@ -505,7 +505,7 @@ fn playback_section(s: &State, ui: &Ui) -> El {
 fn pref_group(ui: &Ui, title: &str, rows: Vec<El>) -> El {
     let t = &ui.t;
     let mut card = col().w_full().max_w(CONTENT_W).radius(12.0).clip_rounded(12.0)
-        .fill(t.card).border(1.0, t.card_border);
+        .fill(popover::menu_bg(t)).border(1.0, t.card_border);
     for (i, row) in rows.into_iter().enumerate() {
         if i > 0 { card = card.child(el().w_full().h(1.0).fill(t.separator).mx(16.0)); }
         card = card.child(row);
@@ -520,7 +520,7 @@ fn pref_row(
     toggle: impl Fn(&mut State, bool) + 'static,
 ) -> El {
     let t = &ui.t;
-    row().key(format!("settings/playback/{key}")).w_full().px(16.0).py(14.0).gap(14.0).items_center()
+    row().key(format!("settings/playback/{key}")).w_full().px(16.0).py(20.0).gap(14.0).items_center()
         .child(col().gap(4.0).grow(1.0).shrink().min_w(0.0)
             .child(text(title.to_owned()).font(LAB_TITLE).color(t.text).wrap())
             .child(text(detail.to_owned()).font(SMALL).color(t.text_secondary).wrap()))
@@ -537,7 +537,7 @@ fn labs_section(s: &State, ui: &Ui) -> El {
             .child(text("No labs are available on this platform.").font(SMALL).color(t.text_secondary));
     }
     let mut card = col().w_full().max_w(CONTENT_W).radius(12.0).clip_rounded(12.0)
-        .fill(t.card).border(1.0, t.card_border);
+        .fill(popover::menu_bg(t)).border(1.0, t.card_border);
     for (i, lab) in available.into_iter().enumerate() {
         if i > 0 { card = card.child(el().w_full().h(1.0).fill(t.separator).mx(16.0)); }
         card = card.child(lab_row(s, ui, lab));
@@ -548,7 +548,7 @@ fn labs_section(s: &State, ui: &Ui) -> El {
 fn lab_row(s: &State, ui: &Ui, lab: labs::Lab) -> El {
     let t = &ui.t;
     let on = labs::enabled(s, lab);
-    row().key(format!("labs/{}", lab.id())).w_full().px(16.0).py(14.0).gap(14.0).items_center()
+    row().key(format!("labs/{}", lab.id())).w_full().px(16.0).py(20.0).gap(14.0).items_center()
         .child(col().gap(4.0).grow(1.0).shrink().min_w(0.0)
             .child(text(lab.title()).font(LAB_TITLE).color(t.text).wrap())
             .child(text(lab.description()).font(SMALL).color(t.text_secondary).wrap()))
@@ -581,7 +581,7 @@ fn account_card(s: &State, ui: &Ui, i: usize, server: &profiles::Server) -> El {
         || s.servers.editing_url.as_deref() == Some(server.url.as_str());
     if transient { return head; }
     let mut card = col().key(format!("settings/account-card/{}", server.url)).w_full()
-        .radius(12.0).clip_rounded(12.0).fill(t.card).border(1.0, t.card_border)
+        .radius(12.0).clip_rounded(12.0).fill(popover::menu_bg(t)).border(1.0, t.card_border)
         .child(head);
     if server.list.is_empty() {
         card = card.child(text("No accounts signed in.").font(SMALL).color(t.text_secondary).px(16.0).pb(14.0));

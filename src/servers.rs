@@ -523,7 +523,7 @@ fn form_transition() -> Transition {
 pub fn add_form(s: &State, ui: &Ui) -> El {
     let t = &ui.t;
     let mut panel = col().key("servers/add-panel").w_full().gap(10.0).padding(16.0).radius(12.0)
-        .fill(t.card).border(1.0, t.card_border).transition(form_transition())
+        .fill(popover::menu_bg(t)).border(1.0, t.card_border).transition(form_transition())
         .child(text("Add a server").font(STRONG).color(t.text))
         .child(row().w_full().gap(8.0).items_center()
             .child(field(ui, "servers/add", &s.servers.add, "http://192.168.1.10:8096").grow(1.0)
@@ -618,7 +618,7 @@ pub fn server_card(s: &State, ui: &Ui, i: usize, v: &profiles::Server) -> El {
             "Its profiles are forgotten here."
         };
         return row().key(format!("servers/confirm/{url}")).w_full().gap(12.0).items_center().padding(16.0)
-            .radius(12.0).fill(t.control_off).border(1.0, t.card_border)
+            .radius(12.0).fill(popover::menu_bg(t)).border(1.0, t.card_border)
             .child(col().grow(1.0).shrink().min_w(0.0).gap(3.0)
                 .child(text(format!("Remove “{}”?", v.name)).font(BODY).color(t.text).truncate())
                 .child(text(removal_note).font(SMALL).color(t.text_secondary).wrap()))
@@ -632,7 +632,7 @@ pub fn server_card(s: &State, ui: &Ui, i: usize, v: &profiles::Server) -> El {
 
     if s.servers.renaming.as_deref() == Some(url.as_str()) {
         return row().key(format!("servers/rename-row/{url}")).w_full().gap(10.0).items_center().padding(16.0)
-            .radius(12.0).fill(t.card).border(1.0, t.card_border)
+            .radius(12.0).fill(popover::menu_bg(t)).border(1.0, t.card_border)
             .child(dot_slot(ui, reach(s, &url)))
             .child(field(ui, &format!("servers/rename/{i}"), &s.servers.rename_in, "Server name").grow(1.0)
                 .on_edit(|s: &mut State| &mut s.servers.rename_in)
@@ -651,7 +651,7 @@ pub fn server_card(s: &State, ui: &Ui, i: usize, v: &profiles::Server) -> El {
 
     if s.servers.editing_url.as_deref() == Some(url.as_str()) {
         let mut edit = row().key(format!("servers/url-row/{url}")).w_full().gap(10.0).items_center().padding(16.0)
-            .radius(12.0).fill(t.card).border(1.0, t.card_border)
+            .radius(12.0).fill(popover::menu_bg(t)).border(1.0, t.card_border)
             .child(dot_slot(ui, reach(s, &url)))
             .child(field(ui, &format!("servers/url/{i}"), &s.servers.url_in, "http://192.168.1.10:8096").grow(1.0)
                 .on_edit(|s: &mut State| &mut s.servers.url_in)
