@@ -449,7 +449,7 @@ pub fn search(s: &Session, term: &str) -> Result<Vec<Item>, String> {
         _ => format!("%{b:02X}"),
     }).collect();
     let v = get(s, &format!(
-        "/Items?userId={}&searchTerm={q}&IncludeItemTypes=Movie,Series&Recursive=true&Limit=24&Fields=PrimaryImageAspectRatio,Status,EndDate&EnableImageTypes=Primary,Backdrop,Logo&ImageTypeLimit=1",
+        "/Items?userId={}&searchTerm={q}&IncludeItemTypes=Movie,Series&Recursive=true&Limit=24&Fields=PrimaryImageAspectRatio,Status,EndDate,OriginalTitle&EnableImageTypes=Primary,Backdrop,Logo&ImageTypeLimit=1",
         s.user_id
     ))?;
     Ok(items(&v))
