@@ -3,7 +3,8 @@
 # One tag (`vX.Y.Z`) produces:
 #   Splice-X.Y.Z-macos-arm64.zip   the updater archive (also for a fresh install)
 #   Splice-X.Y.Z-macos-arm64.dmg   the download people double-click
-#   latest.json / latest.json.sig  the update manifest and its Ed25519 signature
+#   Splice-X.Y.Z-windows-x64.zip   the unsigned Windows portable/updater archive (exe + libmpv)
+#   latest.json / latest.json.sig  the update manifest (macos-arm64 + windows-x64) and signature
 #   appcast.xml                    the same release for Sparkle-compatible clients
 #   SHA256SUMS                     every asset above
 #
@@ -221,9 +222,78 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+  build-windows:
+    name: Build Windows (unsigned)
+    runs-on: windows-latest
+    steps:
+      - name: Validate the release tag
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = if ($env:EVENT_NAME -eq "workflow_dispatch") { $env:INPUT_TAG } else { $env:GITHUB_REF_NAME }
+          if ($tag -match "[`r`n]") { throw "invalid release tag" }
+          if ($tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$') { throw "invalid release tag: $tag" }
+          $version = ($tag.Substring(1) -split '-')[0]
+          Add-Content -Path $env:GITHUB_ENV -Value "TAG=$tag"
+          Add-Content -Path $env:GITHUB_ENV -Value "VERSION=$version"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Rust 1.99.1 with the MSVC target
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal --target x86_64-pc-windows-msvc
+          rustup default 1.99.1
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: windows-release
+          workspaces: ". -> target"
+
+      - name: Pinned libmpv DLL (Windows x64)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $url = "https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/20261210/mpv-dev-x86_64-20261210-git-afd386480c.7z"
+          $expected = "9f7cb0c52e4e1297aa5ab2e33fe59273b81646a8d93b9361042d8d4c875d3af5"
+          Invoke-WebRequest -Uri $url -OutFile mpv-dev.7z
+          $hash = (Get-FileHash mpv-dev.7z -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -ne $expected) { throw "unexpected libmpv archive SHA-256: $hash" }
+          & 7z x mpv-dev.7z -o"$PWD\mpv" -y | Out-Null
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path "$PWD\mpv\libmpv-2.dll")) { throw "libmpv extraction failed" }
+          Add-Content -Path $env:GITHUB_ENV -Value "MPV_PREFIX=$PWD\mpv"
+
+      - name: Build the Windows bundle
+        shell: pwsh
+        env:
+          SPLICE_UPDATE_FEED: https://github.com/${{ github.repository }}/releases/latest/download/latest.json
+          SPLICE_UPDATE_PUBKEY: ${{ vars.UPDATE_PUBKEY }}
+          SPLICE_UPDATE_CHANNEL: stable
+          SPLICE_BUILD_NUMBER: ${{ github.run_number }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ([string]::IsNullOrWhiteSpace($env:SPLICE_UPDATE_PUBKEY)) {
+            throw "UPDATE_PUBKEY repository variable is not set; the Windows build would have no updater key"
+          }
+          .\scripts\bundle-windows.ps1 -Version $env:VERSION
+          $zip = "dist\Splice-$($env:VERSION)-windows-x64.zip"
+          if (-not (Test-Path $zip)) { throw "missing $zip" }
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-windows
+          path: dist/
+          if-no-files-found: error
+
   sign:
     name: Sign, notarize (when configured), manifest
-    needs: build
+    needs: [build, build-windows]
     runs-on: macos-15
     environment: release
     env:
@@ -258,10 +328,15 @@ jobs:
           fi
           echo "unsigned artifact sha256 verified: $ACTUAL"
 
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned-windows
+          path: dist
+
       - name: Unpack the bundle
         run: |
           set -eu
-          ditto -x -k dist/"${ASSET}"-*.zip .
+          ditto -x -k dist/"${ASSET}-${VERSION}-macos-arm64.zip" .
           APP_PATH="$(find . -maxdepth 1 -name '*.app' -print -quit)"
           [ -n "$APP_PATH" ] || { echo "the archive has no .app at its root" >&2; exit 1; }
           APP_PATH="$(cd "$APP_PATH" && pwd)"
@@ -501,6 +576,14 @@ jobs:
               target["dmg_url"] = f"https://github.com/{repo}/releases/download/{tag}/{dmg}"
               target["dmg_size"] = d.stat().st_size
               target["dmg_sha256"] = hashlib.sha256(d.read_bytes()).hexdigest()
+          targets = {"macos-arm64": target}
+          win = pathlib.Path("dist") / f"{asset}-{version}-windows-x64.zip"
+          if win.exists():
+              targets["windows-x64"] = {
+                  "url": f"https://github.com/{repo}/releases/download/{tag}/{win.name}",
+                  "size": win.stat().st_size,
+                  "sha256": hashlib.sha256(win.read_bytes()).hexdigest(),
+              }
           manifest = {
               "schema": 1,
               "app": os.environ["BUNDLE_ID"],
@@ -509,7 +592,7 @@ jobs:
               "build": build,
               "minimum_system": os.environ["MIN_SYSTEM"],
               "notes_url": f"https://github.com/{repo}/releases/tag/{tag}",
-              "targets": {"macos-arm64": target},
+              "targets": targets,
           }
           # The signature covers these exact bytes: write once, sign the file, never reformat it.
           pathlib.Path("dist/latest.json").write_bytes(
@@ -615,7 +698,7 @@ jobs:
           awk -v v="$VERSION" 'BEGIN { gsub(/\./, "\\.", v) } $0 ~ "^## " v "([[:space:]]|$)" { on = 1; next } on && /^## / { exit } on { print }' \
             CHANGELOG.md > dist/release-notes.md
           cd dist
-          ASSETS="${ASSET}-${VERSION}-macos-arm64.zip ${ASSET}-${VERSION}-macos-arm64.dmg THIRD-PARTY-NOTICES.txt LICENSE latest.json latest.json.sig appcast.xml SHA256SUMS"
+          ASSETS="${ASSET}-${VERSION}-macos-arm64.zip ${ASSET}-${VERSION}-macos-arm64.dmg ${ASSET}-${VERSION}-windows-x64.zip THIRD-PARTY-NOTICES.txt LICENSE latest.json latest.json.sig appcast.xml SHA256SUMS"
           # Draft first: every asset exists before `latest` moves, so a half-uploaded release is
           # never what releases/latest/download/latest.json serves.
           if ! gh release view "$TAG" >/dev/null 2>&1; then

@@ -4,12 +4,21 @@
 #   $env:MPV_PREFIX = "C:\mpv"        # directory containing bin\libmpv-2.dll or libmpv-2.dll
 #   .\scripts\bundle-windows.ps1
 #   .\scripts\bundle-windows.ps1 -Version 0.5.2 -Edition dev
+#   # Release-style build with the self-updater configured at compile time:
+#   .\scripts\bundle-windows.ps1 -UpdateFeed https://github.com/LeoSM-07/splice/releases/latest/download/latest.json `
+#       -UpdatePubkey <base64 Ed25519 public key> -BuildNumber 123
+#
+# Outputs an unsigned portable zip: splice.exe (with embedded icon/version resource),
+# libmpv-2.dll, THIRD-PARTY-NOTICES.txt and LICENSE.txt. No code signing is performed (the user
+# chose not to buy an Authenticode certificate); SmartScreen will warn. For local testing you can
+# self-sign the exe with a self-created certificate (New-SelfSignedCertificate + Set-AuthenticodeSignature),
+# but that is not trusted on other machines and is not part of this script.
 #
 # Output: target\bundle-windows\<AppName>\ and dist\Splice-<version>-windows-x64.zip
 # The dev edition builds "Splice Dev" (separate support directory, no updater).
 #
-# Signing (Authenticode) and an installer (NSIS/MSI) are not done here yet; see
-# scripts/windows-installer.nsi for an untested NSIS skeleton and docs/windows.md.
+# See scripts/windows-installer.nsi for the untested NSIS installer skeleton and docs/windows.md.
+# The self-updater is compiled in only when update feed/pubkey (params or env) are provided.
 #requires -Version 5.1
 [CmdletBinding()]
 param(
@@ -18,6 +27,10 @@ param(
     [string]$Edition = "release",
     [string]$Profile = "release",
     [string]$MpvPrefix = $env:MPV_PREFIX,
+    [string]$UpdateFeed = "",
+    [string]$UpdatePubkey = "",
+    [string]$UpdateChannel = "",
+    [string]$BuildNumber = "",
     [string]$Target = "x86_64-pc-windows-msvc",
     [switch]$NoBuild
 )
@@ -32,14 +45,19 @@ if (-not $Version) {
 }
 
 $env:SPLICE_EDITION = if ($Edition -eq "dev") { "dev" } else { "release" }
+# Optional compile-time updater settings (or inherit SPLICE_UPDATE_* from the environment).
+if ($UpdateFeed) { $env:SPLICE_UPDATE_FEED = $UpdateFeed }
+if ($UpdatePubkey) { $env:SPLICE_UPDATE_PUBKEY = $UpdatePubkey }
+if ($UpdateChannel) { $env:SPLICE_UPDATE_CHANNEL = $UpdateChannel }
+if ($BuildNumber) { $env:SPLICE_BUILD_NUMBER = $BuildNumber }
 $appName = if ($Edition -eq "dev") { "Splice Dev" } else { "Splice" }
 $outDir = Join-Path "target" (Join-Path $Target $Profile)
 
 if (-not $NoBuild) {
     if ($Profile -eq "release") {
-        cargo build --release --target $Target --bin splice
+        cargo build --locked --release --target $Target --bin splice
     } else {
-        cargo build --profile $Profile --target $Target --bin splice
+        cargo build --locked --profile $Profile --target $Target --bin splice
     }
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 }
@@ -71,9 +89,11 @@ if (-not $dll) {
 Copy-Item $dll (Join-Path $stage "libmpv-2.dll")
 
 Copy-Item "LICENSE" (Join-Path $stage "LICENSE.txt")
-if (Test-Path "THIRD-PARTY-NOTICES.txt") {
-    Copy-Item "THIRD-PARTY-NOTICES.txt" (Join-Path $stage "THIRD-PARTY-NOTICES.txt")
+$notices = if (Test-Path "THIRD-PARTY-NOTICES.windows.txt") { "THIRD-PARTY-NOTICES.windows.txt" } else { "THIRD-PARTY-NOTICES.txt" }
+if (Test-Path $notices) {
+    Copy-Item $notices (Join-Path $stage "THIRD-PARTY-NOTICES.txt")
 }
+Write-Host "NOTE: Splice Windows builds are unsigned; Windows SmartScreen will warn on first run."
 
 $dist = "dist"
 if (-not (Test-Path $dist)) { New-Item -ItemType Directory -Path $dist | Out-Null }

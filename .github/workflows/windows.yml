@@ -73,6 +73,20 @@ jobs:
           if (-not (Test-Path "$PWD\mpv\libmpv-2.dll")) { throw "libmpv-2.dll missing from archive" }
           "$PWD\mpv" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
+      - name: Parse PowerShell helper scripts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          foreach ($file in @("scripts/install-update.ps1", "scripts/bundle-windows.ps1")) {
+            $tokens = $null
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PWD $file), [ref]$tokens, [ref]$errors) | Out-Null
+            if ($errors.Count -gt 0) {
+              $errors | ForEach-Object { Write-Error "$file: $_" }
+              exit 1
+            }
+          }
+
       - name: Type-check library and tests
         run: cargo check --locked --target x86_64-pc-windows-msvc --lib --tests
 
@@ -81,3 +95,16 @@ jobs:
 
       - name: Link the desktop binary
         run: cargo build --locked --target x86_64-pc-windows-msvc --bin splice
+
+      - name: Verify embedded Windows icon/version resource
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $exe = "target\x86_64-pc-windows-msvc\debug\splice.exe"
+          if (-not (Test-Path $exe)) { throw "missing $exe" }
+          Add-Type -AssemblyName System.Drawing
+          $vi = (Get-Item $exe).VersionInfo
+          if ($vi.ProductName -notlike "Splice*") { throw "VERSIONINFO resource missing (ProductName=$($vi.ProductName))" }
+          if ($vi.FileDescription -notlike "Splice*") { throw "VERSIONINFO FileDescription missing" }
+          $icon = [System.Drawing.Icon]::ExtractAssociatedIcon((Resolve-Path $exe).Path)
+          if ($null -eq $icon) { throw "icon resource missing from splice.exe" }
