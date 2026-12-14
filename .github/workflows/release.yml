@@ -171,6 +171,15 @@ jobs:
           # they are also inside Splice.app/Contents/Resources (added by scripts/bundle-macos.sh).
           cp THIRD-PARTY-NOTICES.txt LICENSE dist/
 
+      - name: Stage the DMG tooling
+        run: |
+          set -eu
+          # The sign job deliberately has no checkout, so the branded DMG builder (script,
+          # dmgbuild settings and background art) travels inside the unsigned artifact.
+          mkdir -p dist/dmg-tools/dmg
+          cp scripts/make-dmg.sh dist/dmg-tools/
+          cp scripts/dmg/settings.py scripts/dmg/background.tiff dist/dmg-tools/dmg/
+
       - uses: actions/upload-artifact@v7
         with:
           name: unsigned
@@ -359,6 +368,17 @@ jobs:
           rm -f "dist/$NAME"
           ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" "dist/$NAME"
 
+      - name: Install the DMG builder
+        run: |
+          set -eu
+          # dmgbuild writes .DS_Store directly (no Finder GUI or AppleScript), so the branded
+          # DMG builds reliably on a headless runner.
+          VENV="$RUNNER_TEMP/dmg-venv"
+          python3 -m venv "$VENV"
+          "$VENV/bin/python" -m pip install --disable-pip-version-check \
+            'dmgbuild==1.6.7' 'ds_store==1.3.4' 'mac_alias==2.2.4'
+          echo "DMGBUILD=$VENV/bin/dmgbuild" >> "$GITHUB_ENV"
+
       - name: Build, sign, notarize, and staple the DMG
         env:
           NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
@@ -366,7 +386,7 @@ jobs:
         run: |
           set -euo pipefail
           DMG="dist/${ASSET}-${VERSION}-macos-arm64.dmg"
-          hdiutil create -volname "$TITLE" -srcfolder "$APP_PATH" -ov -format UDZO "$DMG"
+          sh dist/dmg-tools/make-dmg.sh "$APP_PATH" "$DMG" "$TITLE"
           if [ "$HAS_APPLE_SIGNING" != "true" ]; then
             echo "::warning::No Developer ID secrets: the app and DMG are ad-hoc signed and not notarized."
             exit 0
