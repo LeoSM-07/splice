@@ -157,12 +157,11 @@ fn toast(t: &Toast, ui: &Ui) -> El {
         .role("status").label(t.kind.label())
         .h(38.0).px(15.0).gap(9.0).items_center().radius(19.0)
         .fill(crate::popover::menu_bg(theme))
-        .shadow(14.0, 36.0, theme.shadow)
         // Visual only: every press goes through to the page under it.
         .inert()
         .child(icon(t.kind.glyph(), 15.0).color(t.kind.glyph_color(ui)).a11y_hidden())
         .child(text(t.kind.label()).font(LABEL).color(theme.text).max_w(440.0).truncate());
-    pill = ui.k.elevate(pill, &ui.k.elevation.floating);
+    pill = ui.k.elevate(pill, &crate::popover::menu_elevation(theme));
     // The wrapper's box is the pill's box. Watching presses there (the wrapper takes no hits)
     // makes the notice dismissible while it stays inert.
     let (open, exit) = transition(ui);
