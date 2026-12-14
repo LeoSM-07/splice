@@ -81,9 +81,11 @@ fi
 META="${ART%.zip}.txt"
 
 # Fail before anything expensive when the laptop is asleep or off the mesh.
+# mesh wants its flags before the target (`mesh exec [flags] <target> …`); after it, they are
+# taken as the remote command.
 preflight() {
   [ -x "$MESH" ] || MESH=$(command -v mesh) || die "mesh CLI not found"
-  if ! "$MESH" exec "$REMOTE" --timeout 10 --no-stall true >/dev/null 2>&1; then
+  if ! "$MESH" exec --timeout 10 --no-stall "$REMOTE" true >/dev/null 2>&1; then
     echo "error: $REMOTE is not reachable over the mesh (asleep or offline)." >&2
     if [ -f "$ART" ]; then
       echo "The built app for $LABEL is at: $ART" >&2
@@ -188,7 +190,7 @@ TRANSFER_MS=$(( $(now) - T ))
 # ── Install and launch ────────────────────────────────────────────────────────────────
 echo "→ installing $REMOTE_APP"
 T=$(now)
-"$MESH" exec "$REMOTE" --timeout 120 --no-stall -e ZIP="$REMOTE_ZIP" -e STAMP="$STAMP" -s <<'REMOTE'
+"$MESH" exec --timeout 120 --no-stall -e ZIP="$REMOTE_ZIP" -e STAMP="$STAMP" "$REMOTE" -s <<'REMOTE'
 set -eu
 APP="/Applications/Splice Dev.app"
 ZIP=${ZIP:?}

@@ -107,7 +107,8 @@ BUILD=$(date -u +%Y%m%d%H%M%S)
 
 preflight() {
   [ -x "$MESH" ] || MESH=$(command -v mesh) || die "mesh CLI not found"
-  if ! "$MESH" exec "$REMOTE" --timeout 10 --no-stall true >/dev/null 2>&1; then
+  # mesh wants its flags before the target (`mesh exec [flags] <target> …`).
+  if ! "$MESH" exec --timeout 10 --no-stall "$REMOTE" true >/dev/null 2>&1; then
     echo "error: $REMOTE is not reachable over the mesh (asleep or offline)." >&2
     if [ -f "$ART" ]; then
       echo "The built app for $LABEL is at: $ART" >&2
@@ -243,7 +244,7 @@ dry run: the laptop was not contacted. These are the commands the real run sends
 
   $MESH cp "$ART" "$REMOTE:$REMOTE_ZIP"
   $MESH cp "$INSTALLER" "$REMOTE:$REMOTE_SH"
-  $MESH exec "$REMOTE" --timeout 900 --no-stall \\
+  $MESH exec --timeout 900 --no-stall \\
     -e SPLICE_IOS_ZIP="$REMOTE_ZIP" \\
     -e SPLICE_IOS_APP_NAME="$APP_NAME" \\
     -e SPLICE_IOS_BUNDLE_ID="$BUNDLE_ID" \\
@@ -251,7 +252,7 @@ dry run: the laptop was not contacted. These are the commands the real run sends
     -e SPLICE_IOS_BUILD="$BUILD" \\
     -e SPLICE_IOS_LABEL="$LABEL" \\
     -e SPLICE_IOS_DEVICE="${DEVICE:-<detected>}" \\
-    bash "$REMOTE_SH"
+    "$REMOTE" bash "$REMOTE_SH"
 
 On the laptop that installer will, in order:
   1. xcrun devicectl list devices  (pick the connected iPhone, honouring --device)
@@ -282,7 +283,7 @@ set -- --timeout 900 --no-stall \
   -e SPLICE_IOS_BUILD="$BUILD" \
   -e SPLICE_IOS_LABEL="$LABEL"
 if [ -n "$DEVICE" ]; then set -- "$@" -e SPLICE_IOS_DEVICE="$DEVICE"; fi
-"$MESH" exec "$REMOTE" "$@" bash "$REMOTE_SH"
+"$MESH" exec "$@" "$REMOTE" bash "$REMOTE_SH"
 INSTALL_MS=$(( $(now) - T ))
 
 # ── Summary ──────────────────────────────────────────────────────────────────────────
