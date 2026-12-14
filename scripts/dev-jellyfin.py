@@ -19,7 +19,10 @@ plays that clip (except The Zone of Interest, whose stream 404s). `PlaybackInfo`
 and every Andor episode) direct play only when the profile lists mkv (the desktop's mpv), and
 otherwise get a `TranscodingUrl` to the HLS copy, as a real server's remux would. Playing /
 Progress / Stopped reports are logged and move the items' resume points, so Continue Watching
-and the progress bars follow along.
+and the progress bars follow along. Subtitle streams follow the client's `SubtitleProfiles` like
+Jellyfin's `StreamBuilder.GetSubtitleProfile` (Embed when the file carries it, External with a
+`DeliveryUrl` when the server can extract/serve it, Encode otherwise); "Subtitle Test" (m13)
+has embedded ASS + PGS and an external SRT, and a bitrate cap transcodes it.
 """
 import argparse
 import base64
@@ -167,6 +170,8 @@ MOVIES = [
     item("m10", "Movie", "Decision to Leave", 2022, Overview="A detective investigates a death and falls for the widow.", RunTimeTicks=82800000000, Genres=["Mystery", "Romance"]),
     item("m11", "Movie", "Everything Everywhere All at Once", 2022, Overview="A laundromat owner is swept into a multiverse adventure.", RunTimeTicks=83400000000, Genres=["Action", "Comedy"]),
     item("m12", "Movie", "The Zone of Interest", 2023, Overview="A commandant's family builds a life beside Auschwitz.", RunTimeTicks=63000000000, Genres=["Drama", "History"]),
+    # Subtitle fixture: embedded ASS + PGS and an external SRT; a bitrate cap transcodes it.
+    item("m13", "Movie", "Subtitle Test", 2024, Overview="Embedded ASS and PGS tracks plus an external SRT.", RunTimeTicks=3000000000, Bitrate=20000000, Genres=["Drama"]),
 ]
 
 SERIES = [
@@ -237,7 +242,7 @@ CLIP_TICKS = CLIP_SECONDS * 10_000_000
 # A file the server can't read: its stream 404s, so a client's error path can be tried.
 BROKEN_ITEMS = {"m12"}
 # Fake containers: these need a remux for AVPlayer (HLS); everything else is an MP4.
-MKV_ITEMS = {"m2"} | {e["Id"] for e in ALL_EPISODES["s3"]}
+MKV_ITEMS = {"m2", "m13"} | {e["Id"] for e in ALL_EPISODES["s3"]}
 LOCK = threading.Lock()
 # item id -> (position ticks, played). Seeded with the two in-progress episodes the fixture
 # always had, plus a movie, so Continue Watching has something to resume.
@@ -322,7 +327,8 @@ def reported(path, body):
 MEDIA = None  # --media, set at startup
 
 def make_media(media):
-    """The test clip, its HLS copy and a WebVTT rendition, made once with ffmpeg."""
+    """The test clip, its HLS copy and WebVTT rendition, and the subtitle fixture (m13.mkv
+    with embedded ASS + PGS plus standalone .ass/.sup/.srt files), made once with ffmpeg."""
     hls = os.path.join(media, "hls")
     os.makedirs(hls, exist_ok=True)
     clip = os.path.join(media, "clip.mp4")
@@ -340,23 +346,41 @@ def make_media(media):
             "-crf", "28", "-g", "60", "-keyint_min", "60", "-sc_threshold", "0",
             "-c:a", "aac", "-b:a", "96k", "-ac", "2", "-movflags", "+faststart", part], check=True)
         os.replace(part, clip)
+    if not shutil.which("ffmpeg"):
+        print("dev-jellyfin: ffmpeg not found; playback routes will 404", file=sys.stderr)
+        return
     if not os.path.exists(os.path.join(hls, "main.m3u8")):
         subprocess.run([
             "ffmpeg", "-loglevel", "error", "-y", "-i", clip, "-c", "copy", "-f", "hls",
             "-hls_time", "6", "-hls_playlist_type", "vod",
             "-hls_segment_filename", os.path.join(hls, "seg%03d.ts"), os.path.join(hls, "main.m3u8")], check=True)
+    def cue_lines(text):
+        out = []
+        for t in range(0, CLIP_SECONDS, 10):
+            a, b = t + 1, t + 6
+            out.append(f"{a // 60:02d}:{a % 60:02d}.000 --> {b // 60:02d}:{b % 60:02d}.000\n"
+                       f"{text} at {t // 60}:{t % 60:02d}\n")
+        return out
+    def srt_text(text):
+        out = []
+        for i, t in enumerate(range(0, CLIP_SECONDS, 10), 1):
+            a, b = t + 1, t + 6
+            out.append(f"{i}\n00:{a // 60:02d}:{a % 60:02d},000 --> 00:{b // 60:02d}:{b % 60:02d},000\n"
+                       f"{text} at {t // 60}:{t % 60:02d}\n")
+        return "\n".join(out)
+    if not os.path.exists(os.path.join(media, "clip.srt")):
+        with open(os.path.join(media, "clip.srt"), "w") as f:
+            f.write(srt_text("Splice test subtitle"))
+    if not os.path.exists(os.path.join(media, "external.srt")):
+        with open(os.path.join(media, "external.srt"), "w") as f:
+            f.write(srt_text("Splice external SRT"))
     if not os.path.exists(os.path.join(hls, "master.m3u8")):
         # The cues line up with the segments' MPEG-TS clock.
         pts = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=start_time", "-of", "csv=p=0",
                               os.path.join(hls, "seg000.ts")], capture_output=True, text=True).stdout.strip()
         start = int(round(float(pts or "0") * 90000))
-        cues = []
-        for t in range(0, CLIP_SECONDS, 10):
-            a, b = t + 1, t + 6
-            cues.append(f"{a // 60:02d}:{a % 60:02d}.000 --> {b // 60:02d}:{b % 60:02d}.000\n"
-                        f"Splice test subtitle at {t // 60}:{t % 60:02d}\n")
         with open(os.path.join(hls, "subs.vtt"), "w") as f:
-            f.write(f"WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:{start},LOCAL:00:00:00.000\n\n" + "\n".join(cues))
+            f.write(f"WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:{start},LOCAL:00:00:00.000\n\n" + "\n".join(cue_lines("Splice test subtitle")))
         with open(os.path.join(hls, "subs.m3u8"), "w") as f:
             f.write(f"#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:{CLIP_SECONDS}\n#EXT-X-MEDIA-SEQUENCE:0\n"
                     f"#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:{CLIP_SECONDS}.0,\nsubs.vtt\n#EXT-X-ENDLIST\n")
@@ -366,6 +390,52 @@ def make_media(media):
                     'DEFAULT=YES,AUTOSELECT=YES,URI="subs.m3u8"\n'
                     '#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720,SUBTITLES="subs"\n'
                     'main.m3u8\n')
+    if not os.path.exists(os.path.join(hls, "master-nosubs.m3u8")):
+        # A plain master: the server leaves the subtitle group out when the pick is a sidecar.
+        with open(os.path.join(hls, "master-nosubs.m3u8"), "w") as f:
+            f.write('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720\nmain.m3u8\n')
+    ass = os.path.join(media, "m13.ass")
+    if not os.path.exists(ass):
+        lines = ["[Script Info]", "ScriptType: v4.00+", "PlayResX: 1280", "PlayResY: 720", "",
+                 "[V4+ Styles]",
+                 "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+                 "Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,30,1", "",
+                 "[Events]",
+                 "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"]
+        for t in range(0, CLIP_SECONDS, 10):
+            a, b = t + 1, t + 6
+            lines.append(f"Dialogue: 0,{a // 3600}:{a // 60 % 60:02d}:{a % 60:02d}.00,"
+                         f"{b // 3600}:{b // 60 % 60:02d}:{b % 60:02d}.00,Default,,0,0,0,,"
+                         f"{{\\i1}}Embedded ASS{{\\i0}} subtitle at {t // 60}:{t % 60:02d}")
+        with open(ass, "w") as f:
+            f.write("\n".join(lines) + "\n")
+    sup = os.path.join(media, "m13.sup")
+    if not os.path.exists(sup):
+        # A minimal valid PGS (.sup) stream: a 32x16 white box shown for five seconds every
+        # ten, so mpv can really select and decode the embedded PGS track.
+        import struct
+        def segment(pts, kind, payload):
+            return b"PG" + struct.pack(">II", pts, pts) + bytes([kind]) + struct.pack(">H", len(payload)) + payload
+        def epoch(start, end):
+            w, h = 32, 16
+            pcs = struct.pack(">HHBHBBBB", 1280, 720, 0x10, 0, 0x80, 0, 0, 1) + struct.pack(">HBBHH", 0, 0, 0, 100, 100)
+            wds = struct.pack(">B", 1) + struct.pack(">BHHHH", 0, 100, 100, w, h)
+            pds = struct.pack(">BB", 0, 0) + bytes([0, 0, 128, 128, 0]) + bytes([1, 235, 128, 128, 255])
+            coded = bytes([1, w]) * h
+            ods = (struct.pack(">HBB", 0, 0, 0xC0) + len(struct.pack(">HH", w, h) + coded).to_bytes(3, "big")
+                   + struct.pack(">HH", w, h) + coded)
+            return (segment(start, 0x16, pcs) + segment(start, 0x17, wds) + segment(start, 0x14, pds)
+                    + segment(start, 0x15, ods) + segment(start, 0x80, b""))
+        data = b"".join(epoch((t + 1) * 90000, (t + 6) * 90000) for t in range(0, CLIP_SECONDS, 10))
+        with open(sup, "wb") as f:
+            f.write(data)
+    mkv = os.path.join(media, "m13.mkv")
+    if not os.path.exists(mkv):
+        subprocess.run([
+            "ffmpeg", "-loglevel", "error", "-y", "-i", clip, "-i", ass, "-i", sup,
+            "-map", "0:v:0", "-map", "0:a:0", "-map", "1:s:0", "-map", "2:s:0", "-c", "copy",
+            "-metadata:s:s:0", "language=eng", "-metadata:s:s:0", "title=English ASS",
+            "-metadata:s:s:1", "language=eng", "-metadata:s:s:1", "title=English PGS", mkv], check=True)
 
 def direct_plays(profile, container):
     """Whether the client's DeviceProfile direct plays an H.264/AAC file in `container`."""
@@ -381,6 +451,84 @@ def direct_plays(profile, container):
 
 SESSIONS = [0]
 
+def is_text_format(fmt):
+    """Jellyfin's MediaStream.IsTextFormat: microdvd is text; pgs/dvd/vob/sup/sub aren't."""
+    codec = (fmt or "").lower()
+    return ("microdvd" in codec) or (
+        "pgs" not in codec and "dvdsub" not in codec and "vobsub" not in codec
+        and "dvbsub" not in codec and codec not in ("sup", "sub"))
+
+def can_convert_subtitle(stream, to_codec):
+    """Jellyfin's MediaStream.SupportsSubtitleConversionTo (text only, not from/to ASS/SSA)."""
+    codec = (stream.get("Codec") or "").lower()
+    to = (to_codec or "").lower()
+    return bool(stream.get("IsTextSubtitleStream")) and codec not in ("ass", "ssa") and to not in ("ass", "ssa")
+
+def contains_container(profile_containers, output_container):
+    if not profile_containers or not output_container:
+        return True
+    inputs = [c.strip().lower() for c in output_container.split(",") if c.strip()]
+    profs = [c.strip().lower() for c in profile_containers.split(",") if c.strip()]
+    return any(i in profs for i in inputs) or (not profs)
+
+def embed_supported(container):
+    parts = [c.strip().lower() for c in (container or "").split(",") if c.strip()]
+    if any(p in ("ts", "mpegts", "mp4") for p in parts):
+        return False
+    return any(p in ("mkv", "matroska") for p in parts)
+
+def get_subtitle_profile(profiles, stream, play_method, output_container, sub_protocol):
+    """StreamBuilder.GetSubtitleProfile: Embed, then External/Hls (exact then converted), else Encode."""
+    profiles = profiles or []
+    codec = (stream.get("Codec") or "").lower()
+    is_text = bool(stream.get("IsTextSubtitleStream"))
+    is_external_file = bool(stream.get("IsExternal"))
+    # CanConsiderEmbedSubtitle
+    if is_external_file:
+        can_embed = play_method == "Transcode" and sub_protocol != "hls" and embed_supported(output_container)
+    else:
+        can_embed = play_method != "Transcode" or sub_protocol != "hls"
+    if can_embed:
+        for p in profiles:
+            if (p.get("Method") or "").lower() != "embed" or not contains_container(p.get("Container"), output_container):
+                continue
+            if play_method == "Transcode" and not embed_supported(output_container):
+                continue
+            fmt = p.get("Format") or ""
+            if is_text == is_text_format(fmt) and fmt.lower() == codec:
+                return "Embed", fmt
+        for p in profiles:
+            if (p.get("Method") or "").lower() != "embed" or not contains_container(p.get("Container"), output_container):
+                continue
+            if play_method == "Transcode" and not embed_supported(output_container):
+                continue
+            fmt = p.get("Format") or ""
+            if can_convert_subtitle(stream, fmt):
+                return "Embed", fmt
+    # GetExternalSubtitleProfile with allowConversion false, then true.
+    for allow_conversion in (False, True):
+        for p in profiles:
+            method = p.get("Method") or ""
+            ml = method.lower()
+            if ml not in ("external", "hls"):
+                continue
+            if ml == "hls" and play_method != "Transcode":
+                continue
+            fmt = p.get("Format") or ""
+            if ml == "external":
+                if is_text != is_text_format(fmt):
+                    continue
+            elif not is_text:
+                continue
+            if fmt.lower() == codec:
+                return method, fmt
+            if not allow_conversion:
+                continue
+            if (is_text and stream.get("SupportsExternalStream", True)
+                    and can_convert_subtitle(stream, fmt)):
+                return method, fmt
+    return "Encode", stream.get("Codec") or ""
+
 def playback_info(item_id, body):
     x = find(item_id)
     if not x or x["Type"] not in ("Movie", "Episode"):
@@ -390,30 +538,74 @@ def playback_info(item_id, body):
         session = f"dev-{SESSIONS[0]}"
     mkv = item_id in MKV_ITEMS
     container = "mkv" if mkv else "mov,mp4,m4a,3gp,3g2,mj2"
-    direct = direct_plays(body.get("DeviceProfile"), "mkv" if mkv else "mp4")
+    profile = body.get("DeviceProfile") or {}
+    direct = direct_plays(profile, "mkv" if mkv else "mp4")
+    max_bitrate = body.get("MaxStreamingBitrate") or 0
+    if x.get("Bitrate") and max_bitrate and x["Bitrate"] > max_bitrate:
+        direct = False
     clip = os.path.join(MEDIA or "", "clip.mp4")
-    source = {
-        "Id": item_id, "Name": x["Name"], "Container": container, "Protocol": "File",
-        "RunTimeTicks": CLIP_TICKS, "Size": os.path.getsize(clip) if os.path.exists(clip) else 0,
-        "SupportsDirectPlay": direct, "SupportsDirectStream": direct, "SupportsTranscoding": True,
-        "MediaStreams": [
+    if item_id == "m13":
+        media_file = os.path.join(MEDIA or "", "m13.mkv")
+        streams = [
+            {"Index": 0, "Type": "Video", "Codec": "h264", "Width": 1280, "Height": 720, "IsDefault": True},
+            {"Index": 1, "Type": "Audio", "Codec": "aac", "Channels": 2, "Language": "eng", "IsDefault": True},
+            {"Index": 2, "Type": "Subtitle", "Codec": "ass", "Language": "eng", "Title": "English ASS",
+             "IsTextSubtitleStream": True, "IsExternal": False},
+            {"Index": 3, "Type": "Subtitle", "Codec": "pgssub", "Language": "eng", "Title": "English PGS",
+             "IsTextSubtitleStream": False, "IsExternal": False},
+            {"Index": 4, "Type": "Subtitle", "Codec": "subrip", "Language": "eng", "Title": "English (external SRT)",
+             "IsTextSubtitleStream": True, "IsExternal": True, "SupportsExternalStream": True},
+        ]
+    else:
+        media_file = clip
+        streams = [
             {"Index": 0, "Type": "Video", "Codec": "h264", "Width": 1280, "Height": 720, "IsDefault": True},
             {"Index": 1, "Type": "Audio", "Codec": "aac", "Channels": 2, "Language": "eng", "IsDefault": True},
             {"Index": 2, "Type": "Subtitle", "Codec": "subrip", "Language": "eng", "Title": "English",
-             "IsTextSubtitleStream": True, "IsExternal": True},
-        ],
+             "IsTextSubtitleStream": True, "IsExternal": True, "SupportsExternalStream": True},
+        ]
+    source = {
+        "Id": item_id, "Name": x["Name"], "Container": container, "Protocol": "File",
+        "RunTimeTicks": CLIP_TICKS, "Size": os.path.getsize(media_file) if os.path.exists(media_file) else 0,
+        "SupportsDirectPlay": direct, "SupportsDirectStream": direct, "SupportsTranscoding": True,
+        "MediaStreams": streams,
     }
+    play_method = "DirectPlay" if direct else "Transcode"
+    output_container = container if direct else "ts"
+    sub_protocol = None if direct else "hls"
+    explicit_sub = body.get("SubtitleStreamIndex")
+    if explicit_sub is not None:
+        selected_sub = explicit_sub if explicit_sub >= 0 else None
+    elif item_id == "m13":
+        selected_sub = 4  # external SRT
+    elif not direct:
+        selected_sub = 2
+    else:
+        selected_sub = None
+    deliveries = {}
+    for s in streams:
+        if s["Type"] != "Subtitle":
+            continue
+        method, fmt = get_subtitle_profile(profile.get("SubtitleProfiles") or [], s, play_method,
+                                           output_container, sub_protocol)
+        s["DeliveryMethod"] = method
+        if method == "External":
+            s["DeliveryUrl"] = (f"/Videos/{item_id}/{item_id}/Subtitles/{s['Index']}/0/"
+                                f"Stream.{fmt}?ApiKey=dev-token")
+        deliveries[s["Index"]] = method
+    if selected_sub is not None:
+        source["DefaultSubtitleStreamIndex"] = selected_sub
     if not direct:
-        # Like a real server for a user who wants subtitles: the text track rides in the HLS
-        # playlist as WebVTT.
-        source["DefaultSubtitleStreamIndex"] = 2
-        source["MediaStreams"][2]["DeliveryMethod"] = "Hls"
-        source["TranscodingUrl"] = (f"/videos/{item_id}/master.m3u8?MediaSourceId={item_id}"
+        selected_method = deliveries.get(selected_sub)
+        master = "master-nosubs.m3u8" if selected_method in (None, "External") else "master.m3u8"
+        source["TranscodingUrl"] = (f"/videos/{item_id}/{master}?MediaSourceId={item_id}"
                                     f"&PlaySessionId={session}&VideoCodec=h264&AudioCodec=aac&api_key=dev-token")
         source["TranscodingSubProtocol"] = "hls"
     start = (body.get("StartTimeTicks") or 0) / 1e7
+    subs = ",".join(f"{i}:{m}" for i, m in deliveries.items())
     print(f"PlaybackInfo {item_id} container={container.split(',')[0]} -> "
-          f"{'DirectPlay' if direct else 'Transcode (HLS)'} start={start:.1f}s session={session}", flush=True)
+          f"{'DirectPlay' if direct else 'Transcode (HLS)'} start={start:.1f}s "
+          f"selected_sub={selected_sub} [{subs}] session={session}", flush=True)
     return {"MediaSources": [source], "PlaySessionId": session}
 
 class Handler(BaseHTTPRequestHandler):
@@ -495,9 +687,36 @@ class Handler(BaseHTTPRequestHandler):
             if m.group(1) in BROKEN_ITEMS:
                 self.send_json({}, 404)
                 return True
-            self.send_file(os.path.join(MEDIA, "clip.mp4"), "video/mp4", head)
+            if m.group(1) == "m13" and os.path.exists(os.path.join(MEDIA, "m13.mkv")):
+                self.send_file(os.path.join(MEDIA, "m13.mkv"), "video/x-matroska", head)
+            else:
+                self.send_file(os.path.join(MEDIA, "clip.mp4"), "video/mp4", head)
             return True
-        m = re.match(r"^/videos/([^/]+)/([\w.]+)$", path, re.I)
+        m = re.match(r"^/videos/([^/]+)/([^/]+)/subtitles/(\d+)(?:/\d+)?/stream\.([\w.-]+)$", path, re.I)
+        if m:
+            item_id, idx, fmt = m.group(1), int(m.group(3)), m.group(4).lower()
+            query = urlparse(self.path).query.lower()
+            auth = "api_key=" in query or "apikey=" in query
+            print(f"subtitle {item_id} index={idx} format={fmt} auth={auth}", flush=True)
+            rel = None
+            if item_id == "m13":
+                if idx == 2:
+                    rel = "m13.ass" if fmt in ("ass", "ssa") else ("hls/subs.vtt" if fmt in ("vtt", "webvtt") else "clip.srt")
+                elif idx == 3:
+                    rel = "m13.sup"
+                elif idx == 4:
+                    rel = "hls/subs.vtt" if fmt in ("vtt", "webvtt") else "external.srt"
+            elif idx == 2:
+                rel = ("hls/subs.vtt" if fmt in ("vtt", "webvtt") else
+                       "m13.ass" if fmt in ("ass", "ssa") else "clip.srt")
+            if rel:
+                ctype = {"srt": "application/x-subrip", "subrip": "application/x-subrip",
+                         "ass": "text/x-ssa", "ssa": "text/x-ssa", "sup": "application/octet-stream",
+                         "pgssub": "application/octet-stream", "vtt": "text/vtt"}.get(fmt, "application/octet-stream")
+                self.send_file(os.path.join(MEDIA, rel), ctype, head)
+                return True
+            return False
+        m = re.match(r"^/videos/([^/]+)/([\w.-]+)$", path, re.I)
         ctypes = {"m3u8": "application/vnd.apple.mpegurl", "ts": "video/mp2t", "vtt": "text/vtt"}
         if m and m.group(2).rsplit(".", 1)[-1] in ctypes:
             name = m.group(2)

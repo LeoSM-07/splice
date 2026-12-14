@@ -523,6 +523,9 @@ pub struct MediaStream {
     /// "External"), when it says. (iOS picks AVFoundation's options from these.)
     #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
     pub delivery: Option<String>,
+    /// Where an `External` subtitle is served, with the API token attached (mpv's `sub-add`).
+    #[cfg_attr(any(target_os = "ios", target_arch = "wasm32"), allow(dead_code))]
+    pub delivery_url: Option<String>,
 }
 
 /// How the server is delivering a stream: direct play (the original file), direct stream (the
@@ -696,6 +699,14 @@ fn device_profile(o: &StreamOpts) -> Value {
 #[cfg(not(target_os = "ios"))]
 fn device_profile(o: &StreamOpts) -> Value {
     let cap = if o.max_bitrate == 0 { NO_BITRATE_LIMIT } else { o.max_bitrate };
+    // mpv renders every subtitle format itself, embedded or sidecar, so the server never needs
+    // to burn one into the video. Text tracks (and PGS, which Jellyfin 10.9+ can extract as
+    // .sup) also come as External files so they survive an HLS transcode for another reason.
+    let text = ["srt", "subrip", "ass", "ssa", "vtt", "webvtt", "mov_text", "ttml", "dfxp", "sub", "microdvd", "smi", "sami"];
+    let embed = [text.as_slice(), &["pgssub", "dvdsub", "dvbsub"]].concat();
+    let external = [text.as_slice(), &["pgssub"]].concat();
+    let mut subtitles: Vec<Value> = embed.iter().map(|f| json!({ "Format": f, "Method": "Embed" })).collect();
+    subtitles.extend(external.iter().map(|f| json!({ "Format": f, "Method": "External" })));
     let mut profile = json!({
         "Name": crate::APP_NAME,
         "MaxStreamingBitrate": cap,
@@ -718,7 +729,8 @@ fn device_profile(o: &StreamOpts) -> Value {
             "MaxAudioChannels": "2",
             "MinSegments": 1,
             "BreakOnNonKeyFrames": true
-        }]
+        }],
+        "SubtitleProfiles": subtitles
     });
     // A resolution cap rides on the h264 codec profile; the server scales the transcode output
     // to fit it (`IsRequired` false, so it never blocks a direct play on its own).
@@ -870,6 +882,8 @@ fn playback_info(s: &Session, item: &str, o: &StreamOpts, profile: Value) -> Res
         video_range: x["VideoRangeType"].as_str().or_else(|| x["VideoRange"].as_str()).filter(|r| !r.is_empty()).map(String::from),
         text: x["IsTextSubtitleStream"].as_bool().unwrap_or(false),
         delivery: x["DeliveryMethod"].as_str().map(String::from),
+        delivery_url: x["DeliveryUrl"].as_str().filter(|u| !u.is_empty())
+            .map(|u| with_auth(s, absolute(s, u))),
     })).collect();
     let pick = |k: &str| source[k].as_i64().filter(|i| *i >= 0);
     let (default_audio, default_subtitle) = (pick("DefaultAudioStreamIndex"), pick("DefaultSubtitleStreamIndex"));
@@ -1341,6 +1355,27 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("splice-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn desktop_profile_never_asks_for_subtitle_encoding() {
+        let p = device_profile(&StreamOpts::default());
+        let subs = p["SubtitleProfiles"].as_array().expect("SubtitleProfiles");
+        let has = |f: &str, m: &str| subs.iter().any(|s| s["Format"] == f && s["Method"] == m);
+        for f in ["srt", "subrip", "ass", "ssa", "vtt", "webvtt", "pgssub", "dvdsub", "dvbsub",
+                  "mov_text", "ttml", "sub", "microdvd", "smi"] {
+            assert!(has(f, "Embed"), "mpv plays embedded {f}");
+        }
+        for f in ["srt", "subrip", "ass", "ssa", "vtt", "webvtt", "mov_text", "ttml",
+                  "sub", "microdvd", "smi", "pgssub"] {
+            assert!(has(f, "External"), "the server can deliver {f} as a file");
+        }
+        assert!(!has("dvdsub", "External") && !has("dvbsub", "External"));
+        assert!(subs.iter().all(|s| s["Method"] != "Encode" && s["Method"] != "Hls"));
+
+        // The browser still burns subtitles into its transcode.
+        let b = browser_device_profile(&StreamOpts::default(), BrowserCaps { hevc: false, av1: false, webm: false, hls: true, page_https: false });
+        assert!(b["SubtitleProfiles"].as_array().unwrap().iter().all(|s| s["Method"] == "Encode"));
     }
 
     #[test]

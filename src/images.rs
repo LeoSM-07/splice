@@ -319,7 +319,7 @@ impl State {
 
     /// Drops an explicit request (e.g. a trick-play sheet that fell out of its three-item
     /// window) along with its decoded image.
-    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+    #[cfg(not(target_os = "ios"))]
     pub(crate) fn forget_image(&mut self, url: &str) {
         self.image_pins.remove(url);
         self.image_queue.retain(|q| q.url != url);

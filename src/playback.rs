@@ -57,6 +57,8 @@ pub struct Playing {
     pub transcode: bool,
     /// The streaming cap this playback asked for, in bits/s (0 for Auto).
     pub quality: u32,
+    /// The server's subtitle delivery has been applied (external tracks added, pick selected).
+    subs_applied: bool,
 }
 
 impl Playing {
@@ -191,6 +193,11 @@ pub fn play(s: &mut State, item_id: String, title: String, subtitle: String, res
     start(s, item_id, title, subtitle, resume, None, None, None);
 }
 
+/// [`play`], asking for a particular subtitle stream up front (headless tests).
+pub fn play_sub(s: &mut State, item_id: String, title: String, subtitle: String, resume: f64, sub: i64) {
+    start(s, item_id, title, subtitle, resume, None, Some(sub), None);
+}
+
 /// [`play`], carrying what the player already knew — the selected audio/subtitle stream indices
 /// and the media source — across a restart (a quality change).
 fn start(
@@ -219,7 +226,7 @@ fn start(
         speed_notice: None, sub_notice: None, transcode_state: TranscodeState::default(),
         last_scrub_seek: Instant::now(), sheets: Vec::new(),
         started: false, last_report: Instant::now(), last_paused: false, local: local.is_some(),
-        transcode: false, quality: cap.bits,
+        transcode: false, quality: cap.bits, subs_applied: false,
     });
     load_meta(s, instance, item_id.clone());
     if let Some((path, media_source_id, subs)) = local {
@@ -278,15 +285,14 @@ pub fn set_quality(s: &mut State, bits: u32) {
 }
 
 /// The Jellyfin indices of the audio and subtitle mpv has selected, matched against the media
-/// source's streams (best-effort by language, title and codec). Only a text subtitle is carried
-/// over: the server can burn that into the transcode, while bitmap subtitles would be dropped.
+/// source's streams. A subtitle is carried over whatever its format: the desktop asks the server
+/// to extract or hand it over rather than burn it in, so bitmap tracks survive a quality change.
 fn picks(p: &Playing) -> (Option<i64>, Option<i64>) {
     let Some(pb) = &p.pb else { return (None, None) };
     let audio = p.snap.tracks.iter().find(|t| t.kind == "audio" && t.selected)
         .and_then(|t| track_index(&pb.streams, "audio", t));
     let sub = p.snap.tracks.iter().find(|t| t.kind == "sub" && t.selected)
-        .and_then(|t| track_index(&pb.streams, "subtitle", t))
-        .filter(|i| pb.streams.iter().any(|s| s.index == *i && s.text));
+        .and_then(|t| subtitle_index(&pb.streams, &p.snap.tracks, t));
     (audio, sub)
 }
 
@@ -304,6 +310,115 @@ fn stream_track_score(s: &api::MediaStream, track: &mpv::Track) -> i32 {
     if let Some(t) = &title && !st.is_empty() && (st == *t || st.contains(t.as_str()) || t.contains(&st)) { n += 2; }
     if let Some(c) = &codec && s.codec.as_deref().is_some_and(|sc| norm(sc) == *c) { n += 1; }
     n
+}
+
+/// A subtitle stream the server serves as a file (`DeliveryMethod: External` with a URL).
+fn external_subtitle(s: &api::MediaStream) -> bool {
+    s.kind.eq_ignore_ascii_case("Subtitle")
+        && s.delivery.as_deref().is_some_and(|d| d.eq_ignore_ascii_case("External"))
+        && s.delivery_url.is_some()
+}
+
+fn external_subtitles(streams: &[api::MediaStream]) -> Vec<&api::MediaStream> {
+    streams.iter().filter(|s| external_subtitle(s)).collect()
+}
+
+/// An embedded Jellyfin subtitle stream's mpv track: by `ff-index` (the FFmpeg stream index
+/// Jellyfin's `Index` comes from), then by the streams' relative order, then by metadata.
+fn embedded_subtitle_track<'a>(
+    tracks: &'a [mpv::Track],
+    streams: &[api::MediaStream],
+    stream: &api::MediaStream,
+) -> Option<&'a mpv::Track> {
+    let subs: Vec<&mpv::Track> = tracks.iter().filter(|t| t.kind == "sub" && !t.external).collect();
+    if let Some(t) = subs.iter().find(|t| t.ff_index == Some(stream.index)) { return Some(*t); }
+    let embedded: Vec<&api::MediaStream> = streams.iter()
+        .filter(|s| s.kind.eq_ignore_ascii_case("Subtitle") && !external_subtitle(s))
+        .collect();
+    if let Some(t) = embedded.iter().position(|s| s.index == stream.index).and_then(|i| subs.get(i)) {
+        return Some(*t);
+    }
+    let norm = |s: &str| s.trim().to_lowercase();
+    let lang = stream.language.as_deref().map(norm).filter(|s| !s.is_empty());
+    let title = stream.title.as_deref().map(norm).filter(|s| !s.is_empty());
+    let codec = stream.codec.as_deref().map(norm);
+    let mut best: Option<(i32, &mpv::Track)> = None;
+    let mut tied = false;
+    for t in subs {
+        let mut n = 0;
+        let tl = t.lang.as_deref().map(norm).unwrap_or_default();
+        if let Some(l) = &lang && !tl.is_empty() && (tl == *l || tl.starts_with(l.as_str()) || l.starts_with(&tl)) { n += 3; }
+        let tt = t.title.as_deref().map(norm).unwrap_or_default();
+        if let Some(s) = &title && !tt.is_empty() && (tt == *s || tt.contains(s.as_str()) || s.contains(&tt)) { n += 2; }
+        if let Some(c) = &codec && t.codec.as_deref().is_some_and(|tc| norm(tc) == *c) { n += 1; }
+        match best {
+            Some((b, _)) if n == b => tied = true,
+            Some((b, _)) if n < b => continue,
+            _ => { best = Some((n, t)); tied = false; }
+        }
+    }
+    match best {
+        Some((n, t)) if n > 0 && !tied => Some(t),
+        _ => None,
+    }
+}
+
+/// The Jellyfin subtitle index behind one of mpv's subtitle tracks. External files are added in
+/// Jellyfin's order, so their track order maps back to the `External` streams; embedded tracks
+/// map by `ff-index`/order/metadata.
+fn subtitle_index(streams: &[api::MediaStream], tracks: &[mpv::Track], track: &mpv::Track) -> Option<i64> {
+    if track.external {
+        let external = external_subtitles(streams);
+        let pos = tracks.iter().filter(|t| t.kind == "sub" && t.external).position(|t| t.id == track.id)?;
+        return external.get(pos).map(|s| s.index);
+    }
+    let embedded: Vec<&api::MediaStream> = streams.iter()
+        .filter(|s| s.kind.eq_ignore_ascii_case("Subtitle") && !external_subtitle(s))
+        .collect();
+    if let Some(i) = track.ff_index {
+        if let Some(s) = embedded.iter().find(|s| s.index == i) { return Some(s.index); }
+    }
+    if let Some(i) = tracks.iter().filter(|t| t.kind == "sub" && !t.external).position(|t| t.id == track.id)
+        && let Some(s) = embedded.get(i)
+    {
+        return Some(s.index);
+    }
+    track_index(streams, "subtitle", track)
+}
+
+/// Adds every `External` subtitle the server offered through mpv's `sub-add` (the URL already
+/// carries the token) and selects the server's default/requested pick: an external track via
+/// `sub-add ... select`, an embedded one via its mpv track id (`sid`).
+fn apply_startup_subtitles(p: &mut Playing) {
+    let Some(pb) = &p.pb else { return };
+    let Some(player) = &p.player else { return };
+    let debug = api::env_os("SPLICE_DEBUG").is_some();
+    let external = external_subtitles(&pb.streams);
+    let selected = pb.default_subtitle.and_then(|i| pb.streams.iter()
+        .find(|s| s.kind.eq_ignore_ascii_case("Subtitle") && s.index == i));
+    for s in &external {
+        let Some(url) = s.delivery_url.as_deref() else { continue };
+        let select = selected.is_some_and(|sel| sel.index == s.index);
+        if debug { eprintln!("splice: sub-add stream={} url={url} select={select}", s.index); }
+        if select { player.command(&["sub-add", url, "select"]); } else { player.command(&["sub-add", url]); }
+    }
+    let Some(sel) = selected else { return };
+    if debug {
+        eprintln!("splice: subtitle pick stream={} codec={:?} delivery={:?}", sel.index, sel.codec, sel.delivery);
+    }
+    if external_subtitle(sel) { return; }
+    if let Some(track) = embedded_subtitle_track(&p.snap.tracks, &pb.streams, sel) {
+        if debug { eprintln!("splice: sid {} for subtitle stream {}", track.id, sel.index); }
+        player.command(&["set", "sid", &track.id.to_string()]);
+    } else if debug {
+        eprintln!("splice: no embedded mpv track for subtitle stream {}", sel.index);
+    }
+}
+
+fn maybe_apply_subtitles(p: &mut Playing) {
+    if p.subs_applied || p.snap.tracks.is_empty() || p.pb.is_none() || p.player.is_none() { return; }
+    p.subs_applied = true;
+    apply_startup_subtitles(p);
 }
 
 /// mpv's selected track as a Jellyfin stream index. The two only share language, title and
@@ -374,6 +489,14 @@ fn begin(s: &mut State, instance: u64, r: Result<Playback, String>, sub_files: V
                 Ok(player) => {
                     p.player = Some(player);
                     p.transcode = pb.transcode;
+                    if api::env_os("SPLICE_DEBUG").is_some() {
+                        for s in pb.streams.iter().filter(|s| s.kind.eq_ignore_ascii_case("Subtitle")) {
+                            eprintln!("splice: subtitle stream {} codec={:?} delivery={:?} url={}",
+                                s.index, s.codec, s.delivery, s.delivery_url.as_deref().unwrap_or("-"));
+                        }
+                        eprintln!("splice: play {} default_subtitle={:?}",
+                            if pb.transcode { "transcode" } else { "direct" }, pb.default_subtitle);
+                    }
                     p.pb = Some(pb);
                     apply_sub_prefs(p, &prefs());
                 }
@@ -513,6 +636,7 @@ fn on_event(s: &mut State, instance: u64, ev: Event, tx: &mut Tx) {
                 eprintln!("splice: t={:.2}/{:.1} paused={} tracks={}", snap.time, snap.duration, snap.paused, snap.tracks.len());
             }
             p.snap = snap;
+            maybe_apply_subtitles(p);
             let what = if !p.started && p.snap.loaded {
                 p.started = true;
                 Some(("Playing", None))
@@ -527,6 +651,7 @@ fn on_event(s: &mut State, instance: u64, ev: Event, tx: &mut Tx) {
         }
         Event::Seeked(snap) => {
             p.snap = snap;
+            maybe_apply_subtitles(p);
             if p.started { report(s, "Playing/Progress", Some("timeupdate")); }
         }
         Event::Ended { eof: true, .. } => {

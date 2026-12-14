@@ -2199,7 +2199,27 @@ fn run_desktop() {
                 let first = match &s.home { Some(Load::Ready(rows)) => rows.iter().find_map(|r| r.1.first().cloned()), _ => None };
                 let id = api::env_var("SPLICE_TEST_ITEM").or(first.map(|i| i.id));
                 let start = api::env_var("SPLICE_TEST_START").and_then(|v| v.parse().ok()).unwrap_or(0.0);
-                if let Some(id) = id { playback::play(s, id, "Test".into(), String::new(), start); }
+                #[cfg(not(target_arch = "wasm32"))]
+                let sub = api::env_var("SPLICE_TEST_SUB").and_then(|v| v.parse::<i64>().ok());
+                #[cfg(target_arch = "wasm32")]
+                let sub: Option<i64> = None;
+                if let Some(id) = id {
+                    match sub {
+                        Some(sub) => {
+                            #[cfg(not(target_arch = "wasm32"))]
+                            playback::play_sub(s, id, "Test".into(), String::new(), start, sub);
+                        }
+                        None => playback::play(s, id, "Test".into(), String::new(), start),
+                    }
+                }
+                // SPLICE_TEST_SWITCH_SUB: change to that mpv track id two seconds in, as the menu does.
+                #[cfg(not(target_arch = "wasm32"))]
+                if let (Some(track), Some(h)) = (api::env_var("SPLICE_TEST_SWITCH_SUB"), s.handle.clone()) {
+                    crate::task::spawn("test-switch-sub", move || {
+                        rune::task::sleep(Duration::from_secs(2));
+                        h.update(move |s, _| { playback::set_track(s, "sid", &track); playback::poke(s); });
+                    });
+                }
             }),
             // Downloads SPLICE_TEST_ITEM (a movie or an episode): run with --realtime and SPLICE_DEBUG=1.
             #[cfg(not(target_arch = "wasm32"))]
