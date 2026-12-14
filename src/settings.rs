@@ -11,8 +11,10 @@
 //! are honest placeholders.
 
 use crate::icons;
+use crate::labs;
 use crate::profiles::{self, Profile};
 use crate::servers;
+use crate::switch;
 use crate::view::{BODY, H1, SMALL, STRONG, Ui};
 use crate::{Screen, State};
 use rune::tok::TextStyle;
@@ -29,6 +31,7 @@ const CONTENT_W: f32 = 680.0;
 const NAV: TextStyle = TextStyle::new(13.0, 450.0);
 const NAV_ON: TextStyle = TextStyle::new(13.0, 550.0);
 const GROUP: TextStyle = TextStyle::new(11.0, 600.0);
+const LAB_TITLE: TextStyle = TextStyle::new(14.0, 500.0);
 
 const RUNE_URL: &str = "https://github.com/anomalyco/rune";
 const WEBSITE_URL: &str = "https://splice.leomindlin.xyz";
@@ -36,11 +39,12 @@ const WEBSITE_URL: &str = "https://splice.leomindlin.xyz";
 // ── Sections ────────────────────────────────────────────────────────────────────────
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Section { About, Accounts, Preferences, Appearance, Playback, Downloads, Shortcuts }
+pub enum Section { Labs, About, Accounts, Preferences, Appearance, Playback, Downloads, Shortcuts }
 
 impl Section {
     fn key(self) -> &'static str {
         match self {
+            Section::Labs => "labs",
             Section::About => "about",
             Section::Accounts => "accounts",
             Section::Preferences => "preferences",
@@ -53,6 +57,7 @@ impl Section {
 
     pub(crate) fn label(self) -> &'static str {
         match self {
+            Section::Labs => "Labs",
             Section::About => "About",
             Section::Accounts => "Accounts",
             Section::Preferences => "Preferences",
@@ -65,6 +70,7 @@ impl Section {
 
     fn subtitle(self) -> &'static str {
         match self {
+            Section::Labs => "Try experimental features",
             Section::About => "Version, credits and third-party notices.",
             Section::Accounts => "Servers and the people signed in on them.",
             Section::Preferences => "How Splice behaves.",
@@ -77,6 +83,7 @@ impl Section {
 
     fn group(self) -> &'static str {
         match self {
+            Section::Labs => "Help",
             Section::About => "App",
             Section::Accounts => "Connections",
             Section::Preferences | Section::Appearance | Section::Playback | Section::Downloads => "Preferences",
@@ -86,6 +93,7 @@ impl Section {
 
     fn icon(self) -> &'static Icon {
         match self {
+            Section::Labs => &icons::FLASK,
             Section::About => &icons::INFO,
             Section::Accounts => &profiles::PEOPLE,
             Section::Preferences => &icons::SLIDERS,
@@ -99,6 +107,7 @@ impl Section {
     /// The extra words a search should find this row by.
     fn keywords(self) -> &'static str {
         match self {
+            Section::Labs => "experimental labs features flags",
             Section::About => "version build commit credits licence license updates what's new trademark",
             Section::Accounts => "servers profiles users jellyfin connection address url rename remove add switch sign out account",
             Section::Preferences => "general settings",
@@ -118,7 +127,8 @@ fn all() -> Vec<Section> {
     ];
     if crate::DOWNLOADS { out.push(Section::Downloads); }
     out.push(Section::Shortcuts);
-    // The app's own group sits at the very bottom.
+    // Labs sits near the bottom, directly above the app's own group.
+    out.push(Section::Labs);
     out.push(Section::About);
     out
 }
@@ -295,6 +305,7 @@ fn content(s: &State, ui: &Ui, section: Section) -> El {
         _ => None,
     };
     let body = match section {
+        Section::Labs => labs_section(s, ui),
         Section::Accounts => accounts_section(s, ui),
         _ => coming_soon(section, ui),
     };
@@ -393,6 +404,35 @@ fn notices(ui: &Ui) -> El {
             .font(BODY).color(t.text_secondary).wrap());
     }
     body
+}
+
+// ── Labs ────────────────────────────────────────────────────────────────────────────
+
+fn labs_section(s: &State, ui: &Ui) -> El {
+    let t = &ui.t;
+    let available: Vec<labs::Lab> = labs::Lab::ALL.into_iter().filter(|lab| lab.available()).collect();
+    if available.is_empty() {
+        return col().w_full().max_w(CONTENT_W)
+            .child(text("No labs are available on this platform.").font(SMALL).color(t.text_secondary));
+    }
+    let mut card = col().w_full().max_w(CONTENT_W).radius(12.0).clip_rounded(12.0)
+        .fill(t.card).border(1.0, t.card_border);
+    for (i, lab) in available.into_iter().enumerate() {
+        if i > 0 { card = card.child(el().w_full().h(1.0).fill(t.separator).mx(16.0)); }
+        card = card.child(lab_row(s, ui, lab));
+    }
+    card
+}
+
+fn lab_row(s: &State, ui: &Ui, lab: labs::Lab) -> El {
+    let t = &ui.t;
+    let on = labs::enabled(s, lab);
+    row().key(format!("labs/{}", lab.id())).w_full().px(16.0).py(14.0).gap(14.0).items_center()
+        .child(col().gap(4.0).grow(1.0).shrink().min_w(0.0)
+            .child(text(lab.title()).font(LAB_TITLE).color(t.text).wrap())
+            .child(text(lab.description()).font(SMALL).color(t.text_secondary).wrap()))
+        .child(switch::switch(ui, format!("labs/toggle/{}", lab.id()), on, lab.title(),
+            move |s: &mut State, on: bool| labs::set(s, lab, on)))
 }
 
 // ── Accounts ────────────────────────────────────────────────────────────────────────

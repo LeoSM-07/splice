@@ -34,6 +34,7 @@ mod profiles;
 mod servers;
 mod settings;
 mod store;
+mod switch;
 mod task;
 mod toast;
 #[cfg_attr(any(target_arch = "wasm32", target_os = "ios"), path = "update_web.rs")]
@@ -2233,6 +2234,10 @@ fn run_desktop() {
                 settings::seed_demo(s);
                 settings::open_at(s, settings::Section::Accounts);
                 profiles::want_all_avatars(s);
+            }),
+            ("settings-labs", |s| {
+                scene_session(s);
+                settings::open_at(s, settings::Section::Labs);
             }),
             ("settings-accounts-menu", |s| {
                 scene_session(s);
