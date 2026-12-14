@@ -416,10 +416,11 @@ pub fn saved_flags() -> Flags {
 pub mod overlay {
     use super::Skip;
     use crate::player_api::QueueEp;
+    use crate::player_icons as ic;
     use crate::view::Ui;
     use rune::time::Instant;
     use rune::tok::TextStyle;
-    use rune::{Color, Cursor, El, Spring, SpringPair, SurfaceFit, Transition, col, el, row, text};
+    use rune::{Color, Cursor, El, Spring, SpringPair, SurfaceFit, Transition, col, el, icon, row, text};
 
     const LABEL: TextStyle = TextStyle::new(13.0, 600.0);
     const STRONG: TextStyle = TextStyle::new(15.0, 650.0);
@@ -470,10 +471,11 @@ pub mod overlay {
             (None, Some(b)) => format!("E{b}"),
             _ => String::new(),
         };
-        let mut thumb = el().w(128.0).h(72.0).radius(6.0).clip_rounded(6.0).fill(white(0.08));
-        if let Some(img) = s.still_url(next.still.as_ref()).and_then(|u| s.images.get(&u)).filter(|i| i.is_ready()) {
-            thumb = thumb.child(el().w_full().h_full().pixels_fit(img.pixels(), SurfaceFit::Fill));
-        }
+        let thumb = el().w(128.0).h(72.0).radius(6.0).clip_rounded(6.0).fill(white(0.08)).center();
+        let thumb = match s.still_url(next.still.as_ref()).and_then(|u| s.images.get(&u)).filter(|i| i.is_ready()) {
+            Some(img) => thumb.child(el().w_full().h_full().pixels_fit(img.pixels(), SurfaceFit::Fill)),
+            None => thumb.child(icon(&ic::PLAY, 20.0).color(white(0.35)).a11y_hidden()),
+        };
         let meta = if ep.is_empty() { "Next Episode".to_string() } else { format!("Next Episode · {ep}") };
         let accent = ui.accent();
         let card = col().key("player/next-card").role("status")
