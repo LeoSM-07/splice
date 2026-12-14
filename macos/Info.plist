@@ -28,5 +28,13 @@
 	<true/>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
+	<!-- The in-app updater: a signed JSON manifest served from this repository's latest
+	     GitHub release. Updates stay optional; the feed is a plain HTTPS GET. -->
+	<key>PlayaUpdateFeed</key>
+	<string>https://github.com/LeoSM-07/splice/releases/latest/download/latest.json</string>
+	<key>PlayaUpdatePublicKey</key>
+	<string>vRsOmARfk0uKrsKoC0ayGZnJigHaYzXoG2zKHxxitZI=</string>
+	<key>PlayaUpdateChannel</key>
+	<string>stable</string>
 </dict>
 </plist>

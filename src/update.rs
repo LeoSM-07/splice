@@ -522,6 +522,32 @@ mod tests {
         assert!(check_manifest(&tampered, SIG.as_bytes(), &config).is_err());
     }
 
+    /// End-to-end check against a live release, run only when pointed at one:
+    ///
+    /// ```sh
+    /// PLAYA_RUNE_UPDATE_TEST_FEED=https://example.com/latest.json \
+    /// PLAYA_RUNE_UPDATE_TEST_PUBKEY=<base64> \
+    ///   cargo test --bin playa-rune a_published_feed_verifies
+    /// ```
+    #[test]
+    fn a_published_feed_verifies() {
+        let (Ok(feed), Ok(key)) = (
+            std::env::var("PLAYA_RUNE_UPDATE_TEST_FEED"),
+            std::env::var("PLAYA_RUNE_UPDATE_TEST_PUBKEY"),
+        ) else {
+            return;
+        };
+        let config = Config {
+            feed,
+            key: decode_key(&key).expect("the test key is 32-byte base64"),
+            channel: CHANNEL.into(),
+        };
+        match check_feed(&config).expect("the published feed verifies") {
+            Outcome::Current(version) => assert!(version.starts_with(env!("CARGO_PKG_VERSION")), "{version}"),
+            Outcome::Available(update) => panic!("a newer release than this build: {}", update.version),
+        }
+    }
+
     fn hex(s: &str) -> Vec<u8> {
         (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
     }
