@@ -10,12 +10,23 @@ set -eu
 cd "$(dirname "$0")/.."
 
 VARIANT=${1:-}
-if [ -n "$VARIANT" ]; then NAME="AppIcon-$VARIANT"; else NAME="AppIcon"; fi
+if [ -n "$VARIANT" ]; then
+  case "$VARIANT" in
+    *[!abcdefghijklmnopqrstuvwxyz0123456789-]*) echo "error: variant must match [a-z0-9-]+: $VARIANT" >&2; exit 1 ;;
+  esac
+  NAME="AppIcon-$VARIANT"
+else
+  NAME="AppIcon"
+fi
 SVG="macos/$NAME.svg"
 [ -f "$SVG" ] || { echo "error: $SVG is missing" >&2; exit 1; }
 
 SET="macos/$NAME.iconset"
-rm -rf "$SET"
+case "$SET" in
+  macos/AppIcon.iconset|macos/AppIcon-[abcdefghijklmnopqrstuvwxyz0123456789-]*.iconset) ;;
+  *) echo "error: refusing unsafe iconset path: $SET" >&2; exit 1 ;;
+esac
+rm -rf -- "$SET"
 mkdir -p "$SET"
 swift scripts/render-icon.swift "$SVG" "$SET" \
   icon_16x16=16 icon_16x16@2x=32 \
