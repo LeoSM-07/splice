@@ -401,7 +401,9 @@ jobs:
 
       - name: Verify the published feed
         env:
+          # No checkout in this job, so `gh` needs the repository named explicitly.
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.build.outputs.tag }}
           VERSION: ${{ needs.build.outputs.version }}
           PUBKEY: ${{ needs.build.outputs.pubkey }}
