@@ -126,12 +126,28 @@ The investigation's recommendation still holds: browser decode → GPU texture �
 Hosting is part of that story: HTTPS, CORS, and Chrome's Local Network Access permission decide
 whether a hosted page can reach a typical LAN Jellyfin at all.
 
+## Size
+
+`dist/app_bg.wasm` is **~28 MB raw / ~8 MB gzip** with Rune's default feature set (the release
+profile uses `opt-level=s`, thin LTO, `codegen-units=1`, stripped debug info). That is larger
+than the 6–8 MB a trimmed Rune app reaches: the next size step is turning off Rune's default
+features this app doesn't use (`pdf-preview`, `hunspell`, `metal-backend`, native media,
+unused codecs) and building with `[lib]` features `accessibility`, `embedded-fonts`, `png`,
+`jpeg`, `webp`, `svg`, `icc`, `webgl` (`rune/webgl` only when the WebGL2 fallback is wanted).
+It was left on for the MVP so the compile surface matched the native app.
+
 ## Verification done for this pass
 
 - `cargo check` on macOS (Rust 1.99.1) — native build unchanged.
+- `cargo build --target wasm32-unknown-unknown` (dev, lib + bin, plain command) — builds.
 - `cargo build --target wasm32-unknown-unknown --lib --release` — builds.
 - `scripts/web-build.sh` — produces `dist/` with `index.html`, `app.js`, `app_bg.wasm` and fonts.
-- Chrome (via the browser tool): the page boots the Rune canvas and accessibility mirror, the
-  server screen and sign-in render, server discovery (`/System/Info/Public`) and the
-  authenticated Home requests go through the JSPI fetch client, and the app persists the
-  profile in `localStorage`.
+- Chrome (via the browser tool), against `scripts/dev-jellyfin.py`: the Rune canvas and
+  accessibility mirror boot; server screen, server discovery, sign-in, profiles, Home (three
+  rows), Movies and Shows grids, movie and series detail (hero, overview, seasons, episodes,
+  cast, More Like This), palette search and ⌘K, account menu, “Who's watching?”, server picker
+  and manager, the player notice toast, and the Downloads empty state all render and respond;
+  a reload restores the profile and Home from `localStorage`.
+- Against a real Jellyfin 10.11 server: `/System/Info/Public` discovery works cross-origin and
+  a bad password maps to “Wrong username or password.” (the fetch client preserves `ureq`'s
+  4xx/5xx error shape). Successful sign-in against the user's server needs their credentials.
