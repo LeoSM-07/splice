@@ -46,6 +46,12 @@ pub const MPV_RENDER_PARAM_OPENGL_INIT_PARAMS: c_int = 2;
 pub const MPV_RENDER_PARAM_OPENGL_FBO: c_int = 3;
 pub const MPV_RENDER_PARAM_FLIP_Y: c_int = 4;
 pub const MPV_RENDER_PARAM_ADVANCED_CONTROL: c_int = 10;
+pub const MPV_RENDER_PARAM_SW_SIZE: c_int = 17;
+pub const MPV_RENDER_PARAM_SW_FORMAT: c_int = 18;
+pub const MPV_RENDER_PARAM_SW_STRIDE: c_int = 19;
+pub const MPV_RENDER_PARAM_SW_POINTER: c_int = 20;
+pub const MPV_RENDER_PARAM_D3D11_INIT_PARAMS: c_int = 21;
+pub const MPV_RENDER_PARAM_D3D11_FBO: c_int = 22;
 pub const MPV_RENDER_UPDATE_FRAME: u64 = 1;
 
 #[repr(C)]
@@ -60,6 +66,23 @@ pub struct mpv_opengl_init_params {
     pub get_proc_address_ctx: *mut c_void,
 }
 
+/// `MPV_RENDER_API_TYPE_SW` (software renderer into an in-memory surface).
+pub const MPV_RENDER_API_TYPE_SW: &std::ffi::CStr = c"sw";
+/// `MPV_RENDER_API_TYPE_OPENGL` (used by the macOS backend).
+pub const MPV_RENDER_API_TYPE_OPENGL: &std::ffi::CStr = c"opengl";
+/// `MPV_RENDER_API_TYPE_D3D11` (upstream Direct3D 11 render API, adapted from `render_d3d11.h`).
+pub const MPV_RENDER_API_TYPE_D3D11: &std::ffi::CStr = c"d3d11";
+
+#[repr(C)]
+pub struct mpv_d3d11_init_params {
+    pub device: *mut c_void,
+}
+
+#[repr(C)]
+pub struct mpv_d3d11_fbo {
+    pub tex: *mut c_void,
+}
+
 #[repr(C)]
 pub struct mpv_opengl_fbo {
     pub fbo: c_int,
@@ -68,7 +91,8 @@ pub struct mpv_opengl_fbo {
     pub internal_format: c_int,
 }
 
-#[link(name = "mpv")]
+#[cfg_attr(not(target_os = "windows"), link(name = "mpv"))]
+#[cfg_attr(target_os = "windows", link(name = "libmpv-2", kind = "raw-dylib"))]
 unsafe extern "C" {
     pub fn mpv_create() -> *mut mpv_handle;
     pub fn mpv_initialize(ctx: *mut mpv_handle) -> c_int;
@@ -95,6 +119,10 @@ unsafe extern "C" {
     pub fn mpv_render_context_report_swap(ctx: *mut mpv_render_context);
     pub fn mpv_render_context_free(ctx: *mut mpv_render_context);
 }
+
+#[cfg(target_os = "macos")]
+mod mac_ffi {
+use super::*;
 
 // ── CGL / OpenGL ─────────────────────────────────────────────────────────────────────
 
@@ -187,3 +215,8 @@ unsafe extern "C" {
 unsafe extern "C" {
     pub fn IOSurfaceGetID(s: IOSurfaceRef) -> u32;
 }
+
+}
+
+#[cfg(target_os = "macos")]
+pub use mac_ffi::*;
