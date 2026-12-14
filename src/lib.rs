@@ -18,6 +18,7 @@ mod labs;
 mod menu;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 mod mpv;
+mod notices;
 // macOS plays through libmpv (`playback.rs`), iOS through AVKit (`playback_ios.rs`), the web
 // through the browser's `<video>` (`playback_web.rs`). The player screen is shared by macOS and
 // web; iOS has its own native chrome.
@@ -1964,6 +1965,8 @@ fn on_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
     // The "What's new" sheet is modal: its Continue button and Escape handle the keys, and no app
     // shortcut (⌘K, a page jump) should reach the page under it.
     if s.whats_new.is_some() && !tx.text_focused() { return false; }
+    // The third-party notices dialog is modal too; its surface owns Escape and the backdrop.
+    if s.settings.notices && !tx.text_focused() { return false; }
     match ev.key {
         rune::Key::Command('k') => { toggle_palette(s, tx); return true; }
         // ⌘, opens Settings from anywhere in the signed-in app.
@@ -2256,6 +2259,11 @@ fn run_desktop() {
                 settings::seed_demo(s);
                 settings::open_at(s, settings::Section::Accounts);
                 profiles::want_all_avatars(s);
+            }),
+            ("settings-notices", |s| {
+                scene_session(s);
+                settings::open_at(s, settings::Section::About);
+                s.settings.notices = true;
             }),
             ("settings-accounts-menu", |s| {
                 scene_session(s);

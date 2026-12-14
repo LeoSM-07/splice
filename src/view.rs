@@ -208,6 +208,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
     crate::downloads_view::confirm(s, &ui, &mut layer);
     crate::card_menu::confirm(s, &ui.k, &mut layer);
+    // The About pane's third-party notices dialog sits over the page, below What's New.
+    crate::settings::dialog(s, &ui, &mut layer);
     // The "What's new" sheet is the last layer: it opens by itself after an update, and nothing
     // should draw over it.
     crate::changelog::dialog(s, &ui.k, &mut layer);

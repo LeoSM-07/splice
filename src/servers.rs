@@ -114,14 +114,17 @@ pub fn server_header(s: &State, ui: &Ui, i: usize, v: &profiles::Server) -> El {
     let current = s.profiles.current.as_deref() == Some(v.url.as_str());
     let url = v.url.clone();
     let name = v.name.clone();
-    row().key(format!("server/header/{url}")).w_full().px(16.0).py(14.0).gap(11.0).items_start()
-        .child(dot_slot(ui, reach(s, &url)))
-        .child(col().gap(3.0).grow(1.0).shrink().min_w(0.0)
-            .child(text(v.name.as_str()).font(STRONG).color(t.text).truncate())
-            .child(text(url.as_str()).font(SMALL).color(t.text_secondary).truncate()))
-        .children(current.then(|| current_badge(ui)))
-        .child(more(ui, format!("servers/{i}/more"), &name)
-            .on_press(move |s: &mut State, tx: &mut Tx| open_card_menu(s, tx, i, &url, &name)))
+    let menu_url = url.clone();
+    // One line holds the dot, name, badge and "…" so all four centre on the same axis; the URL
+    // sits below, indented past the dot column.
+    col().key(format!("server/header/{url}")).w_full().px(16.0).py(14.0).gap(3.0)
+        .child(row().w_full().gap(11.0).items_center()
+            .child(dot(ui, reach(s, &url)))
+            .child(text(v.name.as_str()).font(STRONG).color(t.text).grow(1.0).shrink().min_w(0.0).truncate())
+            .children(current.then(|| current_badge(ui)))
+            .child(more(ui, format!("servers/{i}/more"), &name)
+                .on_press(move |s: &mut State, tx: &mut Tx| open_card_menu(s, tx, i, &menu_url, &name))))
+        .child(text(url.as_str()).font(SMALL).color(t.text_secondary).pl(19.0).truncate())
 }
 
 /// The one "Current" badge both panes use.
@@ -510,9 +513,9 @@ fn field(ui: &Ui, key: &str, edit: &TextEdit, placeholder: &str) -> El {
         .single_line().h(36.0).px(10.0).align_y(rune::Align::Center).radius(8.0).fill(ui.t.control_off)
 }
 
-/// The add form opens under the header on the page's own spring, lifting into place as it fades.
+/// The add form opens under the header on the page's own spring, fading in place.
 fn form_transition() -> Transition {
-    Transition::opacity().combined(Transition::offset(0.0, -6.0)).springs(crate::view::springs())
+    Transition::opacity().springs(crate::view::springs())
 }
 
 /// The page's "Add server": a form row in place, not a dialog. It asks the address for its name,
@@ -532,6 +535,7 @@ pub fn add_form(s: &State, ui: &Ui) -> El {
             .child(Button::new("Cancel").variant(ButtonVariant::Ghost)
                 .on_press(|s: &mut State, tx: &mut Tx| {
                     close_add(s);
+                    tx.animated();
                     tx.focus_when_shown("servers/add-open", false);
                 }).build(&ui.k).key("servers/add/cancel")));
     if let Some(e) = &s.servers.error {
@@ -682,6 +686,7 @@ pub fn add_button(ui: &Ui) -> El {
         .on_press(|s: &mut State, tx: &mut Tx| {
             s.servers.add_open = true;
             s.servers.error = None;
+            tx.animated();
             tx.focus_when_shown("servers/add", false);
         })
 }
