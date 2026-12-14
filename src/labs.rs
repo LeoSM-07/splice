@@ -58,7 +58,8 @@ impl Lab {
         let has_web = cfg!(target_arch = "wasm32");
         match self {
             Lab::SkipSegments | Lab::SeriesChoices | Lab::Trickplay => native_desktop || has_web,
-            Lab::SmartDownloads | Lab::AudioModes => native_desktop,
+            Lab::SmartDownloads => native_desktop,
+            Lab::AudioModes => native_desktop || has_web,
         }
     }
 

@@ -2,6 +2,7 @@
 //! Playing / Progress / Stopped reports that keep Jellyfin's resume points right.
 
 use crate::api::{self, Playback};
+use crate::audio_modes::{self, Mode, Modes};
 use crate::mpv::{self, Event, Snapshot};
 use crate::player_api::{self as papi, Meta, QueueEp};
 use crate::player_state::{self as pstate, Notice, TranscodeState};
@@ -42,8 +43,12 @@ pub struct Playing {
     pub speed_notice: Option<Notice<f64>>,
     /// The subtitles "C" pill ("Subtitles: English", "Subtitles off", "No subtitles").
     pub sub_notice: Option<Notice<String>>,
+    /// The audio-mode pill: what changed ("Night mode on") and when.
+    pub mode_notice: Option<Notice<&'static str>>,
     /// The transcode badge's hover card state and latest live session info.
     pub transcode_state: TranscodeState,
+    /// The mpv `af` chain last applied (Labs audio modes), so it is only reset when it changes.
+    audio_af: String,
     last_scrub_seek: Instant,
     /// Trickplay sheets asked for, oldest first (a few are kept decoded).
     sheets: Vec<String>,
@@ -115,10 +120,19 @@ pub struct Prefs {
     pub sub_pos: u32,
     /// The streaming cap, in bits/s (0 is Auto: the original, uncapped).
     pub quality: u32,
+    /// Labs audio modes: speech-band / centre-channel emphasis.
+    pub dialogue_boost: bool,
+    /// Labs audio modes: compression + loudness normalisation.
+    pub night_mode: bool,
 }
 
 impl Default for Prefs {
-    fn default() -> Self { Prefs { skip_back: 10, skip_forward: 30, sub_scale: 1.0, sub_pos: 100, quality: 0 } }
+    fn default() -> Self {
+        Prefs {
+            skip_back: 10, skip_forward: 30, sub_scale: 1.0, sub_pos: 100, quality: 0,
+            dialogue_boost: false, night_mode: false,
+        }
+    }
 }
 
 pub const SKIPS: [u32; 6] = [5, 10, 15, 20, 30, 60];
@@ -171,7 +185,8 @@ pub fn set_prefs(s: &mut State, f: impl FnOnce(&mut Prefs)) {
         f(&mut g);
         *g
     };
-    with(s, |pl| apply_sub_prefs(pl, &p));
+    let lab = crate::labs::enabled(s, crate::labs::Lab::AudioModes);
+    with(s, |pl| { apply_sub_prefs(pl, &p); apply_audio_modes(pl, &p, lab); });
     std::thread::spawn(move || {
         let path = prefs_path();
         let _ = std::fs::create_dir_all(path.parent().unwrap());
@@ -184,6 +199,41 @@ fn apply_sub_prefs(p: &Playing, prefs: &Prefs) {
         m.set("sub-scale", &format!("{}", prefs.sub_scale));
         m.set("sub-pos", &prefs.sub_pos.to_string());
     }
+}
+
+/// Rebuilds the mpv `af` chain from the Labs gate, the saved toggles and the source's channel
+/// layout; the `af` property changes live, without restarting playback. When the lab is off the
+/// chain is empty, which clears any filters a running player had.
+fn apply_audio_modes(p: &mut Playing, prefs: &Prefs, lab: bool) {
+    let modes = if lab { Modes { dialogue: prefs.dialogue_boost, night: prefs.night_mode } } else { Modes::default() };
+    let target = if !modes.any() {
+        String::new()
+    } else {
+        let known = p.player.as_ref()
+            .and_then(|m| m.get("audio-params/channel-count"))
+            .and_then(|v| v.parse::<u32>().ok())
+            .or_else(|| p.snap.tracks.iter().find(|t| t.kind == "audio" && t.selected)
+                .and_then(|t| t.channels).map(|c| c as u32));
+        // Wait for the file's audio parameters before choosing the stereo or surround chain, so a
+        // 5.1 track doesn't briefly get the stereo EQ; once loaded, fall back to stereo.
+        if known.is_none() && !p.snap.loaded { return; }
+        audio_modes::mpv_af(modes, known.unwrap_or(2))
+    };
+    if target == p.audio_af { return; }
+    if let Some(m) = &p.player { m.set("af", &target); }
+    p.audio_af = target;
+}
+
+/// Whether this edition can apply the Labs audio modes (macOS via mpv, web via Web Audio).
+pub fn audio_modes_supported() -> bool { true }
+
+/// Flips one Labs audio toggle, persists it and applies it to the current playback live.
+pub fn toggle_audio_mode(s: &mut State, mode: Mode) {
+    if !crate::labs::enabled(s, crate::labs::Lab::AudioModes) { return; }
+    let p = prefs();
+    let on = match mode { Mode::Dialogue => !p.dialogue_boost, Mode::Night => !p.night_mode };
+    set_prefs(s, |p| match mode { Mode::Dialogue => p.dialogue_boost = on, Mode::Night => p.night_mode = on });
+    with(s, |p| p.mode_notice = Some(Notice::new(audio_modes::notice(mode, on))));
 }
 
 static INSTANCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -223,7 +273,8 @@ fn start(
         snap: Snapshot { paused: false, speed: 1.0, volume: 100.0, ..Default::default() },
         error: None, scrub: None, vol_scrub: None, active: Instant::now(), full_screen: false,
         meta: None, favorite: false, queue: Vec::new(), queue_open: false, hover: None, drag: None,
-        speed_notice: None, sub_notice: None, transcode_state: TranscodeState::default(),
+        speed_notice: None, sub_notice: None, mode_notice: None,
+        transcode_state: TranscodeState::default(), audio_af: String::new(),
         last_scrub_seek: Instant::now(), sheets: Vec::new(),
         started: false, last_report: Instant::now(), last_paused: false, local: local.is_some(),
         transcode: false, quality: cap.bits, subs_applied: false,
@@ -471,6 +522,7 @@ fn begin(s: &mut State, instance: u64, r: Result<Playback, String>, sub_files: V
     let Some(h) = s.handle.clone() else { return };
     // Couldn't reach the server for the stream: notice the outage behind the player too.
     if matches!(&r, Err(e) if api::unreachable(e)) { crate::downloads::set_offline(s, true); }
+    let lab = crate::labs::enabled(s, crate::labs::Lab::AudioModes);
     let Some(p) = s.playing.as_mut().filter(|p| p.instance == instance) else { return };
     match r {
         Err(e) => p.error = Some(e),
@@ -498,7 +550,9 @@ fn begin(s: &mut State, instance: u64, r: Result<Playback, String>, sub_files: V
                             if pb.transcode { "transcode" } else { "direct" }, pb.default_subtitle);
                     }
                     p.pb = Some(pb);
-                    apply_sub_prefs(p, &prefs());
+                    let prefs = prefs();
+                    apply_sub_prefs(p, &prefs);
+                    apply_audio_modes(p, &prefs, lab);
                 }
                 Err(e) => p.error = Some(e),
             }
@@ -629,6 +683,7 @@ pub fn drag_seek(s: &mut State, x: f32, w: f32, up: bool, cancelled: bool) {
 }
 
 fn on_event(s: &mut State, instance: u64, ev: Event, tx: &mut Tx) {
+    let lab = crate::labs::enabled(s, crate::labs::Lab::AudioModes);
     let Some(p) = s.playing.as_mut().filter(|p| p.instance == instance) else { return };
     match ev {
         Event::Changed(snap) => {
@@ -637,6 +692,7 @@ fn on_event(s: &mut State, instance: u64, ev: Event, tx: &mut Tx) {
             }
             p.snap = snap;
             maybe_apply_subtitles(p);
+            apply_audio_modes(p, &prefs(), lab);
             let what = if !p.started && p.snap.loaded {
                 p.started = true;
                 Some(("Playing", None))
@@ -652,6 +708,7 @@ fn on_event(s: &mut State, instance: u64, ev: Event, tx: &mut Tx) {
         Event::Seeked(snap) => {
             p.snap = snap;
             maybe_apply_subtitles(p);
+            apply_audio_modes(p, &prefs(), lab);
             if p.started { report(s, "Playing/Progress", Some("timeupdate")); }
         }
         Event::Ended { eof: true, .. } => {
@@ -892,19 +949,25 @@ pub fn poke(s: &mut State) {
 /// One key per deadline, so a new press replaces only its own pill's pending wake.
 const SPEED_WAKE: WakeKey = WakeKey::new(0x7370_6c69_6365_7370);
 const SUB_WAKE: WakeKey = WakeKey::new(0x7375_6274_6974_6c65);
+const MODE_WAKE: WakeKey = WakeKey::new(0x6175_6469_6f6d_6f64);
 const TRANSCODE_WAKE: WakeKey = WakeKey::new(0x7472_616e_7363_6f64);
 
-/// Runs on every `poll`: retires the speed and subtitles pills once their time is up (their exit
-/// transitions fade out on the animated commit), asks the runtime for wakes at those deadlines,
-/// and polls the live transcode session only while its card is open.
+/// Runs on every `poll`: keeps the audio filters in step with the Labs flag (clearing `af` when
+/// the lab is switched off), retires the speed, subtitles and audio-mode pills once their time
+/// is up (their exit transitions fade out on the animated commit), asks the runtime for wakes at
+/// those deadlines, and polls the live transcode session only while its card is open.
 pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
+    let lab = crate::labs::enabled(s, crate::labs::Lab::AudioModes);
     let Some(p) = s.playing.as_mut() else { return false };
+    apply_audio_modes(p, &prefs(), lab);
     let now = Instant::now();
     let mut changed = false;
     let (speed_left, speed_retired) = pstate::tick_notice(&mut p.speed_notice, pstate::SPEED_NOTICE, now);
     if speed_retired { changed = true; } else if let Some(d) = speed_left { tx.wake_after_key(SPEED_WAKE, d); }
     let (sub_left, sub_retired) = pstate::tick_notice(&mut p.sub_notice, pstate::SUB_NOTICE, now);
     if sub_retired { changed = true; } else if let Some(d) = sub_left { tx.wake_after_key(SUB_WAKE, d); }
+    let (mode_left, mode_retired) = pstate::tick_notice(&mut p.mode_notice, pstate::MODE_NOTICE, now);
+    if mode_retired { changed = true; } else if let Some(d) = mode_left { tx.wake_after_key(MODE_WAKE, d); }
     let poll_now = p.transcode_state.poll_due(now);
     if p.transcode_state.open && !p.transcode_state.in_flight && !poll_now
         && let Some(due) = p.transcode_state.polled.map(|t| t + pstate::TRANSCODE_POLL)

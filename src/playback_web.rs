@@ -7,6 +7,7 @@
 //! accessibility mirror and the menus all keep working.
 
 use crate::api::{self, Playback};
+use crate::audio_modes::{self, Mode};
 use crate::player_api::{self as papi, Meta, QueueEp};
 use crate::player_state::{self as pstate, Notice, Snapshot, Track, TranscodeState};
 use crate::State;
@@ -62,10 +63,14 @@ pub struct Playing {
     pub hover: Option<(f32, f32)>,
     /// Where a drag on the seek bar is: (x, bar width).
     pub drag: Option<(f32, f32)>,
-    /// The speed pill, subtitles pill and transcode hover card share the native player's state.
+    /// The speed pill, subtitles pill, audio-mode pill and transcode hover card share the
+    /// native player's state.
     pub speed_notice: Option<Notice<f64>>,
     pub sub_notice: Option<Notice<String>>,
+    pub mode_notice: Option<Notice<&'static str>>,
     pub transcode_state: TranscodeState,
+    /// The Labs audio modes last sent to the browser's Web Audio graph.
+    audio_applied: (bool, bool),
     last_scrub_seek: Instant,
     /// Trickplay sheets asked for, oldest first.
     sheets: Vec<String>,
@@ -181,10 +186,19 @@ pub struct Prefs {
     pub sub_pos: u32,
     /// The streaming cap, in bits/s (0 is Auto).
     pub quality: u32,
+    /// Labs audio modes: speech-band EQ.
+    pub dialogue_boost: bool,
+    /// Labs audio modes: compression.
+    pub night_mode: bool,
 }
 
 impl Default for Prefs {
-    fn default() -> Self { Prefs { skip_back: 10, skip_forward: 30, sub_scale: 1.0, sub_pos: 100, quality: 0 } }
+    fn default() -> Self {
+        Prefs {
+            skip_back: 10, skip_forward: 30, sub_scale: 1.0, sub_pos: 100, quality: 0,
+            dialogue_boost: false, night_mode: false,
+        }
+    }
 }
 
 pub const SKIPS: [u32; 6] = [5, 10, 15, 20, 30, 60];
@@ -261,7 +275,8 @@ fn start(
         pb: None, snap: Snapshot { paused: false, speed: 1.0, volume: 100.0, ..Default::default() },
         error: None, scrub: None, vol_scrub: None, active: Instant::now(), full_screen: false,
         meta: None, favorite: false, queue: Vec::new(), queue_open: false, hover: None, drag: None,
-        speed_notice: None, sub_notice: None, transcode_state: TranscodeState::default(),
+        speed_notice: None, sub_notice: None, mode_notice: None,
+        transcode_state: TranscodeState::default(), audio_applied: (false, false),
         last_scrub_seek: Instant::now(), sheets: Vec::new(),
         started: false, last_report: Instant::now(), last_paused: false,
         transcode: false, quality: cap.bits, audio, sub, hls: caps.hls,
@@ -338,8 +353,40 @@ fn default_audio(pb: &Playback) -> Option<i64> {
         .or_else(|| pb.streams.iter().find(|s| s.kind == "Audio").map(|s| s.index))
 }
 
+/// Rebuilds the browser's Web Audio graph from the Labs gate and the saved toggles. With the lab
+/// off (or both toggles off) the graph is bypassed, leaving the `<video>`'s audio untouched.
+fn apply_audio_modes(p: &mut Playing, lab: bool) {
+    let prefs = prefs();
+    let target = if lab { (prefs.night_mode, prefs.dialogue_boost) } else { (false, false) };
+    if target == p.audio_applied { return; }
+    if let Some(player) = &p.player {
+        let _ = player.command("audiomodes", &format!("{}:{}", target.0 as u8, target.1 as u8));
+        p.audio_applied = target;
+    }
+}
+
+/// Whether this browser can apply the Labs audio modes (Web Audio plus the cross-origin media
+/// the `<video>` already requires).
+pub fn audio_modes_supported() -> bool {
+    js_sys::Reflect::get(&video_caps(), &JsValue::from_str("audioModes"))
+        .ok().and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
+/// Flips one Labs audio toggle, persists it to localStorage and applies it live.
+pub fn toggle_audio_mode(s: &mut State, mode: Mode) {
+    if !crate::labs::enabled(s, crate::labs::Lab::AudioModes) { return; }
+    let cur = prefs();
+    let on = match mode { Mode::Dialogue => !cur.dialogue_boost, Mode::Night => !cur.night_mode };
+    set_prefs(s, |p| match mode { Mode::Dialogue => p.dialogue_boost = on, Mode::Night => p.night_mode = on });
+    if let Some(p) = s.playing.as_mut() {
+        p.mode_notice = Some(Notice::new(audio_modes::notice(mode, on)));
+        apply_audio_modes(p, true);
+    }
+}
+
 /// Starts the video for what `play` found to play.
 fn begin(s: &mut State, instance: u64, r: Result<Playback, String>) {
+    let lab = crate::labs::enabled(s, crate::labs::Lab::AudioModes);
     let Some(p) = s.playing.as_mut().filter(|p| p.instance == instance) else { return };
     match r {
         Err(e) => p.error = Some(e),
@@ -356,6 +403,7 @@ fn begin(s: &mut State, instance: u64, r: Result<Playback, String>) {
                     p.transcode = pb.transcode;
                     p.snap.tracks = tracks_from(&pb, p.audio, p.sub);
                     p.pb = Some(pb);
+                    apply_audio_modes(p, lab);
                 }
                 Err(e) => p.error = Some(e),
             }
@@ -760,18 +808,24 @@ pub fn poke(s: &mut State) {
 
 const SPEED_WAKE: WakeKey = WakeKey::new(0x7370_6c69_6365_7370);
 const SUB_WAKE: WakeKey = WakeKey::new(0x7375_6274_6974_6c65);
+const MODE_WAKE: WakeKey = WakeKey::new(0x6175_6469_6f6d_6f64);
 
-/// Runs on every `poll` and on the player's own ticker: reads the `<video>` snapshot into `snap`,
-/// sends the Playing / Progress reports the desktop player sends, retires the pills, and polls
-/// the live transcode session only while its card is open.
+/// Runs on every `poll` and on the player's own ticker: keeps the Web Audio graph in step with
+/// the Labs flag, reads the `<video>` snapshot into `snap`, sends the Playing / Progress reports
+/// the desktop player sends, retires the pills, and polls the live transcode session only while
+/// its card is open.
 pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
+    let lab = crate::labs::enabled(s, crate::labs::Lab::AudioModes);
     let mut changed = false;
     let now = Instant::now();
     if let Some(p) = s.playing.as_mut() {
+        apply_audio_modes(p, lab);
         let (speed_left, speed_retired) = pstate::tick_notice(&mut p.speed_notice, pstate::SPEED_NOTICE, now);
         if speed_retired { changed = true; } else if let Some(d) = speed_left { tx.wake_after_key(SPEED_WAKE, d); }
         let (sub_left, sub_retired) = pstate::tick_notice(&mut p.sub_notice, pstate::SUB_NOTICE, now);
         if sub_retired { changed = true; } else if let Some(d) = sub_left { tx.wake_after_key(SUB_WAKE, d); }
+        let (mode_left, mode_retired) = pstate::tick_notice(&mut p.mode_notice, pstate::MODE_NOTICE, now);
+        if mode_retired { changed = true; } else if let Some(d) = mode_left { tx.wake_after_key(MODE_WAKE, d); }
     }
     let poll_now = s.playing.as_ref().is_some_and(|p| p.transcode_state.poll_due(now));
     if poll_now { poll_transcode(s); }

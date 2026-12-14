@@ -1,4 +1,6 @@
 mod api;
+#[cfg(not(target_os = "ios"))]
+mod audio_modes;
 mod cache;
 mod card_menu;
 mod changelog;

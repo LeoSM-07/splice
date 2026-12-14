@@ -11,6 +11,8 @@ use std::time::Duration;
 pub const SPEED_NOTICE: Duration = Duration::from_millis(750);
 /// How long the subtitles pill stays up after pressing C.
 pub const SUB_NOTICE: Duration = Duration::from_millis(1200);
+/// How long the audio-mode pill ("Night mode on") stays up.
+pub const MODE_NOTICE: Duration = Duration::from_millis(1400);
 /// How often the open transcode card refreshes its live session data.
 pub const TRANSCODE_POLL: Duration = Duration::from_secs(1);
 
