@@ -67,6 +67,8 @@ pub struct Playing {
     subs_applied: bool,
     /// Media segments (Labs): Skip Intro / Recap / Credits and the next-episode countdown.
     pub skip: seg::Skip,
+    /// Remembered per-series/per-movie audio, subtitle and speed choices (Labs).
+    pub prefs: crate::series_prefs::Session,
 }
 
 impl Playing {
@@ -282,6 +284,8 @@ fn start(
     let lab = seg::enabled(s);
     let seeded = seed.is_some();
     let skip = seed.map(seg::Skip::seeded).unwrap_or_default();
+    let choices = crate::labs::enabled(s, crate::labs::Lab::SeriesChoices);
+    let prefs = crate::series_prefs::Session::new(choices, &session, &item_id, &title);
     s.playing = Some(Playing {
         instance, item_id: item_id.clone(), title, subtitle, resume, surface, player: None, pb: None,
         snap: Snapshot { paused: false, speed: 1.0, volume: 100.0, ..Default::default() },
@@ -291,7 +295,7 @@ fn start(
         transcode_state: TranscodeState::default(), audio_af: String::new(),
         last_scrub_seek: Instant::now(), sheets: Vec::new(),
         started: false, last_report: Instant::now(), last_paused: false, local: local.is_some(),
-        transcode: false, quality: cap.bits, subs_applied: false, skip,
+        transcode: false, quality: cap.bits, subs_applied: false, skip, prefs,
     });
     if lab && !seeded { load_segments(s, instance, item_id.clone()); }
     load_meta(s, instance, item_id.clone(), lab);
@@ -341,12 +345,67 @@ pub fn set_quality(s: &mut State, bits: u32) {
     let (queue, open, full) = (p.queue.clone(), p.queue_open, p.full_screen);
     let (audio, sub) = picks(p);
     let source = p.pb.as_ref().map(|pb| pb.media_source_id.clone());
+    let choices = p.prefs.clone();
     if api::env_os("SPLICE_DEBUG").is_some() { eprintln!("splice: quality {} at {at:.1}s", quality(bits).name); }
     start(s, item_id, title, subtitle, at, audio, sub, source, None);
     if let Some(n) = s.playing.as_mut() {
         n.queue = queue;
         n.queue_open = open;
         n.full_screen = full;
+        n.prefs = choices;
+        n.prefs.restarted(true);
+    }
+}
+
+/// Applies the remembered series/movie choices to mpv once its tracks are known (Labs). Speed
+/// applies as soon as the player is up; audio/subtitle track selection waits for mpv's track list
+/// and picks a track by language/flags/title, never by stream index.
+fn apply_show_prefs(p: &mut Playing) {
+    if p.player.is_none() { return; }
+    let pill_before = p.prefs.pill().is_some();
+    if p.prefs.needs_speed()
+        && let Some(v) = p.prefs.pref_snapshot().and_then(|pr| pr.speed)
+    {
+        p.snap.speed = v;
+        if let Some(m) = &p.player { m.set("speed", &format!("{v}")); }
+        if api::env_os("SPLICE_DEBUG").is_some() { eprintln!("splice: applied remembered speed {v}"); }
+        p.prefs.mark_speed();
+        p.prefs.maybe_pill(true);
+    }
+    if p.prefs.needs_tracks() && p.snap.loaded && !p.snap.tracks.is_empty()
+        && let Some(pref) = p.prefs.pref_snapshot().cloned()
+    {
+        let mut applied = false;
+        if let Some(ap) = &pref.audio
+            && let Some(id) = crate::series_prefs::pick_audio(&p.snap.tracks, ap)
+        {
+            if let Some(m) = &p.player { m.set("aid", &id.to_string()); }
+            if api::env_os("SPLICE_DEBUG").is_some() { eprintln!("splice: applied remembered audio track {id}"); }
+            applied = true;
+        }
+        if let Some(sp) = &pref.subtitle {
+            match crate::series_prefs::pick_sub(&p.snap.tracks, sp) {
+                crate::series_prefs::SubPick::Off => {
+                    if let Some(m) = &p.player { m.set("sid", "no"); }
+                    if api::env_os("SPLICE_DEBUG").is_some() { eprintln!("splice: applied remembered subtitles off"); }
+                    applied = true;
+                }
+                crate::series_prefs::SubPick::Track(id) => {
+                    if let Some(m) = &p.player { m.set("sid", &id.to_string()); }
+                    if api::env_os("SPLICE_DEBUG").is_some() { eprintln!("splice: applied remembered subtitle track {id}"); }
+                    applied = true;
+                }
+                crate::series_prefs::SubPick::Unmatched => {}
+            }
+        }
+        p.prefs.mark_tracks();
+        p.prefs.maybe_pill(applied);
+    }
+    if !pill_before
+        && let Some(pill) = p.prefs.pill()
+        && api::env_os("SPLICE_DEBUG").is_some()
+    {
+        eprintln!("splice: pill {pill}");
     }
 }
 
@@ -568,6 +627,7 @@ fn begin(s: &mut State, instance: u64, r: Result<Playback, String>, sub_files: V
                     let prefs = prefs();
                     apply_sub_prefs(p, &prefs);
                     apply_audio_modes(p, &prefs, lab);
+                    apply_show_prefs(p);
                 }
                 Err(e) => p.error = Some(e),
             }
@@ -599,10 +659,13 @@ fn load_meta(s: &mut State, instance: u64, item_id: String, lab: bool) {
             Err(e) => { eprintln!("splice: item meta: {e}"); return; }
         };
         let series = meta.series_id.clone();
+        let meta_series = series.clone();
         h.update(move |s, _| {
             let Some(p) = s.playing.as_mut().filter(|p| p.instance == instance) else { return };
             p.favorite = meta.favorite;
             p.meta = Some(meta);
+            p.prefs.resolve(meta_series);
+            apply_show_prefs(p);
         });
         let Some(series) = series else { return };
         match papi::series_episodes(&session, &series) {
@@ -746,6 +809,7 @@ fn on_event(s: &mut State, instance: u64, ev: Event, tx: &mut Tx) {
             p.snap = snap;
             maybe_apply_subtitles(p);
             apply_audio_modes(p, &prefs(), lab);
+            apply_show_prefs(p);
             let what = if !p.started && p.snap.loaded {
                 p.started = true;
                 Some(("Playing", None))
@@ -884,6 +948,7 @@ pub fn set_speed(s: &mut State, v: f64) {
         // Announce it in the video's corner; pressing again restarts the pill's timer.
         p.speed_notice = Some(Notice::new(v));
         if let Some(m) = &p.player { m.set("speed", &format!("{v}")); }
+        crate::series_prefs::Session::record_speed(&mut p.prefs, v);
     })
 }
 /// `kind` is "aid" or "sid"; `id` "no" turns subtitles off. Updates the track list at once so
@@ -892,22 +957,34 @@ pub fn set_speed(s: &mut State, v: f64) {
 pub fn set_track(s: &mut State, kind: &str, id: &str) {
     let (kind, id) = (kind.to_string(), id.to_string());
     with(s, move |p| {
-        if kind == "sid" {
+        let want_kind = if kind == "aid" { "audio" } else { "sub" };
+        if kind == "aid" {
+            if let Some(t) = p.snap.tracks.iter().find(|t| t.kind == want_kind && t.id.to_string() == id).cloned() {
+                p.prefs.record_audio_track(&t);
+            }
+        } else if kind == "sid" {
             let item_id = p.item_id.clone();
             if id == "no" {
                 if let Some(t) = p.snap.tracks.iter().find(|t| t.kind == "sub" && t.selected) {
                     papi::remember_subtitle(&item_id, t.id);
                 }
                 for t in &mut p.snap.tracks { if t.kind == "sub" { t.selected = false; } }
+                p.prefs.record_subtitle(crate::series_prefs::SubPref::Off);
             } else if let Ok(tid) = id.parse::<i64>() {
-                if p.snap.tracks.iter().any(|t| t.kind == "sub" && t.id == tid) {
+                if let Some(t) = p.snap.tracks.iter().find(|t| t.kind == "sub" && t.id == tid) {
                     papi::remember_subtitle(&item_id, tid);
+                    p.prefs.record_sub_track(t);
                 }
                 for t in &mut p.snap.tracks { if t.kind == "sub" { t.selected = t.id == tid; } }
             }
         }
         if let Some(m) = &p.player { m.set(&kind, &id) }
     })
+}
+
+/// "Forget settings for this show" from the player's settings menu.
+pub fn forget_prefs(s: &mut State) {
+    with(s, |p| { p.prefs.forget(); });
 }
 
 /// The "C" key: turn the active subtitles off (remembering the track), or turn on the item's
@@ -1024,6 +1101,7 @@ pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
     let mut poll_now = false;
     if let Some(p) = s.playing.as_mut() {
         apply_audio_modes(p, &prefs(), audio_lab);
+        changed |= p.prefs.tick(tx);
         let (speed_left, speed_retired) = pstate::tick_notice(&mut p.speed_notice, pstate::SPEED_NOTICE, now);
         if speed_retired { changed = true; } else if let Some(d) = speed_left { tx.wake_after_key(SPEED_WAKE, d); }
         let (sub_left, sub_retired) = pstate::tick_notice(&mut p.sub_notice, pstate::SUB_NOTICE, now);

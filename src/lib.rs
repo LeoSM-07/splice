@@ -35,6 +35,7 @@ mod player_state;
 mod player_view;
 mod popover;
 mod profiles;
+mod series_prefs;
 mod servers;
 mod settings;
 mod skip_segments;

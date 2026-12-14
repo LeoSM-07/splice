@@ -519,6 +519,10 @@ pub struct MediaStream {
     pub video_range: Option<String>,
     /// A text subtitle (mpv's own tracks, and the ones the server can burn in).
     pub text: bool,
+    /// A forced subtitle stream (`IsForced`).
+    pub forced: bool,
+    /// An SDH / hearing-impaired subtitle stream (`IsHearingImpaired`, or a title saying so).
+    pub hearing_impaired: bool,
     /// How the server delivers a subtitle for this playback ("Hls", "Embed", "Encode",
     /// "External"), when it says. (iOS picks AVFoundation's options from these.)
     #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
@@ -881,6 +885,8 @@ fn playback_info(s: &Session, item: &str, o: &StreamOpts, profile: Value) -> Res
         profile: x["Profile"].as_str().filter(|p| !p.is_empty()).map(String::from),
         video_range: x["VideoRangeType"].as_str().or_else(|| x["VideoRange"].as_str()).filter(|r| !r.is_empty()).map(String::from),
         text: x["IsTextSubtitleStream"].as_bool().unwrap_or(false),
+        forced: x["IsForced"].as_bool().unwrap_or(false),
+        hearing_impaired: x["IsHearingImpaired"].as_bool().unwrap_or(false),
         delivery: x["DeliveryMethod"].as_str().map(String::from),
         delivery_url: x["DeliveryUrl"].as_str().filter(|u| !u.is_empty())
             .map(|u| with_auth(s, absolute(s, u))),

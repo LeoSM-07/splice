@@ -230,6 +230,49 @@ def episodes(series):
     return out
 
 ALL_EPISODES = {s["Id"]: episodes(s["Id"]) for s in SERIES}
+
+# Episodes of Severance (s1) carry several audio and subtitle streams, with the stream order
+# alternating between episodes so a client can't rely on stream indices: odd-numbered episodes
+# list English audio first and the full subtitle before the forced one; even-numbered episodes
+# list Spanish audio first and the forced subtitle before the full one. Two matching MKVs are
+# generated from the test clip (see make_multi_media) so mpv really sees those tracks.
+MULTI_ITEMS = {e["Id"] for e in ALL_EPISODES["s1"]}
+
+def multi_variant(item_id):
+    """0 for the Spanish-first ordering, 1 for the English-first ordering."""
+    try:
+        number = int(item_id.rsplit("-", 1)[-1])
+    except ValueError:
+        number = 1
+    return number % 2
+
+def multi_file(item_id):
+    return "clip_multi_a.mkv" if multi_variant(item_id) else "clip_multi_b.mkv"
+
+def multi_streams(item_id):
+    """Jellyfin MediaStreams for a multi-track episode, matching the generated MKV order."""
+    a = multi_variant(item_id) == 1
+    def aud(index, lang, title):
+        return {"Index": index, "Type": "Audio", "Codec": "aac", "Channels": 2, "Language": lang, "Title": title}
+    def sub(index, lang, title, forced=False, hearing=False):
+        return {"Index": index, "Type": "Subtitle", "Codec": "subrip", "Language": lang, "Title": title,
+                "IsTextSubtitleStream": True, "IsExternal": False, "IsForced": forced,
+                "IsHearingImpaired": hearing}
+    video = {"Index": 0, "Type": "Video", "Codec": "h264", "Width": 1280, "Height": 720, "IsDefault": True}
+    if a:
+        return [video, aud(1, "eng", "English"), aud(2, "spa", "Spanish"),
+                sub(3, "eng", "English"), sub(4, "eng", "English (Forced)", forced=True),
+                sub(5, "eng", "English SDH", hearing=True)]
+    return [video, aud(1, "spa", "Spanish"), aud(2, "eng", "English"),
+            sub(3, "eng", "English (Forced)", forced=True), sub(4, "eng", "English"),
+            sub(5, "eng", "English SDH", hearing=True)]
+
+def multi_default_audio(item_id):
+    return 1 if multi_variant(item_id) == 1 else 2
+
+def multi_full_sub(item_id):
+    return 3 if multi_variant(item_id) == 1 else 4
+
 EPISODE_IDS = {e["Id"] for eps in ALL_EPISODES.values() for e in eps}
 
 # ── Media segments (intro / recap / credits) ──────────────────────────────────────────────
@@ -469,6 +512,64 @@ def make_media(media):
             "-metadata:s:s:0", "language=eng", "-metadata:s:s:0", "title=English ASS",
             "-metadata:s:s:1", "language=eng", "-metadata:s:s:1", "title=English PGS", mkv], check=True)
 
+    make_multi_media(media)
+
+def make_multi_media(media):
+    """Two multi-track MKVs (English-first and Spanish-first) with full, forced and SDH English
+    subtitles, used by Severance's episodes to exercise track matching across different indices."""
+    if not shutil.which("ffmpeg"):
+        return
+    clip = os.path.join(media, "clip.mp4")
+    if not os.path.exists(clip):
+        return
+    wanted = [(v, os.path.join(media, f"clip_multi_{v}.mkv")) for v in ("a", "b")]
+    missing = [(v, p) for v, p in wanted if not os.path.exists(p)]
+    if not missing:
+        return
+    print("dev-jellyfin: generating multi-track test clips…", flush=True)
+    subs = {}
+    for key, title in (("full", "English"), ("forced", "English (Forced)"), ("sdh", "English SDH")):
+        path = os.path.join(media, f"sub_{key}.srt")
+        if not os.path.exists(path):
+            def stamp(sec):
+                return f"{sec // 3600:02d}:{sec // 60 % 60:02d}:{sec % 60:02d},000"
+            with open(path, "w") as f:
+                f.write("\n".join(
+                    f"{i + 1}\n{stamp(t)} --> {stamp(t + 5)}\n{title} at {t // 60}:{t % 60:02d}\n"
+                    for i, t in enumerate(range(0, CLIP_SECONDS, 10))))
+        subs[key] = path
+    for variant, out in missing:
+        part = out + ".part.mkv"
+        if variant == "a":
+            # video, audio eng, audio spa, sub full, sub forced, sub sdh
+            maps = ["-map", "0:v", "-map", "0:a", "-map", "1:a", "-map", "2", "-map", "3", "-map", "4"]
+            meta_a = ["-metadata:s:a:0", "language=eng", "-metadata:s:a:0", "title=English",
+                      "-metadata:s:a:1", "language=spa", "-metadata:s:a:1", "title=Spanish"]
+            meta_s = ["-metadata:s:s:0", "language=eng", "-metadata:s:s:0", "title=English",
+                      "-metadata:s:s:1", "language=eng", "-metadata:s:s:1", "title=English (Forced)",
+                      "-metadata:s:s:2", "language=eng", "-metadata:s:s:2", "title=English SDH"]
+            disp = ["-disposition:a:0", "default", "-disposition:a:1", "0", "-disposition:s:0", "0",
+                    "-disposition:s:1", "forced", "-disposition:s:2", "0"]
+            sub_inputs = ["-i", subs["full"], "-i", subs["forced"], "-i", subs["sdh"]]
+        else:
+            # video, audio spa, audio eng, sub forced, sub full, sub sdh
+            maps = ["-map", "0:v", "-map", "1:a", "-map", "0:a", "-map", "3", "-map", "2", "-map", "4"]
+            meta_a = ["-metadata:s:a:0", "language=spa", "-metadata:s:a:0", "title=Spanish",
+                      "-metadata:s:a:1", "language=eng", "-metadata:s:a:1", "title=English"]
+            meta_s = ["-metadata:s:s:0", "language=eng", "-metadata:s:s:0", "title=English (Forced)",
+                      "-metadata:s:s:1", "language=eng", "-metadata:s:s:1", "title=English",
+                      "-metadata:s:s:2", "language=eng", "-metadata:s:s:2", "title=English SDH"]
+            disp = ["-disposition:a:0", "0", "-disposition:a:1", "default", "-disposition:s:0", "forced",
+                    "-disposition:s:1", "0", "-disposition:s:2", "0"]
+            sub_inputs = ["-i", subs["full"], "-i", subs["forced"], "-i", subs["sdh"]]
+        subprocess.run([
+            "ffmpeg", "-loglevel", "error", "-y",
+            "-i", clip, "-f", "lavfi", "-i", f"sine=frequency=660:sample_rate=48000:duration={CLIP_SECONDS}",
+            *sub_inputs, *maps,
+            "-c:v", "copy", "-c:a", "aac", "-b:a", "64k", "-c:s", "srt",
+            *meta_a, *meta_s, *disp, part], check=True)
+        os.replace(part, out)
+
 def direct_plays(profile, container):
     """Whether the client's DeviceProfile direct plays an H.264/AAC file in `container`."""
     for p in (profile or {}).get("DirectPlayProfiles") or []:
@@ -568,7 +669,8 @@ def playback_info(item_id, body):
     with LOCK:
         SESSIONS[0] += 1
         session = f"dev-{SESSIONS[0]}"
-    mkv = item_id in MKV_ITEMS
+    multi = item_id in MULTI_ITEMS
+    mkv = multi or item_id in MKV_ITEMS
     container = "mkv" if mkv else "mov,mp4,m4a,3gp,3g2,mj2"
     profile = body.get("DeviceProfile") or {}
     direct = direct_plays(profile, "mkv" if mkv else "mp4")
@@ -588,6 +690,9 @@ def playback_info(item_id, body):
             {"Index": 4, "Type": "Subtitle", "Codec": "subrip", "Language": "eng", "Title": "English (external SRT)",
              "IsTextSubtitleStream": True, "IsExternal": True, "SupportsExternalStream": True},
         ]
+    elif multi:
+        media_file = os.path.join(MEDIA or "", multi_file(item_id))
+        streams = multi_streams(item_id)
     else:
         media_file = clip
         streams = [
@@ -602,12 +707,21 @@ def playback_info(item_id, body):
         "SupportsDirectPlay": direct, "SupportsDirectStream": direct, "SupportsTranscoding": True,
         "MediaStreams": streams,
     }
+    explicit_audio = body.get("AudioStreamIndex")
+    if multi:
+        # The user's Jellyfin preferences: English audio, and for transcode-only clients English
+        # full subtitles. Explicit stream indices from the client win.
+        source["DefaultAudioStreamIndex"] = explicit_audio if explicit_audio is not None else multi_default_audio(item_id)
+    elif explicit_audio is not None:
+        source["DefaultAudioStreamIndex"] = explicit_audio
     play_method = "DirectPlay" if direct else "Transcode"
     output_container = container if direct else "ts"
     sub_protocol = None if direct else "hls"
     explicit_sub = body.get("SubtitleStreamIndex")
     if explicit_sub is not None:
         selected_sub = explicit_sub if explicit_sub >= 0 else None
+    elif multi:
+        selected_sub = None if direct else multi_full_sub(item_id)
     elif item_id == "m13":
         selected_sub = 4  # external SRT
     elif not direct:
@@ -637,7 +751,8 @@ def playback_info(item_id, body):
     subs = ",".join(f"{i}:{m}" for i, m in deliveries.items())
     print(f"PlaybackInfo {item_id} container={container.split(',')[0]} -> "
           f"{'DirectPlay' if direct else 'Transcode (HLS)'} start={start:.1f}s "
-          f"selected_sub={selected_sub} [{subs}] session={session}", flush=True)
+          f"selected_sub={selected_sub} [{subs}] session={session} "
+          f"audio={source.get('DefaultAudioStreamIndex')} sub={source.get('DefaultSubtitleStreamIndex')}", flush=True)
     return {"MediaSources": [source], "PlaySessionId": session}
 
 class Handler(BaseHTTPRequestHandler):
@@ -721,6 +836,8 @@ class Handler(BaseHTTPRequestHandler):
                 return True
             if m.group(1) == "m13" and os.path.exists(os.path.join(MEDIA, "m13.mkv")):
                 self.send_file(os.path.join(MEDIA, "m13.mkv"), "video/x-matroska", head)
+            elif m.group(1) in MULTI_ITEMS and os.path.exists(os.path.join(MEDIA, multi_file(m.group(1)))):
+                self.send_file(os.path.join(MEDIA, multi_file(m.group(1))), "video/x-matroska", head)
             else:
                 self.send_file(os.path.join(MEDIA, "clip.mp4"), "video/mp4", head)
             return True

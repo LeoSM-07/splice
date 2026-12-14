@@ -115,6 +115,9 @@ pub fn player(s: &State, p: &Playing, lead: f32, ui: &Ui) -> El {
     if let Some(notice) = &p.mode_notice {
         stage = stage.child(mode_pill(notice.value, pill_top));
     }
+    if let Some(msg) = p.prefs.pill() {
+        stage = stage.child(pref_pill(msg, pill_top));
+    }
     // The transcode badge's info card: mounted while the badge is hovered, polled only then.
     if visible && p.transcode_state.open && let Some(details) = p.transcode_details() {
         stage = stage.child(transcode_popover(&details, ui));
@@ -161,6 +164,12 @@ fn speed_pill(speed: f64, top: f32) -> El {
 /// The audio-mode announcement ("Night mode on") in the same top-left slot as the speed pill.
 fn mode_pill(label: &str, top: f32) -> El {
     notice_pill("player/mode", label, label, top)
+}
+
+/// The remembered-settings pill ("Using your Modern Family settings: English · Subtitles off ·
+/// 1.25×"): shown once per playback when the series choices lab applies saved choices.
+fn pref_pill(msg: &str, top: f32) -> El {
+    notice_pill("player/choices", msg, msg, top)
 }
 
 /// The transcode badge's hover card: the menu rows' exact type (regular weight throughout; the
@@ -538,6 +547,10 @@ fn settings_menu(s: &mut State, tx: &mut Tx) {
         popover::Item::new("sub:size", "Subtitle Size").group(2).submenu(size),
         popover::Item::new("sub:place", "Subtitle Position").group(2).submenu(place),
     ]);
+    if p.prefs.can_forget() {
+        let label = if p.prefs.series_id().is_some() { "Forget settings for this show" } else { "Forget settings for this movie" };
+        rows.push(popover::Item::new("forget", label).group(3));
+    }
     let menu = popover::Menu::new("Settings", 260.0,
         popover::Anchor::Element { key: "player/settings".into(), side: Side::Top, align: Align::End }, rows).instant();
     crate::menu::open(s, menu, crate::menu::Action::Settings, tx);
@@ -545,6 +558,7 @@ fn settings_menu(s: &mut State, tx: &mut Tx) {
 
 /// A settings row (`speed:1.5`, `aid:<id>`, `back:30`, …) applied to the player.
 pub fn settings_pick(s: &mut State, id: &str) {
+    if id == "forget" { pb::forget_prefs(s); return; }
     let Some((k, v)) = id.split_once(':') else { return };
     match k {
         "speed" => if let Ok(v) = v.parse() { pb::set_speed(s, v) },

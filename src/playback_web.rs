@@ -89,6 +89,8 @@ pub struct Playing {
     hls: bool,
     /// Media segments (Labs): Skip Intro / Recap / Credits and the next-episode countdown.
     pub skip: seg::Skip,
+    /// Remembered per-series/per-movie audio, subtitle and speed choices (Labs).
+    pub prefs: crate::series_prefs::Session,
 }
 
 impl Playing {
@@ -284,6 +286,8 @@ fn start(
     let lab = seg::enabled(s);
     let seeded = seed.is_some();
     let skip = seed.map(seg::Skip::seeded).unwrap_or_default();
+    let choices = crate::labs::enabled(s, crate::labs::Lab::SeriesChoices);
+    let prefs = crate::series_prefs::Session::new(choices, &session, &item_id, &title);
     s.playing = Some(Playing {
         instance, item_id: item_id.clone(), title, subtitle, resume, surface: NativeSurface::new(), player: None,
         pb: None, snap: Snapshot { paused: false, speed: 1.0, volume: 100.0, ..Default::default() },
@@ -293,7 +297,7 @@ fn start(
         transcode_state: TranscodeState::default(), audio_applied: (false, false),
         last_scrub_seek: Instant::now(), sheets: Vec::new(),
         started: false, last_report: Instant::now(), last_paused: false,
-        transcode: false, quality: cap.bits, audio, sub, hls: caps.hls, skip,
+        transcode: false, quality: cap.bits, audio, sub, hls: caps.hls, skip, prefs,
     });
     if lab && !seeded { load_segments(s, instance, item_id.clone()); }
     load_meta(s, instance, item_id.clone(), lab);
@@ -357,6 +361,8 @@ fn tracks_from(pb: &Playback, audio: Option<i64>, sub: Option<i64>) -> Vec<Track
             codec: s.codec.clone(),
             selected: if kind == "audio" { audio == Some(s.index) } else { sub == Some(s.index) },
             external: false,
+            forced: s.forced,
+            hearing_impaired: s.hearing_impaired,
             channels: None,
             ff_index: None,
         })
@@ -399,32 +405,140 @@ pub fn toggle_audio_mode(s: &mut State, mode: Mode) {
     }
 }
 
+/// Plans the remembered audio/subtitle choice for the streams in `pb` (Labs). Marks the choice
+/// applied and returns the stream indices to restart with when the server's default differs from
+/// what was remembered; None means the current request is already right and the caller can start.
+fn pref_selection(p: &mut Playing, pb: &Playback) -> Option<(Option<i64>, Option<i64>)> {
+    if !p.prefs.enabled() || !p.prefs.is_resolved() { return None; }
+    if !p.prefs.needs_tracks() {
+        if p.sub.is_none() && let Some(sub) = pb.default_subtitle { p.sub = Some(sub); }
+        return None;
+    }
+    let pref = p.prefs.pref_snapshot().cloned().unwrap_or_default();
+    let streams = &pb.streams;
+    let current_audio = p.audio;
+    let server_audio = pb.default_audio.or(current_audio)
+        .or_else(|| streams.iter().find(|s| s.kind == "Audio").map(|s| s.index));
+    let server_sub = pb.default_subtitle;
+    let mut want_audio: Option<i64> = None;
+    let mut applied = false;
+    if let Some(ap) = &pref.audio
+        && let Some(i) = crate::series_prefs::pick_audio_stream(streams, ap)
+    {
+        if Some(i) != server_audio { want_audio = Some(i); }
+        applied = true;
+    }
+    let mut want_sub: Option<i64> = None;
+    if let Some(sp) = &pref.subtitle {
+        match crate::series_prefs::pick_sub_stream(streams, sp) {
+            crate::series_prefs::SubPick::Off => { want_sub = Some(-1); applied = true; }
+            crate::series_prefs::SubPick::Track(i) => { want_sub = Some(i); applied = true; }
+            crate::series_prefs::SubPick::Unmatched => {}
+        }
+    }
+    let need_audio_restart = want_audio.is_some();
+    let need_sub_restart = match want_sub {
+        Some(-1) => server_sub.is_some(),
+        Some(i) if i >= 0 => server_sub != Some(i),
+        _ => false,
+    };
+    if applied && api::env_os("SPLICE_DEBUG").is_some() {
+        eprintln!("splice: remembered streams for {}: audio={:?} sub={:?} (server {:?}/{:?})",
+            p.item_id, want_audio, want_sub, server_audio, server_sub);
+    }
+    p.prefs.mark_tracks();
+    p.prefs.maybe_pill(applied);
+    if let Some(pill) = p.prefs.pill()
+        && api::env_os("SPLICE_DEBUG").is_some()
+    {
+        eprintln!("splice: pill {pill}");
+    }
+    if need_audio_restart || need_sub_restart {
+        let new_audio = if need_audio_restart { want_audio } else { current_audio };
+        let new_sub = if need_sub_restart { want_sub } else { p.sub };
+        return Some((new_audio, new_sub));
+    }
+    if let Some(s) = want_sub { p.sub = Some(s); }
+    else if p.sub.is_none() { p.sub = server_sub; }
+    None
+}
+
+/// Applies a remembered speed to the browser `<video>` (Labs).
+fn apply_speed_pref(p: &mut Playing) {
+    if !p.prefs.enabled() || !p.prefs.is_resolved() || !p.prefs.needs_speed() { return; }
+    let Some(v) = p.prefs.pref_snapshot().and_then(|pr| pr.speed) else { return };
+    if let Some(player) = &p.player { player.command("rate", &format!("{v}")); }
+    p.snap.speed = v;
+    if api::env_os("SPLICE_DEBUG").is_some() { eprintln!("splice: applied remembered speed {v}"); }
+    p.prefs.mark_speed();
+    p.prefs.maybe_pill(true);
+    if let Some(pill) = p.prefs.pill()
+        && api::env_os("SPLICE_DEBUG").is_some()
+    {
+        eprintln!("splice: pill {pill}");
+    }
+}
+
+/// Runs after `meta` resolves the series id for a playback that is already running: applies the
+/// remembered choices, restarting the stream once when its audio/subtitle indices differ from
+/// the server defaults the initial `PlaybackInfo` asked for.
+fn apply_resolved_prefs(s: &mut State, instance: u64) {
+    let restart_to = {
+        let Some(p) = s.playing.as_mut().filter(|p| p.instance == instance) else { return };
+        if !p.prefs.enabled() || !p.prefs.is_resolved() || p.player.is_none() { return; }
+        let Some(pb) = p.pb.take() else { return };
+        let r = pref_selection(p, &pb);
+        if r.is_none() {
+            p.snap.tracks = tracks_from(&pb, p.audio, p.sub);
+            apply_speed_pref(p);
+        }
+        p.pb = Some(pb);
+        r
+    };
+    if let Some((audio, sub)) = restart_to { restart(s, audio, sub); }
+}
+
 /// Starts the video for what `play` found to play.
 fn begin(s: &mut State, instance: u64, r: Result<Playback, String>) {
     let lab = crate::labs::enabled(s, crate::labs::Lab::AudioModes);
-    let Some(p) = s.playing.as_mut().filter(|p| p.instance == instance) else { return };
-    match r {
-        Err(e) => p.error = Some(e),
-        Ok(pb) => {
-            if pb.transcode && !p.hls {
-                p.error = Some("This browser can't play the server's HLS transcode (no native HLS and no MediaSource). Safari, Chrome, Edge and Firefox are supported.".into());
-                return;
-            }
-            if p.audio.is_none() { p.audio = default_audio(&pb); }
-            let surface_id = format!("splice-player-{instance}");
-            match WebPlayer::start(&p.surface, &surface_id, &pb.url, pb.transcode, p.resume) {
-                Ok(player) => {
-                    p.player = Some(player);
-                    p.transcode = pb.transcode;
-                    p.snap.tracks = tracks_from(&pb, p.audio, p.sub);
-                    p.pb = Some(pb);
-                    apply_audio_modes(p, lab);
+    let mut restart_to: Option<(Option<i64>, Option<i64>)> = None;
+    let mut started = false;
+    {
+        let Some(p) = s.playing.as_mut().filter(|p| p.instance == instance) else { return };
+        match r {
+            Err(e) => p.error = Some(e),
+            Ok(pb) => {
+                if pb.transcode && !p.hls {
+                    p.error = Some("This browser can't play the server's HLS transcode (no native HLS and no MediaSource). Safari, Chrome, Edge and Firefox are supported.".into());
+                    return;
                 }
-                Err(e) => p.error = Some(e),
+                if p.audio.is_none() { p.audio = default_audio(&pb); }
+                if p.prefs.enabled() && p.sub.is_none() {
+                    p.sub = pb.default_subtitle;
+                }
+                restart_to = if p.prefs.enabled() { pref_selection(p, &pb) } else { None };
+                if restart_to.is_none() {
+                    let surface_id = format!("splice-player-{instance}");
+                    match WebPlayer::start(&p.surface, &surface_id, &pb.url, pb.transcode, p.resume) {
+                        Ok(player) => {
+                            p.player = Some(player);
+                            p.transcode = pb.transcode;
+                            p.snap.tracks = tracks_from(&pb, p.audio, p.sub);
+                            p.pb = Some(pb);
+                            apply_audio_modes(p, lab);
+                            if p.prefs.enabled() { apply_speed_pref(p); }
+                            started = true;
+                        }
+                        Err(e) => p.error = Some(e),
+                    }
+                }
             }
         }
     }
-    let started = s.playing.as_ref().is_some_and(|p| p.instance == instance && p.player.is_some());
+    if let Some((audio, sub)) = restart_to {
+        restart(s, audio, sub);
+        return;
+    }
     if started && let Some(h) = s.handle.clone() { schedule_tick(h, instance); }
 }
 
@@ -465,10 +579,15 @@ fn load_meta(s: &mut State, instance: u64, item_id: String, lab: bool) {
             Err(e) => { eprintln!("splice: item meta: {e}"); return; }
         };
         let series = meta.series_id.clone();
+        let meta_series = series.clone();
         h.update(move |s, _| {
-            let Some(p) = s.playing.as_mut().filter(|p| p.instance == instance) else { return };
-            p.favorite = meta.favorite;
-            p.meta = Some(meta);
+            {
+                let Some(p) = s.playing.as_mut().filter(|p| p.instance == instance) else { return };
+                p.favorite = meta.favorite;
+                p.meta = Some(meta);
+                p.prefs.resolve(meta_series);
+            }
+            apply_resolved_prefs(s, instance);
         });
         let Some(series) = series else { return };
         match papi::series_episodes(&session, &series) {
@@ -708,6 +827,7 @@ pub fn set_speed(s: &mut State, v: f64) {
         p.snap.speed = v;
         p.speed_notice = Some(Notice::new(v));
         p.cmd("rate", &format!("{v}"));
+        p.prefs.record_speed(v);
     })
 }
 
@@ -715,21 +835,43 @@ pub fn set_speed(s: &mut State, v: f64) {
 /// the same position (the server burns the new subtitle in, or transcodes the new audio).
 pub fn set_track(s: &mut State, kind: &str, id: &str) {
     let value = if id == "no" { None } else { id.parse::<i64>().ok() };
-    let Some(p) = s.playing.as_ref() else { return };
-    let (audio, sub) = match kind {
-        "aid" if value.is_some() => (value, p.sub),
-        "sid" => {
-            let item_id = p.item_id.clone();
-            if let Some(tid) = value {
-                if p.snap.tracks.iter().any(|t| t.kind == "sub" && t.id == tid) {
-                    papi::remember_subtitle(&item_id, tid);
+    let (audio, sub) = {
+        let Some(p) = s.playing.as_mut() else { return };
+        let choices = p.prefs.enabled();
+        let (audio, sub) = match kind {
+            "aid" if value.is_some() => (value, p.sub),
+            "sid" => {
+                let item_id = p.item_id.clone();
+                if let Some(tid) = value {
+                    if p.snap.tracks.iter().any(|t| t.kind == "sub" && t.id == tid) {
+                        papi::remember_subtitle(&item_id, tid);
+                    }
+                } else if let Some(t) = p.snap.tracks.iter().find(|t| t.kind == "sub" && t.selected) {
+                    papi::remember_subtitle(&item_id, t.id);
                 }
-            } else if let Some(t) = p.snap.tracks.iter().find(|t| t.kind == "sub" && t.selected) {
-                papi::remember_subtitle(&item_id, t.id);
+                (p.audio, if choices && value.is_none() { Some(-1) } else { value })
             }
-            (p.audio, value)
+            _ => return,
+        };
+        if choices {
+            match kind {
+                "aid" => {
+                    let stream = p.pb.as_ref().and_then(|pb| pb.streams.iter()
+                        .find(|st| st.kind == "Audio" && Some(st.index) == value).cloned());
+                    if let Some(st) = stream { p.prefs.record_audio_stream(&st); }
+                }
+                "sid" => match value {
+                    None => p.prefs.record_subtitle(crate::series_prefs::SubPref::Off),
+                    Some(_) => {
+                        let stream = p.pb.as_ref().and_then(|pb| pb.streams.iter()
+                            .find(|st| st.kind == "Subtitle" && Some(st.index) == value).cloned());
+                        if let Some(st) = stream { p.prefs.record_sub_stream(&st); }
+                    }
+                },
+                _ => {}
+            }
         }
-        _ => return,
+        (audio, sub)
     };
     if kind == "sid" {
         if let Some(p) = s.playing.as_mut() {
@@ -792,6 +934,7 @@ fn restart_with_notice(s: &mut State, audio: Option<i64>, sub: Option<i64>, noti
     let speed_notice = p.speed_notice.clone();
     let sub_notice = notice.or_else(|| p.sub_notice.clone());
     let mode_notice = p.mode_notice.clone();
+    let choices = p.prefs.clone();
     start(s, item_id, title, subtitle, at, audio, sub, source, None);
     if let Some(n) = s.playing.as_mut() {
         n.queue = queue;
@@ -800,7 +943,14 @@ fn restart_with_notice(s: &mut State, audio: Option<i64>, sub: Option<i64>, noti
         n.speed_notice = speed_notice;
         n.sub_notice = sub_notice;
         n.mode_notice = mode_notice;
+        n.prefs = choices;
+        n.prefs.restarted(false);
     }
+}
+
+/// "Forget settings for this show" from the player's settings menu.
+pub fn forget_prefs(s: &mut State) {
+    with(s, |p| { p.prefs.forget(); });
 }
 
 /// Changes the streaming cap; a stream that is already playing restarts at the same position.
@@ -872,6 +1022,7 @@ pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
     let now = Instant::now();
     if let Some(p) = s.playing.as_mut() {
         apply_audio_modes(p, lab);
+        changed |= p.prefs.tick(tx);
         let (speed_left, speed_retired) = pstate::tick_notice(&mut p.speed_notice, pstate::SPEED_NOTICE, now);
         if speed_retired { changed = true; } else if let Some(d) = speed_left { tx.wake_after_key(SPEED_WAKE, d); }
         let (sub_left, sub_retired) = pstate::tick_notice(&mut p.sub_notice, pstate::SUB_NOTICE, now);
