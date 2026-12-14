@@ -182,6 +182,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         Screen::Server | Screen::Login => setup(s, &ui),
         Screen::Main => main(s, &ui, lead, title_room),
         Screen::Profiles => crate::profiles::who(s, &ui),
+        Screen::Servers => crate::servers::page(s, &ui),
     };
     // The player covers the window; what's under it stays mounted (scroll positions survive).
     let mut root = el().w_full().h_full().fill(ui.t.bg).child(if s.playing.is_some() { page.inert() } else { page });
@@ -192,9 +193,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     // Every context menu (cards, downloads, the player's) is one in-app popover, not a native
     // one: its scrim and surface sit above the page, below any confirmation it asks for.
     crate::menu::render(s, &ui, &mut layer);
-    // The server picker on "Who's watching?", then the manager dialog above it.
+    // The server picker on "Who's watching?" (the Servers page itself is a screen, not a layer).
     layer.extend(crate::servers::menu(s, &ui));
-    crate::servers::dialog(s, &ui, &mut layer);
     crate::downloads_view::confirm(s, &ui, &mut layer);
     crate::card_menu::confirm(s, &ui.k, &mut layer);
     for e in layer { root = root.child(e); }
