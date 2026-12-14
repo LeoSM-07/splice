@@ -334,7 +334,10 @@ The spike makes the script release-ready without changing local behaviour:
 - `VERSION` can come from the environment (`VERSION=0.2.0 scripts/bundle-macos.sh`), defaulting to
   `Cargo.toml`. `BUILD` defaults to the short commit; the workflow passes a numeric run number.
 - `PlayaGitCommit`, `PlayaUpdateFeed`, `PlayaUpdatePublicKey`, and `PlayaUpdateChannel` are added
-  to `Info.plist` when set. They are absent locally, so updates are off in a `cargo`/ad-hoc build.
+  to `Info.plist` when set, overriding the defaults checked into `macos/Info.plist`. The checked-in
+  defaults point at this repository's latest release, so any bundle made by the script can check
+  for updates; a bare `cargo run` has no bundle and stays off unless the `PLAYA_RUNE_UPDATE_*`
+  environment variables are set.
 - `CODESIGN_IDENTITY` switches from ad-hoc to a Developer ID: nested dylibs are signed first with
   the identity and a timestamp, then the executable and the bundle with `--options runtime` and
   `--timestamp`. The default (`-`) preserves the current ad-hoc path. `--deep` is kept only for
@@ -350,41 +353,55 @@ libmpv/ffmpeg (and every transitive dylib) before `lipo`; until then the manifes
 
 ## The GitHub Actions workflow
 
-`.github/workflows/release.yml` is a working skeleton with three jobs:
+`.github/workflows/release.yml` publishes on a `v*` tag with three jobs:
 
 1. **build** (no secrets, `macos-15`): checkout the tag, install Rust 1.99.1, `brew install mpv
    dylibbundler`, run `scripts/bundle-macos.sh` with `VERSION`, `BUILD=$GITHUB_RUN_NUMBER`, the
-   feed URL, and the public key, then zip the ad-hoc bundle and upload it. The feed URL is
-   `https://github.com/<repo>/releases/latest/download/latest.json`; `UPDATE_PUBKEY` is a repository
-   variable. The build job fails if the variable is missing.
-2. **sign** (`environment: release`): download the artifact; import the Developer ID `.p12` into a
-   throwaway keychain; re-sign every nested dylib and the bundle inside-out with the Developer ID,
-   hardened runtime, and timestamps; `codesign --verify`; zip and submit to `notarytool` with an
-   App Store Connect `.p8`; staple the app; build the DMG, sign/notarize/staple it; write
-   `latest.json` with the zip's size/SHA-256; sign `latest.json` with the Ed25519 key and write
-   `latest.json.sig`; sign the zip for `appcast.xml`; write `SHA256SUMS`; upload. It checks out no
-   repository code: it only handles files produced by the build job and the workflow's own commands.
-3. **publish** (`contents: write`): download the signed artifact and `gh release create --draft`,
-   upload all assets, then `gh release edit --draft=false --latest`. Draft-then-publish keeps
-   `releases/latest/download/latest.json` from moving to an incomplete release. Beta would publish
-   with `--prerelease` and a rolling `beta` feed rather than `--latest` (not implemented here).
+   feed URL, and the public key, assert the bundle carries both, then zip the ad-hoc bundle and
+   upload it. The feed URL is `https://github.com/<repo>/releases/latest/download/latest.json`;
+   `UPDATE_PUBKEY` is a repository variable, but the checked-in `Info.plist` value is the
+   fallback, so a missing variable cannot silently produce an unupdatable app.
+2. **sign** (`environment: release`): download the artifact and unpack it. If the Apple
+   Developer ID secrets are present, import the `.p12` into a throwaway keychain, re-sign every
+   nested dylib and the bundle inside-out with the Developer ID, hardened runtime, and timestamps,
+   then zip and submit to `notarytool`, staple the app, build the DMG, and sign/notarize/staple
+   it. If they are absent, the step logs an ad-hoc notice and the build job's signature is kept
+   as-is. Either way it writes `latest.json` with the zip/DMG size and SHA-256 (version and build
+   read back from the stamped bundle), signs `latest.json` with the Ed25519 key to
+   `latest.json.sig`, signs the zip for `appcast.xml`, writes `SHA256SUMS`, and verifies that the
+   signing key matches the key embedded in the app. It checks out no repository code: it only
+   handles files produced by the build job and the workflow's own commands.
+3. **publish** (`contents: write`): download the artifact and `gh release create --draft`, upload
+   all assets, then `gh release edit --draft=false --latest` (or `--prerelease` for a tag with a
+   `-tail`). Draft-then-publish keeps `releases/latest/download/latest.json` from moving to an
+   incomplete release. A final step re-fetches `latest.json` and `latest.json.sig` from the
+   published feed, rebuilds the Ed25519 SPKI from the app's public key, and runs
+   `openssl pkeyutl -verify`, so a bad release fails the workflow instead of reaching clients.
 
 Required setup:
 
 | Kind | Name | Notes |
 | --- | --- | --- |
-| variable | `UPDATE_PUBKEY` | Base64 32-byte Ed25519 public key; also baked into `Info.plist`. |
-| secret | `APPLE_CERT_P12`, `APPLE_CERT_P12_PASSWORD`, `APPLE_SIGNING_IDENTITY` | Developer ID Application certificate + its password and exact identity string. |
-| secret | `APPLE_NOTARY_KEY_P8` (base64), `APPLE_NOTARY_KEY_ID`, `APPLE_NOTARY_ISSUER_ID` | App Store Connect API key; avoids an Apple ID password and 2FA in CI. |
-| secret | `UPDATE_SIGNING_KEY_PEM` | PKCS#8 Ed25519 private key. Generate offline; never commit. |
-| environment | `release` | Reviewers + branch/tag restriction; only this environment can see the signing secrets. |
+| variable | `UPDATE_PUBKEY` | Base64 32-byte Ed25519 public key; mirrors the value in `Info.plist`. |
+| secret | `UPDATE_SIGNING_KEY` | PKCS#8 Ed25519 private key. Generate offline; never commit. |
+| secret (optional) | `APPLE_CERT_P12`, `APPLE_CERT_P12_PASSWORD`, `APPLE_SIGNING_IDENTITY` | Developer ID Application certificate + its password and exact identity string. Omit for an ad-hoc release. |
+| secret (optional) | `APPLE_NOTARY_KEY_P8` (base64), `APPLE_NOTARY_KEY_ID`, `APPLE_NOTARY_ISSUER_ID` | App Store Connect API key; avoids an Apple ID password and 2FA in CI. Omit for an ad-hoc release. |
+| environment | `release` | Created with no protection rules; add reviewers/tag restrictions when Developer ID secrets are added. |
 
 Generate the key pair once (OpenSSL 3+):
 
 ```sh
 openssl genpkey -algorithm ed25519 -out update-key.pem
 openssl pkey -in update-key.pem -pubout -outform DER | tail -c 32 | base64   # UPDATE_PUBKEY
+openssl pkey -in update-key.pem -pubout -outform DER | shasum -a 256        # fingerprint
+gh secret set UPDATE_SIGNING_KEY --repo <owner>/<repo> < update-key.pem
+gh variable set UPDATE_PUBKEY --repo <owner>/<repo> --body "<base64 key>"
+rm update-key.pem                                                          # keep only the secret
 ```
+
+The public key is also checked into `macos/Info.plist` (`PlayaUpdatePublicKey`) so the app embeds
+it, and the feed (`PlayaUpdateFeed`) points at `releases/latest/download/latest.json`; both can be
+overridden at runtime with `PLAYA_RUNE_UPDATE_*` for testing.
 
 The workflow uses OpenSSL 3 (`brew --prefix openssl@3`) for `pkeyutl -sign -rawin`; macOS's
 LibreSSL cannot sign Ed25519. In a hardened pipeline, install/pin that tool before secrets are in
@@ -429,7 +446,10 @@ Files:
 Configuration:
 
 ```sh
-# Disabled by default: no feed, no key. The row is dimmed.
+# A normal bundle reads the feed and key from Info.plist and can update out of the box.
+scripts/bundle-macos.sh && open target/bundle/PlayaRune.app
+
+# `cargo run` has no bundle to read, so it stays off unless told where the feed is.
 cargo run
 
 # A local, signed feed (file:// is accepted for development only).
@@ -451,7 +471,9 @@ RUSTC=$HOME/.rustup/toolchains/1.99.1-aarch64-apple-darwin/bin/rustc cargo test 
 
 Tests cover semver ordering (including pre-releases), the RFC 8032 Ed25519 vector, target
 selection/validation, and a fixture manifest signed with an OpenSSL-generated key (including a
-tampered-bytes rejection). The spike does not download an archive, verify a bundle, swap, relaunch,
+tampered-bytes rejection). `a_published_feed_verifies` is a network-gated end-to-end check: point
+`PLAYA_RUNE_UPDATE_TEST_FEED` and `PLAYA_RUNE_UPDATE_TEST_PUBKEY` at a real release and it fetches
+`latest.json` + `.sig` and runs the same `ring` verification the app does. The spike does not download an archive, verify a bundle, swap, relaunch,
 or persist a rollout bucket; those are the next steps.
 
 ## Risks and open questions
