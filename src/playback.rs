@@ -352,8 +352,8 @@ fn load_meta(s: &mut State, instance: u64, item_id: String) {
         let Some(series) = series else { return };
         match papi::series_episodes(&session, &series) {
             Ok(eps) => h.update(move |s, _| {
-                let urls = eps.iter().filter_map(|e| s.still_url(e.still.as_ref())).collect();
-                s.want_urls(urls, false);
+                let urls: Vec<String> = eps.iter().filter_map(|e| s.still_url_w(e.still.as_ref(), 120.0)).collect();
+                s.request_images(urls, crate::images::TIER_BACKGROUND);
                 let Some(p) = s.playing.as_mut().filter(|p| p.instance == instance) else { return };
                 if p.queue != eps { p.queue = eps; }
             }),
@@ -425,8 +425,8 @@ fn want_sheet(s: &mut State, secs: f64) {
     p.sheets.retain(|u| *u != url);
     p.sheets.push(url.clone());
     let old: Vec<String> = if p.sheets.len() > 3 { p.sheets.drain(..p.sheets.len() - 3).collect() } else { vec![] };
-    for u in old { s.images.remove(&u); s.requested.remove(&u); }
-    s.want_urls(vec![url], true);
+    for u in old { s.forget_image(&u); }
+    s.request_images(vec![url], crate::images::TIER_URGENT);
 }
 
 pub fn sheet_url(s: &State, secs: f64) -> Option<String> {
@@ -526,7 +526,7 @@ fn report(s: &mut State, path: &'static str, event: Option<&str>) {
 /// Leaves the player: reports where it stopped and refreshes resume points.
 pub fn stop(s: &mut State, tx: Option<&mut Tx>) {
     let Some(mut p) = s.playing.take() else { return };
-    for u in p.sheets.drain(..) { s.images.remove(&u); s.requested.remove(&u); }
+    for u in p.sheets.drain(..) { s.forget_image(&u); }
     if p.full_screen && let Some(tx) = tx { tx.set_full_screen(false); }
     let (session, player) = (s.session.clone(), p.player.take());
     // A transcoded stream leaves an HLS job on the server: stop it, best-effort.

@@ -43,12 +43,12 @@ pub fn home(s: &State, u: &ui::Frame) -> El {
             for (title, items) in rows.iter().filter(|r| !r.1.is_empty()) {
                 body = body
                     .child(ui::section_header(u, title, None))
-                    .child(ui::poster_shelf(s, u, items, w));
+                    .child(ui::poster_shelf(s, u, title, items, w));
             }
         }
     }
     body = body.child(el().h(24.0 + u.bottom));
-    ui::vscroll("ios/home").h_full().child(body)
+    ui::vscroll("ios/home").h_full().on_scroll_offset(|pos| crate::images::note_scroll_y(pos.offset[1])).child(body)
 }
 
 pub fn library(s: &State, u: &ui::Frame, tab: BrowseTab) -> El {
@@ -87,11 +87,15 @@ pub fn library(s: &State, u: &ui::Frame, tab: BrowseTab) -> El {
     }
     body = body.child(el().h(24.0 + u.bottom));
     let lib_id = current.map(|l| l.id);
-    let mut scroll = ui::vscroll(format!("ios/scroll/{}", kind(tab))).h_full().child(body);
+    let mut scroll = ui::vscroll(format!("ios/scroll/{}", kind(tab))).h_full().on_scroll_offset(|pos| crate::images::note_scroll_y(pos.offset[1])).child(body);
     if let Some(id) = lib_id {
         scroll = scroll.on_scroll_tail_gap(600.0, move |s: &mut State, far| crate::near_end(s, id.clone(), !far));
     }
-    if tab == BrowseTab::Movies && super::perf::active() { scroll = scroll.on_scroll_offset(super::perf::observe); }
+    if tab == BrowseTab::Movies && super::perf::active() {
+        // One observer slot per viewport: the probe's reads the offset and keeps the image
+        // scheduler's scroll direction too.
+        scroll = scroll.on_scroll_offset(|pos| { crate::images::note_scroll_y(pos.offset[1]); super::perf::observe(pos) });
+    }
     scroll
 }
 
@@ -106,7 +110,7 @@ fn grid(s: &State, u: &ui::Frame, _lib: &Library, g: &Grid) -> El {
     if g.items.is_empty() {
         return c.child(ui::status(u, "This library is empty.", false, Some(crate::retry)));
     }
-    let cards = g.items.iter().fold(row().w_full().gap(gap).flex_wrap(), |r, it| r.child(ui::poster(s, u, it, w)));
+    let cards = g.items.iter().fold(row().w_full().gap(gap).flex_wrap(), |r, it| r.child(ui::poster(s, u, &_lib.id, it, w)));
     c = c.child(cards.px(MARGIN));
     if g.items.len() < g.total {
         let tail = match &g.more {
@@ -158,7 +162,7 @@ pub fn search(s: &State, u: &ui::Frame) -> El {
                     list = list.child(text(group).font(TextStyle::new(12.0, 600.0)).color(u.t.text_secondary)
                         .px(MARGIN).pt(16.0).pb(4.0));
                 }
-                let url = s.poster_url(r.image.as_ref());
+                let url = s.poster_url_w(r.image.as_ref(), 52.0);
                 let label = r.label.clone();
                 let info = r.info.clone();
                 let hash = r.hash.clone();
@@ -169,7 +173,7 @@ pub fn search(s: &State, u: &ui::Frame) -> El {
                     .role("button").label(title.as_str()).focusable(true)
                     .hover_fill(u.t.hover)
                     .on_press(move |s: &mut State| if let crate::Pick::Item(it) = &pick { crate::ios::open_detail(s, it); })
-                    .child(ui::picture(s, u, url, hash.as_ref(), &label, 52.0, 78.0, 8.0))
+                    .child(ui::picture(s, u, format!("ios/search/{}", r.key), url, hash.as_ref(), &label, 52.0, 78.0, 8.0))
                     .child(col().gap(4.0).grow(1.0).shrink().min_w(0.0)
                         .child(text(label).font(BODY_STRONG).color(u.t.text).truncate())
                         .child(text(info).font(SMALL).color(u.t.text_secondary).truncate())));
@@ -178,5 +182,5 @@ pub fn search(s: &State, u: &ui::Frame) -> El {
         }
     }
     body = body.child(el().h(24.0 + u.bottom.max(u.keyboard)));
-    ui::vscroll("ios/search").h_full().child(body)
+    ui::vscroll("ios/search").h_full().on_scroll_offset(|pos| crate::images::note_scroll_y(pos.offset[1])).child(body)
 }

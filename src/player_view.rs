@@ -360,7 +360,7 @@ fn queue_season(season: u64) -> El {
 fn queue_row(s: &State, p: &Playing, e: &crate::player_api::QueueEp, accent: Color) -> El {
     let current = e.id == p.item_id;
     let still = el().w(120.0).h(68.0).radius(6.0).clip_rounded(6.0).fill(white(0.08));
-    let mut still = match s.still_url(e.still.as_ref()).and_then(|u| s.images.get(&u)) {
+    let mut still = match s.still_url_w(e.still.as_ref(), 120.0).and_then(|u| s.images.get(&u)) {
         Some(img) if img.is_ready() => still.pixels_fit(img.pixels(), SurfaceFit::Fill),
         _ => still,
     };

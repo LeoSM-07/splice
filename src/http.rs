@@ -3,6 +3,7 @@
 
 use serde::{Serialize, de::DeserializeOwned};
 use std::io::Read;
+use std::sync::OnceLock;
 
 /// What went wrong, in the terms `api::describe` speaks.
 pub enum Error {
@@ -51,8 +52,11 @@ impl Request {
     }
 }
 
-fn agent() -> ureq::Agent {
-    ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(15)).build()
+/// One shared agent, so keep-alive connections to the Jellyfin server are reused across the
+/// image pool's workers instead of opening a fresh TCP/TLS connection for every poster.
+fn agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(15)).build())
 }
 
 pub fn get(url: &str) -> Request { Request(agent().get(url)) }

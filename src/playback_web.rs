@@ -452,7 +452,7 @@ fn want_sheet(s: &mut State, secs: f64) {
     p.sheets.retain(|u| *u != url);
     p.sheets.push(url.clone());
     let old: Vec<String> = if p.sheets.len() > 3 { p.sheets.drain(..p.sheets.len() - 3).collect() } else { vec![] };
-    for u in old { s.images.remove(&u); s.requested.remove(&u); }
+    for u in old { s.forget_image(&u); }
     s.want_urls(vec![url], true);
 }
 
@@ -511,7 +511,7 @@ fn report(s: &mut State, path: &'static str, event: Option<&str>) {
 /// Leaves the player: reports where it stopped and refreshes resume points.
 pub fn stop(s: &mut State, tx: Option<&mut Tx>) {
     let Some(mut p) = s.playing.take() else { return };
-    for u in p.sheets.drain(..) { s.images.remove(&u); s.requested.remove(&u); }
+    for u in p.sheets.drain(..) { s.forget_image(&u); }
     if p.full_screen && let Some(tx) = tx { tx.set_full_screen(false); }
     let session = s.session.clone();
     let encoding = p.pb.as_ref().filter(|pb| pb.transcode).map(|pb| pb.play_session_id.clone());
