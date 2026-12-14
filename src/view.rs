@@ -162,7 +162,9 @@ pub(crate) fn heart_red() -> Color { Color::srgb(0xE5484D) }
 pub(crate) fn online_green() -> Color { Color::srgb(0x6AD586) }
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
-    let dark = cx.system_dark();
+    // `APPEARANCE` forces dark for now (see `main::forced_dark`); everything below still has
+    // both palettes, so returning `None` here restores system matching.
+    let dark = crate::forced_dark().unwrap_or_else(|| cx.system_dark());
     let (w, h) = cx.window_size();
     NAV_NARROW.store(w < 860.0, Ordering::Relaxed);
     if crate::set_scale(cx.env().scale) { s.scale_changed(); }

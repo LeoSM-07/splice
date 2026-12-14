@@ -18,11 +18,28 @@ mod update;
 mod view;
 
 use api::{Episode, Info, Item, Library, Season, Session};
-use rune::{App, AppHandle, AppSpec, Image, ImageCache, TextEdit, Waker};
+use rune::{App, AppHandle, AppSpec, ColorScheme, Image, ImageCache, TextEdit, Waker};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+/// The app's appearance, forced dark for now. Every light-mode path (the theme, the `dark`/`light`
+/// branches, the light palette) stays in the code; flip this back to `ColorScheme::System` to
+/// match the system theme again, in one place.
+pub(crate) const APPEARANCE: ColorScheme = ColorScheme::Dark;
+
+/// The palette the view should draw with: `Some(dark)` when [`APPEARANCE`] forces one, or `None`
+/// to follow `Cx::system_dark()`. Headless runs resolve their own `--theme` into `system_dark`,
+/// so they always follow it and keep rendering light when asked.
+pub(crate) fn forced_dark() -> Option<bool> {
+    if rune::tooling::headless_run().is_some() { return None; }
+    match APPEARANCE {
+        ColorScheme::Dark => Some(true),
+        ColorScheme::Light => Some(false),
+        ColorScheme::System => None,
+    }
+}
 
 pub enum Load<T> { Loading, Ready(T), Failed(String) }
 
@@ -1675,8 +1692,9 @@ fn main() {
         ..AppSpec::new("Playa", (1100.0, 760.0), || unreachable!(), view::view)
     };
     // Draw the top nav as the titlebar: the traffic lights sit over it and the nav keeps clear
-    // of them through `Cx::chrome_insets`.
-    let app = App::new(spec).titlebar(rune::Titlebar::new(view::BAR_H));
+    // of them through `Cx::chrome_insets`. `APPEARANCE` also pins the native appearance, so the
+    // titlebar, traffic lights and native menus share the palette the view draws with.
+    let app = App::new(spec).color_scheme(APPEARANCE).titlebar(rune::Titlebar::new(view::BAR_H));
     let handle = app.handle();
     let ready = handle.clone();
     app.init(move || State::new(Some(handle)))
