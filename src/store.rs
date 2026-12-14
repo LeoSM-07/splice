@@ -23,7 +23,7 @@ fn local() -> Option<web_sys::Storage> {
 }
 
 #[cfg(target_arch = "wasm32")]
-fn key(name: &str) -> String { format!("playa-rune:{name}") }
+fn key(name: &str) -> String { format!("splice:{name}") }
 
 #[cfg(target_arch = "wasm32")]
 pub fn read(name: &str) -> Option<Vec<u8>> {

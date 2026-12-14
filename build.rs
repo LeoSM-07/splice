@@ -12,6 +12,6 @@ fn main() {
     if let Ok(out) = std::process::Command::new("git").args(["rev-parse", "--short", "HEAD"]).output()
         && out.status.success()
     {
-        println!("cargo:rustc-env=PLAYA_GIT_COMMIT={}", String::from_utf8_lossy(&out.stdout).trim());
+        println!("cargo:rustc-env=SPLICE_GIT_COMMIT={}", String::from_utf8_lossy(&out.stdout).trim());
     }
 }

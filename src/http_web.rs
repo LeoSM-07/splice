@@ -8,7 +8,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen(inline_js = r#"
-export function playaFetch(method, url, headersJson, body) {
+export function spliceFetch(method, url, headersJson, body) {
     const init = { method, headers: JSON.parse(headersJson), mode: 'cors', credentials: 'omit', cache: 'no-store' };
     if (body !== undefined && body !== null) init.body = body;
     return fetch(url, init).then(async (response) => {
@@ -18,8 +18,8 @@ export function playaFetch(method, url, headersJson, body) {
 }
 "#)]
 extern "C" {
-    #[wasm_bindgen(js_name = playaFetch)]
-    fn playa_fetch(method: &str, url: &str, headers: &str, body: JsValue) -> js_sys::Promise;
+    #[wasm_bindgen(js_name = spliceFetch)]
+    fn splice_fetch(method: &str, url: &str, headers: &str, body: JsValue) -> js_sys::Promise;
 }
 
 /// What went wrong, in the terms `api::describe` speaks.
@@ -81,7 +81,7 @@ impl Request {
             }
             None => JsValue::UNDEFINED,
         };
-        let promise = playa_fetch(&self.method, &self.url, &headers, body);
+        let promise = splice_fetch(&self.method, &self.url, &headers, body);
         match rune::task::wait(&promise) {
             Some(Ok(value)) => {
                 let field = |name: &str| js_sys::Reflect::get(&value, &JsValue::from_str(name)).ok();

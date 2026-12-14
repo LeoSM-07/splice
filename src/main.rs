@@ -2,5 +2,5 @@
 //! the exported `start()` there instead, so this binary is empty for wasm.
 fn main() {
     #[cfg(not(target_arch = "wasm32"))]
-    playa_rune::start();
+    splice::start();
 }

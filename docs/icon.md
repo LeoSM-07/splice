@@ -1,6 +1,6 @@
-# App icon
+# Splice app icon
 
-![Playa icon](../macos/AppIcon-1024.png)
+![Splice icon](../macos/AppIcon-1024.png)
 
 The mark is a stack of two portrait posters on a graphite slab. The front poster is silver, with a
 rounded play triangle in the app's accent blue.
@@ -33,7 +33,7 @@ All three are Anomaly apps, and their icons have the same visual style:
   and it carries meaning.
 - **No literal objects.** Crypt's doorway is a single shape, not a building. Hex shows no microphone.
 
-Playa uses the same slab, a single glyph with a restrained silver surface, and its one colour: the
+Splice uses the same slab, a single glyph with a restrained silver surface, and its one colour: the
 accent blue the app already uses for progress bars and watched marks.
 
 ## Why stacked posters with a play cut-in
@@ -41,7 +41,7 @@ accent blue the app already uses for progress bars and watched marks.
 I considered three options: a play triangle cut into a slab, a film-strip aperture, and stacked
 cards. I chose stacked cards because:
 
-- **It is what the app shows.** Playa is a Jellyfin library browser, and most of its UI is a grid of
+- **It is what the app shows.** Splice is a Jellyfin library browser, and most of its UI is a grid of
   portrait posters. Two 2:3 cards read as "a collection of films and shows", which is the
   library-browser half of the app.
 - **The play triangle adds playback.** It covers the other half of the app, and because it sits

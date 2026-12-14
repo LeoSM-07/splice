@@ -157,7 +157,7 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path, query = parsed.path, parse_qs(parsed.query)
         if path == "/System/Info/Public":
-            return self.send_json({"ServerName": "Playa Dev Server", "Version": "10.11.0", "Id": "dev-server"})
+            return self.send_json({"ServerName": "Splice Dev Server", "Version": "10.11.0", "Id": "dev-server"})
         if path == "/Users/Me":
             return self.send_json({"Id": "u1", "Name": "leo", "PrimaryImageTag": None})
         if path == "/UserItems/Resume":
@@ -226,5 +226,5 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=18097)
     args = parser.parse_args()
-    print(f"Playa dev Jellyfin on http://127.0.0.1:{args.port} (any username/password)")
+    print(f"Splice dev Jellyfin on http://127.0.0.1:{args.port} (any username/password)")
     ThreadingHTTPServer(("127.0.0.1", args.port), Handler).serve_forever()

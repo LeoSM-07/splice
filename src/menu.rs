@@ -35,6 +35,8 @@ pub enum Action {
     Download { id: String, name: String },
     /// Every download of a season (only Delete).
     Season { ids: Vec<String>, name: String },
+    /// A server card's "…" menu on the Servers page (Rename / Remove).
+    Server { url: String },
 }
 
 /// The open menu: its model and what its rows act on.
@@ -189,6 +191,7 @@ fn choose(s: &mut State, id: &str, tx: &mut Tx) {
             _ => {}
         },
         Action::Season { ids, name } => if id == "delete" { crate::downloads::ask_delete(s, ids, name) },
+        Action::Server { url } => crate::servers::pick_menu(s, &url, id, tx),
     }
 }
 

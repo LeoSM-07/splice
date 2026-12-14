@@ -19,6 +19,7 @@ use rune::tok::TextStyle;
 use rune::{Align, Color, Drag, El, Icon, KeyEvent, Phase, Side, Spring, SpringPair, SurfaceFit, TextEdit, Transition, Tx, col, el, row, text};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -80,6 +81,7 @@ struct Legacy {
     active: Option<String>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn file() -> PathBuf { api::support_dir().join("profiles.json") }
 
 impl Profiles {
@@ -279,7 +281,7 @@ pub fn signed_in(s: &mut State, session: Session) {
     s.adding = false;
     s.adding_server = false;
     s.who_manage = false;
-    s.servers.manage = false;
+    s.servers.add_open = false;
     s.pass_in = TextEdit::new("");
     s.server = Some((session.server.clone(), session.server_name.clone()));
     s.server_in = TextEdit::new(&session.server);
@@ -315,7 +317,7 @@ pub fn switch_server(s: &mut State, url: &str, tx: Option<&mut Tx>) {
     s.who_manage = false;
     s.adding = false;
     s.adding_server = false;
-    s.servers.manage = false;
+    s.servers.add_open = false;
     s.servers.menu = None;
     s.error = None;
     match active {
@@ -431,9 +433,11 @@ pub fn cancel_add(s: &mut State) {
         s.adding_server = false;
         s.server = s.profiles.current().map(|v| (v.url.clone(), v.name.clone()));
         s.server_in = TextEdit::new(s.profiles.url());
-        s.servers.manage = true;
+        // Back to the Servers page it was added from, on the server that was in use before.
+        s.screen = Screen::Servers;
+    } else {
+        s.screen = Screen::Profiles;
     }
-    s.screen = Screen::Profiles;
 }
 
 // ── The account popover ──────────────────────────────────────────────────────────────
@@ -729,5 +733,5 @@ pub fn describe(s: &State) -> String {
 
 // ── Glyphs, drawn as `icons.rs` draws its own ────────────────────────────────────────
 
-pub static PLUS: Icon = Icon { name: "playa-plus", view: 16.0, body: r#"<path d="M8 3V13M3 8H13" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/>"# };
-pub static PEOPLE: Icon = Icon { name: "playa-people", view: 16.0, body: r#"<circle cx="6" cy="5.75" r="2.25" stroke="currentColor" stroke-width="1.25" fill="none"/><path d="M1.75 13.25C2.25 11.25 3.75 10.1 6 10.1C8.25 10.1 9.75 11.25 10.25 13.25" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/><path d="M10.5 3.75A2.25 2.25 0 0 1 10.5 8.25M11.75 10.25C13 10.6 13.9 11.6 14.25 13.25" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/>"# };
+pub static PLUS: Icon = Icon { name: "splice-plus", view: 16.0, body: r#"<path d="M8 3V13M3 8H13" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/>"# };
+pub static PEOPLE: Icon = Icon { name: "splice-people", view: 16.0, body: r#"<circle cx="6" cy="5.75" r="2.25" stroke="currentColor" stroke-width="1.25" fill="none"/><path d="M1.75 13.25C2.25 11.25 3.75 10.1 6 10.1C8.25 10.1 9.75 11.25 10.25 13.25" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/><path d="M10.5 3.75A2.25 2.25 0 0 1 10.5 8.25M11.75 10.25C13 10.6 13.9 11.6 14.25 13.25" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/>"# };
