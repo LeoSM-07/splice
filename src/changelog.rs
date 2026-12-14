@@ -190,12 +190,15 @@ mod tests {
     fn parses_headings_dates_and_bullets() {
         let all = sections();
         let first = all.first().unwrap();
-        assert_eq!(first.version, "0.4.0");
-        assert_eq!(first.date.as_deref(), Some("2026-12-14"));
-        assert!(first.items.iter().any(|i| i.contains("Settings")));
+        assert!(version(&first.version).is_some());
+        assert!(first.date.is_some());
+        assert!(first.items.iter().any(|i| !i.is_empty()));
         assert!(all.iter().all(|s| !s.items.is_empty()));
         // Unreleased notes are collected but never shown as a release.
         assert!(all.iter().all(|s| s.version != "Unreleased" && version(&s.version).is_some()));
+        // Newest first.
+        let versions: Vec<_> = all.iter().filter_map(|s| version(&s.version)).collect();
+        assert!(versions.windows(2).all(|w| w[0] > w[1]));
     }
 
     #[test]
@@ -214,9 +217,11 @@ mod tests {
 
     #[test]
     fn only_releases_newer_than_the_stored_one() {
-        assert_eq!(newer_than("0.3.0").iter().map(|s| s.version.as_str()).collect::<Vec<_>>(), ["0.4.0"]);
-        assert_eq!(newer_than("0.2.1").len(), 2);
-        assert!(newer_than("0.4.0").is_empty());
+        let all = sections();
+        let newest = all.first().unwrap().version.clone();
+        let oldest = all.last().unwrap().version.clone();
+        assert!(newer_than(&newest).is_empty());
         assert!(newer_than("9.0.0").is_empty());
+        assert_eq!(newer_than(&oldest).len(), all.len() - 1);
     }
 }

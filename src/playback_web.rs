@@ -257,6 +257,7 @@ pub fn set_prefs(s: &mut State, f: impl FnOnce(&mut Prefs)) {
     };
     let _ = s;
     if let Ok(bytes) = serde_json::to_vec_pretty(&p) { crate::store::write("player.json", &bytes); }
+    crate::now_playing::sync(s);
 }
 
 static INSTANCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -300,6 +301,7 @@ fn start(
         last_scrub_seek: Instant::now(), sheets: Vec::new(),        started: false, last_report: Instant::now(), last_paused: false,
         transcode: false, quality: cap.bits, audio, sub, hls: caps.hls, skip, prefs,
     });
+    crate::now_playing::sync(s);
     if lab && !seeded { load_segments(s, instance, item_id.clone()); }
     load_meta(s, instance, item_id.clone(), lab);
     if let Some(msg) = mixed_content(&session) {
@@ -540,6 +542,8 @@ fn begin(s: &mut State, instance: u64, r: Result<Playback, String>) {
         restart(s, audio, sub);
         return;
     }
+    crate::now_playing::sync(s);
+    let started = s.playing.as_ref().is_some_and(|p| p.instance == instance && p.player.is_some());
     if started && let Some(h) = s.handle.clone() { schedule_tick(h, instance); }
 }
 
@@ -590,7 +594,9 @@ fn load_meta(s: &mut State, instance: u64, item_id: String, lab: bool) {
                 p.prefs.resolve(meta_series);
             }
             apply_resolved_prefs(s, instance);
-            crate::trickplay::want_chapters(s);        });
+            crate::trickplay::want_chapters(s);
+            crate::now_playing::sync(s);
+        });
         let Some(series) = series else { return };
         match papi::series_episodes(&session, &series) {
             Ok(eps) => {
@@ -614,9 +620,9 @@ fn load_meta(s: &mut State, instance: u64, item_id: String, lab: bool) {
                         if p.queue != eps { p.queue = eps; }
                     }
                     if lab { skip_observe(s); }
+                    crate::now_playing::sync(s);
                 });
-            }
-            Err(e) => eprintln!("splice: series episodes: {e}"),
+            }            Err(e) => eprintln!("splice: series episodes: {e}"),
         }
     });
 }
@@ -639,6 +645,7 @@ pub fn jump(s: &mut State, id: &str) {
         n.queue_open = open;
         n.full_screen = full;
     }
+    crate::now_playing::sync(s);
 }
 
 pub fn play_prev(s: &mut State) {
@@ -729,6 +736,7 @@ fn report(s: &mut State, path: &'static str, event: Option<&str>) {
 /// Leaves the player: reports where it stopped and refreshes resume points.
 pub fn stop(s: &mut State, tx: Option<&mut Tx>) {
     let Some(mut p) = s.playing.take() else { return };
+    crate::now_playing::closed(s);
     for u in p.sheets.drain(..) { s.forget_image(&u); }
     if p.full_screen && let Some(tx) = tx { tx.set_full_screen(false); }
     let session = s.session.clone();
@@ -768,7 +776,8 @@ pub fn toggle_pause(s: &mut State) {
     with(s, |p| {
         p.snap.paused = !p.snap.paused;
         p.cmd(if p.snap.paused { "pause" } else { "play" }, "");
-    })
+    });
+    crate::now_playing::sync(s);
 }
 
 pub fn seek_by(s: &mut State, secs: f64) {
@@ -778,7 +787,8 @@ pub fn seek_by(s: &mut State, secs: f64) {
         p.cmd("seek", &format!("{at:.3}"));
         // The next tick sends a Progress report at the new position, as mpv's Seeked does.
         p.last_report = Instant::now() - Duration::from_secs(11);
-    })
+    });
+    crate::now_playing::sync(s);
 }
 
 pub fn seek_to(s: &mut State, secs: f64) {
@@ -786,7 +796,8 @@ pub fn seek_to(s: &mut State, secs: f64) {
         p.snap.time = secs;
         p.cmd("seek", &format!("{secs:.3}"));
         p.last_report = Instant::now() - Duration::from_secs(11);
-    })
+    });
+    crate::now_playing::sync(s);
 }
 
 pub fn toggle_chapters(s: &mut State, tx: &mut Tx) {
@@ -824,7 +835,8 @@ pub fn set_speed(s: &mut State, v: f64) {
         p.speed_notice = Some(Notice::new(v));
         p.cmd("rate", &format!("{v}"));
         p.prefs.record_speed(v);
-    })
+    });
+    crate::now_playing::sync(s);
 }
 
 /// `kind` is "aid" or "sid"; `id` "no" turns subtitles off. A track change restarts the stream at
@@ -942,6 +954,7 @@ fn restart_with_notice(s: &mut State, audio: Option<i64>, sub: Option<i64>, noti
         n.prefs = choices;
         n.prefs.restarted(false);
     }
+    crate::now_playing::sync(s);
 }
 
 /// "Forget settings for this show" from the player's settings menu.
@@ -1013,6 +1026,7 @@ const MODE_WAKE: WakeKey = WakeKey::new(0x6175_6469_6f6d_6f64);
 /// the desktop player sends, retires the pills, and polls the live transcode session only while
 /// its card is open.
 pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
+    crate::now_playing::tick(s, tx);
     let lab = crate::labs::enabled(s, crate::labs::Lab::AudioModes);
     let mut changed = false;
     let now = Instant::now();
@@ -1071,9 +1085,11 @@ pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
         if outcome.changed { changed = true; }
         if outcome.next {
             play_next(s);
+            crate::now_playing::sync(s);
             return true;
         }
     }
+    crate::now_playing::sync(s);
     changed
 }
 

@@ -11,10 +11,20 @@ pub use crate::trickplay::{Chapter, Trickplay, TrickplaySet};
 pub struct Meta {
     pub favorite: bool,
     pub series_id: Option<String>,
+    /// The item's own title ("Name": a movie's title or an episode's name).
+    pub name: String,
+    /// Jellyfin's item type: "Movie", "Episode"; an episode carries the fields below too.
+    pub kind: String,
+    /// An episode's series title, season and episode numbers (None/empty for movies).
+    pub series_name: Option<String>,
+    pub season: Option<u64>,
+    pub number: Option<u64>,
+    /// Primary image reference (id, tag): poster for a movie, still (or the series' poster
+    /// when the episode has no still) for an episode.
+    pub image: Option<(String, String)>,
     /// Chapters in order, with their image tags.
     pub chapters: Vec<Chapter>,
-    pub trickplay: Option<TrickplaySet>,
-}
+    pub trickplay: Option<TrickplaySet>,}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct QueueEp {
@@ -40,12 +50,22 @@ pub fn meta(s: &Session, id: &str) -> Result<Meta, String> {
 pub fn meta_with(s: &Session, id: &str, extras: bool) -> Result<Meta, String> {
     let fields = if extras { "&Fields=Chapters,Trickplay" } else { "" };
     let v = get(s, &format!("/Items/{id}?userId={}{fields}", s.user_id))?;
+    let own = v["ImageTags"]["Primary"].as_str().map(|t| (id.to_string(), t.to_string()));
+    let series_poster = match (v["SeriesId"].as_str(), v["SeriesPrimaryImageTag"].as_str()) {
+        (Some(sid), Some(t)) => Some((sid.to_string(), t.to_string())),
+        _ => None,
+    };
     Ok(Meta {
         favorite: v["UserData"]["IsFavorite"].as_bool().unwrap_or(false),
         series_id: v["SeriesId"].as_str().map(String::from),
+        name: v["Name"].as_str().unwrap_or_default().to_string(),
+        kind: v["Type"].as_str().unwrap_or_default().to_string(),
+        series_name: v["SeriesName"].as_str().filter(|s| !s.is_empty()).map(String::from),
+        season: v["ParentIndexNumber"].as_u64(),
+        number: v["IndexNumber"].as_u64(),
+        image: own.or(series_poster),
         chapters: if extras { crate::trickplay::parse_chapters(&v["Chapters"]) } else { Vec::new() },
-        trickplay: if extras { TrickplaySet::parse(&v["Trickplay"]) } else { None },
-    })
+        trickplay: if extras { TrickplaySet::parse(&v["Trickplay"]) } else { None },    })
 }
 
 /// Every episode of a series, in order.
