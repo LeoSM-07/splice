@@ -393,6 +393,34 @@ LibreSSL cannot sign Ed25519. In a hardened pipeline, install/pin that tool befo
 the environment, or replace it with a small statically linked signer. Actions should be pinned to
 commit SHAs rather than `@v4` in the real repository; the skeleton keeps tags for readability.
 
+Without a Developer ID certificate in the `release` environment the sign job still writes and signs
+`latest.json`, but it skips the keychain, the notarization submissions, and the DMG's signature; the
+journal carries a warning. That keeps a first public release possible before the certificate
+exists. Users of such a build see Gatekeeper's "unidentified developer" prompt, so treat it as a
+development release and add the Apple secrets before pointing anyone at the feed.
+
+### Verify a published feed
+
+After a tag has run, check the live feed the way a client would (the signature covers the exact
+bytes, so never re-format the file):
+
+```sh
+BASE=https://github.com/LeoSM-07/splice/releases/latest/download
+curl -fsSL "$BASE/latest.json" -o latest.json
+curl -fsSL "$BASE/latest.json.sig" | base64 -d > latest.sig
+URL=$(python3 -c 'import json;print(json.load(open("latest.json"))["targets"]["macos-arm64"]["url"])')
+curl -fsSL "$URL" -o "$(basename "$URL")"
+# UPDATE_PUBKEY is base64 of the raw 32-byte key; MCowBQYDK2VwAyEA is the SPKI header
+# (302a300506032b6570032100) in base64, so the pair is the public key as PEM.
+{ echo '-----BEGIN PUBLIC KEY-----'; printf 'MCowBQYDK2VwAyEA';
+  gh variable get UPDATE_PUBKEY --repo LeoSM-07/splice | tr -d '\n'; echo;
+  echo '-----END PUBLIC KEY-----'; } > update-key.pub
+openssl pkeyutl -verify -rawin -pubin -inkey update-key.pub -in latest.json -sigfile latest.sig
+shasum -a 256 "$(basename "$URL")"   # must equal .targets["macos-arm64"].sha256
+```
+
+The last hash must equal the manifest's `sha256`, and the download's byte length must equal `size`.
+
 ### What the workflow deliberately does not do (yet)
 
 - **x64 / universal**: add `macos-15-intel` (or a matrix) and a `macos-x64` target; do not merge

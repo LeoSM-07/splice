@@ -113,7 +113,6 @@ jobs:
           NAME="${ASSET}-${VERSION}-macos-arm64.zip"
           mkdir -p dist
           ditto -c -k --sequesterRsrc --keepParent "target/bundle/"*.app "dist/$NAME"
-          shasum -a 256 "dist/$NAME" > "dist/$NAME.sha256"
 
       - uses: actions/upload-artifact@v4
         with:
