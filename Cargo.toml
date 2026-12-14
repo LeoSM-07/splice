@@ -47,6 +47,15 @@ objc2-core-foundation = { version = "0.3", default-features = false, features = 
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSString", "NSURL"] }
 rune-core = { git = "https://github.com/anomalyco/rune", rev = "d81a070ccbb97d4352779c2a7dce3fdb587ee5d2", default-features = false }
 
+# Linux system integration: MPRIS (org.mpris.MediaPlayer2) over the session D-Bus via zbus
+# (same version/features as Rune's own dbus feature, so Cargo reuses the locked crates),
+# async-io/async-channel for the MPRIS worker thread, and libc for localtime_r / dlopen.
+[target.'cfg(target_os = "linux")'.dependencies]
+async-channel = "2"
+async-io = "2"
+libc = "0.2"
+zbus = { version = "5.19", default-features = false, features = ["async-io"] }
+
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # `webgl` keeps the player usable in browsers without WebGPU (Firefox today, older Chrome): a
 # single WebGL2 canvas can draw the video surface underneath the player chrome, while the CPU 2D

@@ -46,6 +46,10 @@ pub const MPV_RENDER_PARAM_OPENGL_INIT_PARAMS: c_int = 2;
 pub const MPV_RENDER_PARAM_OPENGL_FBO: c_int = 3;
 pub const MPV_RENDER_PARAM_FLIP_Y: c_int = 4;
 pub const MPV_RENDER_PARAM_ADVANCED_CONTROL: c_int = 10;
+pub const MPV_RENDER_PARAM_SW_SIZE: c_int = 17;
+pub const MPV_RENDER_PARAM_SW_FORMAT: c_int = 18;
+pub const MPV_RENDER_PARAM_SW_STRIDE: c_int = 19;
+pub const MPV_RENDER_PARAM_SW_POINTER: c_int = 20;
 pub const MPV_RENDER_UPDATE_FRAME: u64 = 1;
 
 #[repr(C)]
@@ -96,24 +100,38 @@ unsafe extern "C" {
     pub fn mpv_render_context_free(ctx: *mut mpv_render_context);
 }
 
-// ── CGL / OpenGL ─────────────────────────────────────────────────────────────────────
+// ── CGL / OpenGL (macOS) ─────────────────────────────────────────────────────────────
 
+#[cfg(target_os = "macos")]
 pub type CGLContextObj = *mut c_void;
+#[cfg(target_os = "macos")]
 pub type CGLPixelFormatObj = *mut c_void;
+#[cfg(target_os = "macos")]
 pub const kCGLPFAAccelerated: c_int = 73;
+#[cfg(target_os = "macos")]
 pub const kCGLPFAAllowOfflineRenderers: c_int = 96;
+#[cfg(target_os = "macos")]
 pub const kCGLPFAOpenGLProfile: c_int = 99;
+#[cfg(target_os = "macos")]
 pub const kCGLOGLPVersion_3_2_Core: c_int = 0x3200;
-
+#[cfg(target_os = "macos")]
 pub const GL_TEXTURE_RECTANGLE: u32 = 0x84F5;
+#[cfg(target_os = "macos")]
 pub const GL_RGBA: u32 = 0x1908;
+#[cfg(target_os = "macos")]
 pub const GL_RGBA8: u32 = 0x8058;
+#[cfg(target_os = "macos")]
 pub const GL_BGRA: u32 = 0x80E1;
+#[cfg(target_os = "macos")]
 pub const GL_UNSIGNED_INT_8_8_8_8_REV: u32 = 0x8367;
+#[cfg(target_os = "macos")]
 pub const GL_FRAMEBUFFER: u32 = 0x8D40;
+#[cfg(target_os = "macos")]
 pub const GL_COLOR_ATTACHMENT0: u32 = 0x8CE0;
+#[cfg(target_os = "macos")]
 pub const GL_FRAMEBUFFER_COMPLETE: u32 = 0x8CD5;
 
+#[cfg(target_os = "macos")]
 #[link(name = "OpenGL", kind = "framework")]
 unsafe extern "C" {
     pub fn CGLChoosePixelFormat(attribs: *const c_int, pix: *mut CGLPixelFormatObj, npix: *mut c_int) -> c_int;
@@ -137,24 +155,34 @@ unsafe extern "C" {
     pub fn glFinish();
 }
 
+#[cfg(unix)]
 unsafe extern "C" {
     pub fn dlopen(path: *const c_char, mode: c_int) -> *mut c_void;
     pub fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
 }
+#[cfg(unix)]
 pub const RTLD_LAZY: c_int = 1;
 
-// ── CoreFoundation / CoreVideo / IOSurface ───────────────────────────────────────────
+// ── CoreFoundation / CoreVideo / IOSurface (macOS) ───────────────────────────────────
 
+#[cfg(target_os = "macos")]
 pub type CFTypeRef = *const c_void;
+#[cfg(target_os = "macos")]
 pub type CFStringRef = *const c_void;
+#[cfg(target_os = "macos")]
 pub type CFDictionaryRef = *const c_void;
+#[cfg(target_os = "macos")]
 pub type CVPixelBufferRef = *mut c_void;
+#[cfg(target_os = "macos")]
 pub type CVPixelBufferPoolRef = *mut c_void;
+#[cfg(target_os = "macos")]
 pub type IOSurfaceRef = *mut c_void;
-
+#[cfg(target_os = "macos")]
 pub const kCFNumberSInt32Type: c_int = 3;
+#[cfg(target_os = "macos")]
 pub const kCVPixelFormatType_32BGRA: u32 = 0x4247_5241;
 
+#[cfg(target_os = "macos")]
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     pub static kCFTypeDictionaryKeyCallBacks: c_void;
@@ -168,6 +196,7 @@ unsafe extern "C" {
     pub fn CFRelease(cf: CFTypeRef);
 }
 
+#[cfg(target_os = "macos")]
 #[link(name = "CoreVideo", kind = "framework")]
 unsafe extern "C" {
     pub static kCVPixelBufferPixelFormatTypeKey: CFStringRef;
@@ -183,6 +212,7 @@ unsafe extern "C" {
     pub fn CVPixelBufferRelease(pb: CVPixelBufferRef);
 }
 
+#[cfg(target_os = "macos")]
 #[link(name = "IOSurface", kind = "framework")]
 unsafe extern "C" {
     pub fn IOSurfaceGetID(s: IOSurfaceRef) -> u32;

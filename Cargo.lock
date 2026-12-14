@@ -3837,11 +3837,14 @@ dependencies = [
 name = "splice"
 version = "0.5.1"
 dependencies = [
+ "async-channel",
+ "async-io",
  "base64",
  "blake3",
  "block2 0.6.2",
  "blurhash",
  "js-sys",
+ "libc",
  "notify",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
@@ -3858,6 +3861,7 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+ "zbus",
 ]
 
 [[package]]

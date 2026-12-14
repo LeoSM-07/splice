@@ -1,11 +1,28 @@
 // libmpv from Homebrew (`brew install mpv`); scripts/bundle-macos.sh copies it into the app.
-// Neither a browser nor the iOS build plays video yet: they link none of it.
+// On Linux, find the system library through pkg-config (the `libmpv-dev` / `mpv-libs-devel`
+// package puts the unversioned `libmpv.so` there) unless MPV_PREFIX names a prefix. Neither a
+// browser nor the iOS build plays video yet: they link none of it.
 fn main() {
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target_os != "ios" && std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() != Ok("wasm32") {
-        let prefix = std::env::var("MPV_PREFIX").unwrap_or_else(|_| "/opt/homebrew/opt/mpv".into());
-        println!("cargo:rustc-link-search=native={prefix}/lib");
         println!("cargo:rerun-if-env-changed=MPV_PREFIX");
+        if let Some(prefix) = std::env::var("MPV_PREFIX").ok().filter(|p| !p.is_empty()) {
+            println!("cargo:rustc-link-search=native={prefix}/lib");
+        } else if target_os == "linux" {
+            // Honor the distro's pkg-config search path (`PKG_CONFIG_PATH` included); a missing
+            // pkg-config or `mpv.pc` falls back to the linker's default library directories.
+            if let Ok(out) = std::process::Command::new("pkg-config").args(["--libs-only-L", "mpv"]).output()
+                && out.status.success()
+            {
+                for arg in String::from_utf8_lossy(&out.stdout).split_whitespace() {
+                    if let Some(dir) = arg.strip_prefix("-L") {
+                        println!("cargo:rustc-link-search=native={dir}");
+                    }
+                }
+            }
+        } else {
+            println!("cargo:rustc-link-search=native=/opt/homebrew/opt/mpv/lib");
+        }
     }
 
     if target_os == "ios" {
