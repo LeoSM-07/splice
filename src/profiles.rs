@@ -302,7 +302,7 @@ pub fn signed_in(s: &mut State, session: Session) {
         token: session.token.clone().unwrap_or_default(), device_id: session.device_id.clone(),
     };
     #[cfg(not(target_os = "ios"))]
-    let back = if s.adding_server { Some(crate::settings::Section::Servers) } else { s.adding_back.take() };
+    let back = if s.adding_server { Some(crate::settings::Section::Accounts) } else { s.adding_back.take() };
     let (url, uid) = (session.server.clone(), session.user_id.clone());
     let entry = s.profiles.ensure(&url, &session.server_name);
     let tag = entry.get(&uid).and_then(|p| p.image_tag.clone());
@@ -525,7 +525,7 @@ pub fn add_on(s: &mut State, url: &str, mut tx: Option<&mut Tx>) {
 /// Cancel on the add-profile sign-in goes back to "Who's watching?" (the only place Add is
 /// offered), in whatever mode it was left in — `add` keeps `who_manage`, so no need to guess.
 /// From Settings it returns there. Cancelling the sign-in of a server just added returns to
-/// Settings > Servers, on the server that was in use before.
+/// Settings > Accounts, on the server that was in use before.
 pub fn cancel_add(s: &mut State) {
     s.adding = false;
     s.error = None;
@@ -540,7 +540,7 @@ pub fn cancel_add(s: &mut State) {
         s.server_in = TextEdit::new(s.profiles.url());
         #[cfg(not(target_os = "ios"))]
         {
-            crate::settings::reopen(s, crate::settings::Section::Servers);
+            crate::settings::reopen(s, crate::settings::Section::Accounts);
             return;
         }
         #[cfg(target_os = "ios")]
@@ -583,7 +583,7 @@ fn pick(s: &mut State, e: Entry, tx: &mut Tx) {
     match e {
         Entry::Switch(id) => switch(s, &id, Some(tx)),
         Entry::Who => manage(s, Some(tx)),
-        Entry::Settings => crate::settings::open(s, Some(tx)),
+        Entry::Settings => crate::settings::open_on(s, crate::settings::Section::Accounts, Some(tx)),
     }
 }
 

@@ -183,9 +183,10 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     };
     let page = match s.screen {
         Screen::Server | Screen::Login => setup(s, &ui),
-        Screen::Main => main(s, &ui, lead, title_room),
+        // Settings lives under the main shell's titlebar: the back button and the two-line
+        // title animate in exactly as they do for a detail page.
+        Screen::Main | Screen::Settings => main(s, &ui, lead, title_room),
         Screen::Profiles => crate::profiles::who(s, &ui),
-        Screen::Settings => crate::settings::page(s, &ui, lead),
         // Only the iOS shell has this screen; `view` is compiled there too but never mounted.
         #[cfg(target_os = "ios")]
         Screen::Servers => el(),
@@ -221,7 +222,7 @@ pub(crate) fn labelled(glyph: Option<&'static Icon>, label: &str, font: TextStyl
 
 /// The titlebar's Back: the same control the detail page uses, so Settings leaves exactly the
 /// way a detail page does (same place, same hit target, same ⌘[ / Esc help).
-pub(crate) fn titlebar_back(ui: &Ui, on: impl Fn(&mut State) + 'static) -> El {
+pub(crate) fn titlebar_back(ui: &Ui, on: impl Fn(&mut State, &mut Tx) + 'static) -> El {
     IconButton::new(&icons::CHEVRON_LEFT).label("Back").help("Back (⌘[)")
         .on_press(on).build(&ui.k).key(TITLEBAR_BACK)
         .transition(Transition::opacity().combined(Transition::offset(-6.0, 0.0)).springs(springs()))
@@ -405,6 +406,9 @@ fn episode_download(_s: &State, _ui: &Ui, _info: &Info, _season: Option<String>,
 
 fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
     let t = &ui.t;
+    let settings = s.screen == Screen::Settings;
+    // With the tabs hidden, keep the title's measured room stable across frames.
+    let title_room = if settings { (ui.w - 260.0).max(120.0) } else { title_room };
     // Offline the app is just Downloads: one segment, no dead Home / Movies / Shows tabs. (The
     // web build has no downloads, so it never goes offline.)
     let tabs = if crate::DOWNLOADS && s.offline {
@@ -435,23 +439,40 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
             .build(&ui.k)
     };
 
-    // The window's context: only a detail page's title, since the pages carry their own big
-    // titles and needn't repeat them here.
-    let context = match &s.detail {
-        Some(d) => match &d.info { Load::Ready(i) => i.title.clone(), _ => String::new() },
-        None => String::new(),
+    // The window's context: a detail page's title, or the open Settings section. The pages carry
+    // their own big titles and needn't repeat them here.
+    let context = if settings {
+        s.settings.section.label().to_string()
+    } else {
+        match &s.detail {
+            Some(d) => match &d.info { Load::Ready(i) => i.title.clone(), _ => String::new() },
+            None => String::new(),
+        }
     };
-    let has_context = !context.is_empty();
+    let has_context = settings || !context.is_empty();
     // The account button opens the profile switcher (`profiles::menu`).
     let account = crate::profiles::trigger(s, ui);
+    // The same Back control for a detail page and for Settings. Settings closes on the app's
+    // normal spring, so its back + two-line title leave exactly as they arrived.
+    let back = if settings {
+        Some(crate::view::titlebar_back(ui, |s: &mut State, tx: &mut Tx| {
+            crate::settings::close(s);
+            tx.animated();
+        }))
+    } else if s.detail.is_some() {
+        Some(crate::view::titlebar_back(ui, |s: &mut State, _: &mut Tx| crate::close_detail(s)))
+    } else {
+        None
+    };
 
     // The band is the titlebar: it all drags the window but its controls, and starts after the
-    // traffic lights. The pages' control sits in its middle, whatever is either side.
-    let band = el().key("titlebar").w_full().h(BAR_H).window_drag()
+    // traffic lights. The pages' control sits in its middle, whatever is either side. Settings
+    // owns the band (back + title only), so its entrance is the detail page's entrance.
+    let mut band = el().key("titlebar").w_full().h(BAR_H).window_drag()
         // Every child keeps one key, so the chevron coming or going only slides the title over
         // (its layout spring) and never re-creates it; only the subtitle's words crossfade.
         .child(row().key("titlebar/row").w_full().h_full().pl(16f32.max(lead + 10.0)).pr(12.0).items_center().gap(10.0)
-            .children(s.detail.as_ref().map(|_| crate::view::titlebar_back(ui, |s| crate::close_detail(s))))
+            .children(back)
             // Alone, the app's name centres in the bar; with a detail page's title under it the
             // column is centred as a block, so the name rises. The context line comes and goes
             // as a child, and the column's layout spring glides the change.
@@ -462,12 +483,20 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
                 .child(text(crate::edition::DISPLAY_NAME).key("titlebar/app").font(STRONG).color(t.text))
                 .children(has_context.then(|| el().key("titlebar/context").w_full().h(16.0)
                     .transition(Transition::opacity().springs(springs()))
-                    .child(swap(format!("titlebar/context/{context}"), text(context.as_str()).font(SMALL).color(t.text_secondary).truncate())))))
+                    .child(if settings {
+                        // Section switches inside Settings change this one line in place; only
+                        // opening and closing animate the title block.
+                        text(context.as_str()).font(SMALL).color(t.text_secondary).truncate()
+                    } else {
+                        swap(format!("titlebar/context/{context}"), text(context.as_str()).font(SMALL).color(t.text_secondary).truncate())
+                    }))))
             .child(el().key("titlebar/spacer").grow(1.0))
-            .children(offline_badge(s, ui))
-            .child(nav_search(s, ui))
-            .child(account))
-        .child(row().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().child(el().key("titlebar/tabs").child(tabs)));
+            .children((!settings).then(|| offline_badge(s, ui)).flatten())
+            .children((!settings).then(|| nav_search(s, ui)))
+            .children((!settings).then(|| account)));
+    if !settings {
+        band = band.child(row().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().child(el().key("titlebar/tabs").child(tabs)));
+    }
 
     // The browse view stays mounted under an open detail page so its scroll position survives;
     // each page is keyed, so switching crossfades one into the other.
@@ -481,7 +510,7 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
             .child(crate::downloads_view::page(s, ui).w_full().padding(PAD))),
         _ => library(s, ui),
     };
-    if s.detail.is_some() { browse = browse.inert(); }
+    if s.detail.is_some() || settings { browse = browse.inert(); }
     // Key the page by the signed-in user too. Switching profiles keeps the tab, so with only the
     // tab in the key Rune treats it as the same page and just swaps its contents: no entrance.
     // A new key makes the old page leave and the new Home play its transition again. `page_transition`
@@ -501,6 +530,12 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
     // full rect instead of riding that card's box out to the window's edges.
     let mut shell = el().key("screen/main").w_full().h_full().transition(Transition::none())
         .child(col().w_full().h_full().child(band).child(panel));
+    // Settings fills the window below the same titlebar. It mounts plainly; the titlebar's back
+    // and context carry the only entrance, identical to the detail page's.
+    if settings {
+        shell = shell.child(crate::settings::page(s, ui)
+            .absolute(0.0, BAR_H).w_full().h(ui.h - BAR_H).transition(Transition::none()));
+    }
     // The bottom-right notice sits over the page, under the palette, the search popover and
     // the account menu (each added below).
     shell = shell.child(crate::toast::layer(s, ui));

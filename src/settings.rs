@@ -1,20 +1,19 @@
 //! The Settings screen.
 //!
-//! A full-window screen in the shape of OpenCode's settings: a quiet sidebar with Back, a search
-//! field and grouped section rows on the left, and the picked section on the right under a title
-//! and subtitle. It replaces the main content rather than covering it with a modal, so the page
-//! it was opened from stays mounted and Back returns to exactly where it was.
+//! Settings fills the window under the main titlebar: a quiet sidebar with a search field and
+//! grouped section rows on the left, and the picked section on the right. The main shell keeps
+//! the titlebar, so its Back control and two-line title enter and leave exactly as a detail
+//! page's do; only the Settings pane itself is replaced.
 //!
-//! About is the page this was built for: the icon, the running version and build, the credits,
-//! and the two things the app can still do from here (What's New and Check for Updates), plus the
-//! third-party notices. Servers reuses the Servers page's cards, "…" menu and Add form; Accounts
-//! puts the profiles of every known server on one page. The remaining rows are honest
-//! placeholders: picking one says "Coming soon" rather than pretending there is a pane behind it.
+//! About is the page this was built for: the icon, the running version, the licence and credits,
+//! with third-party notices one click away. Accounts is the one server-management page: a card
+//! per server with its accounts inside, the server "…" menu and Add server. The remaining rows
+//! are honest placeholders.
 
 use crate::icons;
 use crate::profiles::{self, Profile};
 use crate::servers;
-use crate::view::{titlebar_back, BAR_H, BODY, H1, SMALL, STRONG, Ui};
+use crate::view::{BODY, H1, SMALL, STRONG, Ui};
 use crate::{Screen, State};
 use rune::tok::TextStyle;
 use rune::{Color, El, Icon, ScrollSpec, SurfaceFit, TextEdit, Tx, col, el, icon, row, text, text_input};
@@ -37,13 +36,12 @@ const WEBSITE_URL: &str = "https://splice.leomindlin.xyz";
 // ── Sections ────────────────────────────────────────────────────────────────────────
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Section { About, Servers, Accounts, Preferences, Appearance, Playback, Downloads, Shortcuts }
+pub enum Section { About, Accounts, Preferences, Appearance, Playback, Downloads, Shortcuts }
 
 impl Section {
     fn key(self) -> &'static str {
         match self {
             Section::About => "about",
-            Section::Servers => "servers",
             Section::Accounts => "accounts",
             Section::Preferences => "preferences",
             Section::Appearance => "appearance",
@@ -53,10 +51,9 @@ impl Section {
         }
     }
 
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Section::About => "About",
-            Section::Servers => "Servers",
             Section::Accounts => "Accounts",
             Section::Preferences => "Preferences",
             Section::Appearance => "Appearance",
@@ -69,8 +66,7 @@ impl Section {
     fn subtitle(self) -> &'static str {
         match self {
             Section::About => "Version, credits and third-party notices.",
-            Section::Servers => "The Jellyfin servers this Mac knows.",
-            Section::Accounts => "The people signed in on each server.",
+            Section::Accounts => "Servers and the people signed in on them.",
             Section::Preferences => "How Splice behaves.",
             Section::Appearance => "Colours, type and motion.",
             Section::Playback => "Player defaults, audio and subtitles.",
@@ -82,7 +78,7 @@ impl Section {
     fn group(self) -> &'static str {
         match self {
             Section::About => "App",
-            Section::Servers | Section::Accounts => "Connections",
+            Section::Accounts => "Connections",
             Section::Preferences | Section::Appearance | Section::Playback | Section::Downloads => "Preferences",
             Section::Shortcuts => "Help",
         }
@@ -91,7 +87,6 @@ impl Section {
     fn icon(self) -> &'static Icon {
         match self {
             Section::About => &icons::INFO,
-            Section::Servers => &icons::SERVER,
             Section::Accounts => &profiles::PEOPLE,
             Section::Preferences => &icons::SLIDERS,
             Section::Appearance => &icons::SUN,
@@ -105,8 +100,7 @@ impl Section {
     fn keywords(self) -> &'static str {
         match self {
             Section::About => "version build commit credits licence license updates what's new trademark",
-            Section::Servers => "jellyfin connection address url rename remove add",
-            Section::Accounts => "profiles users switch sign out add account",
+            Section::Accounts => "servers profiles users jellyfin connection address url rename remove add switch sign out account",
             Section::Preferences => "general settings",
             Section::Appearance => "theme colour color dark light font type motion",
             Section::Playback => "player video audio subtitles speed",
@@ -119,11 +113,13 @@ impl Section {
 /// The sections this build offers, in sidebar order. Downloads are the desktop app's.
 fn all() -> Vec<Section> {
     let mut out = vec![
-        Section::About, Section::Servers, Section::Accounts,
+        Section::Accounts,
         Section::Preferences, Section::Appearance, Section::Playback,
     ];
     if crate::DOWNLOADS { out.push(Section::Downloads); }
     out.push(Section::Shortcuts);
+    // The app's own group sits at the very bottom.
+    out.push(Section::About);
     out
 }
 
@@ -166,10 +162,14 @@ impl Default for Settings {
 /// Opens Settings on the last section it showed.
 pub fn open(s: &mut State, tx: Option<&mut Tx>) {
     let section = s.settings.section;
+    open_on(s, section, tx);
+}
+
+/// Opens Settings on `section` with the app's normal screen spring, so the titlebar's Back and
+/// two-line title enter exactly as a detail page's do.
+pub fn open_on(s: &mut State, section: Section, tx: Option<&mut Tx>) {
     open_at(s, section);
-    // A plain swap: the titlebar nodes and the pane have the same keys on both sides, and a
-    // spring here would read as the old page morphing into the new one.
-    if let Some(tx) = tx { tx.instant(); }
+    if let Some(tx) = tx { tx.animated(); }
 }
 
 /// Opens Settings on `section` (the palette's "Settings…", and the scene entry points).
@@ -183,7 +183,7 @@ pub fn open_at(s: &mut State, section: Section) {
     s.account = None;
     s.screen = Screen::Settings;
     match section {
-        Section::Servers | Section::Accounts => servers::refresh_reach(s),
+        Section::Accounts => servers::refresh_reach(s),
         _ => {}
     }
     if section == Section::Accounts { profiles::want_all_avatars(s); }
@@ -210,7 +210,7 @@ fn select(s: &mut State, section: Section, tx: &mut Tx) {
     if s.settings.section == section { return; }
     s.settings.section = section;
     s.settings.notices = false;
-    if matches!(section, Section::Servers | Section::Accounts) { servers::refresh_reach(s); }
+    if section == Section::Accounts { servers::refresh_reach(s); }
     if section == Section::Accounts { profiles::want_all_avatars(s); }
     // A section is a different pane, not a variation of the last one: swap it in this frame,
     // with no layout spring and no shared node to morph through. The sidebar's selected fill
@@ -220,7 +220,7 @@ fn select(s: &mut State, section: Section, tx: &mut Tx) {
 
 // ── The screen ──────────────────────────────────────────────────────────────────────
 
-pub fn page(s: &State, ui: &Ui, lead: f32) -> El {
+pub fn page(s: &State, ui: &Ui) -> El {
     let t = &ui.t;
     let visible = visible(s);
     let left = col().key("settings/sidebar").w(SIDEBAR).h_full().pl(18.0).pr(12.0).pt(12.0).pb(12.0).gap(14.0)
@@ -235,23 +235,12 @@ pub fn page(s: &State, ui: &Ui, lead: f32) -> El {
     let panel = el().key("settings/panel").grow(1.0).min_w(0.0).h_full().radius(12.0).clip_rounded(12.0)
         .fill(t.card).border(1.0, t.card_border)
         .child(content);
-    // The same titlebar the detail page uses: the same Back control next to the traffic lights,
-    // the same "Splice / <page>" column, the same ⌘[ and Esc.
-    let context = if visible.is_empty() { "Settings" } else { s.settings.section.label() };
-    let title = col().key("titlebar/title").gap(1.0).shrink().min_w(0.0).max_w((ui.w - 260.0).max(120.0))
-        .justify_center()
-        .child(text("Splice").key("titlebar/app").font(STRONG).color(t.text))
-        .child(text(context).key("titlebar/context").font(SMALL).color(t.text_secondary).truncate());
-    let band = el().key("titlebar").w_full().h(BAR_H).window_drag()
-        .child(row().key("titlebar/row").w_full().h_full().pl(16f32.max(lead + 10.0)).pr(12.0).items_center().gap(10.0)
-            .child(titlebar_back(ui, |s| close(s)))
-            .child(title)
-            .child(el().key("titlebar/spacer").grow(1.0)));
-    col().key(PAGE).w_full().h_full()
-        .child(band)
-        .child(row().w_full().grow(1.0).min_h(0.0).pr(8.0).pb(8.0)
-            .child(left)
-            .child(panel))
+    // The titlebar is the main shell's, outside this overlay. Section switches replace this
+    // pane instantly; only the titlebar's one-line context changes in place. The root is opaque
+    // so the browse page under it never shows through the sidebar.
+    row().key(PAGE).w_full().h_full().fill(t.bg).pr(8.0).pb(8.0)
+        .child(left)
+        .child(panel)
 }
 
 fn search_field(s: &State, ui: &Ui) -> El {
@@ -302,11 +291,10 @@ fn content(s: &State, ui: &Ui, section: Section) -> El {
     // About is deliberately headerless: the centred column is the whole pane.
     if section == Section::About { return about_page(s, ui); }
     let action = match section {
-        Section::Servers => Some(servers::add_button(ui)),
+        Section::Accounts => Some(servers::add_button(ui)),
         _ => None,
     };
     let body = match section {
-        Section::Servers => servers_section(s, ui),
         Section::Accounts => accounts_section(s, ui),
         _ => coming_soon(section, ui),
     };
@@ -340,7 +328,7 @@ fn coming_soon(section: Section, ui: &Ui) -> El {
     let t = &ui.t;
     col().w_full().max_w(CONTENT_W).gap(10.0)
         .child(text(format!("{} is coming soon.", section.label())).font(STRONG).color(t.text))
-        .child(text("This pane isn't built yet. Everything Splice can change today lives in About, Servers and Accounts.")
+        .child(text("This pane isn't built yet. Everything Splice can change today lives in About and Accounts.")
             .font(BODY).color(t.text_secondary).wrap())
 }
 
@@ -407,34 +395,33 @@ fn notices(ui: &Ui) -> El {
     body
 }
 
-// ── Servers ─────────────────────────────────────────────────────────────────────────
-
-fn servers_section(s: &State, ui: &Ui) -> El {
-    let mut c = col().w_full().max_w(CONTENT_W).gap(18.0);
-    if s.servers.add_open { c = c.child(servers::add_form(s, ui)); }
-    c.child(servers::cards(s, ui))
-        .child(servers::note(ui))
-}
-
 // ── Accounts ────────────────────────────────────────────────────────────────────────
 
 fn accounts_section(s: &State, ui: &Ui) -> El {
-    let mut c = col().w_full().max_w(CONTENT_W).gap(14.0);
-    for (i, server) in s.profiles.servers.iter().enumerate() { c = c.child(account_card(s, ui, i, server)); }
+    let mut cards = col().w_full().gap(14.0);
+    for (i, server) in s.profiles.servers.iter().enumerate() { cards = cards.child(account_card(s, ui, i, server)); }
     if s.profiles.servers.is_empty() {
-        c = c.child(text("No servers yet. Add one under Servers.").font(SMALL).color(ui.t.text_secondary));
+        cards = cards.child(text("No servers yet.").font(SMALL).color(ui.t.text_secondary));
     }
-    c
+    let mut c = col().w_full().max_w(CONTENT_W).gap(18.0);
+    if s.servers.add_open { c = c.child(servers::add_form(s, ui)); }
+    c.child(cards)
+        .child(text("Each server keeps its own accounts.").font(SMALL).color(ui.t.text_secondary))
 }
 
 fn account_card(s: &State, ui: &Ui, i: usize, server: &profiles::Server) -> El {
     let t = &ui.t;
     let current_server = s.profiles.current.as_deref() == Some(server.url.as_str());
     let me = s.session.as_ref().map(|x| x.user_id.as_str()).filter(|_| current_server);
-    // The same header row, dot column, type and menu as Settings > Servers.
+    let head = servers::server_card(s, ui, i, server);
+    // Rename / Edit URL / Remove replace the whole card with their form.
+    let transient = s.servers.confirm_remove.as_deref() == Some(server.url.as_str())
+        || s.servers.renaming.as_deref() == Some(server.url.as_str())
+        || s.servers.editing_url.as_deref() == Some(server.url.as_str());
+    if transient { return head; }
     let mut card = col().key(format!("settings/account-card/{}", server.url)).w_full()
         .radius(12.0).clip_rounded(12.0).fill(t.card).border(1.0, t.card_border)
-        .child(servers::server_header(s, ui, i, server));
+        .child(head);
     if server.list.is_empty() {
         card = card.child(text("No accounts signed in.").font(SMALL).color(t.text_secondary).px(16.0).pb(14.0));
     }
