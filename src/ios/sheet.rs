@@ -81,6 +81,15 @@ fn actions(s: &State, u: &ui::Frame, t: crate::card_menu::Target, mut card: El) 
                 crate::card_menu::pick(s, &pick, "play", tx);
             }));
         card = card.child(ui::separator(u));
+        if !t.played && t.position > 0.0 {
+            let restart = t.clone();
+            card = card.child(ui::action_row(u, "ios/action/restart", "Play from beginning", Some(&icons::REFRESH), false)
+                .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                    s.ios.sheet = None;
+                    crate::card_menu::pick(s, &restart, "restart", tx);
+                }));
+            card = card.child(ui::separator(u));
+        }
     }
     let mark = t.clone();
     let (label, id, glyph) = if t.played {
