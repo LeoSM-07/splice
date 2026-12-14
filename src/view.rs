@@ -24,6 +24,9 @@ pub(crate) const H2: TextStyle = TextStyle::new(18.0, 650.0);
 const HERO: TextStyle = TextStyle::new(38.0, 750.0);
 
 pub const BAR_H: f32 = 52.0;
+/// The titlebar's Back control. The detail page and Settings share this key: only one of them is
+/// mounted at a time, and the same key keeps the same hit target and focus return.
+pub(crate) const TITLEBAR_BACK: &str = "titlebar/back";
 /// Whether the titlebar is too narrow for the search field (it then shows just its glyph). The
 /// app's key handler reads this to know which of the two search fields ⌘F should focus.
 static NAV_NARROW: AtomicBool = AtomicBool::new(false);
@@ -182,7 +185,10 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         Screen::Server | Screen::Login => setup(s, &ui),
         Screen::Main => main(s, &ui, lead, title_room),
         Screen::Profiles => crate::profiles::who(s, &ui),
-        Screen::Servers => crate::servers::page(s, &ui),
+        Screen::Settings => crate::settings::page(s, &ui, lead),
+        // Only the iOS shell has this screen; `view` is compiled there too but never mounted.
+        #[cfg(target_os = "ios")]
+        Screen::Servers => el(),
     };
     // The player covers the window; what's under it stays mounted (scroll positions survive).
     let mut root = el().w_full().h_full().fill(ui.t.bg).child(if s.playing.is_some() { page.inert() } else { page });
@@ -211,6 +217,14 @@ pub(crate) fn labelled(glyph: Option<&'static Icon>, label: &str, font: TextStyl
     let mut r = row().gap(7.0).items_center();
     if let Some(g) = glyph { r = r.child(icon(g, 14.0).color(c).a11y_hidden()); }
     r.child(text(label).font(font).color(c))
+}
+
+/// The titlebar's Back: the same control the detail page uses, so Settings leaves exactly the
+/// way a detail page does (same place, same hit target, same ⌘[ / Esc help).
+pub(crate) fn titlebar_back(ui: &Ui, on: impl Fn(&mut State) + 'static) -> El {
+    IconButton::new(&icons::CHEVRON_LEFT).label("Back").help("Back (⌘[)")
+        .on_press(on).build(&ui.k).key(TITLEBAR_BACK)
+        .transition(Transition::opacity().combined(Transition::offset(-6.0, 0.0)).springs(springs()))
 }
 
 fn button(ui: &Ui, key: &str, label: &str, primary: bool) -> El { button_icon(ui, key, None, label, primary) }
@@ -397,10 +411,7 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
         // Every child keeps one key, so the chevron coming or going only slides the title over
         // (its layout spring) and never re-creates it; only the subtitle's words crossfade.
         .child(row().key("titlebar/row").w_full().h_full().pl(16f32.max(lead + 10.0)).pr(12.0).items_center().gap(10.0)
-            .children(s.detail.as_ref().map(|_| IconButton::new(&icons::CHEVRON_LEFT).label("Back").help("Back (⌘[)")
-                .on_press(|s: &mut State| crate::close_detail(s)).build(&ui.k)
-                .key("titlebar/back")
-                .transition(Transition::opacity().combined(Transition::offset(-6.0, 0.0)).springs(springs()))))
+            .children(s.detail.as_ref().map(|_| crate::view::titlebar_back(ui, |s| crate::close_detail(s))))
             // Alone, the app's name centres in the bar; with a detail page's title under it the
             // column is centred as a block, so the name rises. The context line comes and goes
             // as a child, and the column's layout spring glides the change.
@@ -596,6 +607,11 @@ fn result_rows(
             // A profile shows the same avatar (or initials) as the account menu.
             crate::Pick::Profile(id) => s.profiles.get(id).map_or_else(|| el().size(26.0, 26.0),
                 |p| crate::profiles::avatar(s, ui, p, 26.0)),
+            crate::Pick::Settings => el().size(26.0, 26.0).center().child(icon(&icons::GEAR, 15.0).color(t.text_secondary)),
+            crate::Pick::WhatsNew => el().size(26.0, 26.0).center().child(icon(&icons::SPARKLES, 15.0).color(t.text_secondary)),
+            crate::Pick::SignOut => el().size(26.0, 26.0).center().child(icon(&icons::SIGN_OUT, 15.0).color(t.text_secondary)),
+            crate::Pick::Developer => el().size(26.0, 26.0).center().child(icon(&icons::WRENCH, 15.0).color(t.text_secondary)),
+            crate::Pick::ClearCache => el().size(26.0, 26.0).center().child(icon(&icons::TRASH, 15.0).color(t.text_secondary)),
             _ => el().size(26.0, 26.0).center().child(icon(&icons::REFRESH, 15.0).color(t.text_secondary)),
         };
         let mut row_el = row().role("option").label(r.label.as_str()).checked(i == sel)
@@ -635,17 +651,30 @@ const PALETTE_HEAD_H: f32 = 26.0;
 fn palette(s: &State, ui: &Ui) -> El {
     let t = &ui.t;
     let Some(p) = &s.palette else { return el() };
+    let dev = p.page == crate::PalettePage::Developer;
     let results = crate::palette_results(s);
     let term = p.search.term();
-    let field = text_input(&p.search.query, BODY).key("palette/input").label("Search")
-        .placeholder(if crate::DOWNLOADS && s.offline { "Search your downloads or profiles, or jump to a page…" } else { "Search movies, shows and profiles, or jump to a page…" }, t.text_secondary).color(t.text)
+    let field = text_input(&p.search.query, BODY).key("palette/input")
+        .label(if dev { "Search developer tools" } else { "Search" })
+        .placeholder(if dev {
+            "Refresh or clear cache…"
+        } else if crate::DOWNLOADS && s.offline {
+            "Search your downloads or profiles, or jump to a page…"
+        } else {
+            "Search movies, shows and profiles, or jump to a page…"
+        }, t.text_secondary).color(t.text)
         .single_line().grow(1.0).h(44.0).align_y(rune::Align::Center)
         .on_edit(|s: &mut State| &mut s.palette.as_mut().unwrap().search.query)
         // Typing lands at once in Rune unless asked; the rows it adds and drops should move.
         .on_input_change(|s: &mut State, tx: &mut Tx| { tx.animated(); crate::palette_query_changed(s) })
-        .on_input_key(|s: &mut State, ev: &rune::KeyEvent, _: &mut Tx| match ev.key {
+        .on_input_key(|s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx| match ev.key {
             rune::Key::Down => { crate::palette_move(s, 1); true }
             rune::Key::Up => { crate::palette_move(s, -1); true }
+            rune::Key::Escape => { crate::palette_back(s, tx); true }
+            // On the Developer Tools page, Backspace on an empty query pops back to the root.
+            rune::Key::Backspace if s.palette.as_ref().is_some_and(|p| {
+                p.page == crate::PalettePage::Developer && p.search.query.text.is_empty()
+            }) => { crate::palette_back(s, tx); true }
             _ => false,
         })
         .on_submit(|s: &mut State, tx: &mut Tx| {
@@ -660,17 +689,29 @@ fn palette(s: &State, ui: &Ui) -> El {
     let dim = p.search.waiting && p.search.hits.is_some() && !has_items;
     let rows = result_rows(s, ui, &results, p.sel, "palette", crate::palette_hover, crate::palette_pick, dim, note);
 
+    let back = el().key("palette/back").role("button").label("Back").help("Back (Esc)").focusable(true)
+        .size(28.0, 28.0).center().radius(7.0).hover_fill(t.control_off).cursor(rune::Cursor::Pointer)
+        .on_press(|s: &mut State, tx: &mut Tx| crate::palette_back(s, tx))
+        .child(icon(&icons::CHEVRON_LEFT, 14.0).color(t.text_secondary).a11y_hidden());
+    let mut head = row().w_full().px(14.0).gap(10.0).items_center().border_sides([0.0, 0.0, 1.0, 0.0], t.separator);
+    head = if dev {
+        head.child(back)
+            .child(text("Developer Tools").font(TextStyle::new(13.0, 550.0)).color(t.text).shrink())
+    } else {
+        head.child(icon(&icons::SEARCH, 16.0).color(t.text_secondary))
+    };
+    head = head.child(field)
+        .child(el().px(6.0).h(20.0).center().radius(5.0).fill(t.control_off).child(text("esc").font(TextStyle::new(11.0, 500.0)).color(t.text_secondary)));
+
     let card = col().key("palette/card").w(560.0).radius(14.0).fill(t.card).border(1.0, t.card_border)
         .shadow(18.0, 48.0, t.shadow).clip_rounded(14.0)
-        .child(row().w_full().px(14.0).gap(10.0).items_center().border_sides([0.0, 0.0, 1.0, 0.0], t.separator)
-            .child(icon(&icons::SEARCH, 16.0).color(t.text_secondary)).child(field)
-            .child(el().px(6.0).h(20.0).center().radius(5.0).fill(t.control_off).child(text("esc").font(TextStyle::new(11.0, 500.0)).color(t.text_secondary))))
+        .child(head)
         .child(col().w_full().px(6.0).max_h(ui.h * 0.6).scroll(ScrollSpec::default()).child(rows));
-    // A press outside closes it; Escape too.
+    // A press outside closes it; Escape goes back a palette level (and closes the root).
     el().key("palette").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(Color::srgb(0).alpha(if ui.dark { 0.35 } else { 0.12 }))
         .transition(pop_transition())
         .on_press(|s: &mut State| s.palette = None)
-        .on_escape(|s: &mut State, _: &mut Tx| s.palette = None)
+        .on_escape(|s: &mut State, tx: &mut Tx| crate::palette_back(s, tx))
         // Top-aligned, so the card is as tall as its rows and grows and shrinks with them.
         .child(row().w_full().pt(BAR_H + 30.0).justify_center().items_start().child(card.on_press(|_: &mut State| {})))
 }

@@ -372,6 +372,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         Screen::Main => main(s, &u),
         Screen::Profiles => account::who(s, &u),
         Screen::Servers => account::servers(s, &u),
+        // Settings is a desktop screen; the iOS shell has no route to it.
+        Screen::Settings => el(),
     };
     let page = if s.screen == Screen::Main {
         page

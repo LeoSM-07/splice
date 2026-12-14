@@ -12,10 +12,10 @@ use crate::api;
 use crate::icons;
 use crate::popover::{self, Nav};
 use crate::profiles;
-use crate::view::{BODY, H1, SMALL, STRONG, Ui, button_icon};
+use crate::view::{BODY, SMALL, STRONG, Ui, button_icon};
 use crate::{Screen, State};
 use rune::tok::TextStyle;
-use rune::{Align, Color, El, KeyEvent, ScrollSpec, Side, Spring, TextEdit, Transition, Tx, col, el, icon, row, text, text_input};
+use rune::{Align, Color, El, KeyEvent, Side, Spring, TextEdit, Transition, Tx, col, el, icon, row, text, text_input};
 use rune_kit_core::{Button, ButtonVariant};
 use std::collections::HashMap;
 use rune::time::Instant;
@@ -24,10 +24,6 @@ use std::time::Duration;
 pub const TRIGGER: &str = "server/trigger";
 const MENU: &str = "server/menu";
 const SCRIM: &str = "server/scrim";
-const PAGE: &str = "screen/servers";
-const BACK: &str = "servers/back";
-/// The page's card list and address field.
-const PAGE_W: f32 = 720.0;
 /// A picker row's height: one line, or a line and its subtitle.
 const ROW_H: f32 = 36.0;
 const ROW_H_SUB: f32 = 48.0;
@@ -51,10 +47,8 @@ pub struct Menu { pub lit: Option<usize> }
 /// the address and rename fields keep their text across the frames they're shown in.
 pub struct Servers {
     pub menu: Option<Menu>,
-    /// The Add server form on the page is open.
+    /// The Add server form in Settings is open.
     pub add_open: bool,
-    /// The screen to return to when the page closes.
-    pub back: Screen,
     /// The address being added, and the connection's state.
     pub add: TextEdit,
     pub busy: bool,
@@ -64,6 +58,10 @@ pub struct Servers {
     /// The server being renamed, and the name typed so far.
     pub renaming: Option<String>,
     pub rename_in: TextEdit,
+    /// The server whose address is being edited, the address typed so far, and why Save refused.
+    pub editing_url: Option<String>,
+    pub url_in: TextEdit,
+    pub edit_error: Option<String>,
     /// Reachability by server URL, and when it was last checked.
     pub reach: HashMap<String, Reach>,
     pub checked: HashMap<String, Instant>,
@@ -72,8 +70,10 @@ pub struct Servers {
 impl Default for Servers {
     fn default() -> Self {
         Servers {
-            menu: None, add_open: false, back: Screen::Profiles, add: TextEdit::new(""), busy: false, error: None,
+            menu: None, add_open: false,
+            add: TextEdit::new(""), busy: false, error: None,
             confirm_remove: None, renaming: None, rename_in: TextEdit::new(""),
+            editing_url: None, url_in: TextEdit::new(""), edit_error: None,
             reach: HashMap::new(), checked: HashMap::new(),
         }
     }
@@ -82,7 +82,7 @@ impl Default for Servers {
 /// The online dot's green in both themes.
 fn green(ui: &Ui) -> Color { if ui.dark { Color::srgb(0x3fb950) } else { Color::srgb(0x1a7f37) } }
 
-fn dot(ui: &Ui, reach: Reach) -> El {
+pub fn dot(ui: &Ui, reach: Reach) -> El {
     let c = match reach {
         Reach::Online => green(ui),
         Reach::Offline => ui.danger(),
@@ -91,8 +91,14 @@ fn dot(ui: &Ui, reach: Reach) -> El {
     el().size(8.0, 8.0).radius(4.0).fill(c).a11y_hidden()
 }
 
+/// The dot in a slot exactly one text line tall, so it centres on a row's first line rather than
+/// on a two-line name + URL block.
+pub fn dot_slot(ui: &Ui, reach: Reach) -> El {
+    el().w(8.0).h(18.0).center().child(dot(ui, reach))
+}
+
 /// The current server is online unless the app went offline; others use what the probe found.
-fn reach_of(s: &State, url: &str) -> Reach {
+pub fn reach(s: &State, url: &str) -> Reach {
     if s.profiles.current.as_deref() == Some(url) {
         if s.offline { Reach::Offline } else { Reach::Online }
     } else {
@@ -100,8 +106,32 @@ fn reach_of(s: &State, url: &str) -> Reach {
     }
 }
 
+/// The one server header shared by the Servers and Accounts panes: same padding, dot column,
+/// name/URL type and line spacing, and the same "Current" badge. `i` is the card's index, which
+/// anchors the "…" menu.
+pub fn server_header(s: &State, ui: &Ui, i: usize, v: &profiles::Server) -> El {
+    let t = &ui.t;
+    let current = s.profiles.current.as_deref() == Some(v.url.as_str());
+    let url = v.url.clone();
+    let name = v.name.clone();
+    row().key(format!("server/header/{url}")).w_full().px(16.0).py(14.0).gap(11.0).items_start()
+        .child(dot_slot(ui, reach(s, &url)))
+        .child(col().gap(3.0).grow(1.0).shrink().min_w(0.0)
+            .child(text(v.name.as_str()).font(STRONG).color(t.text).truncate())
+            .child(text(url.as_str()).font(SMALL).color(t.text_secondary).truncate()))
+        .children(current.then(|| current_badge(ui)))
+        .child(more(ui, format!("servers/{i}/more"), &name)
+            .on_press(move |s: &mut State, tx: &mut Tx| open_card_menu(s, tx, i, &url, &name)))
+}
+
+/// The one "Current" badge both panes use.
+pub fn current_badge(ui: &Ui) -> El {
+    el().h(20.0).px(8.0).center().radius(10.0).fill(ui.t.control_off)
+        .child(text("Current").font(TextStyle::new(11.25, 500.0)).color(ui.t.text_secondary))
+}
+
 fn subtitle(s: &State, url: &str) -> Option<&'static str> {
-    match reach_of(s, url) {
+    match reach(s, url) {
         Reach::Offline => Some("Offline"),
         _ => None,
     }
@@ -200,11 +230,11 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
 fn pick(s: &mut State, i: usize, tx: &mut Tx) {
     let Some(url) = s.profiles.servers.get(i).map(|v| v.url.clone()) else {
-        // "Manage servers…": the page slides in over the picker's screen.
+        // "Manage servers…" is the Settings Servers section now.
         s.servers.menu = None;
-        open_manage(s);
-        tx.animated();
-        tx.focus_when_shown(BACK, false);
+        crate::settings::open_at(s, crate::settings::Section::Servers);
+        tx.instant();
+        tx.focus_when_shown(crate::view::TITLEBAR_BACK, false);
         return;
     };
     // The trigger's pressed fill is a colour change: land it at once while the page moves on its
@@ -222,7 +252,7 @@ pub fn menu(s: &State, ui: &Ui) -> Vec<El> {
     let n = s.profiles.servers.len();
     for (i, v) in s.profiles.servers.iter().enumerate() {
         let current = s.profiles.current.as_deref() == Some(v.url.as_str());
-        let reach = reach_of(s, &v.url);
+        let reach = reach(s, &v.url);
         let sub = subtitle(s, &v.url);
         let hover_key = format!("server/row/{i}");
         body = body.child(server_row(ui, hover_key, i, &v.name, sub, reach, current, m.lit == Some(i)));
@@ -234,9 +264,10 @@ pub fn menu(s: &State, ui: &Ui) -> Vec<El> {
     let mut manage = popover::option(t, format!("server/row/{n}"), "Manage servers…",
         Some(popover::glyph(&icons::SERVER, t.text_secondary)), manage_lit, None,
         move |s: &mut State, tx: &mut Tx| {
-            open_manage(s);
-            tx.animated();
-            tx.focus_when_shown(BACK, false);
+            s.servers.menu = None;
+            crate::settings::open_at(s, crate::settings::Section::Servers);
+            tx.instant();
+            tx.focus_when_shown(crate::view::TITLEBAR_BACK, false);
         });
     // The pointer's highlight is the row's own hover fill; this only retires a keyboard choice
     // so the two never show on different rows.
@@ -275,7 +306,7 @@ fn server_row(ui: &Ui, key: String, i: usize, name: &str, sub: Option<&str>, rea
         ink = ink.child(text(sub.to_owned()).font(TextStyle::new(11.5, 400.0)).color(ui.danger()).truncate());
     }
     let mut r = row().key(key).role("menuitem").label(format!("Server {name}")).h(if sub.is_some() { ROW_H_SUB } else { ROW_H })
-        .mx(popover::INSET).px(popover::ROW_PX).gap(10.0).items_center().radius(popover::ROW_R)
+        .mx(popover::INSET).px(popover::ROW_PX).gap(10.0).items_start().radius(popover::ROW_R)
         .fill(if lit { popover::hover_bg(t) } else { Color::TRANSPARENT })
         .hover_fill(popover::hover_bg(t))
         .transition(Transition::none()).cursor(rune::Cursor::Pointer)
@@ -291,36 +322,43 @@ fn server_row(ui: &Ui, key: String, i: usize, name: &str, sub: Option<&str>, rea
             }
         })
         .on_press(move |s: &mut State, tx: &mut Tx| pick(s, i, tx))
-        .child(dot(ui, reach))
+        .child(dot_slot(ui, reach))
         .child(ink);
-    if current { r = r.child(icon(&icons::CHECK, 15.0).color(t.text_secondary).a11y_hidden()); }
+    if current { r = r.child(el().h(18.0).center().child(icon(&icons::CHECK, 15.0).color(t.text_secondary).a11y_hidden())); }
     r
 }
 
-// ── Servers page ─────────────────────────────────────────────────────────────────────
+// ── Servers, iOS ────────────────────────────────────────────────────────────────────
+// The desktop's standalone Servers screen is gone: its content lives in Settings. The phone
+// shell keeps its own native, full-height manager (iOS `account::servers`).
 
+/// iOS: push the phone's Servers manager.
+#[cfg(target_os = "ios")]
 pub fn open_manage(s: &mut State) {
-    if s.screen != Screen::Servers { s.servers.back = s.screen; }
     s.servers.menu = None;
     s.servers.add_open = false;
     s.servers.error = None;
     s.servers.busy = false;
     s.servers.confirm_remove = None;
     s.servers.renaming = None;
+    s.servers.editing_url = None;
+    s.servers.edit_error = None;
     s.servers.add = TextEdit::new("");
     s.screen = Screen::Servers;
     refresh_reach(s);
 }
 
-/// Back to the screen the page was opened from ("Who's watching?" today). The picker's trigger
-/// is there, so focus goes back to it once the page has left.
+/// iOS: back to the profile screen the manager was pushed from.
+#[cfg(target_os = "ios")]
 pub fn close_manage(s: &mut State) {
     s.servers.add_open = false;
     s.servers.error = None;
     s.servers.busy = false;
     s.servers.confirm_remove = None;
     s.servers.renaming = None;
-    s.screen = s.servers.back;
+    s.servers.editing_url = None;
+    s.servers.edit_error = None;
+    s.screen = Screen::Profiles;
 }
 
 fn close_add(s: &mut State) {
@@ -362,13 +400,38 @@ pub fn add_begin(s: &mut State) {
 pub fn remove(s: &mut State, url: &str) {
     s.servers.confirm_remove = None;
     if s.servers.renaming.as_deref() == Some(url) { s.servers.renaming = None; }
+    if s.servers.editing_url.as_deref() == Some(url) { s.servers.editing_url = None; }
     let was_current = s.profiles.current.as_deref() == Some(url);
     let next = s.profiles.servers.iter().find(|v| v.url != url).map(|v| v.url.clone());
     if !s.profiles.remove(url) { return; }
     s.profiles.save();
     s.servers.reach.remove(url);
     s.servers.checked.remove(url);
-    if was_current && let Some(next) = next { profiles::switch_server(s, &next, None); }
+    if s.profiles.servers.is_empty() {
+        // The last server is gone: the ordinary first-run "add a server" screen takes over.
+        crate::playback::stop(s, None);
+        crate::clear(s);
+        s.session = None;
+        s.server = None;
+        s.server_in = TextEdit::new("");
+        s.user_in = TextEdit::new("");
+        s.pass_in = TextEdit::new("");
+        s.profiles.current = None;
+        s.screen = Screen::Server;
+        return;
+    }
+    #[cfg(target_os = "ios")]
+    {
+        if was_current && let Some(next) = next { profiles::switch_server(s, &next, None); }
+        return;
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        if was_current && let Some(next) = next { profiles::switch_server(s, &next, None); }
+        // Removing a server is a Settings > Servers action, so Settings stays where it was.
+        s.screen = Screen::Settings;
+        crate::settings::open_at(s, crate::settings::Section::Servers);
+    }
 }
 
 pub fn start_rename(s: &mut State, url: &str) {
@@ -390,16 +453,63 @@ pub fn finish_rename(s: &mut State) {
     }
 }
 
+/// "Edit URL": the server moved (a new LAN address, a proxy in front of it). The profiles and
+/// their tokens stay; requests from now on go to the new address.
+pub fn start_edit_url(s: &mut State, url: &str) {
+    let Some(v) = s.profiles.servers.iter().find(|v| v.url == url) else { return };
+    s.servers.editing_url = Some(url.to_string());
+    s.servers.url_in = TextEdit::new(&v.url);
+    s.servers.edit_error = None;
+}
+
+pub fn finish_edit_url(s: &mut State) {
+    let Some(old) = s.servers.editing_url.clone() else { return };
+    let url = s.servers.url_in.text.trim().trim_end_matches('/').to_string();
+    if url.is_empty() { return; }
+    let Some(name) = s.profiles.servers.iter().find(|v| v.url == old).map(|v| v.name.clone()) else { return };
+    if !s.profiles.set_url(&old, &url) {
+        s.servers.edit_error = Some("That address already belongs to another server.".into());
+        return;
+    }
+    s.profiles.save();
+    s.servers.editing_url = None;
+    s.servers.edit_error = None;
+    s.servers.reach.remove(&old);
+    s.servers.checked.remove(&old);
+    if s.profiles.current.as_deref() == Some(url.as_str()) {
+        s.server = Some((url.clone(), name));
+        s.server_in = TextEdit::new(&url);
+        if let Some(x) = s.session.as_mut().filter(|x| x.server == old) { x.server = url; }
+    }
+}
+
+/// Ends every profile's session on `url` and forgets them here, keeping the server itself. The
+/// tokens are revoked on their way out. Signing out the server in use leaves Settings for the
+/// sign-in screen, since there is no profile left to browse with.
+pub fn sign_out_all(s: &mut State, url: &str, tx: &mut Tx) {
+    let Some(v) = s.profiles.servers.iter().find(|v| v.url == url) else { return };
+    let sessions: Vec<_> = v.list.iter().filter_map(|p| v.session(&p.user_id)).collect();
+    for session in sessions {
+        crate::task::spawn("sign-out", move || api::sign_out(&session));
+    }
+    if let Some(v) = s.profiles.servers.iter_mut().find(|v| v.url == url) {
+        v.list.clear();
+        v.active = None;
+    }
+    s.profiles.save();
+    s.servers.confirm_remove = None;
+    if s.profiles.current.as_deref() != Some(url) { return; }
+    crate::playback::stop(s, Some(tx));
+    crate::clear(s);
+    s.session = None;
+    s.user_in = TextEdit::new("");
+    s.pass_in = TextEdit::new("");
+    s.screen = if s.profiles.list().is_empty() { Screen::Login } else { Screen::Profiles };
+}
+
 fn field(ui: &Ui, key: &str, edit: &TextEdit, placeholder: &str) -> El {
     text_input(edit, BODY).key(key).label(placeholder).placeholder(placeholder, ui.t.text_secondary).color(ui.t.text)
         .single_line().h(36.0).px(10.0).align_y(rune::Align::Center).radius(8.0).fill(ui.t.control_off)
-}
-
-/// The page enters by sliding a little way in from the trailing edge while it fades; Back sends
-/// it the same way out, and "Who's watching?" re-enters under it. No scale: a keyed page can
-/// still carry the anchor of the node it replaced (see the note on `who_transition`).
-fn page_transition() -> Transition {
-    Transition::offset(28.0, 0.0).combined(Transition::opacity()).springs(crate::view::springs())
 }
 
 /// The add form opens under the header on the page's own spring, lifting into place as it fades.
@@ -407,18 +517,9 @@ fn form_transition() -> Transition {
     Transition::opacity().combined(Transition::offset(0.0, -6.0)).springs(crate::view::springs())
 }
 
-fn back(ui: &Ui) -> El {
-    let t = &ui.t;
-    el().key(BACK).role("button").label("Back").help("Back (Esc)").focusable(true)
-        .h(30.0).px(8.0).gap(6.0).items_center().radius(7.0)
-        .hover_fill(t.control_track).cursor(rune::Cursor::Pointer)
-        .child(icon(&icons::CHEVRON_LEFT, 14.0).color(t.text_secondary).a11y_hidden())
-        .child(text("Back").font(TextStyle::new(13.0, 500.0)).color(t.text))
-}
-
 /// The page's "Add server": a form row in place, not a dialog. It asks the address for its name,
 /// then the ordinary sign-in screen takes over.
-fn add_form(s: &State, ui: &Ui) -> El {
+pub fn add_form(s: &State, ui: &Ui) -> El {
     let t = &ui.t;
     let mut panel = col().key("servers/add-panel").w_full().gap(10.0).padding(16.0).radius(12.0)
         .fill(t.card).border(1.0, t.card_border).transition(form_transition())
@@ -441,7 +542,8 @@ fn add_form(s: &State, ui: &Ui) -> El {
     panel
 }
 
-/// The card menu's picks ("Rename", "Remove Server…"), dispatched by `crate::menu`.
+/// The card menu's picks ("Rename", "Edit URL", "Sign out all", "Remove Server…"), dispatched by
+/// `crate::menu`.
 pub fn pick_menu(s: &mut State, url: &str, id: &str, tx: &mut Tx) {
     match id {
         "rename" => {
@@ -449,24 +551,47 @@ pub fn pick_menu(s: &mut State, url: &str, id: &str, tx: &mut Tx) {
             let at = s.profiles.servers.iter().position(|v| v.url == url);
             if let Some(i) = at { tx.focus_when_shown(format!("servers/rename/{i}"), false); }
         }
-        "remove" => if s.profiles.servers.len() > 1 {
+        "edit-url" => {
+            start_edit_url(s, url);
+            let at = s.profiles.servers.iter().position(|v| v.url == url);
+            if let Some(i) = at { tx.focus_when_shown(format!("servers/url/{i}"), false); }
+        }
+        "sign-out-all" => sign_out_all(s, url, tx),
+        "remove" => {
             s.servers.confirm_remove = Some(url.to_string());
             let at = s.profiles.servers.iter().position(|v| v.url == url);
             if let Some(i) = at { tx.focus_when_shown(format!("servers/confirm/{i}/cancel"), false); }
-        },
+        }
         _ => {}
     }
 }
 
-/// A card's "…": the shared in-app menu, anchored under its trigger, with the same options the
-/// manager had. The last server has no Remove row.
-fn open_card_menu(s: &mut State, tx: &mut Tx, i: usize, url: &str, name: &str) {
-    let mut rows = vec![popover::Item::new("rename", "Rename").glyph(&icons::PENCIL)];
-    if s.profiles.servers.len() > 1 {
-        rows.push(popover::Item::new("remove", "Remove Server…").glyph(&icons::TRASH).danger().group(1));
+/// A card's "…" menu model: the shared in-app menu, anchored under its trigger. A server with
+/// nobody signed in has no Sign out all; Remove is always available, including for the last one.
+pub fn card_menu(s: &State, i: usize, url: &str, name: &str) -> popover::Menu {
+    let has_profiles = s.profiles.servers.iter().find(|v| v.url == url).is_some_and(|v| !v.list.is_empty());
+    let mut rows = vec![
+        popover::Item::new("rename", "Rename").glyph(&icons::PENCIL),
+        popover::Item::new("edit-url", "Edit URL…").glyph(&icons::LINK),
+    ];
+    let mut group = 0;
+    if has_profiles {
+        group += 1;
+        rows.push(popover::Item::new("sign-out-all", "Sign out all accounts").glyph(&icons::USER).group(group));
     }
-    let menu = popover::Menu::new(name, 208.0,
-        popover::Anchor::Element { key: format!("servers/{i}/more"), side: Side::Bottom, align: Align::End }, rows);
+    rows.push(popover::Item::new("remove", "Remove Server…").glyph(&icons::TRASH).danger().group(group.max(1)));
+    popover::Menu::new(name, 236.0,
+        popover::Anchor::Element { key: format!("servers/{i}/more"), side: Side::Bottom, align: Align::End }, rows)
+}
+
+/// Opens the card menu in a headless scene (no pointer, no animation).
+pub fn open_card_menu_headless(s: &mut State, i: usize, url: &str, name: &str) {
+    let menu = card_menu(s, i, url, name);
+    s.menu = Some(crate::menu::Open { menu, action: crate::menu::Action::Server { url: url.to_string() } });
+}
+
+fn open_card_menu(s: &mut State, tx: &mut Tx, i: usize, url: &str, name: &str) {
+    let menu = card_menu(s, i, url, name);
     crate::menu::open(s, menu, crate::menu::Action::Server { url: url.to_string() }, tx);
 }
 
@@ -476,20 +601,16 @@ fn more(ui: &Ui, key: String, name: &str) -> El {
         .child(icon(&icons::MORE, 16.0).color(ui.t.text_secondary).a11y_hidden())
 }
 
-fn card(s: &State, ui: &Ui, i: usize, n: usize, v: &profiles::Server) -> El {
+fn card(s: &State, ui: &Ui, i: usize, v: &profiles::Server) -> El {
     let t = &ui.t;
     let url = v.url.clone();
     let current = s.profiles.current.as_deref() == Some(url.as_str());
-    let reach = reach_of(s, &url);
 
     if s.servers.confirm_remove.as_deref() == Some(url.as_str()) {
         let u = url.clone();
-        let mut remove = Button::new("Remove").variant(ButtonVariant::Danger)
-            .on_press(move |s: &mut State, tx: &mut Tx| {
-                remove(s, &u);
-                tx.focus_when_shown(BACK, false);
-            }).build(&ui.k).key(format!("servers/confirm/{i}/remove"));
-        if n <= 1 { remove = remove.disabled(true).help("The last server can't be removed"); }
+        let remove_button = Button::new("Remove").variant(ButtonVariant::Danger)
+            .on_press(move |s: &mut State, _: &mut Tx| remove(s, &u))
+            .build(&ui.k).key(format!("servers/confirm/{i}/remove"));
         let removal_note = if crate::DOWNLOADS {
             "Its profiles are forgotten here; downloaded files stay on this Mac."
         } else {
@@ -505,13 +626,13 @@ fn card(s: &State, ui: &Ui, i: usize, n: usize, v: &profiles::Server) -> El {
                     s.servers.confirm_remove = None;
                     tx.focus_when_shown(format!("servers/{i}/more"), false);
                 }).build(&ui.k).key(format!("servers/confirm/{i}/cancel")))
-            .child(remove);
+            .child(remove_button);
     }
 
     if s.servers.renaming.as_deref() == Some(url.as_str()) {
         return row().key(format!("servers/rename-row/{url}")).w_full().gap(10.0).items_center().padding(16.0)
             .radius(12.0).fill(t.card).border(1.0, t.card_border)
-            .child(dot(ui, reach))
+            .child(dot_slot(ui, reach(s, &url)))
             .child(field(ui, &format!("servers/rename/{i}"), &s.servers.rename_in, "Server name").grow(1.0)
                 .on_edit(|s: &mut State| &mut s.servers.rename_in)
                 .on_submit(|s: &mut State, _| finish_rename(s)))
@@ -527,72 +648,75 @@ fn card(s: &State, ui: &Ui, i: usize, n: usize, v: &profiles::Server) -> El {
                 }).build(&ui.k).key(format!("servers/rename/{i}/cancel")));
     }
 
-    let mark = col().grow(1.0).shrink().min_w(0.0).gap(3.0)
-        .child(text(v.name.as_str()).font(STRONG).color(t.text).truncate())
-        .child(text(url.as_str()).font(SMALL).color(t.text_secondary).truncate());
+    if s.servers.editing_url.as_deref() == Some(url.as_str()) {
+        let mut edit = row().key(format!("servers/url-row/{url}")).w_full().gap(10.0).items_center().padding(16.0)
+            .radius(12.0).fill(t.card).border(1.0, t.card_border)
+            .child(dot_slot(ui, reach(s, &url)))
+            .child(field(ui, &format!("servers/url/{i}"), &s.servers.url_in, "http://192.168.1.10:8096").grow(1.0)
+                .on_edit(|s: &mut State| &mut s.servers.url_in)
+                .on_submit(|s: &mut State, _| finish_edit_url(s)))
+            .child(Button::new("Save").variant(ButtonVariant::Contrast)
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    finish_edit_url(s);
+                    if s.servers.editing_url.is_none() { tx.focus_when_shown(format!("servers/{i}/more"), false); }
+                }).build(&ui.k).key(format!("servers/url/{i}/save")))
+            .child(Button::new("Cancel").variant(ButtonVariant::Ghost)
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    s.servers.editing_url = None;
+                    s.servers.edit_error = None;
+                    tx.focus_when_shown(format!("servers/{i}/more"), false);
+                }).build(&ui.k).key(format!("servers/url/{i}/cancel")));
+        if s.servers.edit_error.is_some() { edit = edit.border(1.0, ui.danger()); }
+        let mut panel = col().w_full().gap(6.0).child(edit);
+        if let Some(e) = &s.servers.edit_error {
+            panel = panel.child(text(e.as_str()).key(format!("servers/url/{i}/error")).font(SMALL).color(ui.danger()).wrap());
+        }
+        return panel;
+    }
+
     let label = if current { format!("{} — current server", v.name) } else { format!("Switch to {}", v.name) };
-    let mut row = row().key(format!("servers/card/{url}")).role("button").label(label).focusable(true)
-        .w_full().gap(14.0).padding(16.0).items_center().radius(12.0)
-        .fill(t.card).border(1.0, t.card_border).hover_fill(t.hover).cursor(rune::Cursor::Pointer)
-        .child(el().size(10.0, 10.0).center().child(dot(ui, reach)))
-        .child(mark);
-    if current {
-        row = row.child(el().h(22.0).px(8.0).center().radius(11.0).fill(t.control_off)
-            .child(text("Current").font(SMALL).color(t.text_secondary)));
-    } else {
+    let mut row = server_header(s, ui, i, v).role("button").label(label).focusable(true);
+    row = row.radius(12.0).fill(t.card).border(1.0, t.card_border);
+    if !current {
         let u = url.clone();
-        row = row.on_press(move |s: &mut State, tx: &mut Tx| {
+        row = row.hover_fill(t.hover).cursor(rune::Cursor::Pointer).on_press(move |s: &mut State, tx: &mut Tx| {
             tx.color_motion(Spring::NONE);
             profiles::switch_server(s, &u, Some(tx));
         });
     }
-    let name = v.name.clone();
-    let u = url.clone();
-    row.child(more(ui, format!("servers/{i}/more"), &v.name)
-        .on_press(move |s: &mut State, tx: &mut Tx| open_card_menu(s, tx, i, &u, &name)))
+    row
 }
 
-/// The Servers page: a full-window screen over "Who's watching?", with Back, Add server and one
-/// card per known server.
-pub fn page(s: &State, ui: &Ui) -> El {
-    let t = &ui.t;
-    let n = s.profiles.servers.len();
-    let add = button_icon(ui, "servers/add-open", Some(&crate::profiles::PLUS), "Add server", true)
+/// The "Add server" button the Servers page and its Settings section share. It opens the form
+/// in place; the ordinary sign-in screen takes over once the address answers.
+pub fn add_button(ui: &Ui) -> El {
+    button_icon(ui, "servers/add-open", Some(&crate::profiles::PLUS), "Add server", true)
         .h(36.0)
         .on_press(|s: &mut State, tx: &mut Tx| {
             s.servers.add_open = true;
             s.servers.error = None;
             tx.focus_when_shown("servers/add", false);
-        });
+        })
+}
 
-    let back_button = back(ui).on_press(|s: &mut State, tx: &mut Tx| {
-        close_manage(s);
-        tx.focus_when_shown(TRIGGER, false);
-    });
-    let mut body = col().w_full().max_w(PAGE_W).gap(26.0)
-        .child(row().w_full().items_center().gap(12.0).child(back_button).child(el().grow(1.0)).child(add))
-        .child(col().gap(4.0)
-            .child(text("Servers").font(H1).color(t.text))
-            .child(text("Manage server connections").font(SMALL).color(t.text_secondary)));
-    if s.servers.add_open { body = body.child(add_form(s, ui)); }
-
+/// One card per known server. Shared by the Servers page and its Settings section, so both show
+/// the same status dots, current badge and "…" menu.
+pub fn cards(s: &State, ui: &Ui) -> El {
+    let n = s.profiles.servers.len();
     let mut list = col().w_full().gap(10.0);
-    for (i, v) in s.profiles.servers.iter().enumerate() { list = list.child(card(s, ui, i, n, v)); }
-    if n == 0 { list = list.child(text("No servers yet.").font(SMALL).color(t.text_secondary)); }
+    for (i, v) in s.profiles.servers.iter().enumerate() { list = list.child(card(s, ui, i, v)); }
+    if n == 0 { list = list.child(text("No servers yet.").font(SMALL).color(ui.t.text_secondary)); }
+    list
+}
+
+/// The note under the cards: what removing a server does (and that downloads aren't affected on
+/// the desktop).
+pub fn note(ui: &Ui) -> El {
     // Downloads are a native feature: the web build has none to keep.
-    let note = if crate::DOWNLOADS {
+    let msg = if crate::DOWNLOADS {
         "Each server keeps its own profiles. Downloads are saved on this Mac and stay if you remove a server."
     } else {
         "Each server keeps its own profiles."
     };
-    body = body.child(list)
-        .child(text(note).font(SMALL).color(t.text_secondary).wrap());
-
-    el().key(PAGE).w_full().h_full().window_drag().transition(page_transition())
-        .on_escape(|s: &mut State, tx: &mut Tx| {
-            close_manage(s);
-            tx.focus_when_shown(TRIGGER, false);
-        })
-        .child(col().key("servers/scroll").w_full().h_full().scroll(ScrollSpec::default())
-            .child(col().w_full().items_center().padding(32.0).child(body)))
+    text(msg).font(SMALL).color(ui.t.text_secondary).wrap()
 }
