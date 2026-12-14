@@ -23,9 +23,13 @@ cargo run -- --realtime --script flow.json --snap out.png --at 5   # real async 
 
 Toolchain: Rust (via rustup; Rune pins 1.99.x upstream, stable 1.100 works).
 
-Releases and the in-app updater: [docs/updates.md](docs/updates.md). User-facing changes go in
-[CHANGELOG.md](CHANGELOG.md), which the app embeds for its "What's new" sheet and the release job
-uses as the GitHub release body.
+Releases and the in-app updater: [docs/updates.md](docs/updates.md). Internal, unpublished dev
+builds for trying a branch before merge: [docs/dev-builds.md](docs/dev-builds.md). User-facing
+changes go in [CHANGELOG.md](CHANGELOG.md), which the app embeds for its "What's new" sheet and
+the release job uses as the GitHub release body.
 
 Splice (Web) MVP (browse + sign-in, no video yet): [docs/web-mvp.md](docs/web-mvp.md) —
 build with `scripts/web-build.sh`.
+
+Splice (iOS) initial port (browse, sign-in and playback in the system player; no downloads yet):
+[docs/ios.md](docs/ios.md) — build with `scripts/ios.sh --install`.

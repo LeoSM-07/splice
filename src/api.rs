@@ -453,6 +453,10 @@ pub struct MediaStream {
     pub codec: Option<String>,
     /// A text subtitle (mpv's own tracks, and the ones the server can burn in).
     pub text: bool,
+    /// How the server delivers a subtitle for this playback ("Hls", "Embed", "Encode",
+    /// "External"), when it says. (iOS picks AVFoundation's options from these.)
+    #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+    pub delivery: Option<String>,
 }
 
 /// How to ask for an item's stream: the quality cap, where to start and the tracks known to be
@@ -481,6 +485,12 @@ pub struct Playback {
     /// The server is transcoding to HLS rather than sending the original file.
     pub transcode: bool,
     pub streams: Vec<MediaStream>,
+    /// The audio and subtitle streams the server picked from the user's preferences (Jellyfin
+    /// indices into `streams`). mpv applies the user's preferences itself; iOS selects these.
+    #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+    pub default_audio: Option<i64>,
+    #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+    pub default_subtitle: Option<i64>,
 }
 
 /// Jellyfin's "no limit": high enough that Auto never caps a stream.
@@ -488,12 +498,87 @@ const NO_BITRATE_LIMIT: u64 = 1_000_000_000;
 
 /// What mpv plays itself, so the original file goes straight through (`DirectPlay`). A superset
 /// of the common cases: an unlisted codec here would make Auto transcode a file mpv plays fine.
+#[cfg(not(target_os = "ios"))]
 const DIRECT_CONTAINERS: &str = "mkv,mp4,m4v,mov,ts,m2ts,webm,avi,flv,wmv,mpg,mpeg,ogv,3gp";
+#[cfg(not(target_os = "ios"))]
 const DIRECT_VIDEO: &str = "h264,hevc,av1,vp8,vp9,mpeg1video,mpeg2video,mpeg4,vc1,wmv2,wmv3,h263";
+#[cfg(not(target_os = "ios"))]
 const DIRECT_AUDIO: &str = "aac,ac3,eac3,dts,truehd,mlp,flac,alac,mp1,mp2,mp3,opus,vorbis,pcm,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le";
+
+/// The device profile for iOS's AVPlayer, which plays far less than mpv: MP4/MOV with
+/// H.264/HEVC and AAC/AC-3/E-AC-3/ALAC/FLAC/MP3 go straight through, and everything else (MKV,
+/// AVI, DTS, TrueHD, VC-1…) becomes HLS in fragmented MP4. The server copies whichever streams
+/// already fit (a remux, `AllowVideoStreamCopy`) and encodes the rest; H.264 is listed first so a
+/// re-encode lands in H.264, which every server can encode. Text subtitles come as WebVTT
+/// renditions in the HLS playlist (AVKit's subtitle menu); bitmap ones are burned in.
+#[cfg(target_os = "ios")]
+fn device_profile(o: &StreamOpts) -> Value {
+    let cap = if o.max_bitrate == 0 { NO_BITRATE_LIMIT } else { o.max_bitrate };
+    let mut codecs = vec![
+        // AVFoundation decodes 8-bit H.264 only (no Hi10P).
+        json!({
+            "Type": "Video",
+            "Codec": "h264",
+            "Conditions": [
+                { "Condition": "LessThanEqual", "Property": "VideoBitDepth", "Value": "8", "IsRequired": false },
+                { "Condition": "LessThanEqual", "Property": "VideoLevel", "Value": "52", "IsRequired": false }
+            ]
+        }),
+        // HEVC in MP4 must be tagged `hvc1` (or Dolby Vision's `dvh1`) for AVFoundation; a
+        // `hev1` file is remuxed by the server rather than played as is.
+        json!({
+            "Type": "Video",
+            "Codec": "hevc",
+            "Conditions": [
+                { "Condition": "EqualsAny", "Property": "VideoCodecTag", "Value": "hvc1|dvh1", "IsRequired": false },
+                { "Condition": "LessThanEqual", "Property": "VideoBitDepth", "Value": "10", "IsRequired": false }
+            ]
+        }),
+    ];
+    if let Some(height) = o.max_height {
+        let width = (height * 16 / 9 + 1) & !1;
+        for c in &mut codecs {
+            if let Some(list) = c["Conditions"].as_array_mut() {
+                list.push(json!({ "Condition": "LessThanEqual", "Property": "Width", "Value": width.to_string(), "IsRequired": false }));
+                list.push(json!({ "Condition": "LessThanEqual", "Property": "Height", "Value": height.to_string(), "IsRequired": false }));
+            }
+        }
+    }
+    json!({
+        "Name": crate::APP_NAME,
+        "MaxStreamingBitrate": cap,
+        "MaxStaticBitrate": cap,
+        "MusicStreamingTranscodingBitrate": 384_000,
+        "MaxStaticMusicBitrate": cap,
+        "DirectPlayProfiles": [{
+            "Container": "mp4,m4v,mov",
+            "Type": "Video",
+            "VideoCodec": "h264,hevc",
+            "AudioCodec": "aac,ac3,eac3,alac,flac,mp3"
+        }],
+        "TranscodingProfiles": [{
+            "Container": "mp4",
+            "Type": "Video",
+            "VideoCodec": "h264,hevc",
+            "AudioCodec": "aac,ac3,eac3",
+            "Protocol": "hls",
+            "Context": "Streaming",
+            "MaxAudioChannels": "6",
+            "MinSegments": 2,
+            "BreakOnNonKeyFrames": true
+        }],
+        "ContainerProfiles": [],
+        "CodecProfiles": codecs,
+        "SubtitleProfiles": [
+            { "Format": "vtt", "Method": "Hls" },
+            { "Format": "mov_text", "Method": "Embed" }
+        ]
+    })
+}
 
 /// The device profile a native Jellyfin client would send: mpv direct plays nearly everything,
 /// and the server transcodes to HLS (h264/aac stereo) only when a quality cap needs it.
+#[cfg(not(target_os = "ios"))]
 fn device_profile(o: &StreamOpts) -> Value {
     let cap = if o.max_bitrate == 0 { NO_BITRATE_LIMIT } else { o.max_bitrate };
     let mut profile = json!({
@@ -569,20 +654,28 @@ pub fn playback(s: &Session, item: &str, o: &StreamOpts) -> Result<Playback, Str
         title: x["Title"].as_str().filter(|t| !t.is_empty()).map(String::from),
         codec: x["Codec"].as_str().map(String::from),
         text: x["IsTextSubtitleStream"].as_bool().unwrap_or(false),
+        delivery: x["DeliveryMethod"].as_str().map(String::from),
     })).collect();
+    let pick = |k: &str| source[k].as_i64().filter(|i| *i >= 0);
+    let (default_audio, default_subtitle) = (pick("DefaultAudioStreamIndex"), pick("DefaultSubtitleStreamIndex"));
     let direct = source["SupportsDirectPlay"].as_bool().unwrap_or(false);
     let transcode_url = source["TranscodingUrl"].as_str().filter(|u| !u.is_empty())
         .map(|u| with_auth(s, absolute(s, u)));
     let transcode = !direct && transcode_url.is_some();
+    // AVFoundation goes by the URL's extension as well as the MIME type: name the MP4 family.
+    #[cfg(target_os = "ios")]
+    let stream = if source["Container"].as_str().is_some_and(|c| c.split(',').any(|c| c == "m4v")) { "stream.m4v" } else { "stream.mp4" };
+    #[cfg(not(target_os = "ios"))]
+    let stream = "stream";
     let url = match transcode_url {
         Some(u) if transcode => u,
         // Direct play, or a server with transcoding off: the original as is.
         _ => format!(
-            "{}/Videos/{item}/stream?static=true&mediaSourceId={ms}&PlaySessionId={session}&DeviceId={}&api_key={}",
+            "{}/Videos/{item}/{stream}?static=true&mediaSourceId={ms}&PlaySessionId={session}&DeviceId={}&api_key={}",
             s.server, s.device_id, s.token.as_deref().unwrap_or_default()
         ),
     };
-    Ok(Playback { item_id: item.into(), url, media_source_id: ms, play_session_id: session, transcode, streams })
+    Ok(Playback { item_id: item.into(), url, media_source_id: ms, play_session_id: session, transcode, streams, default_audio, default_subtitle })
 }
 
 /// A server-relative transcoding URL against the server's base URL.
@@ -726,9 +819,19 @@ fn new_device_id() -> String {
 #[cfg(not(target_arch = "wasm32"))]
 const LEGACY_SUPPORT_DIR: &str = "playa-rune";
 
+/// The published app's support directory.
+#[cfg(not(target_arch = "wasm32"))]
+const SUPPORT_DIR: &str = "Splice";
+
+/// The dev build's support directory. A dev build must never write to the release app's data.
+#[cfg(not(target_arch = "wasm32"))]
+const DEV_SUPPORT_DIR: &str = "Splice Dev";
+
 /// The app's support directory (`SPLICE_HOME` overrides it).
-/// An install from before the rename is moved into place on first use. Unused on the web,
-/// where `store` keeps the same blobs in `localStorage`.
+/// An install from before the rename is moved into place on first use. A dev build gets its own
+/// directory, seeded from the release app's `profiles.json` the first time it launches so the
+/// person stays signed in; downloads and caches are not copied. Unused on the web, where `store`
+/// keeps the same blobs in `localStorage`.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn support_dir() -> PathBuf {
     static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
@@ -738,10 +841,43 @@ pub fn support_dir() -> PathBuf {
         }
         let support = PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
             .join("Library/Application Support");
-        let dir = support.join("Splice");
-        migrate_dir(&support.join(LEGACY_SUPPORT_DIR), &dir);
+        let dir = if crate::edition::DEV {
+            let dir = support.join(DEV_SUPPORT_DIR);
+            seed_dev_dir(&support.join(SUPPORT_DIR), &dir);
+            dir
+        } else {
+            let dir = support.join(SUPPORT_DIR);
+            migrate_dir(&support.join(LEGACY_SUPPORT_DIR), &dir);
+            dir
+        };
         dir
     }).clone()
+}
+
+/// First launch of a dev build: copy the files that keep the person signed in from the release
+/// app's directory into the dev one. Only `profiles.json` (and the legacy `session.json`) is
+/// copied; downloads, caches and image blobs stay behind, where they belong. An existing dev
+/// directory is never touched, so a dev build can't be reset by launching an older one.
+#[cfg(not(target_arch = "wasm32"))]
+fn seed_dev_dir(release: &Path, dev: &Path) {
+    if dev.exists() { return; }
+    for name in ["profiles.json", "session.json"] {
+        let Ok(bytes) = std::fs::read(release.join(name)) else { continue };
+        if std::fs::create_dir_all(dev).is_err() { return; }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(dev, std::fs::Permissions::from_mode(0o700));
+        }
+        let dst = dev.join(name);
+        if std::fs::write(&dst, bytes).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
 }
 
 /// Moves the pre-rename support directory into place, or copies what the new one doesn't have
@@ -823,6 +959,31 @@ mod tests {
         migrate_dir(&old, &new);
         assert_eq!(std::fs::read(new.join("profiles.json")).unwrap(), b"new");
         assert_eq!(std::fs::read(new.join("downloads")).unwrap(), b"media");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_dev_directory_is_seeded_with_the_sign_in_only() {
+        let root = scratch("dev-seed");
+        let release = root.join(SUPPORT_DIR);
+        let dev = root.join(DEV_SUPPORT_DIR);
+        std::fs::create_dir_all(release.join("downloads")).unwrap();
+        std::fs::create_dir_all(release.join("images")).unwrap();
+        std::fs::write(release.join("profiles.json"), b"profiles").unwrap();
+        std::fs::write(release.join("session.json"), b"session").unwrap();
+        std::fs::write(release.join("downloads").join("film.mkv"), b"media").unwrap();
+        std::fs::write(release.join("images").join("poster"), b"image").unwrap();
+
+        seed_dev_dir(&release, &dev);
+        assert_eq!(std::fs::read(dev.join("profiles.json")).unwrap(), b"profiles");
+        assert_eq!(std::fs::read(dev.join("session.json")).unwrap(), b"session");
+        assert!(!dev.join("downloads").exists(), "downloads must not be copied");
+        assert!(!dev.join("images").exists(), "caches must not be copied");
+
+        // A dev directory that exists is left alone, even if the release app signs in later.
+        std::fs::write(release.join("profiles.json"), b"newer").unwrap();
+        seed_dev_dir(&release, &dev);
+        assert_eq!(std::fs::read(dev.join("profiles.json")).unwrap(), b"profiles");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -62,7 +62,7 @@ fn neutral(c: Color) -> Color {
     Color::from_oklab([l, 0.0, 0.0, a])
 }
 
-fn theme(dark: bool) -> Theme {
+pub(crate) fn theme(dark: bool) -> Theme {
     let t = tok::theme(dark);
     // OpenCode's two-step greys: an almost-black root (window, titlebar band and, through
     // `layer_01`/`bg_deep`, the season control's recessed track) under a lifted content surface
@@ -186,7 +186,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     };
     // The player covers the window; what's under it stays mounted (scroll positions survive).
     let mut root = el().w_full().h_full().fill(ui.t.bg).child(if s.playing.is_some() { page.inert() } else { page });
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), not(target_os = "ios")))]
     if let Some(p) = &s.playing {
         root = root.child(crate::player_view::player(s, p, lead, &ui).transition(pop_transition()));
     }
@@ -196,7 +196,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     crate::menu::render(s, &ui, &mut layer);
     // The server picker on "Who's watching?" (the Servers page itself is a screen, not a layer).
     layer.extend(crate::servers::menu(s, &ui));
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
     crate::downloads_view::confirm(s, &ui, &mut layer);
     crate::card_menu::confirm(s, &ui.k, &mut layer);
     // The "What's new" sheet is the last layer: it opens by itself after an update, and nothing
@@ -259,7 +259,7 @@ fn blur_sized(s: &State, hash: Option<&String>, w: u32, h: u32) -> Option<rune::
 }
 
 /// A square BlurHash for cards, posters and stills.
-fn blur(s: &State, hash: Option<&String>) -> Option<rune::Image> { blur_sized(s, hash, 24, 24) }
+pub(crate) fn blur(s: &State, hash: Option<&String>) -> Option<rune::Image> { blur_sized(s, hash, 24, 24) }
 
 /// How a decoded picture comes in over its placeholder: a fade, no movement.
 fn image_fade() -> Transition { Transition::opacity().springs(SpringPair::new(Spring::new(0.3, 0.0), Spring::new(0.25, 0.0))) }
@@ -288,7 +288,7 @@ pub(crate) fn picture(s: &State, ui: &Ui, url: Option<String>, hash: Option<&Str
 fn setup(s: &State, ui: &Ui) -> El {
     let t = &ui.t;
     let mut card = col().w(380.0).gap(14.0).padding(28.0).radius(14.0).fill(t.card).border(1.0, t.card_border)
-        .child(text("Splice").font(H1).color(t.text));
+        .child(text(crate::edition::DISPLAY_NAME).font(H1).color(t.text));
     match s.screen {
         Screen::Server => {
             card = card
@@ -337,16 +337,16 @@ fn setup(s: &State, ui: &Ui) -> El {
 
 /// The titlebar's offline badge, with its Refresh. Offline mode belongs to downloads, so the
 /// web build never has one.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 fn offline_badge(s: &State, ui: &Ui) -> Option<El> { Some(crate::downloads_view::offline_badge(s, ui)) }
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", target_os = "ios"))]
 fn offline_badge(_s: &State, _ui: &Ui) -> Option<El> { None }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 fn episode_download(s: &State, ui: &Ui, info: &Info, season: Option<String>, ep: &Episode) -> Option<El> {
     Some(crate::downloads_view::episode_button(s, ui, info, season, ep))
 }
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", target_os = "ios"))]
 fn episode_download(_s: &State, _ui: &Ui, _info: &Info, _season: Option<String>, _ep: &Episode) -> Option<El> { None }
 
 fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
@@ -408,7 +408,7 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
                 .justify_center()
                 .motion(Spring::new(0.22, 0.0))
                 .child_exit(Transition::opacity().springs(springs()))
-                .child(text("Splice").key("titlebar/app").font(STRONG).color(t.text))
+                .child(text(crate::edition::DISPLAY_NAME).key("titlebar/app").font(STRONG).color(t.text))
                 .children(has_context.then(|| el().key("titlebar/context").w_full().h(16.0)
                     .transition(Transition::opacity().springs(springs()))
                     .child(swap(format!("titlebar/context/{context}"), text(context.as_str()).font(SMALL).color(t.text_secondary).truncate())))))
@@ -425,7 +425,7 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
         // edges); only the top and bottom inset stays on the page.
         Tab::Home => page_scroll(ui, col().key("scroll/home").w_full().h_full().scroll(ScrollSpec::default())
             .child(home(s, ui).w_full().py(PAD))),
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
         Tab::Downloads => page_scroll(ui, col().key("scroll/downloads").w_full().h_full().scroll(ScrollSpec::default())
             .child(crate::downloads_view::page(s, ui).w_full().padding(PAD))),
         _ => library(s, ui),
@@ -1101,9 +1101,9 @@ fn hero(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
         .child(stage.child(scrim).child(over))
         .child(row().px(32.0).gap(10.0).items_center().child(play_button(s, ui, d, info))
             .children({
-                #[cfg(not(target_arch = "wasm32"))]
+                #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
                 let b = (info.kind != "Series" && !d.partial && !s.offline).then(|| crate::downloads_view::movie_button(s, ui, info));
-                #[cfg(target_arch = "wasm32")]
+                #[cfg(any(target_arch = "wasm32", target_os = "ios"))]
                 let b = None;
                 b
             })
@@ -1284,21 +1284,21 @@ fn seasons(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
     };
     // Downloading seasons needs the server; offline the downloaded ones are already here.
     // The web build has no downloads at all, so the control isn't offered there either.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
     let season_button = if s.offline { el() } else {
         match (&d.info, d.season.as_ref().and_then(|id| d.episodes.get(id))) {
             (Load::Ready(info), Some(Load::Ready(eps))) if !eps.is_empty() => crate::downloads_view::season_button(s, ui, info, d.season.clone(), eps),
             _ => el(),
         }
     };
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(target_arch = "wasm32", target_os = "ios"))]
     let season_button = el();
     // Offline the list is only what's downloaded, so the header says so: the titlebar's badge
     // without its Refresh (that stays in the titlebar and on the Downloads page).
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
     let offline = s.offline.then(|| crate::downloads_view::offline_badge_only(ui).key("detail/offline")
         .label("Offline: only downloaded episodes").help("Only downloaded episodes are listed offline"));
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(target_arch = "wasm32", target_os = "ios"))]
     let offline: Option<El> = None;
     col().w_full().px(32.0).pt(28.0).gap(18.0)
         .child(row().w_full().min_h(32.0).items_center().gap(12.0)
