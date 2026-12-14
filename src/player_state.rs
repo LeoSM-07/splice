@@ -20,6 +20,10 @@ pub struct Track {
     pub external: bool,
     #[serde(default, rename = "demux-channel-count")]
     pub channels: Option<i64>,
+    /// mpv's `ff-index`: the FFmpeg stream index, matching Jellyfin's `MediaStream.Index`.
+    #[serde(default, rename = "ff-index")]
+    #[cfg_attr(any(target_os = "ios", target_arch = "wasm32"), allow(dead_code))]
+    pub ff_index: Option<i64>,
 }
 
 impl Track {

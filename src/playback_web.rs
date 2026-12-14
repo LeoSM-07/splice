@@ -313,6 +313,7 @@ fn tracks_from(pb: &Playback, audio: Option<i64>, sub: Option<i64>) -> Vec<Track
             selected: if kind == "audio" { audio == Some(s.index) } else { sub == Some(s.index) },
             external: false,
             channels: None,
+            ff_index: None,
         })
     }).collect()
 }
