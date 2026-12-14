@@ -421,6 +421,7 @@ ORIGINAL_MOVIE_EXTRAS = {
     "m10": ("MUBI", 1080, False, "R", 7.3, "R"),
     "m11": ("A24", 1080, False, "R", 7.8, "R"),
     "m12": ("A24", 1080, False, "PG-13", 7.4, "PG-13"),
+    "m13": ("A24", 1080, False, "PG-13", 7.0, "PG-13"),
 }
 for _i, _m in enumerate(MOVIES):
     studio_name, height, hdr, content_rating, score, _ = ORIGINAL_MOVIE_EXTRAS[_m["Id"]]
