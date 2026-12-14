@@ -65,11 +65,14 @@ pub fn sections() -> Vec<Section> {
         let line = line.trim_end();
         if let Some(heading) = line.strip_prefix("## ") {
             let mut parts = heading.split_whitespace();
-            let Some(version) = parts.next() else { continue };
+            let Some(word) = parts.next() else { continue };
+            // `## Unreleased` collects notes for the next release; it is not a release yet.
+            let ver = word.trim_start_matches('v');
+            if version(ver).is_none() { continue; }
             let date = parts.collect::<Vec<_>>().join(" ");
             let date = date.trim_start_matches(['—', '–', '-']).trim();
             out.push(Section {
-                version: version.to_owned(),
+                version: ver.to_owned(),
                 date: (!date.is_empty()).then(|| date.to_owned()),
                 items: Vec::new(),
             });
@@ -187,10 +190,12 @@ mod tests {
     fn parses_headings_dates_and_bullets() {
         let all = sections();
         let first = all.first().unwrap();
-        assert_eq!(first.version, "0.3.0");
-        assert_eq!(first.date.as_deref(), Some("2026-12-13"));
-        assert!(first.items.iter().any(|i| i.contains("signed and notarized")));
+        assert_eq!(first.version, "0.4.0");
+        assert_eq!(first.date.as_deref(), Some("2026-12-14"));
+        assert!(first.items.iter().any(|i| i.contains("Settings")));
         assert!(all.iter().all(|s| !s.items.is_empty()));
+        // Unreleased notes are collected but never shown as a release.
+        assert!(all.iter().all(|s| s.version != "Unreleased" && version(&s.version).is_some()));
     }
 
     #[test]
@@ -209,9 +214,9 @@ mod tests {
 
     #[test]
     fn only_releases_newer_than_the_stored_one() {
-        assert_eq!(newer_than("0.2.1").iter().map(|s| s.version.as_str()).collect::<Vec<_>>(), ["0.3.0"]);
-        assert_eq!(newer_than("0.1.0").len(), 3);
-        assert!(newer_than("0.3.0").is_empty());
+        assert_eq!(newer_than("0.3.0").iter().map(|s| s.version.as_str()).collect::<Vec<_>>(), ["0.4.0"]);
+        assert_eq!(newer_than("0.2.1").len(), 2);
+        assert!(newer_than("0.4.0").is_empty());
         assert!(newer_than("9.0.0").is_empty());
     }
 }

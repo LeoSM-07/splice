@@ -309,6 +309,7 @@ fn content(s: &State, ui: &Ui, section: Section) -> El {
     let body = match section {
         Section::Labs => labs_section(s, ui),
         Section::Accounts => accounts_section(s, ui),
+        Section::Playback => playback_section(s, ui),
         _ => coming_soon(section, ui),
     };
     content_shell(ui, section.label(), section.subtitle(), action, body)
@@ -450,6 +451,80 @@ pub fn dialog(s: &State, ui: &Ui, layer: &mut Vec<El>) {
         .on_press(|s: &mut State, tx: &mut Tx| close_notices(s, tx))
         .on_escape(close_notices)
         .child(row().w_full().h_full().center().child(surface)));
+}
+
+// ── Playback ────────────────────────────────────────────────────────────────────────
+
+/// The Playback pane: the defaults the Labs expose, each row shown only while its lab is on.
+fn playback_section(s: &State, ui: &Ui) -> El {
+    #[cfg(target_os = "ios")]
+    {
+        return coming_soon(Section::Playback, ui);
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        let t = &ui.t;
+        let prefs = crate::playback::prefs();
+        let mut groups: Vec<El> = Vec::new();
+        if labs::enabled(s, labs::Lab::SkipSegments) {
+            let rows = vec![
+                pref_row(ui, "auto-skip-intro", "Auto-skip intros",
+                    "Jump past the intro as soon as it starts.", prefs.auto_skip_intro,
+                    |s, on| crate::playback::set_prefs(s, |p| p.auto_skip_intro = on)),
+                pref_row(ui, "auto-skip-recap", "Auto-skip recaps",
+                    "Jump past the \"previously on\" recap as soon as it starts.", prefs.auto_skip_recap,
+                    |s, on| crate::playback::set_prefs(s, |p| p.auto_skip_recap = on)),
+                pref_row(ui, "play-next-on-credits", "Play next episode after credits",
+                    "Start the next episode when the credits roll, after a short countdown.", prefs.play_next_on_credits,
+                    |s, on| crate::playback::set_prefs(s, |p| p.play_next_on_credits = on)),
+            ];
+            groups.push(pref_group(ui, "Skip segments", rows));
+        }
+        if labs::enabled(s, labs::Lab::AudioModes) {
+            let rows = vec![
+                pref_row(ui, "dialogue-boost", "Dialogue boost",
+                    "Lift speech and centre-channel dialogue over the rest of the mix.", prefs.dialogue_boost,
+                    |s, on| crate::playback::set_prefs(s, |p| p.dialogue_boost = on)),
+                pref_row(ui, "night-mode", "Night mode",
+                    "Compress loud moments and even out the volume for quiet listening.", prefs.night_mode,
+                    |s, on| crate::playback::set_prefs(s, |p| p.night_mode = on)),
+            ];
+            groups.push(pref_group(ui, "Audio modes", rows));
+        }
+        if groups.is_empty() {
+            return col().w_full().max_w(CONTENT_W).gap(10.0)
+                .child(text("Playback defaults come from Labs").font(STRONG).color(t.text))
+                .child(text("Turn on Skip segments or Audio modes in Labs to set their defaults here.")
+                    .font(BODY).color(t.text_secondary).wrap());
+        }
+        col().w_full().max_w(CONTENT_W).gap(18.0).children(groups)
+    }
+}
+
+/// One grouped card of preference rows, with a quiet heading above it like the Labs pane.
+fn pref_group(ui: &Ui, title: &str, rows: Vec<El>) -> El {
+    let t = &ui.t;
+    let mut card = col().w_full().max_w(CONTENT_W).radius(12.0).clip_rounded(12.0)
+        .fill(t.card).border(1.0, t.card_border);
+    for (i, row) in rows.into_iter().enumerate() {
+        if i > 0 { card = card.child(el().w_full().h(1.0).fill(t.separator).mx(16.0)); }
+        card = card.child(row);
+    }
+    col().w_full().gap(8.0)
+        .child(text(title.to_owned()).font(GROUP).color(t.text_secondary).px(2.0))
+        .child(card)
+}
+
+fn pref_row(
+    ui: &Ui, key: &'static str, title: &str, detail: &str, on: bool,
+    toggle: impl Fn(&mut State, bool) + 'static,
+) -> El {
+    let t = &ui.t;
+    row().key(format!("settings/playback/{key}")).w_full().px(16.0).py(14.0).gap(14.0).items_center()
+        .child(col().gap(4.0).grow(1.0).shrink().min_w(0.0)
+            .child(text(title.to_owned()).font(LAB_TITLE).color(t.text).wrap())
+            .child(text(detail.to_owned()).font(SMALL).color(t.text_secondary).wrap()))
+        .child(switch::switch(ui, format!("settings/playback/toggle/{key}"), on, title, toggle))
 }
 
 // ── Labs ────────────────────────────────────────────────────────────────────────────

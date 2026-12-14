@@ -619,7 +619,7 @@ mod tests {
         Track {
             id, kind: kind.into(), title: Some(title.into()), lang: Some(lang.into()),
             codec: Some("srt".into()), selected: false, external: false, channels: None,
-            forced: false, hearing_impaired: false,
+            forced: false, hearing_impaired: false, ff_index: None,
         }
     }
 
@@ -627,6 +627,7 @@ mod tests {
         MediaStream {
             index, kind: kind.into(), language: Some(lang.into()), title: Some(title.into()),
             codec: Some("srt".into()), text: true, delivery: None, forced: false, hearing_impaired: false,
+            width: None, height: None, channels: None, profile: None, video_range: None, delivery_url: None,
         }
     }
 

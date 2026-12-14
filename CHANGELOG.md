@@ -4,6 +4,10 @@ What changed in each Splice release, newest first. This file is the source of tr
 in-app "What's new" sheet and, at release time, the GitHub release notes: add a `## X.Y.Z`
 heading (optionally with a date) and a `- ` bullet for each user-facing change.
 
+## Unreleased
+
+- Movies and Shows have a filter bar (genre, decade, rating, length, quality, watched, favourites, studio and show status) with sorting and animated grid updates.
+
 ## 0.4.0 — 2026-12-14
 
 - New Settings (⌘,) with an About page and an Accounts page that manages your servers and the people signed in to them in one place. "Manage servers" now opens it.
@@ -29,7 +33,6 @@ heading (optionally with a date) and a `- ` bullet for each user-facing change.
 - The selected season stands out more in the season picker.
 - Updates now install and restart the app automatically.
 - Splice is now signed and notarized by Apple.
-- Movies and Shows have a filter bar (genre, decade, rating, length, quality, watched, favourites, studio and show status) with sorting and animated grid updates.
 
 ## 0.2.1 — 2026-12-13
 
