@@ -1,19 +1,28 @@
 #!/bin/sh
-# Render macos/AppIcon.svg into macos/AppIcon.iconset/, macos/AppIcon.icns and a 1024 px preview,
-# using only macOS built-ins (swift with AppKit's SVG support, iconutil).
-# Usage: scripts/render-icon.sh
+# Render an app icon SVG into its iconset, .icns and a 1024 px preview, using only macOS
+# built-ins (swift with AppKit's SVG support, iconutil).
+#
+# Usage: scripts/render-icon.sh [variant]
+#   scripts/render-icon.sh        macos/AppIcon.svg      -> AppIcon.icns / AppIcon-1024.png
+#   scripts/render-icon.sh dev    macos/AppIcon-dev.svg  -> AppIcon-dev.icns / AppIcon-dev-1024.png
+# A variant only changes the file names; its SVG carries the colour.
 set -eu
 cd "$(dirname "$0")/.."
 
-SET=macos/AppIcon.iconset
+VARIANT=${1:-}
+if [ -n "$VARIANT" ]; then NAME="AppIcon-$VARIANT"; else NAME="AppIcon"; fi
+SVG="macos/$NAME.svg"
+[ -f "$SVG" ] || { echo "error: $SVG is missing" >&2; exit 1; }
+
+SET="macos/$NAME.iconset"
 rm -rf "$SET"
 mkdir -p "$SET"
-swift scripts/render-icon.swift macos/AppIcon.svg "$SET" \
+swift scripts/render-icon.swift "$SVG" "$SET" \
   icon_16x16=16 icon_16x16@2x=32 \
   icon_32x32=32 icon_32x32@2x=64 \
   icon_128x128=128 icon_128x128@2x=256 \
   icon_256x256=256 icon_256x256@2x=512 \
   icon_512x512=512 icon_512x512@2x=1024
-iconutil -c icns "$SET" -o macos/AppIcon.icns
-cp "$SET/icon_512x512@2x.png" macos/AppIcon-1024.png
-echo "wrote macos/AppIcon.icns and macos/AppIcon-1024.png"
+iconutil -c icns "$SET" -o "macos/$NAME.icns"
+cp "$SET/icon_512x512@2x.png" "macos/$NAME-1024.png"
+echo "wrote macos/$NAME.icns and macos/$NAME-1024.png"

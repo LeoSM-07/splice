@@ -7,11 +7,44 @@ fn main() {
         println!("cargo:rerun-if-env-changed=MPV_PREFIX");
     }
 
-    // The running build's commit, for the updater's status line (a bundled app reads the same
-    // stamp from Info.plist).
-    if let Ok(out) = std::process::Command::new("git").args(["rev-parse", "--short", "HEAD"]).output()
-        && out.status.success()
-    {
-        println!("cargo:rustc-env=SPLICE_GIT_COMMIT={}", String::from_utf8_lossy(&out.stdout).trim());
+    // The edition is chosen at build time; changing it must rebuild even when no source changed.
+    println!("cargo:rerun-if-env-changed=SPLICE_EDITION");
+    println!("cargo:rustc-check-cfg=cfg(splice_dev)");
+    if std::env::var("SPLICE_EDITION").as_deref() == Ok("dev") {
+        println!("cargo:rustc-cfg=splice_dev");
     }
+    // A new commit (or branch) changes the build stamp in the binary, so re-stamp on checkout.
+    // In a linked worktree `.git` is a file, so watch the real git dir's HEAD and index.
+    if let Some(gitdir) = git(&["rev-parse", "--absolute-git-dir"]) {
+        println!("cargo:rerun-if-changed={gitdir}/HEAD");
+        println!("cargo:rerun-if-changed={gitdir}/index");
+        println!("cargo:rerun-if-changed={gitdir}/logs/HEAD");
+    }
+
+    let commit = git(&["rev-parse", "--short", "HEAD"]).unwrap_or_default();
+    let mut branch = git(&["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_default();
+    if branch == "HEAD" {
+        // A detached checkout (CI) has no branch name; the commit is still the identity.
+        branch = git(&["rev-parse", "--short", "HEAD"]).unwrap_or_else(|| "detached".into());
+    }
+    let dirty = git(&["status", "--porcelain"]).is_some_and(|out| !out.trim().is_empty());
+    let mut build = format!("{branch}@{commit}");
+    if dirty {
+        build.push_str("-dirty");
+    }
+
+    if !commit.is_empty() {
+        println!("cargo:rustc-env=SPLICE_GIT_COMMIT={commit}");
+    }
+    if !branch.is_empty() {
+        println!("cargo:rustc-env=SPLICE_GIT_BRANCH={branch}");
+    }
+    println!("cargo:rustc-env=SPLICE_DEV_BUILD={build}");
+    // The window title dev builds show; the release title is a constant in `edition.rs`.
+    println!("cargo:rustc-env=SPLICE_APP_TITLE=Splice Dev — {build}");
+}
+
+fn git(args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new("git").args(args).output().ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }

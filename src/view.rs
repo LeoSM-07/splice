@@ -288,7 +288,7 @@ pub(crate) fn picture(s: &State, ui: &Ui, url: Option<String>, hash: Option<&Str
 fn setup(s: &State, ui: &Ui) -> El {
     let t = &ui.t;
     let mut card = col().w(380.0).gap(14.0).padding(28.0).radius(14.0).fill(t.card).border(1.0, t.card_border)
-        .child(text("Splice").font(H1).color(t.text));
+        .child(text(crate::edition::DISPLAY_NAME).font(H1).color(t.text));
     match s.screen {
         Screen::Server => {
             card = card
@@ -408,7 +408,7 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
                 .justify_center()
                 .motion(Spring::new(0.22, 0.0))
                 .child_exit(Transition::opacity().springs(springs()))
-                .child(text("Splice").key("titlebar/app").font(STRONG).color(t.text))
+                .child(text(crate::edition::DISPLAY_NAME).key("titlebar/app").font(STRONG).color(t.text))
                 .children(has_context.then(|| el().key("titlebar/context").w_full().h(16.0)
                     .transition(Transition::opacity().springs(springs()))
                     .child(swap(format!("titlebar/context/{context}"), text(context.as_str()).font(SMALL).color(t.text_secondary).truncate())))))
