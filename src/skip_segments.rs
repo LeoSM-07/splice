@@ -20,16 +20,9 @@ pub const COUNTDOWN: f64 = 10.0;
 /// chrome (it returns when the pointer wakes the controls or the video pauses).
 pub const FADE: Duration = Duration::from_secs(5);
 
-/// Where the lab flag lives for now. Swap this body for
-/// `crate::labs::enabled(s, crate::labs::Lab::SkipSegments)` once `agent/labs-infra` lands.
+/// Whether the Skip segments lab is on (Settings > Labs, or `SPLICE_LABS=skip-segments`/`all`).
 pub fn enabled(s: &crate::State) -> bool {
-    let _ = s;
-    env_forced()
-}
-
-fn env_forced() -> bool {
-    let Some(raw) = crate::api::env_var("SPLICE_LABS") else { return false };
-    raw.split(',').map(str::trim).any(|p| p.eq_ignore_ascii_case("all") || p.eq_ignore_ascii_case("skip-segments"))
+    crate::labs::enabled(s, crate::labs::Lab::SkipSegments)
 }
 
 /// What kind of segment the server marked.
