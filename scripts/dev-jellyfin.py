@@ -172,6 +172,12 @@ MOVIES = [
     item("m12", "Movie", "The Zone of Interest", 2023, Overview="A commandant's family builds a life beside Auschwitz.", RunTimeTicks=63000000000, Genres=["Drama", "History"]),
     # Subtitle fixture: embedded ASS + PGS and an external SRT; a bitrate cap transcodes it.
     item("m13", "Movie", "Subtitle Test", 2024, Overview="Embedded ASS and PGS tracks plus an external SRT.", RunTimeTicks=3000000000, Bitrate=20000000, Genres=["Drama"]),
+    # Search ranking fixtures: weak fuzzy movie hits that must sit below the show "Nathan for You".
+    item("m14", "Movie", "Willy Wonka & the Chocolate Factory", 1971, Overview="A poor boy wins a tour of a magical candy factory.", RunTimeTicks=60000000000, Genres=["Family", "Fantasy"]),
+    item("m15", "Movie", "Birds of Prey", 2020, Overview="Harley Quinn and a team of unlikely heroes take on a crime lord.", RunTimeTicks=65400000000, Genres=["Action", "Crime"]),
+    item("m16", "Movie", "Fantastic Four", 2015, Overview="Four young outsiders gain extraordinary powers.", RunTimeTicks=60000000000, Genres=["Action", "Science Fiction"]),
+    item("m17", "Movie", "The Language of the Unknown", 2021, Overview="A translator untangles a disappearing language.", RunTimeTicks=54000000000, Genres=["Drama"]),
+    item("m18", "Movie", "King Arthur: Legend of the Sword", 2017, Overview="Arthur rises from the streets to claim his birthright.", RunTimeTicks=75600000000, Genres=["Action", "Adventure"]),
 ]
 
 SERIES = [
@@ -188,6 +194,9 @@ SERIES = [
          Overview="A flu pandemic ends the world as we know it.", Genres=["Drama", "Science Fiction"], ChildCount=1),
     item("s6", "Series", "Twin Peaks", 1990, Status="Ended", EndDate="2017-09-03T00:00:00.0000000Z",
          Overview="An FBI agent investigates a murder in a small town.", Genres=["Mystery", "Drama"], ChildCount=2),
+    # Search ranking fixture: an exact/prefix show match that must outrank fuzzy movie matches.
+    item("s7", "Series", "Nathan for You", 2013, Status="Ended", EndDate="2017-11-16T00:00:00.0000000Z",
+         Overview="Nathan Fielder helps small businesses with absurd strategies.", Genres=["Comedy", "Documentary"], ChildCount=1),
 ]
 
 SEASONS = {
@@ -197,6 +206,7 @@ SEASONS = {
     "s4": [("se8", "Season 1"), ("se9", "Season 2"), ("se10", "Season 3")],
     "s5": [("se11", "Season 1")],
     "s6": [("se12", "Season 1"), ("se13", "Season 2")],
+    "s7": [("se14", "Season 1")],
 }
 
 EPISODE_TITLES = {
@@ -206,6 +216,7 @@ EPISODE_TITLES = {
     "s4": ["Secrets", "Lies", "Past and Present"],
     "s5": ["Wheel of Fire"],
     "s6": ["Pilot", "Traces to Nowhere"],
+    "s7": ["Yogurt Shop", "The Claw"],
 }
 
 def episodes(series):
@@ -1384,7 +1395,13 @@ class Handler(BaseHTTPRequestHandler):
             hits = [x for x in MOVIES + SERIES if term in x["Name"].lower()]
             if not term:
                 hits = MOVIES + SERIES
-            return self.send_json({"Items": uds(hits[:24]), "TotalRecordCount": len(hits)})
+            try:
+                limit = int((query.get("Limit") or ["0"])[0])
+            except ValueError:
+                limit = 0
+            if limit > 0:
+                hits = hits[:limit]
+            return self.send_json({"Items": uds(hits), "TotalRecordCount": len(hits)})
         m = re.match(r"^/MediaSegments/([^/]+)$", path)
         if m:
             return self.send_segments(m.group(1))
