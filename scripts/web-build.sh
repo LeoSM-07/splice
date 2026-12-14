@@ -170,7 +170,8 @@ cat > "$out/index.html" <<'HTML'
     #status { position: fixed; inset: 0; z-index: 1000; display: flex; align-items: center; justify-content: center; box-sizing: border-box; padding: 32px 24px; background: #080808; color: #e8e8e8; font: 15px/1.5 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; overflow: auto; }
     #status .loading { color: #999; }
     #status .screen { width: 100%; max-width: 460px; display: flex; flex-direction: column; align-items: center; gap: 10px; text-align: center; }
-    #status .logo { width: 52px; height: 52px; margin-bottom: 8px; border-radius: 14px; border: 1px solid #2a2a2a; background: #141414; color: #f4f4f4; font: 600 25px/1 system-ui, sans-serif; display: flex; align-items: center; justify-content: center; }
+    #status .logo { width: 64px; height: 64px; margin-bottom: 4px; flex: none; }
+    #status .logo svg { display: block; width: 100%; height: 100%; }
     #status h1 { margin: 0; color: #f4f4f4; font-size: 22px; font-weight: 600; line-height: 1.25; letter-spacing: -0.01em; }
     #status .lead { margin: 0; color: #a3a3a3; }
     #status .support { width: 100%; margin-top: 10px; padding: 14px 16px; box-sizing: border-box; border: 1px solid #242424; border-radius: 12px; background: #101010; color: #cfcfcf; font-size: 14px; }
@@ -186,6 +187,45 @@ cat > "$out/index.html" <<'HTML'
     :focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
 </style>
 <main id="status" aria-live="polite"><span class="loading">Loading Splice…</span></main>
+<template id="logo-mark">
+<!-- Splice app mark, cropped as in web/og/favicon.svg (source: macos/AppIcon.svg). Inline so it
+     renders before any asset request can resolve. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="100 100 824 824" aria-hidden="true">
+<defs>
+    <linearGradient id="logo-slab" x1="0" y1="100" x2="0" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#2A2A2A"/>
+      <stop offset="1" stop-color="#121212"/>
+    </linearGradient>
+    <linearGradient id="logo-rim" x1="0" y1="100" x2="0" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.16"/>
+      <stop offset="0.5" stop-color="#FFFFFF" stop-opacity="0.03"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0.06"/>
+    </linearGradient>
+    <linearGradient id="logo-back" x1="0" y1="232" x2="0" y2="736" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#6A6A6A"/>
+      <stop offset="1" stop-color="#3E3E3E"/>
+    </linearGradient>
+    <linearGradient id="logo-front" x1="0" y1="288" x2="0" y2="792" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#F2F2F2"/>
+      <stop offset="1" stop-color="#ABABAB"/>
+    </linearGradient>
+    <linearGradient id="logo-edge" x1="0" y1="288" x2="0" y2="792" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.9"/>
+      <stop offset="0.25" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="logo-play" x1="0" y1="437" x2="0" y2="643" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#5CACFF"/>
+      <stop offset="1" stop-color="#2F7FE3"/>
+    </linearGradient>
+</defs>
+<rect x="100" y="100" width="824" height="824" rx="185" fill="url(#logo-slab)"/>
+<rect x="101.5" y="101.5" width="821" height="821" rx="183.5" fill="none" stroke="url(#logo-rim)" stroke-width="3"/>
+<rect x="360" y="232" width="360" height="504" rx="52" fill="url(#logo-back)"/>
+<rect x="304" y="288" width="360" height="504" rx="52" fill="url(#logo-front)" stroke="#161616" stroke-width="16"/>
+<rect x="313.5" y="297.5" width="341" height="485" rx="42.5" fill="none" stroke="url(#logo-edge)" stroke-width="3"/>
+<path d="M446 455 L446 625 L566 540 Z" fill="url(#logo-play)" stroke="url(#logo-play)" stroke-width="36" stroke-linejoin="round"/>
+</svg>
+</template>
 <script type="module">
 if (new URLSearchParams(location.search).has('automation')) globalThis.RUNE_AUTOMATION = true;
 
@@ -202,8 +242,9 @@ function screen(title, message) {
     if (!status.isConnected) document.body.append(status);
     status.replaceChildren();
     const root = node('section', 'screen');
-    const logo = node('div', 'logo', 'S');
+    const logo = node('div', 'logo');
     logo.setAttribute('aria-hidden', 'true');
+    logo.append(document.querySelector('#logo-mark').content.cloneNode(true));
     root.append(logo, node('h1', '', title), node('p', 'lead', message));
     status.append(root);
     return root;
