@@ -65,6 +65,9 @@ pub struct Snapshot {
     pub muted: bool,
     pub speed: f64,
     pub buffering: bool,
+    /// Seconds of the contiguous demuxer-cache range ahead of `time` (0 when nothing is cached
+    /// ahead): how far the seek bar's buffer segment reaches past the playhead.
+    pub buffered: f64,
     pub tracks: Vec<Track>,
     pub loaded: bool,
     /// The current video carries HDR10/HLG metadata (played tone-mapped into the SDR surface).
@@ -142,7 +145,7 @@ impl Player {
         let rc = unsafe { mpv_initialize(raw) };
         if rc < 0 { unsafe { mpv_terminate_destroy(raw) }; return Err(format!("mpv: {}", error(rc))); }
 
-        for name in ["time-pos", "duration", "pause", "volume", "mute", "speed", "track-list", "paused-for-cache", "seeking", "video-params/hdr"] {
+        for name in ["time-pos", "duration", "pause", "volume", "mute", "speed", "track-list", "paused-for-cache", "seeking", "demuxer-cache-state", "video-params/hdr"] {
             unsafe { mpv_observe_property(raw, 0, cstr(name).as_ptr(), MPV_FORMAT_NONE) };
         }
 
@@ -209,17 +212,50 @@ fn get(mpv: &Handle, name: &str) -> Option<String> {
     Some(s)
 }
 
+/// One `seekable-ranges` entry of mpv's `demuxer-cache-state`: a region of the demuxer cache that
+/// can be read (and cached-seeking into) at once.
+#[derive(Deserialize)]
+struct SeekableRange {
+    start: f64,
+    end: f64,
+}
+
+#[derive(Deserialize)]
+struct CacheState {
+    #[serde(default, rename = "seekable-ranges")]
+    ranges: Vec<SeekableRange>,
+}
+
+/// How many seconds the demuxer cache holds *contiguously* ahead of `time`: the end of the
+/// seekable range the playhead is in, past `time`. mpv may keep several ranges after seeking
+/// around, so the range is picked rather than taking the furthest buffered timestamp (which
+/// would span the gaps between them).
+fn buffered_ahead(mpv: &Handle, time: f64) -> f64 {
+    let Some(state) = get(mpv, "demuxer-cache-state").and_then(|j| serde_json::from_str::<CacheState>(&j).ok()) else {
+        return 0.0;
+    };
+    // The reader may start a hair after the resume point: a quarter second of slack counts as
+    // "at the playhead", while a stale range behind it does not.
+    let end = state.ranges.into_iter()
+        .filter(|r| r.start <= time + 0.25 && r.end > time)
+        .map(|r| r.end)
+        .reduce(f64::max);
+    end.map_or(0.0, |end| (end - time).max(0.0))
+}
+
 fn snapshot(mpv: &Handle) -> Snapshot {
     let num = |k: &str| get(mpv, k).and_then(|v| v.parse::<f64>().ok());
     let flag = |k: &str| get(mpv, k).is_some_and(|v| v == "yes");
+    let time = num("time-pos").unwrap_or(0.0);
     Snapshot {
-        time: num("time-pos").unwrap_or(0.0),
+        time,
         duration: num("duration").unwrap_or(0.0),
         paused: flag("pause"),
         volume: num("volume").unwrap_or(100.0),
         muted: flag("mute"),
         speed: num("speed").unwrap_or(1.0),
         buffering: flag("paused-for-cache") || flag("seeking"),
+        buffered: buffered_ahead(mpv, time),
         tracks: get(mpv, "track-list").and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default(),
         loaded: num("duration").is_some(),
         hdr: flag("video-params/hdr"),

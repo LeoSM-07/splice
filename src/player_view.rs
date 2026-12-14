@@ -94,6 +94,8 @@ pub fn player(s: &State, p: &Playing, lead: f32, ui: &Ui) -> El {
         stage = stage.child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().child(spinner()));
     }
     if visible { stage = stage.child(top_bar(p, lead)).child(bottom_bar(s, p)); }
+    // The speed key's announcement stays up whatever the chrome is doing, above the bars.
+    if let Some((speed, _)) = p.speed_notice { stage = stage.child(speed_pill(speed)); }
 
     // The queue: always mounted while there is one, so opening and closing spring its width
     // (the video and the control bar give way beside it).
@@ -112,6 +114,20 @@ fn top_bar(p: &Playing, lead: f32) -> El {
         .child(col().gap(2.0).shrink().min_w(0.0)
             .child(text(p.title.as_str()).font(TITLE).color(white(1.0)).truncate())
             .child(text(p.subtitle.as_str()).font(SMALL).color(white(0.7)).truncate()))
+}
+
+/// The speed key's pill ("1.25×") in the video's top-left corner: small, translucent, and below
+/// the bar so it can sit beside the chrome rather than under the Back button. Mounted only while
+/// `speed_notice` is fresh, so its opacity transition fades it in on a press and out when it
+/// expires.
+fn speed_pill(speed: f64) -> El {
+    let label = format!("{}×", trim(speed));
+    let fade = SpringPair::new(Spring::new(0.16, 0.0), Spring::new(0.16, 0.0));
+    row().key("player/speed").role("status").label(format!("Speed {label}"))
+        .pin(Some(16.0), Some(80.0), None, None).h(26.0).px(10.0).items_center().radius(13.0)
+        .fill(black(0.55)).inert()
+        .transition(Transition::opacity().springs(fade))
+        .child(text(label).font(TINY).color(white(0.92)).a11y_hidden())
 }
 
 fn bottom_bar(s: &State, p: &Playing) -> El {
@@ -195,12 +211,20 @@ fn bottom_bar(s: &State, p: &Playing) -> El {
 fn seek_bar(s: &State, p: &Playing) -> El {
     let dur = p.snap.duration;
     let frac = if dur > 0.0 { (p.position() / dur).clamp(0.0, 1.0) as f32 } else { 0.0 };
+    // The contiguous run mpv has buffered past the playhead, as a width: a quiet grey segment
+    // between the track and the played part, never reaching past the end of the bar.
+    let buffered = if dur > 0.0 { (p.snap.buffered / dur).clamp(0.0, 1.0 - frac as f64) as f32 } else { 0.0 };
     let active = p.drag.is_some() || p.hover.is_some();
     let thick = if active { 6.0 } else { 4.0 };
+    // The buffer sits behind the played part (drawn first), clipped to the track's rounding.
+    let mut track = el().w_full().h(thick).radius(thick / 2.0).fill(white(0.25)).clip_rounded(thick / 2.0);
+    if buffered > 0.0 {
+        track = track.child(el().absolute_frac(frac, 0.0).w_frac(buffered).h_full().fill(white(0.42)).inert());
+    }
+    track = track.child(el().h_full().w_frac(frac).radius(thick / 2.0).fill(white(0.95)));
     let mut bar = el().key("player/seek").grow(1.0).min_w(0.0).h(22.0).items_center().cursor(Cursor::Pointer)
         .role("slider").label("Seek")
-        .child(el().w_full().h(thick).radius(thick / 2.0).fill(white(0.25))
-            .child(el().h_full().w_frac(frac).radius(thick / 2.0).fill(white(0.95))))
+        .child(track)
         .on_pointer_move_local(|s: &mut State, ev: rune::PointerEvent, tx: &mut Tx| {
             tx.instant();
             pb::hover_seek(s, Some((ev.x, ev.w)));
