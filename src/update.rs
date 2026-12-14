@@ -889,6 +889,14 @@ mod tests {
     }
 
     #[test]
+    fn the_dev_edition_has_no_updater() {
+        if crate::edition::DEV {
+            assert!(!enabled());
+            assert!(config().is_err());
+        }
+    }
+
+    #[test]
     fn the_rfc_8032_signature_verifies() {
         // RFC 8032 §7.1 test 1: an empty message, its public key and signature.
         let key = hex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a");

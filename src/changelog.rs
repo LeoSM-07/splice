@@ -194,6 +194,11 @@ mod tests {
     }
 
     #[test]
+    fn dev_builds_do_not_open_the_sheet_by_themselves() {
+        if crate::edition::DEV { assert!(launch().is_none()); }
+    }
+
+    #[test]
     fn versions_order_like_semver() {
         let v = |s| version(s).unwrap();
         assert!(v("0.3.0") > v("0.2.1"));

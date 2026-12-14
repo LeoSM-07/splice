@@ -32,6 +32,12 @@ TOOLCHAIN=${SPLICE_RUST_TOOLCHAIN:-$HOME/.rustup/toolchains/1.99.1-aarch64-apple
 now() { perl -MTime::HiRes=time -e 'printf "%.0f\n", time*1000'; }
 fmt() { awk -v ms="$1" 'BEGIN { printf "%.1fs", ms / 1000 }'; }
 
+# Fail before an expensive build when the laptop is asleep or off the mesh.
+if ! "$MESH" exec "$REMOTE" true >/dev/null 2>&1; then
+  echo "error: $REMOTE is not reachable over the mesh (is it awake?)" >&2
+  exit 1
+fi
+
 echo "Splice Dev · worktree $TREE"
 START=$(now)
 
