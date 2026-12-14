@@ -20,6 +20,7 @@ mod account;
 mod browse;
 mod detail;
 pub(crate) mod host;
+pub(crate) mod perf;
 pub mod player;
 mod sheet;
 mod setup;
@@ -222,12 +223,13 @@ pub fn select_tab(s: &mut State, tab: Tab, tx: &mut Tx) {
 pub fn run() {
     let spec = AppSpec::<State> {
         min_size: Some((320.0, 480.0)),
-        poll: Some(crate::poll),
+        poll: Some(poll),
         setup: Some(|s, waker| {
             s.waker = Some(waker.clone());
             s.search.set_waker(waker.clone());
             s.image_cache(Some(waker));
             s.start_image_pool();
+            perf::init();
             #[cfg(not(target_arch = "wasm32"))]
             std::thread::spawn(crate::cache::trim_images);
         }),
@@ -269,6 +271,12 @@ pub fn run() {
             if ev.is_commit() { back(s, tx); true } else { false }
         })
         .run();
+}
+
+/// The shared `poll`, then the dev-only scroll probe (`perf.rs`) when it was asked for.
+fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    let changed = crate::poll(s, now, tx);
+    perf::tick(s, now, tx) || changed
 }
 
 /// Debug-only start positions for simulator screenshots and manual UI work. Launch with e.g.

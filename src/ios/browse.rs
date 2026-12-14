@@ -91,6 +91,7 @@ pub fn library(s: &State, u: &ui::Frame, tab: BrowseTab) -> El {
     if let Some(id) = lib_id {
         scroll = scroll.on_scroll_tail_gap(600.0, move |s: &mut State, far| crate::near_end(s, id.clone(), !far));
     }
+    if tab == BrowseTab::Movies && super::perf::active() { scroll = scroll.on_scroll_offset(super::perf::observe); }
     scroll
 }
 
