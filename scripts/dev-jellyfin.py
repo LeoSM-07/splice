@@ -28,6 +28,7 @@ import argparse
 import base64
 import colorsys
 import hashlib
+import ipaddress
 import json
 import os
 import random
@@ -1157,6 +1158,8 @@ def playback_info(item_id, body):
           f"audio={source.get('DefaultAudioStreamIndex')} sub={source.get('DefaultSubtitleStreamIndex')}", flush=True)
     return {"MediaSources": [source], "PlaySessionId": session}
 
+MAX_BODY_BYTES = 100 * 1024 * 1024
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -1169,7 +1172,18 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Methods", "GET, HEAD, POST, DELETE, OPTIONS")
 
     def body(self):
-        n = int(self.headers.get("Content-Length") or 0)
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = -1
+        if n < 0:
+            self.close_connection = True
+            self.send_json({"error": "invalid Content-Length"}, 400)
+            return None
+        if n > MAX_BODY_BYTES:
+            self.close_connection = True
+            self.send_json({"error": "request body too large"}, 413)
+            return None
         return self.rfile.read(n) if n else b""
 
     def send_json(self, value, status=200):
@@ -1285,7 +1299,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_empty(404)
 
     def do_DELETE(self):
-        self.body()
+        if self.body() is None:
+            return
         parsed = urlparse(self.path)
         if parsed.path.lower() == "/videos/activeencodings":
             print(f"stop encoding {parsed.query}", flush=True)
@@ -1304,6 +1319,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         path = urlparse(self.path).path
         raw = self.body()
+        if raw is None:
+            return
         try:
             body = json.loads(raw) if raw else {}
         except ValueError:
@@ -1538,6 +1555,13 @@ if __name__ == "__main__":
     MEDIA = args.media
     SIZE_SCALE = args.scale_sizes
     make_media(MEDIA)
+    try:
+        loopback = ipaddress.ip_address(args.bind).is_loopback
+    except ValueError:
+        loopback = args.bind.lower() == "localhost"
+    if not loopback:
+        print(f"WARNING: binding to {args.bind} exposes the unauthenticated dev server on the network",
+              file=sys.stderr, flush=True)
     print(f"Splice dev Jellyfin on http://{args.bind}:{args.port} (any username/password); media in {MEDIA}",
           flush=True)
     # The apps open many connections at once (images, then a player's ranges); the default
