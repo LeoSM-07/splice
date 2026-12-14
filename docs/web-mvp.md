@@ -35,8 +35,9 @@ answered; the player and the hosting/CORS story are not.
   `player_api.rs`, `player_icons.rs`) is compiled out of the wasm; the code is untouched for
   macOS.
 - **Downloads.** The Downloads page shows an empty state saying downloads aren't available on
-  the web yet; the download buttons on movie/season pages are hidden. `downloads_web.rs` keeps
-  the data types the browse UI refers to and makes every operation a no-op.
+  the web yet; the movie and season download controls are hidden (an episode's download button
+  stays as a notice). `downloads_web.rs` keeps the data types the browse UI refers to and makes
+  every operation a no-op.
 - **Offline mode.** Suppressed: `set_offline` is a no-op, so the app never enters the
   Downloads-only offline shell. Errors surface as the normal retry states.
 - **Update checks.** Disabled: `update_web.rs` reports “Not available on the web” and the palette

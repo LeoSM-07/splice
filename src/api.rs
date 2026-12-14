@@ -9,19 +9,19 @@ use std::path::{Path, PathBuf};
 const CLIENT: &str = "Splice";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// An environment variable, falling back to its pre-rename name.
-pub(crate) fn env_var(name: &str, old: &str) -> Option<String> {
-    std::env::var(name).ok().or_else(|| std::env::var(old).ok())
+/// An environment variable as a string.
+pub(crate) fn env_var(name: &str) -> Option<String> {
+    std::env::var(name).ok()
 }
 
-/// An environment variable read as a flag/OS string, falling back to its pre-rename name.
-pub(crate) fn env_os(name: &str, old: &str) -> Option<std::ffi::OsString> {
-    std::env::var_os(name).or_else(|| std::env::var_os(old))
+/// An environment variable read as a flag/OS string.
+pub(crate) fn env_os(name: &str) -> Option<std::ffi::OsString> {
+    std::env::var_os(name)
 }
 
 /// Page size for library grids (`SPLICE_PAGE` overrides, for testing paging).
 pub fn page() -> usize {
-    env_var("SPLICE_PAGE", "PLAYA_PAGE").and_then(|v| v.parse().ok()).unwrap_or(100)
+    env_var("SPLICE_PAGE").and_then(|v| v.parse().ok()).unwrap_or(100)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -698,22 +698,24 @@ fn new_device_id() -> String {
 
 // ── Saved session ──────────────────────────────────────────────────────────────────────
 
-/// The app's support directory (`SPLICE_HOME` overrides it; the old `PLAYA_RUNE_HOME` still works).
-/// An install from before the rename is moved from `playa-rune` on first use. Unused on the web,
+/// The pre-rename support directory, moved on first use so installs keep their data.
+#[cfg(not(target_arch = "wasm32"))]
+const LEGACY_SUPPORT_DIR: &str = "playa-rune";
+
+/// The app's support directory (`SPLICE_HOME` overrides it).
+/// An install from before the rename is moved into place on first use. Unused on the web,
 /// where `store` keeps the same blobs in `localStorage`.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn support_dir() -> PathBuf {
     static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     DIR.get_or_init(|| {
-        if let Some(dir) = std::env::var_os("SPLICE_HOME")
-            .or_else(|| std::env::var_os("PLAYA_RUNE_HOME"))
-        {
+        if let Some(dir) = std::env::var_os("SPLICE_HOME") {
             return PathBuf::from(dir);
         }
         let support = PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
             .join("Library/Application Support");
         let dir = support.join("Splice");
-        migrate_dir(&support.join("playa-rune"), &dir);
+        migrate_dir(&support.join(LEGACY_SUPPORT_DIR), &dir);
         dir
     }).clone()
 }
@@ -774,7 +776,7 @@ mod tests {
     #[test]
     fn the_old_support_directory_moves_or_merges() {
         let root = scratch("migrate");
-        let old = root.join("playa-rune");
+        let old = root.join(LEGACY_SUPPORT_DIR);
         let new = root.join("Splice");
         std::fs::create_dir_all(old.join("cache")).unwrap();
         std::fs::write(old.join("profiles.json"), b"old").unwrap();
@@ -786,7 +788,7 @@ mod tests {
         assert_eq!(std::fs::read(new.join("cache").join("entry")).unwrap(), b"cache");
 
         // A new directory that already exists keeps its files and gains the old ones it lacks.
-        let old = root.join("playa-rune-2");
+        let old = root.join(format!("{LEGACY_SUPPORT_DIR}-2"));
         let new = root.join("Splice-2");
         std::fs::create_dir_all(&old).unwrap();
         std::fs::write(old.join("profiles.json"), b"old").unwrap();
