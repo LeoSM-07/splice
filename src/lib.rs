@@ -2,6 +2,7 @@ mod api;
 #[cfg(not(target_os = "ios"))]
 mod audio_modes;
 mod cache;
+mod capture;
 mod card_menu;
 mod changelog;
 mod dialog_modal;
@@ -686,7 +687,9 @@ impl State {
     fn want_urls(&mut self, urls: Vec<String>, _hero: bool) {
         if !self.sync { return; }
         for url in urls {
-            if self.images.contains_key(&url) || self.image_states.contains_key(&url) { continue; }
+            // Only a finished load counts: a hover's prefetch merely queues its URLs (the
+            // scheduler that would fetch them doesn't run inline), and they must still load here.
+            if self.images.contains_key(&url) || matches!(self.image_states.get(&url), Some(images::ImgState::Done | images::ImgState::Failed)) { continue; }
             let bytes = cache::image_get(&url).or_else(|| downloaded_art(&url)).or_else(|| {
                 let b = api::bytes(&url).ok()?;
                 cache::image_put(&url, &b);
@@ -2257,6 +2260,7 @@ fn scene_session(s: &mut State) {
     s.user_in = TextEdit::new("leo");
     s.pass_in = TextEdit::new("pw");
     sign_in(s);
+    capture::preload(s);
 }
 
 fn run_app() {

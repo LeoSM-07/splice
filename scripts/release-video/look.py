@@ -34,44 +34,70 @@ def background():
     return np.clip(img, 0, 255).astype(np.float32) / 255.0
 
 
-def rounded_mask(w, h, r, ss=4):
-    """An anti-aliased rounded-rectangle coverage mask (float32 0..1), supersampled."""
-    m = Image.new("L", (w * ss, h * ss), 0)
-    ImageDraw.Draw(m).rounded_rectangle((0, 0, w * ss - 1, h * ss - 1), radius=r * ss, fill=255)
-    m = m.resize((w, h), Image.Resampling.LANCZOS)
-    return np.asarray(m, dtype=np.float32) / 255.0
-
-
-def shadow(mask, pad, drops):
-    """Soft drop shadows under `mask` (padded by `pad` px on every side), as (alpha) float32."""
-    h, w = mask.shape
-    canvas = np.zeros((h + 2 * pad, w + 2 * pad), np.float32)
-    out = np.zeros_like(canvas)
-    for d in drops:
-        c = canvas.copy()
-        y = int(round(d["y"]))
-        c[pad + y:pad + y + h, pad:pad + w] = mask
-        sigma = max(d["blur"] / 2.0, 0.5)
-        c = cv2.GaussianBlur(c, (0, 0), sigma)
-        out = 1 - (1 - out) * (1 - c * d["alpha"])
+def rrect_coverage(w, h, r, pad=0, expand=0.0, dy=0.0, ss=4):
+    """Coverage (float32 0..1) of the rounded rectangle (0, 0, w, h) with corner radius `r`,
+    grown by `expand` px on every side (radius r + expand, as a spread shadow grows) and moved
+    down `dy`, on a canvas padded by `pad`. Every shape a card draws (fill, ring, highlight) comes
+    from this one path: a signed distance sampled ss x ss per pixel and box-filtered."""
+    cw, ch = w + 2 * pad, h + 2 * pad
+    hx, hy, rr = w / 2 + expand, h / 2 + expand, r + expand
+    cx, cy = pad + w / 2, pad + h / 2 + dy
+    off = (np.arange(ss, dtype=np.float32) + 0.5) / ss
+    xs = (np.arange(cw, dtype=np.float32)[:, None] + off[None, :]).reshape(-1)
+    qx = np.abs(xs - cx) - hx + rr
+    out = np.empty((ch, cw), np.float32)
+    step = 64
+    for y0 in range(0, ch, step):
+        y1 = min(ch, y0 + step)
+        ys = (np.arange(y0, y1, dtype=np.float32)[:, None] + off[None, :]).reshape(-1)
+        qy = np.abs(ys - cy) - hy + rr
+        ox, oy = np.maximum(qx[None, :], 0), np.maximum(qy[:, None], 0)
+        d = np.sqrt(ox * ox + oy * oy) + np.minimum(np.maximum(qx[None, :], qy[:, None]), 0) - rr
+        cov = np.clip(0.5 - d * ss, 0, 1)
+        out[y0:y1] = cov.reshape(y1 - y0, ss, cw, ss).mean(axis=(1, 3))
     return out
 
 
+def blurred(cov, sigma):
+    return cv2.GaussianBlur(cov, (0, 0), sigma) if sigma > 0 else cov
+
+
+def elevation(w, h, r, pad, unit, drops, ring=True, highlight=True):
+    """The popover surface's elevation around a w x h card (px), `unit` px per point:
+    (shadow alpha, ring alpha, highlight alpha, fill coverage), each padded by `pad`.
+
+    popover.rs `menu_elevation(dark)`: two soft black drops, a half-point white ring (a spread
+    shadow, so it follows the card's own path grown by half a point) and a half-point white top
+    highlight (the shape lifted half a point, showing only above the top edge and thinning out
+    around the corners)."""
+    fill = rrect_coverage(w, h, r, pad)
+    sh = np.zeros_like(fill)
+    for d in drops:
+        c = blurred(rrect_coverage(w, h, r, pad, dy=d["y"] * unit), d["blur"] / 2 * unit)
+        sh = 1 - (1 - sh) * (1 - c * d["alpha"])
+    ring_a = np.zeros_like(fill)
+    if ring:
+        grown = rrect_coverage(w, h, r, pad, expand=theme.RING["spread"] * unit)
+        ring_a = np.clip(grown - fill, 0, 1) * theme.RING["alpha"]
+    hi = np.zeros_like(fill)
+    if highlight:
+        lifted = rrect_coverage(w, h, r, pad, dy=theme.TOP_HIGHLIGHT["y"] * unit)
+        hi = np.clip(lifted - np.maximum(fill, grown if ring else fill), 0, 1) * theme.TOP_HIGHLIGHT["alpha"]
+    return sh, ring_a, hi, fill
+
+
 @functools.lru_cache(maxsize=None)
-def window_layers(fw, fh, radius_px, ring_px):
-    """For an app frame fw x fh px: its corner mask, the ring (alpha), and the shadow (alpha,
-    padded by PAD px). Drawn once at the frame's own resolution; shots warp them with it."""
-    pad = 160
-    mask = rounded_mask(fw, fh, radius_px)
-    # The hairline ring: popover.rs's half-point white ring, here around the window.
-    inner = cv2.erode((mask > 0.5).astype(np.uint8), np.ones((3, 3), np.uint8), iterations=max(1, int(ring_px)))
-    ring = np.clip(mask - cv2.GaussianBlur(inner.astype(np.float32), (0, 0), 0.6), 0, 1)
-    # The floating elevation's two drops, scaled up for a window (points -> px at 2x, x3),
-    # plus a wide ambient one so the window lifts off the near-black background.
-    drops = [dict(y=e["y"] * 6, blur=e["blur"] * 6, alpha=e["alpha"]) for e in theme.ELEVATION]
-    drops.append(dict(y=40, blur=140, alpha=0.55))
-    sh = shadow(mask, pad, drops)
-    return mask, ring, sh, pad
+def window_layers(fw, fh, radius_px):
+    """For an app frame fw x fh px (2 px a point): its corner coverage, ring + highlight (white
+    alpha) and shadow (black alpha), padded by PAD px. Drawn once at the frame's resolution;
+    shots warp them with the frame."""
+    pad = 200
+    # The floating elevation's drops, scaled up x3 for a window, plus a wide ambient one so the
+    # window lifts off the near-black background.
+    drops = [dict(y=e["y"] * 3, blur=e["blur"] * 3, alpha=e["alpha"]) for e in theme.ELEVATION]
+    drops.append(dict(y=12, blur=60, alpha=0.5))
+    sh, ring, hi, fill = elevation(fw, fh, radius_px, pad, 2.0, drops)
+    return fill, ring + hi, sh, pad
 
 
 LIGHTS = [((23.0, 26.0), (0xFF, 0x5F, 0x57), (0xE2, 0x46, 0x3F)),
@@ -116,18 +142,18 @@ def affine(scale, cx, cy, fw, fh):
 def composite_window(out, frame, m, opacity=1.0, radius_pt=theme.WINDOW_R):
     """Draws `frame` (float32 RGB, app pixels) as a window card onto `out` with matrix `m`."""
     fh, fw = frame.shape[:2]
-    mask, ring, sh, pad = window_layers(fw, fh, int(radius_pt * 2), 1)
-    flags = cv2.INTER_LINEAR
-    # Shadow first (its matrix offset by the padding).
-    ms = m.copy()
-    ms[:, 2] -= (m[:, 0] * pad + m[:, 1] * pad)
-    a = cv2.warpAffine(sh, ms, (W, H), flags=flags, borderValue=0)[..., None] * opacity
+    fill, white, sh, pad = window_layers(fw, fh, int(radius_pt * 2))
+    lin = cv2.INTER_LINEAR
+    # The padded layers' matrix: the same transform, starting `pad` px earlier.
+    mp = m.copy()
+    mp[:, 2] -= (m[:, 0] * pad + m[:, 1] * pad)
+    a = cv2.warpAffine(sh, mp, (W, H), flags=lin, borderValue=0)[..., None] * opacity
     out *= (1 - a)
-    cov = cv2.warpAffine(mask, m, (W, H), flags=flags, borderValue=0)[..., None] * opacity
-    img = cv2.warpAffine(frame, m, (W, H), flags=cv2.INTER_CUBIC if m[0, 0] > 0.999 else flags, borderMode=cv2.BORDER_REPLICATE)
+    wa = cv2.warpAffine(white, mp, (W, H), flags=lin, borderValue=0)[..., None] * opacity
+    out[:] = out * (1 - wa) + wa
+    cov = cv2.warpAffine(fill, mp, (W, H), flags=lin, borderValue=0)[..., None] * opacity
+    img = cv2.warpAffine(frame, m, (W, H), flags=cv2.INTER_CUBIC if m[0, 0] > 0.999 else lin, borderMode=cv2.BORDER_REPLICATE)
     out[:] = out * (1 - cov) + img * cov
-    rg = cv2.warpAffine(ring, m, (W, H), flags=flags, borderValue=0)[..., None] * opacity * theme.RING["alpha"]
-    out[:] = out * (1 - rg) + rg
     return out
 
 
@@ -156,48 +182,42 @@ def draw_text(d, xy, s, weight, size, fill, tracking=0.0):
 
 
 @functools.lru_cache(maxsize=None)
-def caption_card(title, sub):
-    """A caption on the menu surface: #242424, 6 pt corners scaled to video size, the ring and
-    the floating elevation. Returns an RGBA float32 sprite (with its shadow) and its anchor pad."""
+def caption_card(title, sub, unit=2.5):
+    """A caption on the menu surface (#242424, popover.rs): its corners, ring, top highlight and
+    floating elevation at `unit` px a point. Returns a premultiplied RGBA float32 sprite."""
     tsize, ssize = 36, 30
     gap = 22
     pad_x, h = 40, 92
     tw = text_width(title, 600, tsize, -0.01)
     sw = text_width(sub, 400, ssize, -0.005) if sub else 0
     w = int(math.ceil(pad_x * 2 + tw + (gap + sw if sub else 0)))
-    r = int(theme.SURFACE_R * 2 * 2.5)  # 6 pt at 2x, x2.5 for a card this size: 30 px
-    ss = 3
-    card = Image.new("RGBA", (w * ss, h * ss), (0, 0, 0, 0))
-    d = ImageDraw.Draw(card)
-    d.rounded_rectangle((0, 0, w * ss - 1, h * ss - 1), radius=r * ss, fill=theme.SURFACE + (255,))
-    card = card.resize((w, h), Image.Resampling.LANCZOS)
-    d = ImageDraw.Draw(card)
-    base = h / 2
+    r = theme.PANEL_R * unit
+    pad = 60
+    drops = [dict(y=e["y"], blur=e["blur"], alpha=e["alpha"]) for e in theme.ELEVATION]
+    sh, ring, hi, fill = elevation(w, h, r, pad, unit, drops)
+    # Text, drawn on the card's own pixels.
+    txt = Image.new("RGBA", (w + 2 * pad, h + 2 * pad), (0, 0, 0, 0))
+    d = ImageDraw.Draw(txt)
+    base = pad + h / 2
     f1, f2 = _font(600, tsize), _font(400, ssize)
     a1, d1 = f1.getmetrics()
-    draw_text(d, (pad_x, base - (a1 + d1) / 2 + 1), title, 600, tsize, theme.SURFACE_TEXT + (255,), -0.01)
+    draw_text(d, (pad + pad_x, base - (a1 + d1) / 2 + 1), title, 600, tsize, theme.SURFACE_TEXT + (255,), -0.01)
     if sub:
         a2, d2 = f2.getmetrics()
-        draw_text(d, (pad_x + tw + gap, base - (a2 + d2) / 2 + 1), sub, 400, ssize, theme.TEXT_SECONDARY + (255,), -0.005)
-    arr = np.asarray(card, dtype=np.float32) / 255.0
-    mask = arr[..., 3].copy()
-    pad = 60
-    drops = [dict(y=e["y"] * 2, blur=e["blur"] * 2, alpha=e["alpha"]) for e in theme.ELEVATION]
-    sh = shadow(mask, pad, drops)
-    inner = cv2.erode((mask > 0.5).astype(np.uint8), np.ones((3, 3), np.uint8), iterations=1)
-    ring = np.clip(mask - cv2.GaussianBlur(inner.astype(np.float32), (0, 0), 0.6), 0, 1) * theme.RING["alpha"]
-    # Compose: shadow, card, ring, into one premultiplied RGBA sprite.
-    H2, W2 = h + 2 * pad, w + 2 * pad
-    rgb_ = np.zeros((H2, W2, 3), np.float32)
-    alpha = sh.copy()
-    ca = arr[..., 3:4]
-    region = (slice(pad, pad + h), slice(pad, pad + w))
-    rgb_[region] = rgb_[region] * (1 - ca) + arr[..., :3] * ca
-    alpha[region] = alpha[region] * (1 - mask) + mask
-    rg = ring[..., None]
-    rgb_[region] = rgb_[region] * (1 - rg) + rg
-    alpha[region] = np.maximum(alpha[region], ring)
-    return np.dstack([rgb_, alpha]), (W2, H2)
+        draw_text(d, (pad + pad_x + tw + gap, base - (a2 + d2) / 2 + 1), sub, 400, ssize, theme.TEXT_SECONDARY + (255,), -0.005)
+    t = np.asarray(txt, dtype=np.float32) / 255.0
+    # Premultiplied layers, bottom to top: drops (black), ring + highlight (white), fill, text.
+    white = ring + hi
+    alpha = sh
+    rgb_ = np.zeros(fill.shape + (3,), np.float32)
+    rgb_ = rgb_ * (1 - white[..., None]) + white[..., None]
+    alpha = alpha * (1 - white) + white
+    rgb_ = rgb_ * (1 - fill[..., None]) + rgb(theme.SURFACE)[None, None, :] * fill[..., None]
+    alpha = alpha * (1 - fill) + fill
+    ta = t[..., 3:4]
+    rgb_ = rgb_ * (1 - ta) + t[..., :3] * ta
+    alpha = alpha * (1 - ta[..., 0]) + ta[..., 0]
+    return np.dstack([rgb_, alpha]), (w + 2 * pad, h + 2 * pad)
 
 
 def blit(out, sprite, cx, cy, opacity=1.0, dy=0.0):

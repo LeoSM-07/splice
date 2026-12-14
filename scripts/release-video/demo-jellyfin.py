@@ -42,6 +42,7 @@ LATEST = []      # Recently Added
 RESUME = []      # Continue Watching: ids, most recent first
 NEXT_UP = []     # Next Up: episode ids
 SERVER_NAME = "Living Room"
+USER = {"Id": "u1", "Name": "leo", "PrimaryImageTag": None}
 _LOCK = threading.Lock()
 
 # ── Home, as the video shows it ────────────────────────────────────────────────────────────
@@ -51,7 +52,7 @@ CONTINUE = [
     ("oppenheimer-2023", 0.35), ("shogun-2024-s1e6", 0.55), ("the-last-of-us-2023-s2e2", 0.18),
 ]
 NEXT = [
-    "slow-horses-2022-s1e3", "the-white-lotus-2021-s1e2", "succession-2018-s1e4", "fleabag-2016-s1e2",
+    "slow-horses-2022-s1e3", "modern-family-2009-s3e9", "the-white-lotus-2021-s1e2", "succession-2018-s1e4", "fleabag-2016-s1e2",
     "andor-2022-s1e5", "nathan-for-you-2013-s1e2", "ted-lasso-2020-s1e3", "abbott-elementary-2021-s1e4",
 ]
 RECENT = [
@@ -71,6 +72,8 @@ def tag_for(url):
 
 
 def artwork_path(url):
+    if url.startswith("file:"):
+        return url[5:]
     p = urlparse(url)
     return os.path.join(LIB, "images", p.netloc, p.path.lstrip("/"))
 
@@ -197,6 +200,13 @@ def load(lib_dir):
             eps.append(ep)
         episodes[sid] = eps
 
+    # The demo user's picture: LIBRARY_DIR/avatar.png if you put one there (your own; it is not
+    # part of the repository), else the public-domain portrait fetch-library.py saved.
+    pic = next((os.path.join(lib_dir, n) for n in ("avatar.png", "avatar.jpg") if os.path.exists(os.path.join(lib_dir, n))), None)
+    if pic:
+        url = "file:" + pic
+        IMAGES[("u1", "Primary")] = url
+        USER["PrimaryImageTag"] = TAGS.setdefault(url, tag_for(url))
     dev.MOVIES[:] = movies
     dev.SERIES[:] = series
     dev.SEASONS.clear()
@@ -307,11 +317,19 @@ def render(url, query, kind):
 
 
 class Handler(dev.Handler):
+    def do_POST(self):
+        if urlparse(self.path).path.endswith("/AuthenticateByName"):
+            self.body()
+            return self.send_json({"AccessToken": "dev-token", "ServerId": "dev-server", "User": USER})
+        return super().do_POST()
+
     def do_GET(self):
         parsed = urlparse(self.path)
         path, query = parsed.path, parse_qs(parsed.query)
         if path == "/System/Info/Public":
             return self.send_json({"ServerName": SERVER_NAME, "Version": "10.11.0", "Id": "dev-server"})
+        if path == "/Users/Me":
+            return self.send_json(USER)
         if path == "/Items/Latest":
             return self.send_json(dev.uds([dev.find(i) for i in LATEST]))
         m = re.match(r"^/Items/([^/]+)/Similar$", path)

@@ -64,6 +64,30 @@ SHOWS = [
 ]
 
 
+# The demo user's avatar: Vermeer's "Girl with a Pearl Earring" (public domain, Wikimedia
+# Commons), cropped square around the face.
+AVATAR = ("https://upload.wikimedia.org/wikipedia/commons/thumb/0/0f/1665_Girl_with_a_Pearl_Earring.jpg/"
+          "1280px-1665_Girl_with_a_Pearl_Earring.jpg")
+
+
+def avatar(out):
+    dst = os.path.join(out, "avatar.jpg")
+    if os.path.exists(dst) or not download(out, AVATAR):
+        return
+    try:
+        from PIL import Image
+    except ImportError:
+        print("  Pillow missing: the avatar is the uncropped painting", flush=True)
+        import shutil
+        shutil.copy(file_for(out, AVATAR), dst)
+        return
+    with Image.open(file_for(out, AVATAR)) as im:
+        w, h = im.size
+        side, cx, cy = int(w * 0.62), int(w * 0.47), int(h * 0.45)
+        im = im.convert("RGB").crop((cx - side // 2, cy - side // 2, cx + side // 2, cy + side // 2))
+        im.resize((512, 512), Image.Resampling.LANCZOS).save(dst, quality=92)
+
+
 def slug(title, year):
     s = title.lower().replace("é", "e").replace("ō", "o")
     return re.sub(r"[^a-z0-9]+", "-", s).strip("-") + f"-{year}"
@@ -233,6 +257,7 @@ def main():
         for e in x.get("episodes", []):
             if e.get("still") in missing:
                 e["still"] = None
+    avatar(out)
     with open(os.path.join(out, "library.json"), "w") as f:
         json.dump({"movies": movies, "shows": shows}, f, indent=1, ensure_ascii=False)
     print(f"wrote {os.path.join(out, 'library.json')} ({len(missing)} images missing)")
