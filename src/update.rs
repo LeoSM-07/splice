@@ -161,6 +161,11 @@ impl Updates {
 
 /// Whether the palette offers the check, and why not when it doesn't.
 pub fn config() -> Result<Config, &'static str> {
+    // The dev edition exists to try unmerged work; it must never replace itself with a release.
+    // The bundle also carries no feed or key, so this holds even if a feed is in the environment.
+    if crate::edition::DEV {
+        return Err("updates are off in Splice Dev");
+    }
     let feed = setting(FEED_ENV, "SpliceUpdateFeed")
         .ok_or("no update feed configured")?;
     if !(feed.starts_with("https://") || feed.starts_with("file://")) {
@@ -881,6 +886,14 @@ mod tests {
         assert!(p("1.0.0-beta.10") > p("1.0.0-beta.2"));
         assert!(p("v2.0") == p("2.0.0"));
         assert_eq!(p("0.1.0").unwrap().to_string(), "0.1.0");
+    }
+
+    #[test]
+    fn the_dev_edition_has_no_updater() {
+        if crate::edition::DEV {
+            assert!(!enabled());
+            assert!(config().is_err());
+        }
     }
 
     #[test]

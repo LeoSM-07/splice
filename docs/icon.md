@@ -15,9 +15,26 @@ rounded play triangle in the app's accent blue.
 | `macos/AppIcon.icns` | Committed output; `scripts/bundle-macos.sh` copies it to `Contents/Resources/`. |
 | `macos/AppIcon-1024.png` | Committed 1024 px preview. |
 | `macos/AppIcon.iconset/` | Intermediate PNGs. Git ignores this folder; the render script recreates it. |
+| `macos/AppIcon-dev.svg` | Dev edition master: the same mark on the `#F86815` orange slab. Edit this one. |
+| `macos/AppIcon-dev.icns` | Committed dev output; the dev bundle ships it as `AppIcon.icns`. |
+| `macos/AppIcon-dev-1024.png` | Committed dev preview. |
+| `macos/AppIcon-dev.iconset/` | Intermediate dev PNGs; recreated by `scripts/render-icon.sh dev`. |
 
-After editing the SVG, run `scripts/render-icon.sh` and commit the new `.icns` and preview.
-`Info.plist` points to the icon with `CFBundleIconFile = AppIcon`.
+After editing an SVG, run its render (`scripts/render-icon.sh` or `scripts/render-icon.sh dev`)
+and commit the new `.icns` and preview. `Info.plist` points to the icon with
+`CFBundleIconFile = AppIcon`; the bundle script copies either master to that name, so the dev
+build gets the orange icon without a second plist.
+
+## The dev edition icon
+
+![Splice Dev icon](../macos/AppIcon-dev-1024.png)
+
+Splice Dev uses the release glyph unchanged — the two posters and the blue play — on an orange
+slab, the same treatment as OpenCode's dev icon. The slab gradient is `#FF9442` → **`#F86815`**
+(at 45%) → `#D9560B`; the gap stroke is `#B84307` so it still reads as a gap against warm orange.
+The rim light is stronger than the release icon's to keep the slab's edge on a bright background.
+Nothing else changes, so a dev build is instantly recognisable in the Dock while still reading as
+Splice.
 
 ## Inspiration: Crypt, Hex, opencode
 

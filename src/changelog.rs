@@ -100,8 +100,10 @@ pub fn mark_seen(version: &str) { crate::store::write(KEY, version.as_bytes()); 
 /// The launch check: the releases to show, or `None`. A fresh install (nothing stored) records
 /// the running version and shows nothing; a version newer than the stored one shows the releases
 /// in between. A version bump with no changelog section yet also records the running version, so
-/// the empty sheet never appears.
+/// the empty sheet never appears. Dev builds never open the sheet by themselves: their version
+/// is the same as the release they are cut from, and they are not being updated by the updater.
 pub fn launch() -> Option<Open> {
+    if crate::edition::DEV { return None; }
     let running = current();
     let Some(bytes) = crate::store::read(KEY) else {
         mark_seen(running);
@@ -139,6 +141,10 @@ pub fn dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
     // Children go straight into the dialog's body: its scroll viewport wraps them in a padded
     // column itself, so spacing is per-element (a nested column would not size its content).
     let mut children: Vec<El> = Vec::new();
+    // A dev build says which branch and commit it is, right above the notes.
+    if crate::edition::DEV {
+        children.push(text(crate::edition::build_line()).font(DATE).color(k.c.text_faint).mb(14.0));
+    }
     for (i, section) in open.sections.iter().enumerate() {
         if i > 0 { children.push(el().w_full().h(1.0).fill(k.c.border_muted).mt(18.0).mb(18.0)); }
         let mut head = row().w_full().gap(8.0).items_center().mb(8.0)
@@ -157,7 +163,7 @@ pub fn dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
         .press_on_return(true)
         .on_press(|s: &mut State| dismiss(s))
         .build(k).key("whats-new/continue").autofocus();
-    let mut sheet = Dialog::new("whats-new/dialog", format!("What's new in Splice {newest}"))
+    let mut sheet = Dialog::new("whats-new/dialog", format!("What's new in {} {newest}", crate::edition::DISPLAY_NAME))
         .open(true)
         .width(520.0)
         .fit()
@@ -185,6 +191,11 @@ mod tests {
         assert_eq!(first.date.as_deref(), Some("2026-12-13"));
         assert!(first.items.iter().any(|i| i.contains("signed and notarized")));
         assert!(all.iter().all(|s| !s.items.is_empty()));
+    }
+
+    #[test]
+    fn dev_builds_do_not_open_the_sheet_by_themselves() {
+        if crate::edition::DEV { assert!(launch().is_none()); }
     }
 
     #[test]

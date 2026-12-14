@@ -715,9 +715,19 @@ fn new_device_id() -> String {
 #[cfg(not(target_arch = "wasm32"))]
 const LEGACY_SUPPORT_DIR: &str = "playa-rune";
 
+/// The published app's support directory.
+#[cfg(not(target_arch = "wasm32"))]
+const SUPPORT_DIR: &str = "Splice";
+
+/// The dev build's support directory. A dev build must never write to the release app's data.
+#[cfg(not(target_arch = "wasm32"))]
+const DEV_SUPPORT_DIR: &str = "Splice Dev";
+
 /// The app's support directory (`SPLICE_HOME` overrides it).
-/// An install from before the rename is moved into place on first use. Unused on the web,
-/// where `store` keeps the same blobs in `localStorage`.
+/// An install from before the rename is moved into place on first use. A dev build gets its own
+/// directory, seeded from the release app's `profiles.json` the first time it launches so the
+/// person stays signed in; downloads and caches are not copied. Unused on the web, where `store`
+/// keeps the same blobs in `localStorage`.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn support_dir() -> PathBuf {
     static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
@@ -727,10 +737,43 @@ pub fn support_dir() -> PathBuf {
         }
         let support = PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
             .join("Library/Application Support");
-        let dir = support.join("Splice");
-        migrate_dir(&support.join(LEGACY_SUPPORT_DIR), &dir);
+        let dir = if crate::edition::DEV {
+            let dir = support.join(DEV_SUPPORT_DIR);
+            seed_dev_dir(&support.join(SUPPORT_DIR), &dir);
+            dir
+        } else {
+            let dir = support.join(SUPPORT_DIR);
+            migrate_dir(&support.join(LEGACY_SUPPORT_DIR), &dir);
+            dir
+        };
         dir
     }).clone()
+}
+
+/// First launch of a dev build: copy the files that keep the person signed in from the release
+/// app's directory into the dev one. Only `profiles.json` (and the legacy `session.json`) is
+/// copied; downloads, caches and image blobs stay behind, where they belong. An existing dev
+/// directory is never touched, so a dev build can't be reset by launching an older one.
+#[cfg(not(target_arch = "wasm32"))]
+fn seed_dev_dir(release: &Path, dev: &Path) {
+    if dev.exists() { return; }
+    for name in ["profiles.json", "session.json"] {
+        let Ok(bytes) = std::fs::read(release.join(name)) else { continue };
+        if std::fs::create_dir_all(dev).is_err() { return; }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(dev, std::fs::Permissions::from_mode(0o700));
+        }
+        let dst = dev.join(name);
+        if std::fs::write(&dst, bytes).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
 }
 
 /// Moves the pre-rename support directory into place, or copies what the new one doesn't have
@@ -812,6 +855,31 @@ mod tests {
         migrate_dir(&old, &new);
         assert_eq!(std::fs::read(new.join("profiles.json")).unwrap(), b"new");
         assert_eq!(std::fs::read(new.join("downloads")).unwrap(), b"media");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_dev_directory_is_seeded_with_the_sign_in_only() {
+        let root = scratch("dev-seed");
+        let release = root.join(SUPPORT_DIR);
+        let dev = root.join(DEV_SUPPORT_DIR);
+        std::fs::create_dir_all(release.join("downloads")).unwrap();
+        std::fs::create_dir_all(release.join("images")).unwrap();
+        std::fs::write(release.join("profiles.json"), b"profiles").unwrap();
+        std::fs::write(release.join("session.json"), b"session").unwrap();
+        std::fs::write(release.join("downloads").join("film.mkv"), b"media").unwrap();
+        std::fs::write(release.join("images").join("poster"), b"image").unwrap();
+
+        seed_dev_dir(&release, &dev);
+        assert_eq!(std::fs::read(dev.join("profiles.json")).unwrap(), b"profiles");
+        assert_eq!(std::fs::read(dev.join("session.json")).unwrap(), b"session");
+        assert!(!dev.join("downloads").exists(), "downloads must not be copied");
+        assert!(!dev.join("images").exists(), "caches must not be copied");
+
+        // A dev directory that exists is left alone, even if the release app signs in later.
+        std::fs::write(release.join("profiles.json"), b"newer").unwrap();
+        seed_dev_dir(&release, &dev);
+        assert_eq!(std::fs::read(dev.join("profiles.json")).unwrap(), b"profiles");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -2,6 +2,7 @@ mod api;
 mod cache;
 mod card_menu;
 mod changelog;
+mod edition;
 // Downloads (files on disk, offline playback, the Downloads page) are the macOS app's. The web
 // and iOS builds have none of it: the modules are compiled out there and the shared UI asks
 // [`DOWNLOADS`] before it offers any of it.
@@ -46,12 +47,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// The edition's product name, as the window title (and the Jellyfin device profile) shows it.
-#[cfg(target_os = "ios")]
-pub(crate) const APP_NAME: &str = "Splice (iOS)";
-#[cfg(target_arch = "wasm32")]
-pub(crate) const APP_NAME: &str = "Splice (Web)";
-#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
-pub(crate) const APP_NAME: &str = "Splice (Desktop)";
+pub(crate) use edition::APP_NAME;
 
 /// Whether this build has downloads at all: the Downloads page, the download controls, offline
 /// playback. Downloads are the macOS app's (files on disk, threads, `ureq`); the web and iOS
@@ -1707,9 +1703,12 @@ pub fn palette_results(s: &State) -> Vec<Row> {
     commands.extend([
         ("Refresh", Pick::Refresh),
         ("What's New…", Pick::WhatsNew),
-        ("Check for Updates…", Pick::CheckUpdates),
-        ("Sign Out", Pick::SignOut),
     ]);
+    // Dev builds have no updater at all, so they do not even offer the row.
+    if !edition::DEV {
+        commands.push(("Check for Updates…", Pick::CheckUpdates));
+    }
+    commands.push(("Sign Out", Pick::SignOut));
     let updates = update::enabled();
     // Commands rank by the same fuzzy score as everything else; empty, they keep their order.
     let mut ranked: Vec<(i32, &'static str, Pick)> = Vec::new();

@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- Splice Dev app icon master: the release glyph on the dev edition's orange slab.
+       Same geometry as AppIcon.svg; only the slab (and the gap it shows through) is recoloured,
+       so a dev build is unmistakable in the Dock while still reading as Splice.
+       Spec and rationale: docs/icon.md. The drop shadow is added by scripts/render-icon.swift. -->
+  <defs>
+    <linearGradient id="slab" x1="0" y1="100" x2="0" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FF9442"/>
+      <stop offset="0.45" stop-color="#F86815"/>
+      <stop offset="1" stop-color="#D9560B"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="100" x2="0" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.28"/>
+      <stop offset="0.5" stop-color="#FFFFFF" stop-opacity="0.08"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0.12"/>
+    </linearGradient>
+    <linearGradient id="back" x1="0" y1="232" x2="0" y2="736" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#6A6A6A"/>
+      <stop offset="1" stop-color="#3E3E3E"/>
+    </linearGradient>
+    <linearGradient id="front" x1="0" y1="288" x2="0" y2="792" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#F2F2F2"/>
+      <stop offset="1" stop-color="#ABABAB"/>
+    </linearGradient>
+    <linearGradient id="edge" x1="0" y1="288" x2="0" y2="792" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.9"/>
+      <stop offset="0.25" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="play" x1="0" y1="437" x2="0" y2="643" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#5CACFF"/>
+      <stop offset="1" stop-color="#2F7FE3"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Slab: the release geometry, filled with the dev orange (#F86815 at its centre). -->
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#slab)"/>
+  <rect x="101.5" y="101.5" width="821" height="821" rx="183.5" fill="none" stroke="url(#rim)" stroke-width="3"/>
+
+  <!-- Back poster. -->
+  <rect x="360" y="232" width="360" height="504" rx="52" fill="url(#back)"/>
+
+  <!-- Front poster: its 16 pt stroke cuts the gap, so the gap is deep orange rather than black. -->
+  <rect x="304" y="288" width="360" height="504" rx="52" fill="url(#front)" stroke="#B84307" stroke-width="16"/>
+  <rect x="313.5" y="297.5" width="341" height="485" rx="42.5" fill="none" stroke="url(#edge)" stroke-width="3"/>
+
+  <!-- Play: unchanged, the app's accent blue. -->
+  <path d="M446 455 L446 625 L566 540 Z" fill="url(#play)" stroke="url(#play)" stroke-width="36" stroke-linejoin="round"/>
+</svg>
