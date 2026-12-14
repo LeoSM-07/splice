@@ -2588,7 +2588,12 @@ fn run_desktop() {
     // Draw the top nav as the titlebar: the traffic lights sit over it and the nav keeps clear
     // of them through `Cx::chrome_insets`. `APPEARANCE` also pins the native appearance, so the
     // titlebar, traffic lights and native menus share the palette the view draws with.
-    let app = App::new(spec).color_scheme(APPEARANCE).titlebar(rune::Titlebar::new(view::BAR_H));
+    // On Linux draw Rune's own frame on every compositor (GNOME Wayland already forces it;
+    // KDE/Sway/X11 would otherwise add a second native titlebar above the app's band).
+    let titlebar = rune::Titlebar::new(view::BAR_H);
+    #[cfg(target_os = "linux")]
+    let titlebar = titlebar.own_frame(true);
+    let app = App::new(spec).color_scheme(APPEARANCE).titlebar(titlebar);
     let handle = app.handle();
     now_playing::init(handle.clone());
     let ready = handle.clone();

@@ -75,7 +75,7 @@ fn round_ink(key: &str, glyph: &'static Icon, label: &str, size: f32, ink: Color
 
 fn dimmed(e: El) -> El { e.disabled(true).opacity(0.35).cursor(Cursor::Default).hover_fill(black(0.0)).press_fill(black(0.0)) }
 
-pub fn player(s: &State, p: &Playing, lead: f32, ui: &Ui) -> El {
+pub fn player(s: &State, p: &Playing, lead: f32, trail: f32, ui: &Ui) -> El {
     // A menu holding the subtitle or settings buttons keeps the bar up: its anchor must stay.
     let visible = p.controls_visible() || s.menu.is_some();
     let mut stage = el().key("player/stage").h_full().grow(1.0).min_w(0.0)
@@ -93,7 +93,7 @@ pub fn player(s: &State, p: &Playing, lead: f32, ui: &Ui) -> El {
     } else if p.player.is_none() || !p.snap.loaded || p.snap.buffering {
         stage = stage.child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().child(spinner()));
     }
-    if visible { stage = stage.child(top_bar(p, lead)).child(bottom_bar(s, p)); }
+    if visible { stage = stage.child(top_bar(p, lead, trail)).child(bottom_bar(s, p)); }
     // Labs: the Skip Intro / Recap / Credits button and the Next Episode countdown card.
     if crate::skip_segments::enabled(s)
         && let Some(card) = crate::skip_segments::overlay::build(s, &p.skip, p.next(), visible, ui)
@@ -132,9 +132,9 @@ pub fn player(s: &State, p: &Playing, lead: f32, ui: &Ui) -> El {
     root
 }
 
-fn top_bar(p: &Playing, lead: f32) -> El {
+fn top_bar(p: &Playing, lead: f32, trail: f32) -> El {
     row().key("player/top").pin(Some(0.0), Some(0.0), Some(0.0), None).h(72.0)
-        .pl(16.0f32.max(lead + 8.0)).pr(16.0).gap(14.0).items_center().window_drag()
+        .pl(16.0f32.max(lead + 8.0)).pr(16.0f32.max(trail + 8.0)).gap(14.0).items_center().window_drag()
         .linear_gradient(std::f32::consts::PI, [(0.0, black(0.7)), (1.0, black(0.0))])
         .child(round("player/back", &ic::CHEVRON, "Back", 22.0).fill(white(0.1))
             .on_press(|s: &mut State, tx: &mut Tx| pb::stop(s, Some(tx))))
