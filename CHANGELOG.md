@@ -29,6 +29,7 @@ heading (optionally with a date) and a `- ` bullet for each user-facing change.
 - The selected season stands out more in the season picker.
 - Updates now install and restart the app automatically.
 - Splice is now signed and notarized by Apple.
+- Movies and Shows have a filter bar (genre, decade, rating, length, quality, watched, favourites, studio and show status) with sorting and animated grid updates.
 
 ## 0.2.1 — 2026-12-13
 
