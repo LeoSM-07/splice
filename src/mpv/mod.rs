@@ -124,7 +124,7 @@ impl Player {
         set("sub-auto", "no");
         set("audio-display", "no");
         set("force-media-title", &opts.title);
-        set("user-agent", "Playa Rune");
+        set("user-agent", "Splice");
         // The IOSurface we render into is 8-bit SDR, so HDR video is tone-mapped on the GPU
         // rather than passed through: mpv reads the HDR10/HLG metadata and rolls the highlights
         // into range with a gentle desaturation instead of clipping them.

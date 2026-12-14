@@ -1,4 +1,4 @@
-# Updates for Playa (Rune)
+# Updates for Splice (Desktop)
 
 How the app should keep itself current from GitHub Releases, what the neighbouring apps do, and
 what this branch implements. The spike is deliberately the check half of the updater: it fetches
@@ -8,12 +8,12 @@ here and left for the next change.
 
 ## Recommendation in one page
 
-- **Host**: GitHub Releases. Tag `vX.Y.Z`; assets `PlayaRune-X.Y.Z-macos-arm64.zip` (the updater
-  archive, and a fresh-install download), `PlayaRune-X.Y.Z-macos-arm64.dmg` (the human download),
+- **Host**: GitHub Releases. Tag `vX.Y.Z`; assets `Splice-X.Y.Z-macos-arm64.zip` (the updater
+  archive, and a fresh-install download), `Splice-X.Y.Z-macos-arm64.dmg` (the human download),
   `latest.json`, `latest.json.sig`, `appcast.xml`, and `SHA256SUMS`. The stable feed is
   `https://github.com/<org>/<repo>/releases/latest/download/latest.json`.
 - **Trust**: a detached **Ed25519 signature over the exact bytes of `latest.json`**, using the same
-  curve as Sparkle and Tauri. The public key ships in `Info.plist` (`PlayaUpdatePublicKey`); the
+  curve as Sparkle and Tauri. The public key ships in `Info.plist` (`SpliceUpdatePublicKey`); the
   private key exists only in the protected `release` GitHub environment and never reaches a build
   job. The signed manifest carries the archive's size and SHA-256. Before the swap, the downloaded
   bundle must additionally pass `codesign --verify --deep --strict`, a TeamIdentifier check, a
@@ -106,8 +106,8 @@ A normal (stable) release is a GitHub Release whose tag is `vX.Y.Z`, marked **la
 
 | Asset | Purpose |
 | --- | --- |
-| `PlayaRune-X.Y.Z-macos-arm64.zip` | The updater's archive. A `.app` at the zip root (no enclosing folder surprises), signed, notarized, stapled. |
-| `PlayaRune-X.Y.Z-macos-arm64.dmg` | The human download. Same `.app`, notarized and stapled; a drag-to-Applications layout. |
+| `Splice-X.Y.Z-macos-arm64.zip` | The updater's archive. A `.app` at the zip root (no enclosing folder surprises), signed, notarized, stapled. |
+| `Splice-X.Y.Z-macos-arm64.dmg` | The human download. Same `.app`, notarized and stapled; a drag-to-Applications layout. |
 | `latest.json` | The signed manifest (below). |
 | `latest.json.sig` | Base64 Ed25519 signature over the exact bytes of `latest.json`. |
 | `appcast.xml` | The same item in Sparkle's RSS format with `sparkle:edSignature` over the zip. |
@@ -124,19 +124,19 @@ excluded from "latest" by GitHub, which gives the beta channel for free.
 ```json
 {
   "schema": 1,
-  "app": "app.playa.rune",
+  "app": "app.splice.desktop",
   "channel": "stable",
   "version": "0.2.0",
   "build": "184",
   "minimum_system": "12.0",
-  "notes_url": "https://github.com/org/playa-rune/releases/tag/v0.2.0",
+  "notes_url": "https://github.com/org/splice/releases/tag/v0.2.0",
   "rollout": { "percent": 10 },
   "targets": {
     "macos-arm64": {
-      "url": "https://github.com/org/playa-rune/releases/download/v0.2.0/PlayaRune-0.2.0-macos-arm64.zip",
+      "url": "https://github.com/org/splice/releases/download/v0.2.0/Splice-0.2.0-macos-arm64.zip",
       "size": 73400320,
       "sha256": "…64 hex…",
-      "dmg_url": "https://github.com/.../PlayaRune-0.2.0-macos-arm64.dmg",
+      "dmg_url": "https://github.com/.../Splice-0.2.0-macos-arm64.dmg",
       "dmg_size": 74800000,
       "dmg_sha256": "…64 hex…"
     }
@@ -147,7 +147,7 @@ excluded from "latest" by GitHub, which gives the beta channel for free.
 Rules:
 
 - `schema` is bumped only for incompatible field changes; a client refuses unknown schemas.
-- `app` must be `app.playa.rune`; a manifest for another app is refused even if signed.
+- `app` must be `app.splice.desktop`; a manifest for another app is refused even if signed.
 - `channel` must match the build's channel (`stable`/`beta`). A beta build rejects a stable
   manifest pointing at an older version and vice versa; channels are not merged.
 - `version` is the display/comparison version (`X.Y.Z`, optional `-beta.N`). `build` is a numeric,
@@ -201,7 +201,7 @@ old public key is still accepted, so the array is worth doing before the first e
   2. A branch feed (`raw.githubusercontent.com/<org>/<repo>/beta/latest.json`) pointing at tagged
      assets. This adds a non-release host; prefer (1) if the release asset can be replaced
      atomically enough.
-  Beta clients are explicitly opted in (a build-time `PlayaUpdateChannel=beta`); stable clients
+  Beta clients are explicitly opted in (a build-time `SpliceUpdateChannel=beta`); stable clients
   must never see a beta manifest. The manifest's `channel` field is the enforcement point.
 - **dev/nightly** — not needed for this app. If added, use a separate rolling pre-release and a
   separate bundle identity or channel; never let a dev build update a stable install.
@@ -236,7 +236,7 @@ Today `CFBundleVersion` is the git short commit and `CFBundleShortVersionString`
 - `CFBundleVersion`: a **numeric, monotonically increasing** build stamp (`BUILD=$GITHUB_RUN_NUMBER`
   in the workflow; commit count is a local fallback). Sparkle compares this field, and even with a
   custom updater a stable numeric build helps support and crash reports.
-- `PlayaGitCommit`: the exact commit (the current stamp, kept as metadata). The bundle script
+- `SpliceGitCommit`: the exact commit (the current stamp, kept as metadata). The bundle script
   writes it; `cargo run` gets it from `build.rs`.
 - The app compares `version` (semver) by default. If two releases share a version, the numeric
   `build` breaks the tie; the manifest's `build` is the authority, not the GitHub tag.
@@ -264,20 +264,20 @@ The spike implements the manual trigger and the worker; the schedule belongs in 
 
 1. Re-read the signed manifest (do not trust an in-memory copy from hours ago), pick the target,
    and check `size` and SHA-256 are well-formed.
-2. Create `~/Library/Caches/app.playa.rune/Updates/<version>-<build>/` with mode `0700` on the
+2. Create `~/Library/Caches/app.splice.desktop/Updates/<version>-<build>/` with mode `0700` on the
    same volume as the install (APFS; the app and `~/Applications` normally are). Paths are
    derived from the manifest, never from a server-supplied filename.
 3. Stream the archive to a `.part` file, hashing as it goes, with a hard cap at the declared
    `size` (and an absolute cap). On any mismatch, truncate, delete, and fail closed.
 4. Unpack with `ditto -x -k` (preserves xattrs/resource forks and code signatures) into a private
-   staging directory. Refuse any bundle whose root is not exactly `PlayaRune.app` and whose bundle
-   id is not `app.playa.rune`.
+   staging directory. Refuse any bundle whose root is not exactly `Splice.app` and whose bundle
+   id is not `app.splice.desktop`.
 5. Verify:
-   - `codesign --verify --deep --strict --verbose=2 PlayaRune.app` (all nested code);
+   - `codesign --verify --deep --strict --verbose=2 Splice.app` (all nested code);
    - `codesign -dv --verbose=4` and match `TeamIdentifier` to the running app's team (or a
      compile-time expected team);
-   - `spctl --assess --type execute --verbose=4 PlayaRune.app` (Gatekeeper);
-   - `Info.plist` `CFBundleIdentifier == app.playa.rune` and
+   - `spctl --assess --type execute --verbose=4 Splice.app` (Gatekeeper);
+   - `Info.plist` `CFBundleIdentifier == app.splice.desktop` and
      `CFBundleShortVersionString == manifest.version`;
    - optionally re-hash the bundled executable.
    Ad-hoc/dev builds fail the team/Gatekeeper checks; the updater must be off for them, not
@@ -292,14 +292,14 @@ If any step fails, remove the staging directory, keep the running app, and surfa
 
 ### Permissions and the install location
 
-- `~/Applications/PlayaRune.app`: owned by the user; swap normally succeeds.
-- `/Applications/PlayaRune.app`: `/Applications` is usually group `admin` with group write; an
+- `~/Applications/Splice.app`: owned by the user; swap normally succeeds.
+- `/Applications/Splice.app`: `/Applications` is usually group `admin` with group write; an
   admin user can swap, a standard user cannot. Check `access(W_OK)` on the bundle and its parent;
   do not assume. There is no privilege escalation in v1: if the user cannot write, download and
   open the notarized DMG, and let Finder install it.
-- `~/Downloads/PlayaRune.app` opened from a quarantined DMG: Gatekeeper **app translocation** runs
+- `~/Downloads/Splice.app` opened from a quarantined DMG: Gatekeeper **app translocation** runs
   it from a random read-only path. It cannot and must not update itself. Detect a path containing
-  `AppTranslocation`, or a read-only parent, and show "Move Playa to Applications to enable
+  `AppTranslocation`, or a read-only parent, and show "Move Splice to Applications to enable
   updates" with a button that opens the DMG/Finder.
 - A DMG-mounted copy or a read-only volume: never update in place.
 - A sandboxed build cannot replace its own bundle without an XPC helper (Sparkle's model). This app
@@ -308,16 +308,16 @@ If any step fails, remove the staging directory, keep the running app, and surfa
 
 ### Relaunch, prompts, and rollback
 
-- **Prompt**: a small in-app banner/toast ("Playa 0.2.0 is ready — Restart"), the palette row
+- **Prompt**: a small in-app banner/toast ("Splice 0.2.0 is ready — Restart"), the palette row
   ("0.2.0 available"), and release notes. "Later" keeps the staged update for the next launch;
   "Restart" swaps and relaunches. Install-on-quit is a setting, off by default.
 - **While busy**: defer the restart while the player is open or a download is writing. The update
   stays staged; the banner says it will install on quit.
 - **Relaunch**: after the swap, spawn the new executable with a marker argument (or `open -n` the
   new bundle), wait for it to create a "launched" marker, then exit the old process. If the new
-  process fails before the marker, the helper/next launch restores `PlayaRune.app.previous`.
+  process fails before the marker, the helper/next launch restores `Splice.app.previous`.
 - **Rollback**: keep the previous bundle and a `last-good.json` (version/build/commit + timestamp)
-  in Application Support. On startup, if the running build matches a failed/staged marker, offer
+  in Application Support (`Splice`). On startup, if the running build matches a failed/staged marker, offer
   "Revert to <previous>". A launch agent or a tiny helper is the only way to recover from a build
   that crashes before it can read the marker; that is a deliberate v2 item. At the release level,
   rollback is: yank/delete the bad release, publish a new signed `latest.json` pointing at the
@@ -333,7 +333,7 @@ The spike makes the script release-ready without changing local behaviour:
 
 - `VERSION` can come from the environment (`VERSION=0.2.0 scripts/bundle-macos.sh`), defaulting to
   `Cargo.toml`. `BUILD` defaults to the short commit; the workflow passes a numeric run number.
-- `PlayaGitCommit`, `PlayaUpdateFeed`, `PlayaUpdatePublicKey`, and `PlayaUpdateChannel` are added
+- `SpliceGitCommit`, `SpliceUpdateFeed`, `SpliceUpdatePublicKey`, and `SpliceUpdateChannel` are added
   to `Info.plist` when set. They are absent locally, so updates are off in a `cargo`/ad-hoc build.
 - `CODESIGN_IDENTITY` switches from ad-hoc to a Developer ID: nested dylibs are signed first with
   the identity and a timestamp, then the executable and the bundle with `--options runtime` and
@@ -422,7 +422,7 @@ Files:
   `Checking…`, `Up to date`, `<version> available`, or `Couldn't check`.
 - `src/view.rs` — a disabled palette row dims and does not hover/pick.
 - `Cargo.toml` — direct `base64` and `ring` (both already in the dependency graph).
-- `build.rs` — bakes `PLAYA_GIT_COMMIT` for `cargo run`; a bundled app reads `PlayaGitCommit`.
+- `build.rs` — bakes `SPLICE_GIT_COMMIT` for `cargo run`; a bundled app reads `SpliceGitCommit`.
 - `scripts/bundle-macos.sh` — version/build env, update metadata, Developer ID signing path.
 - `.github/workflows/release.yml` — the skeleton above.
 
@@ -433,20 +433,21 @@ Configuration:
 cargo run
 
 # A local, signed feed (file:// is accepted for development only).
-PLAYA_RUNE_UPDATE_FEED=file://$PWD/dist/latest.json \
-PLAYA_RUNE_UPDATE_PUBKEY=prR11AAZ1N2fKDUGkE50IuI9NDwO7ir8d19OX2nazTg= \
+SPLICE_UPDATE_FEED=file://$PWD/dist/latest.json \
+SPLICE_UPDATE_PUBKEY=prR11AAZ1N2fKDUGkE50IuI9NDwO7ir8d19OX2nazTg= \
 cargo run
 ```
 
 The signature asset is fetched from `<feed>.sig`; it may be base64 (with or without padding) or
-hex. `PLAYA_RUNE_UPDATE_CHANNEL` defaults to `stable`. In a release, the same values come from
-`PlayaUpdateFeed`, `PlayaUpdatePublicKey`, and `PlayaUpdateChannel` in `Info.plist`.
+hex. `SPLICE_UPDATE_CHANNEL` defaults to `stable`. In a release, the same values come from
+`SpliceUpdateFeed`, `SpliceUpdatePublicKey`, and `SpliceUpdateChannel` in `Info.plist`. The old
+`PLAYA_RUNE_UPDATE_*` environment variables and `PlayaUpdate*` plist keys are still read.
 
 Checks run:
 
 ```sh
 RUSTC=$HOME/.rustup/toolchains/1.99.1-aarch64-apple-darwin/bin/rustc cargo check
-RUSTC=$HOME/.rustup/toolchains/1.99.1-aarch64-apple-darwin/bin/rustc cargo test --bin playa-rune update::
+RUSTC=$HOME/.rustup/toolchains/1.99.1-aarch64-apple-darwin/bin/rustc cargo test --bin splice update::
 ```
 
 Tests cover semver ordering (including pre-releases), the RFC 8032 Ed25519 vector, target

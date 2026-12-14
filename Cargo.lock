@@ -2619,21 +2619,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
-name = "playa-rune"
-version = "0.1.0"
-dependencies = [
- "base64",
- "blake3",
- "blurhash",
- "ring",
- "rune",
- "rune-kit-core",
- "serde",
- "serde_json",
- "ureq",
-]
-
-[[package]]
 name = "png"
 version = "0.18.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3741,6 +3726,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d9571ea910ebd84c86af4b3ed27f9dbdc6ad06f17c5f96146b2b671e2976744f"
 dependencies = [
  "bitflags 2.13.2",
+]
+
+[[package]]
+name = "splice"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "blake3",
+ "blurhash",
+ "ring",
+ "rune",
+ "rune-kit-core",
+ "serde",
+ "serde_json",
+ "ureq",
 ]
 
 [[package]]

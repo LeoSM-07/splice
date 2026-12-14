@@ -544,14 +544,14 @@ impl Jobs {
     }
 }
 
-/// `PLAYA_DEBUG`: counts image loads from disk vs. network.
+/// `SPLICE_DEBUG` (`PLAYA_DEBUG` still works): counts image loads from disk vs. network.
 fn debug_count(disk: bool) {
     static DISK: AtomicU32 = AtomicU32::new(0);
     static NET: AtomicU32 = AtomicU32::new(0);
-    if std::env::var_os("PLAYA_DEBUG").is_none() { return; }
+    if api::env_os("SPLICE_DEBUG", "PLAYA_DEBUG").is_none() { return; }
     let (d, n) = if disk { (DISK.fetch_add(1, Ordering::Relaxed) + 1, NET.load(Ordering::Relaxed)) }
         else { (DISK.load(Ordering::Relaxed), NET.fetch_add(1, Ordering::Relaxed) + 1) };
-    eprintln!("playa: images from disk {d}, from network {n}");
+    eprintln!("splice: images from disk {d}, from network {n}");
 }
 
 // ── Sign in ──────────────────────────────────────────────────────────────────────────
@@ -1521,7 +1521,8 @@ fn on_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
 
 fn scene_session(s: &mut State) {
     s.sync = true;
-    let server = std::env::var("PLAYA_TEST_SERVER").unwrap_or_else(|_| "http://127.0.0.1:18097".into());
+    let server = api::env_var("SPLICE_TEST_SERVER", "PLAYA_TEST_SERVER")
+        .unwrap_or_else(|| "http://127.0.0.1:18097".into());
     s.server_in = TextEdit::new(&server);
     connect(s);
     s.user_in = TextEdit::new("leo");
@@ -1571,7 +1572,7 @@ fn main() {
                 let leo = s.profiles.list().iter().find(|p| p.name == "leo").map(|p| p.user_id.clone());
                 if let Some(id) = leo { profiles::switch(s, &id, None); }
                 s.account = Some(profiles::Menu { lit: Some(0) });
-                eprintln!("playa: {}", profiles::describe(s));
+                eprintln!("splice: {}", profiles::describe(s));
             }),
             // From the profiles the last scene saved: switching shows the other user's cached
             // Home at once (the network answer is dropped here, so only the cache shows).
@@ -1579,9 +1580,9 @@ fn main() {
                 s.sync = false;
                 let other = s.profiles.list().iter()
                     .find(|p| s.profiles.active() != Some(p.user_id.as_str())).map(|p| p.user_id.clone());
-                eprintln!("playa: before {}", profiles::describe(s));
+                eprintln!("splice: before {}", profiles::describe(s));
                 if let Some(id) = other { profiles::switch(s, &id, None); }
-                eprintln!("playa: after {}", profiles::describe(s));
+                eprintln!("splice: after {}", profiles::describe(s));
             }),
             ("who", |s| { s.sync = true; s.screen = Screen::Profiles; }),
             // The server picker open, and the server manager: the two states added with servers.
@@ -1617,10 +1618,10 @@ fn main() {
                 let ep = match &s.home { Some(Load::Ready(rows)) => rows.iter().flat_map(|r| r.1.iter()).find(|i| i.kind == "Episode").cloned(), _ => None };
                 if let Some(it) = ep { open_item(s, &it); }
             }),
-            // PLAYA_TEST_ITEM's series with its first season loaded (pick another from a script).
+            // SPLICE_TEST_ITEM's series with its first season loaded (pick another from a script).
             ("detail-season-switch", |s| {
                 scene_session(s);
-                let id = std::env::var("PLAYA_TEST_ITEM").unwrap_or_default();
+                let id = api::env_var("SPLICE_TEST_ITEM", "PLAYA_TEST_ITEM").unwrap_or_default();
                 let it = Item { id, kind: "Series".into(), title: "Test".into(), ..Default::default() };
                 open_item(s, &it);
                 s.sync = false;
@@ -1630,35 +1631,35 @@ fn main() {
                 let ep = match &s.home { Some(Load::Ready(rows)) => rows[1].1.first().cloned(), _ => None };
                 if let Some(it) = ep { open_item(s, &it); }
             }),
-            // Plays the first Continue Watching item: run with --realtime and PLAYA_TEST_SILENT=1.
+            // Plays the first Continue Watching item: run with --realtime and SPLICE_TEST_SILENT=1.
             ("play", |s| {
                 scene_session(s);
                 s.sync = false;
-                // PLAYA_TEST_ITEM / PLAYA_TEST_START pick the item and start point.
+                // SPLICE_TEST_ITEM / SPLICE_TEST_START pick the item and start point.
                 let first = match &s.home { Some(Load::Ready(rows)) => rows.iter().find_map(|r| r.1.first().cloned()), _ => None };
-                let id = std::env::var("PLAYA_TEST_ITEM").ok().or(first.map(|i| i.id));
-                let start = std::env::var("PLAYA_TEST_START").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
+                let id = api::env_var("SPLICE_TEST_ITEM", "PLAYA_TEST_ITEM").or(first.map(|i| i.id));
+                let start = api::env_var("SPLICE_TEST_START", "PLAYA_TEST_START").and_then(|v| v.parse().ok()).unwrap_or(0.0);
                 if let Some(id) = id { playback::play(s, id, "Test".into(), String::new(), start); }
             }),
-            // Downloads PLAYA_TEST_ITEM (a movie or an episode): run with --realtime and PLAYA_DEBUG=1.
+            // Downloads SPLICE_TEST_ITEM (a movie or an episode): run with --realtime and SPLICE_DEBUG=1.
             ("download", |s| {
                 scene_session(s);
                 s.sync = false;
-                let id = std::env::var("PLAYA_TEST_ITEM").unwrap_or_default();
+                let id = api::env_var("SPLICE_TEST_ITEM", "PLAYA_TEST_ITEM").unwrap_or_default();
                 let info = s.session.clone().and_then(|ss| api::info(&ss, &id).ok());
                 if let Some(info) = info { downloads::add(s, vec![downloads::movie(&info)]); }
                 open_tab(s, Tab::Downloads);
             }),
-            // The saved session's downloads, continued (or played: PLAYA_TEST_ITEM), no sign-in.
+            // The saved session's downloads, continued (or played: SPLICE_TEST_ITEM), no sign-in.
             ("downloads", |s| {
                 s.sync = false;
                 downloads::pump(s);
                 if s.session.is_some() { s.tab = Tab::Downloads; }
-                if let Ok(id) = std::env::var("PLAYA_TEST_ITEM") {
-                    let start = std::env::var("PLAYA_TEST_START").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
+                if let Some(id) = api::env_var("SPLICE_TEST_ITEM", "PLAYA_TEST_ITEM") {
+                    let start = api::env_var("SPLICE_TEST_START", "PLAYA_TEST_START").and_then(|v| v.parse().ok()).unwrap_or(0.0);
                     playback::play(s, id, "Test".into(), String::new(), start);
-                    // PLAYA_TEST_STOP: leave the player after that many seconds (its Stopped report).
-                    if let (Some(secs), Some(h)) = (std::env::var("PLAYA_TEST_STOP").ok().and_then(|v| v.parse().ok()), s.handle.clone()) {
+                    // SPLICE_TEST_STOP: leave the player after that many seconds (its Stopped report).
+                    if let (Some(secs), Some(h)) = (api::env_var("SPLICE_TEST_STOP", "PLAYA_TEST_STOP").and_then(|v| v.parse().ok()), s.handle.clone()) {
                         std::thread::spawn(move || { std::thread::sleep(Duration::from_secs(secs)); h.update(|s, _| playback::stop(s, None)); });
                     }
                 }
@@ -1672,7 +1673,7 @@ fn main() {
                 load_more(s);
             }),
         ],
-        ..AppSpec::new("Playa", (1100.0, 760.0), || unreachable!(), view::view)
+        ..AppSpec::new("Splice (Desktop)", (1100.0, 760.0), || unreachable!(), view::view)
     };
     // Draw the top nav as the titlebar: the traffic lights sit over it and the nav keeps clear
     // of them through `Cx::chrome_insets`.

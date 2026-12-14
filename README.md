@@ -1,14 +1,16 @@
-# playa-rune
+# Splice
 
-A minimal Jellyfin browser built with [Rune](https://github.com/anomalyco/rune), a Rust-native UI
-framework.
+Splice ships as three editions: Desktop, Mobile and Web. This repository is Splice (Desktop).
+Splice for macOS, built with [Rune](https://github.com/anomalyco/rune), a Rust-native UI framework,
+is a minimal Jellyfin browser.
 
 - Server setup (`/System/Info/Public`), sign in (`/Users/AuthenticateByName`), sign out.
 - Home (Continue Watching, Next Up, Recently Added), Movies and Shows poster grids with paging.
 - The servers this Mac knows and the profiles signed in on each are saved to
-  `~/Library/Application Support/playa-rune/profiles.json` (`PLAYA_RUNE_HOME` overrides the
-  directory). The old single-server `session.json` is migrated on first launch. `PLAYA_PAGE`
-  overrides the grid page size.
+  `~/Library/Application Support/Splice/profiles.json` (`SPLICE_HOME` overrides the directory; the
+  old `PLAYA_RUNE_HOME` is still read). An install from before the rename is moved from
+  `~/Library/Application Support/playa-rune` on first launch, and the old single-server
+  `session.json` is migrated too. `SPLICE_PAGE` (or `PLAYA_PAGE`) overrides the grid page size.
 
 ```sh
 cargo run                         # open the window

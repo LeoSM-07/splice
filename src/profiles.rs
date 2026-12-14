@@ -722,5 +722,5 @@ pub fn describe(s: &State) -> String {
 
 // ── Glyphs, drawn as `icons.rs` draws its own ────────────────────────────────────────
 
-pub static PLUS: Icon = Icon { name: "playa-plus", view: 16.0, body: r#"<path d="M8 3V13M3 8H13" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/>"# };
-pub static PEOPLE: Icon = Icon { name: "playa-people", view: 16.0, body: r#"<circle cx="6" cy="5.75" r="2.25" stroke="currentColor" stroke-width="1.25" fill="none"/><path d="M1.75 13.25C2.25 11.25 3.75 10.1 6 10.1C8.25 10.1 9.75 11.25 10.25 13.25" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/><path d="M10.5 3.75A2.25 2.25 0 0 1 10.5 8.25M11.75 10.25C13 10.6 13.9 11.6 14.25 13.25" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/>"# };
+pub static PLUS: Icon = Icon { name: "splice-plus", view: 16.0, body: r#"<path d="M8 3V13M3 8H13" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/>"# };
+pub static PEOPLE: Icon = Icon { name: "splice-people", view: 16.0, body: r#"<circle cx="6" cy="5.75" r="2.25" stroke="currentColor" stroke-width="1.25" fill="none"/><path d="M1.75 13.25C2.25 11.25 3.75 10.1 6 10.1C8.25 10.1 9.75 11.25 10.25 13.25" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/><path d="M10.5 3.75A2.25 2.25 0 0 1 10.5 8.25M11.75 10.25C13 10.6 13.9 11.6 14.25 13.25" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/>"# };

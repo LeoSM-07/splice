@@ -1,14 +1,14 @@
-# Build, sign, notarize, and publish a Playa (Rune) release to GitHub Releases.
+# Build, sign, notarize, and publish a Splice (Desktop) release to GitHub Releases.
 #
 # One tag (`vX.Y.Z`) produces:
-#   PlayaRune-X.Y.Z-macos-arm64.zip   the updater archive (also for a fresh install)
-#   PlayaRune-X.Y.Z-macos-arm64.dmg   the download people double-click
+#   Splice-X.Y.Z-macos-arm64.zip   the updater archive (also for a fresh install)
+#   Splice-X.Y.Z-macos-arm64.dmg   the download people double-click
 #   latest.json / latest.json.sig     the update manifest and its Ed25519 signature
 #   appcast.xml                       the same release for Sparkle-compatible clients
 #   SHA256SUMS                        every asset above
 #
 # Required repository variables (public):
-#   UPDATE_PUBKEY   base64 of the 32-byte Ed25519 public key (Info.plist PlayaUpdatePublicKey)
+#   UPDATE_PUBKEY   base64 of the 32-byte Ed25519 public key (Info.plist SpliceUpdatePublicKey)
 # Required `release` environment secrets:
 #   APPLE_CERT_P12, APPLE_CERT_P12_PASSWORD, APPLE_SIGNING_IDENTITY
 #   APPLE_NOTARY_KEY_P8 (base64 .p8), APPLE_NOTARY_KEY_ID, APPLE_NOTARY_ISSUER_ID
@@ -36,8 +36,8 @@ permissions:
   contents: read
 
 env:
-  APP: target/bundle/PlayaRune.app
-  BUNDLE_ID: app.playa.rune
+  APP: target/bundle/Splice.app
+  BUNDLE_ID: app.splice.desktop
   CHANNEL: stable
 
 jobs:
@@ -81,19 +81,19 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.version }}
           BUILD: ${{ github.run_number }}
-          PLAYA_UPDATE_FEED: https://github.com/${{ github.repository }}/releases/latest/download/latest.json
-          PLAYA_UPDATE_PUBKEY: ${{ vars.UPDATE_PUBKEY }}
-          PLAYA_UPDATE_CHANNEL: stable
+          SPLICE_UPDATE_FEED: https://github.com/${{ github.repository }}/releases/latest/download/latest.json
+          SPLICE_UPDATE_PUBKEY: ${{ vars.UPDATE_PUBKEY }}
+          SPLICE_UPDATE_CHANNEL: stable
           CODESIGN_IDENTITY: "-"
         run: |
           set -eu
-          : "${PLAYA_UPDATE_PUBKEY:?set the UPDATE_PUBKEY repository variable}"
+          : "${SPLICE_UPDATE_PUBKEY:?set the UPDATE_PUBKEY repository variable}"
           scripts/bundle-macos.sh
 
       - name: Archive the app
         run: |
           set -eu
-          NAME="PlayaRune-${VERSION}-macos-arm64.zip"
+          NAME="Splice-${VERSION}-macos-arm64.zip"
           mkdir -p dist
           ditto -c -k --sequesterRsrc --keepParent "$APP" "dist/$NAME"
           shasum -a 256 "dist/$NAME" > "dist/$NAME.sha256"
@@ -112,7 +112,7 @@ jobs:
     env:
       VERSION: ${{ needs.build.outputs.version }}
       TAG: ${{ needs.build.outputs.tag }}
-      APP: PlayaRune.app
+      APP: Splice.app
     steps:
       # No checkout: this job handles the build job's files and never repository code.
       - uses: actions/download-artifact@v4
@@ -153,13 +153,13 @@ jobs:
           IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
         run: |
           set -eu
-          ditto -x -k dist/PlayaRune-*-macos-arm64.zip .
+          ditto -x -k dist/Splice-*-macos-arm64.zip .
           # Every Mach-O in the bundle gets the team identity and a secure timestamp, so
           # notarization sees no ad-hoc code. The executable and bundle also opt into the
           # hardened runtime.
           find "$APP/Contents/Frameworks" -name '*.dylib' -print0 \
             | xargs -0 -n1 codesign --force --timestamp -s "$IDENTITY"
-          codesign --force --options runtime --timestamp -s "$IDENTITY" "$APP/Contents/MacOS/playa-rune"
+          codesign --force --options runtime --timestamp -s "$IDENTITY" "$APP/Contents/MacOS/splice"
           codesign --force --options runtime --timestamp -s "$IDENTITY" "$APP"
           codesign --verify --deep --strict --verbose=2 "$APP"
           codesign -dv --verbose=4 "$APP" 2>&1 | grep -E 'Authority|TeamIdentifier|flags'
@@ -172,7 +172,7 @@ jobs:
         run: |
           set -eu
           printf '%s' "$NOTARY_KEY" | openssl base64 -d -A > "$RUNNER_TEMP/AuthKey.p8"
-          NAME="PlayaRune-${VERSION}-macos-arm64.zip"
+          NAME="Splice-${VERSION}-macos-arm64.zip"
           rm -f "dist/$NAME"
           ditto -c -k --sequesterRsrc --keepParent "$APP" "dist/$NAME"
           xcrun notarytool submit "dist/$NAME" --key "$RUNNER_TEMP/AuthKey.p8" \
@@ -191,8 +191,8 @@ jobs:
           NOTARY_ISSUER: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
         run: |
           set -eu
-          DMG="dist/PlayaRune-${VERSION}-macos-arm64.dmg"
-          hdiutil create -volname "Playa (Rune)" -srcfolder "$APP" -ov -format UDZO "$DMG"
+          DMG="dist/Splice-${VERSION}-macos-arm64.dmg"
+          hdiutil create -volname "Splice (Desktop)" -srcfolder "$APP" -ov -format UDZO "$DMG"
           codesign --force --timestamp -s "$IDENTITY" "$DMG"
           xcrun notarytool submit "$DMG" --key "$RUNNER_TEMP/AuthKey.p8" \
             --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER" --wait
@@ -208,13 +208,13 @@ jobs:
           tag = os.environ["TAG"]
           build = os.environ["GITHUB_RUN_NUMBER"]
           repo = os.environ["GITHUB_REPOSITORY"]
-          name = f"PlayaRune-{version}-macos-arm64.zip"
-          dmg = f"PlayaRune-{version}-macos-arm64.dmg"
+          name = f"Splice-{version}-macos-arm64.zip"
+          dmg = f"Splice-{version}-macos-arm64.dmg"
           z = pathlib.Path("dist") / name
           d = pathlib.Path("dist") / dmg
           manifest = {
               "schema": 1,
-              "app": "app.playa.rune",
+              "app": "app.splice.desktop",
               "channel": os.environ["CHANNEL"],
               "version": version,
               "build": build,
@@ -238,7 +238,7 @@ jobs:
           version_xml = (
               '<?xml version="1.0" standalone="yes"?>\n'
               '<rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">'
-              '<channel><title>Playa (Rune)</title><item>'
+              '<channel><title>Splice (Desktop)</title><item>'
               f'<title>{version}</title>'
               f'<sparkle:version>{build}</sparkle:version>'
               f'<sparkle:shortVersionString>{version}</sparkle:shortVersionString>'
@@ -267,7 +267,7 @@ jobs:
           base64 -i "$RUNNER_TEMP/latest.sig" | tr -d '\n' > dist/latest.json.sig
           # Sparkle's enclosure signature is Ed25519 over the archive bytes.
           SIG="$("$OPENSSL" pkeyutl -sign -rawin -inkey "$RUNNER_TEMP/update-key.pem" \
-            -in "dist/PlayaRune-${VERSION}-macos-arm64.zip" | base64 | tr -d '\n')"
+            -in "dist/Splice-${VERSION}-macos-arm64.zip" | base64 | tr -d '\n')"
           sed -i '' "s|__SIGNATURE__|$SIG|" dist/appcast.xml
 
       - name: Checksums
@@ -275,7 +275,7 @@ jobs:
           set -eu
           cd dist
           rm -f SHA256SUMS
-          shasum -a 256 PlayaRune-* latest.json latest.json.sig appcast.xml > SHA256SUMS
+          shasum -a 256 Splice-* latest.json latest.json.sig appcast.xml > SHA256SUMS
 
       - uses: actions/upload-artifact@v4
         with:
@@ -307,6 +307,6 @@ jobs:
           # Draft first: every asset exists before `latest` moves, so a half-uploaded release is
           # never what releases/latest/download/latest.json serves.
           gh release create "$TAG" --draft \
-            --title "Playa (Rune) $VERSION" --generate-notes \
-            PlayaRune-* latest.json latest.json.sig appcast.xml SHA256SUMS
+            --title "Splice (Desktop) $VERSION" --generate-notes \
+            Splice-* latest.json latest.json.sig appcast.xml SHA256SUMS
           gh release edit "$TAG" --draft=false --latest
