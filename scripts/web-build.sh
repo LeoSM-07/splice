@@ -4,7 +4,7 @@
 #   scripts/web-build.sh                 release build into dist/
 #   scripts/web-build.sh --dev           fast unoptimized build
 #   scripts/web-build.sh --serve         build, then serve dist/ on http://localhost:8080
-#   scripts/web-build.sh --out DIR       another output folder
+#   scripts/web-build.sh --out DIR       another output folder (not /, ., .., $HOME, or the repo)
 #
 # Requires: the wasm32-unknown-unknown target for the build toolchain and a wasm-bindgen CLI
 # whose version matches Cargo.lock (`cargo install wasm-bindgen-cli --version <lock> --locked`).
@@ -29,10 +29,25 @@ while (($#)); do
         --serve) serve=true; shift ;;
         --port) port=${2:?--port needs a number}; shift 2 ;;
         --dev) dev=true; shift ;;
-        -h|--help) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
 done
+
+# Refuse dangerous output paths before anything builds or deletes. Symlinks and relative
+# segments are resolved with realpath; the repo root and its ancestors are never valid outputs.
+out_abs=$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$out")
+repo_abs=$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$root")
+home_abs=$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$HOME")
+case "/$out/" in
+    */../*) echo "refusing unsafe --out path containing '..': $out" >&2; exit 2 ;;
+esac
+if [[ -z $out || $out == / || $out == . || $out == .. || $out_abs == / ||
+      $out_abs == "$home_abs" || $out_abs == "$repo_abs" || $out_abs == "$(dirname -- "$repo_abs")" ||
+      $repo_abs == "$out_abs"/* ]]; then
+    echo "refusing unsafe --out path: '$out'" >&2
+    exit 2
+fi
 
 # This app pins Rune d81a070, whose dependency set needs Rust 1.96+. Prefer the toolchain Rune
 # uses when it is installed; RUSTC is set alongside Cargo so a Homebrew `cargo` still finds the
@@ -72,7 +87,7 @@ else
     wasm=target/wasm32-unknown-unknown/release/splice.wasm
 fi
 
-rm -rf "$out"
+rm -rf -- "$out"
 mkdir -p "$out"
 # Workers Static Assets caps each file at 25 MiB. The release wasm is ~28 MiB with the debug
 # `name` section that wasm-bindgen carries over (Rune's monomorphised generics make it ~9 MiB);
@@ -337,7 +352,7 @@ mv "$out/index.html.tmp" "$out/index.html"
 echo
 echo "Built $out/"
 echo "Serve it (WebGPU needs localhost or HTTPS; the WebGL2 fallback is compiled in):"
-echo "  python3 -m http.server $port --directory $out"
+echo "  python3 -m http.server $port --bind 127.0.0.1 --directory $out"
 echo "  open http://localhost:$port/"
 echo
 echo "Video uses the browser's decoder and Jellyfin HLS through the vendored hls.js; downloads are a desktop feature. See docs/web-mvp.md."
@@ -345,5 +360,5 @@ echo "Video uses the browser's decoder and Jellyfin HLS through the vendored hls
 if $serve; then
     echo
     echo "Serving http://localhost:$port/ — Ctrl-C to stop."
-    exec python3 -m http.server "$port" --directory "$out"
+    exec python3 -m http.server "$port" --bind 127.0.0.1 --directory "$out"
 fi
