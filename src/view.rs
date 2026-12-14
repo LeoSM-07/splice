@@ -1156,6 +1156,18 @@ fn season_track_radius(k: &Kit) -> f32 {
 /// segment height is, so the episodes below never move when seasons arrive or the track is added.
 fn season_track_height(k: &Kit) -> f32 { season_segmented_metrics(k).height + 2.0 * SEASON_TRACK_PAD }
 
+/// The picked season's pill, in the Download Season button's fill: that button's translucent
+/// `control_off` resolved over the page's `card`, then kept opaque. On the button it sits on the
+/// page; on the segmented control it sits on the darker track, where the same token alone would
+/// read as barely more than the track — this is the grey the button actually shows.
+fn season_pill_fill(t: &Theme) -> Color {
+    let (top, behind) = (t.control_off, t.card);
+    let a = top.a;
+    let ch = |x: f32, y: f32| rune::color::extended_srgb_decode(
+        rune::color::extended_srgb_encode(x) * a + rune::color::extended_srgb_encode(y) * (1.0 - a));
+    Color { r: ch(top.r, behind.r), g: ch(top.g, behind.g), b: ch(top.b, behind.b), a: 1.0 }
+}
+
 fn seasons(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
     let t = &ui.t;
     // Offline, the seasons and episodes below come from the downloads. A show with nothing
@@ -1184,9 +1196,13 @@ fn seasons(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
             let names: Vec<&str> = list.iter().map(|x| x.name.as_str()).collect();
             let ids: Vec<String> = list.iter().map(|x| x.id.clone()).collect();
             let at = d.season.as_ref().and_then(|id| ids.iter().position(|x| x == id));
+            // The kit paints the picked segment's raised pill in `bg_base`; point just this
+            // control's copy at the Download Season grey, leaving the rest of the page's kit be.
+            let mut pill_kit = ui.k.clone();
+            pill_kit.c.bg_base = season_pill_fill(t);
             let control = SegmentedControl::new(&names, at).label("Seasons").fit().scrolls(true)
                 .on_pick(move |s: &mut State, i: usize, _: &mut Tx| if let Some(id) = ids.get(i) { crate::pick_season(s, id.clone()) })
-                .build(&ui.k);
+                .build(&pill_kit);
             let radius = season_track_radius(&ui.k);
             let track = row().key("seasons/track").max_w_full().padding(SEASON_TRACK_PAD)
                 .radius(radius).clip_rounded(radius).fill(t.bg)
