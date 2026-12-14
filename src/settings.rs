@@ -113,11 +113,13 @@ impl Section {
 /// The sections this build offers, in sidebar order. Downloads are the desktop app's.
 fn all() -> Vec<Section> {
     let mut out = vec![
-        Section::About, Section::Accounts,
+        Section::Accounts,
         Section::Preferences, Section::Appearance, Section::Playback,
     ];
     if crate::DOWNLOADS { out.push(Section::Downloads); }
     out.push(Section::Shortcuts);
+    // The app's own group sits at the very bottom.
+    out.push(Section::About);
     out
 }
 
