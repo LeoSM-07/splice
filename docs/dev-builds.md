@@ -11,13 +11,22 @@ From a worktree:
 ```sh
 scripts/dev-deploy.sh                 # build the worktree the script lives in
 scripts/dev-deploy.sh ~/src/splice-feature   # or build another worktree
+scripts/dev-deploy.sh --build-only    # build the archive, without touching the laptop
+scripts/dev-deploy.sh --skip-build    # install the archive built for this commit
 ```
 
 The script builds the `dev` flavour in the release profile (incremental, four jobs, rustup
-1.99.1), bundles and ad-hoc signs it, zips it, transfers it over the mesh to
+1.99.1), bundles and ad-hoc signs it, zips it to
+`target/dev-deploy/SpliceDev-<branch>-<commit>.zip`, transfers it over the mesh to
 `leo-macbook-pro`, replaces `/Applications/Splice Dev.app` atomically, strips quarantine and
 opens it. It prints each stage's timing at the end. Set `SPLICE_DEV_REMOTE` to target another
 mesh device.
+
+The laptop is checked before anything expensive runs, with a 10-second timeout. If it is asleep,
+the script stops with a message and leaves the archive in place; once it is awake,
+`--skip-build` installs that archive if its recorded commit matches the worktree (an existing
+archive for the same commit is reused; a stale one is refused). `--build-only` prepares the
+archive while the laptop is away.
 
 Ad-hoc signing is deliberate: the Developer ID certificate lives only in the laptop's keychain,
 so the build here must not use it (and must not trigger a keychain prompt). If Gatekeeper asks on
