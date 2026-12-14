@@ -296,6 +296,32 @@ Things done in this repo that belong upstream in Rune:
    window shows", but on iOS they wait for the display link, which stops under a full-screen
    modal and in the background. Draining the queue on a main-queue wake when the display link is
    paused would let apps keep their state in `State`.
+3. **A vertical `.scroll()` on a row never scrolls auto-height content.** `el()` is
+   `base(FlexDirection::Row)` (`el.rs`), and `El::scroll` (`el/scroll.rs`) only sets
+   `overflow-y: scroll`. A `col()` child is then on the row's cross axis and is stretched
+   (`align-items: stretch`) to exactly the viewport's height, and its rows overflow that box.
+   `RuntimeCore::scroll_overflow` (`runtime/motion/tracks/scrolling.rs`) measures content as the
+   furthest bottom of the viewport's *direct* children's boxes (`scroll_children`), so the
+   overflow is 0, `ScrollState::max` stays 0, and `scroll_in_chain` (`runtime/input/pointer/wheel.rs`)
+   skips the viewport as having no room. A touch pan then has no viewport, so the finger turns
+   into a plain drag (`Mode::Drag`), and wheels pass the viewport by too. There is no warning
+   (the debug check only covers viewports that resolve to 0 pt tall). A browser scrolls the same tree, because CSS
+   scrollable overflow includes descendants. A fixed-height child (`el().h(1000.0)`) and a
+   `col().scroll()` viewport both work, which is why a simple headless test passes. Minimal repro
+   against the pinned revision (a 150 pt upward touch drag, then a few frames):
+   ```rust
+   let content = || (0..10).fold(col().w_full(), |c, _| c.child(el().w_full().h(100.0)));
+   el().key("row_vp").size(300.0, 300.0).scroll(ScrollSpec::default()).child(content())  // offset 0, max 0
+   col().key("col_vp").size(300.0, 300.0).scroll(ScrollSpec::default()).child(content())  // scrolls, max 700
+   ```
+   This is what broke drag-to-scroll on every iOS page on the phone (touches reached Rune
+   fine). Splice now builds every vertical viewport with `ui::vscroll`, a `col()`. The upstream
+   fix is to lay out a vertical viewport's content at its natural height on the scroll axis
+   whatever the viewport's direction, as `scroll_x` already does for width
+   (`max-content; min-width: 100%`). For a row viewport, that means not stretching it, with a
+   minimum of the viewport's height. Alternatively, `scroll_overflow` could measure the
+   content's descendant extent. At the least, the debug warning should fire when a viewport's
+   child is stretched to the viewport while its own children overflow it.
 
 ### Testing playback
 

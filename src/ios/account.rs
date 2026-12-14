@@ -7,7 +7,7 @@ use super::Sheet;
 use crate::icons;
 use crate::servers::Reach;
 use crate::{Screen, State};
-use rune::{col, el, icon, row, text, El, ScrollSpec, TextStyle};
+use rune::{col, el, icon, row, text, El, TextStyle};
 
 fn server_name(s: &State) -> String {
     s.profiles.current().map(|v| v.name.clone()).unwrap_or_else(|| "No server".into())
@@ -71,7 +71,7 @@ pub fn who(s: &State, u: &ui::Frame) -> El {
             .child(text(server_url(s)).font(CAPTION).color(u.t.text_secondary).truncate()))
         .child(text("›").font(TextStyle::new(20.0, 400.0)).color(u.t.text_secondary)));
     body = body.child(el().h(24.0 + u.bottom));
-    el().key("ios/who").w_full().h_full().scroll(ScrollSpec::default()).child(body)
+    ui::vscroll("ios/who").h_full().child(body)
 }
 
 pub fn profile(s: &State, u: &ui::Frame) -> El {
@@ -125,7 +125,7 @@ pub fn profile(s: &State, u: &ui::Frame) -> El {
         .child(text("Browse only for now: video playback and downloads aren't available on iOS yet.")
             .font(SMALL).color(u.t.text_secondary).wrap()));
     body = body.child(el().h(28.0 + u.bottom));
-    el().key("ios/profile").w_full().h_full().scroll(ScrollSpec::default()).child(body)
+    ui::vscroll("ios/profile").h_full().child(body)
 }
 
 fn reach(s: &State, url: &str) -> Reach {
@@ -199,6 +199,5 @@ pub fn servers(s: &State, u: &ui::Frame) -> El {
     body = body.child(el().h(24.0 + u.bottom));
     col().key("ios/servers").w_full().h_full().fill(u.t.bg)
         .child(col().w_full().pt(u.top).pl(u.left).pr(u.right).child(ui::nav_bar(u, "Servers", add)))
-        .child(el().key("ios/servers/scroll").w_full().grow(1.0).min_h(0.0)
-            .scroll(ScrollSpec::default()).child(body))
+        .child(ui::vscroll("ios/servers/scroll").grow(1.0).min_h(0.0).child(body))
 }

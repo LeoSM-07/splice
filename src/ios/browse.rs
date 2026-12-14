@@ -7,7 +7,7 @@ use super::Sheet;
 use crate::api::Library;
 use crate::icons;
 use crate::{Grid, Load, State, Tab as BrowseTab};
-use rune::{col, el, icon, row, text, El, ScrollSpec, TextStyle};
+use rune::{col, el, icon, row, text, El, TextStyle};
 
 /// The poster width for a three-column-phone shelf or grid.
 fn card_w(u: &ui::Frame) -> f32 { ((u.content_w() - 24.0) / 3.0).round().clamp(96.0, 132.0) }
@@ -48,7 +48,7 @@ pub fn home(s: &State, u: &ui::Frame) -> El {
         }
     }
     body = body.child(el().h(24.0 + u.bottom));
-    el().key("ios/home").w_full().h_full().scroll(ScrollSpec::default()).child(body)
+    ui::vscroll("ios/home").h_full().child(body)
 }
 
 pub fn library(s: &State, u: &ui::Frame, tab: BrowseTab) -> El {
@@ -87,7 +87,7 @@ pub fn library(s: &State, u: &ui::Frame, tab: BrowseTab) -> El {
     }
     body = body.child(el().h(24.0 + u.bottom));
     let lib_id = current.map(|l| l.id);
-    let mut scroll = el().key(format!("ios/scroll/{}", kind(tab))).w_full().h_full().scroll(ScrollSpec::default()).child(body);
+    let mut scroll = ui::vscroll(format!("ios/scroll/{}", kind(tab))).h_full().child(body);
     if let Some(id) = lib_id {
         scroll = scroll.on_scroll_tail_gap(600.0, move |s: &mut State, far| crate::near_end(s, id.clone(), !far));
     }
@@ -177,5 +177,5 @@ pub fn search(s: &State, u: &ui::Frame) -> El {
         }
     }
     body = body.child(el().h(24.0 + u.bottom.max(u.keyboard)));
-    el().key("ios/search").w_full().h_full().scroll(ScrollSpec::default()).child(body)
+    ui::vscroll("ios/search").h_full().child(body)
 }
