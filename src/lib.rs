@@ -1895,6 +1895,39 @@ fn run_app() {
                 open_item(s, &it, None);
                 s.sync = false;
             }),
+            // A series with many seasons, built in memory (no server) so the season picker's
+            // fit-and-scroll layout can be seen with a middle season picked.
+            ("detail-seasons", |s| {
+                s.sync = true;
+                s.screen = Screen::Main;
+                s.tab = Tab::Shows;
+                let id = "doctor-who";
+                let seasons: Vec<Season> = std::iter::once("Specials".to_string())
+                    .chain((10..=20).map(|n| format!("Season {n}")))
+                    .enumerate().map(|(i, name)| Season { id: format!("dw/{i}"), name }).collect();
+                let picked = 6; // Season 15
+                let season = seasons[picked].id.clone();
+                let titles = ["The Christmas Invasion", "New Earth", "Tooth and Claw"];
+                let episodes = titles.into_iter().enumerate().map(|(i, title)| Episode {
+                    id: format!("{season}/{}", i + 1), number: Some(i as u64 + 1), title: title.into(),
+                    runtime: Some("45 min".into()), overview: "A sample episode.".into(), still: None,
+                    played: false, progress: None, resume: 0.0, season: Some(15),
+                    favorite: false, can_delete: false, still_hash: None,
+                }).collect();
+                let info = Info {
+                    id: id.into(), kind: "Series".into(), title: "Doctor Who".into(), year: "2005–2022".into(),
+                    genres: vec!["Adventure".into(), "Science Fiction".into()],
+                    overview: "The Doctor travels through time and space in the TARDIS.".into(), ..Default::default()
+                };
+                let mut episodes_by_season = HashMap::new();
+                episodes_by_season.insert(season.clone(), Load::Ready(episodes));
+                s.detail = Some(Detail {
+                    id: id.into(), info: Load::Ready(info), partial: false,
+                    seasons: Some(Load::Ready(seasons)), season: Some(season), prev_season: None,
+                    overview_open: false, season_dir: 1.0, want_season: None,
+                    episodes: episodes_by_season, similar: Load::Ready(Vec::new()), from: None,
+                });
+            }),
             ("detail-episode", |s| {
                 scene_session(s);
                 let ep = match &s.home { Some(Load::Ready(rows)) => rows[1].1.first().cloned(), _ => None };
