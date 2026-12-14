@@ -14,6 +14,7 @@ mod downloads_view;
 #[cfg_attr(target_arch = "wasm32", path = "http_web.rs")]
 mod http;
 mod icons;
+mod labs;
 mod menu;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 mod mpv;
@@ -312,6 +313,8 @@ pub struct State {
     pub updates: update::Updates,
     /// The "What's new" sheet, when it's open (by itself after an update, or from the palette).
     pub whats_new: Option<changelog::Open>,
+    /// Labs flags (experimental features), persisted per installation.
+    labs: labs::Labs,
     /// Where to return when the server answers again: the page the person was on when the
     /// connection dropped (None when that was Downloads).
     offline_return: Option<Tab>,
@@ -391,6 +394,7 @@ impl State {
             toast: toast::Notices::default(),
             updates: update::Updates::default(),
             whats_new: changelog::launch(),
+            labs: labs::Labs::load(),
             offline_return: None,
             waker: None,
             images: HashMap::new(),
