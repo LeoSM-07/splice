@@ -12,7 +12,7 @@
 //! module only draws and maps keys.
 
 use rune::tok::{TextStyle, Theme};
-use rune::{Align, Color, El, Icon, Key, KeyEvent, Side, Spring, SpringPair, Transition, Tx, Vec2, col, el, icon, row, text};
+use rune::{Align, Color, El, Icon, Key, KeyEvent, Shadow, Side, Spring, SpringPair, Transition, Tx, Vec2, col, el, icon, row, text};
 use rune_kit_core::Kit;
 use rune_kit_core::glyphs::{CHECK, CHEVRON_RIGHT};
 
@@ -30,20 +30,47 @@ const LABEL: TextStyle = TextStyle::new(13.5, 450.0);
 
 fn is_dark(t: &Theme) -> bool { t.bg.to_oklab()[0] < 0.5 }
 
-/// opencode's menu palette: a flat #242424 panel in dark, white in light, with its hover and
-/// full-width separator greys. Kept local to the menus so the rest of the app's theme is free.
+/// opencode's menu palette: a #242424 panel in dark, white in light, with its hover and
+/// separator tokens. Kept local to the menus so the rest of the app's theme is free.
 pub fn menu_bg(t: &Theme) -> Color { if is_dark(t) { Color::srgb(0x242424) } else { Color::srgb(0xffffff) } }
-pub fn hover_bg(t: &Theme) -> Color { if is_dark(t) { Color::srgb(0x3a3a3a) } else { Color::srgb(0xf0f0f0) } }
-pub fn sep_color(t: &Theme) -> Color { if is_dark(t) { Color::srgb(0x3a3a3a) } else { Color::srgb(0xe5e5e5) } }
+pub fn hover_bg(t: &Theme) -> Color {
+    if is_dark(t) { Color::WHITE.alpha(0.10) } else { Color::BLACK.alpha(0.04) }
+}
+pub fn sep_color(t: &Theme) -> Color {
+    if is_dark(t) { Color::WHITE.alpha(0.08) } else { Color::BLACK.alpha(0.08) }
+}
 
-/// The surface: a flat, borderless panel with opencode's soft elevation and a 10 pt corner. Rows
-/// carry their own inset (`line`), so the group separators can run the full width. Presses on its
-/// own empty space stop here, so they don't reach the scrim under it.
+/// The menu surface's floating elevation, OpenCode's recipe in our own theme tokens: two soft
+/// dark drops (a far lift and a tighter near drop), a half-point light hairline ring, and in
+/// dark a half-point top highlight just above the rim that catches the top edge. Light mode
+/// keeps the same geometry with faint black drops and no highlight.
+pub fn menu_elevation(t: &Theme) -> [Shadow; 4] {
+    let drop = |y: f32, blur: f32, spread: f32, color: Color| Shadow { y, blur, spread, color, ..Shadow::default() };
+    if is_dark(t) {
+        [
+            drop(8.0, 16.0, 0.0, Color::BLACK.alpha(0.30)),
+            drop(4.0, 8.0, 0.0, Color::BLACK.alpha(0.30)),
+            drop(0.0, 0.0, 0.5, Color::WHITE.alpha(0.16)),
+            drop(-0.5, 0.0, 0.0, Color::WHITE.alpha(0.06)),
+        ]
+    } else {
+        [
+            drop(8.0, 16.0, 0.0, Color::BLACK.alpha(0.04)),
+            drop(4.0, 8.0, 0.0, Color::BLACK.alpha(0.08)),
+            drop(0.0, 0.0, 0.5, Color::BLACK.alpha(0.12)),
+            Shadow::default(),
+        ]
+    }
+}
+
+/// The surface: a flat panel with opencode's floating elevation, hairline ring, top highlight and
+/// a 10 pt corner. Rows carry their own inset (`line`), so the group separators can run the full
+/// width. Presses on its own empty space stop here, so they don't reach the scrim under it.
 pub fn surface<S: 'static>(k: &Kit, t: &Theme, key: &str, label: &str, w: f32) -> El {
     let e = col().key(key.to_owned()).role("menu").label(label.to_owned()).w(w).pt(INSET).pb(INSET)
-        .radius(SURFACE_R).fill(menu_bg(t)).clip_rounded(SURFACE_R).shadow(14.0, 36.0, t.shadow)
+        .radius(SURFACE_R).fill(menu_bg(t)).clip_rounded(SURFACE_R)
         .on_press(|_: &mut S| {});
-    k.elevate(e, &k.elevation.floating)
+    k.elevate(e, &menu_elevation(t))
 }
 
 /// The point of a popover on `side` of its trigger nearest the trigger, in unit coordinates:

@@ -512,7 +512,9 @@ fn nav_search_popover(s: &State, ui: &Ui) -> El {
         search_note(ui, &n.search, has_items, &term, "nav-search", s.offline)
     };
     let dim = n.search.waiting && n.search.hits.is_some() && !has_items;
-    let rows = result_rows(s, ui, &results, n.sel, "nav-search", crate::nav_hover, crate::nav_pick, dim, note);
+    // Surface inset (3) + top pad (3) + header pad (8) + glyph offset (2) matches the 16 pt
+    // left inset (6 + 10), and later group headers sit 6 pt further down to keep the same gap.
+    let rows = result_rows(s, ui, &results, n.sel, "nav-search", crate::nav_hover, crate::nav_pick, dim, note, 3.0, 6.0);
 
     let field = nav_narrow().then(|| {
         row().key("nav-search/field").w_full().px(10.0).py(8.0).gap(8.0).items_center()
@@ -528,7 +530,7 @@ fn nav_search_popover(s: &State, ui: &Ui) -> El {
                 .on_focus_change(|s: &mut State, focused: bool, _: &mut Tx| crate::nav_focus_changed(s, focused)))
     });
 
-    let body = col().w_full().px(6.0).py(6.0).max_h(ui.h * 0.55).scroll(ScrollSpec::default()).child(rows);
+    let body = col().w_full().px(6.0).pt(0.0).pb(6.0).max_h(ui.h * 0.55).scroll(ScrollSpec::default()).child(rows);
     // The surface keeps the field focused on a press anywhere inside it, so a result's click
     // reaches its release (`on_press`) instead of blurring the field and unmounting the popover
     // first. The scrim under it still takes presses outside.
@@ -577,7 +579,7 @@ fn search_note(ui: &Ui, q: &crate::Search, has_items: bool, term: &str, prefix: 
 fn result_rows(
     s: &State, ui: &Ui, results: &[crate::Row], sel: usize, prefix: &str,
     hover: fn(&mut State, usize), pick: fn(&mut State, usize, &mut Tx),
-    dim: bool, note: Option<El>,
+    dim: bool, note: Option<El>, top_pad: f32, group_gap: f32,
 ) -> El {
     let t = &ui.t;
     let mut list = col().key(format!("{prefix}/list")).w_full();
@@ -585,9 +587,11 @@ fn result_rows(
     for (i, r) in results.iter().enumerate() {
         if r.group != group {
             group = r.group;
-            list = list.child(swap(format!("{prefix}/head/{group}"), el().h(PALETTE_HEAD_H).px(10.0).pt(8.0)
+            let gap = if y > 0.0 { group_gap } else { 0.0 };
+            let head_h = PALETTE_HEAD_H + gap;
+            list = list.child(swap(format!("{prefix}/head/{group}"), el().h(head_h).px(10.0).pt(8.0 + gap)
                 .child(text(group).font(TextStyle::new(11.5, 600.0)).color(t.text_secondary))));
-            y += PALETTE_HEAD_H;
+            y += head_h;
         }
         if i == sel { hl_y = Some(y); }
         let thumb: El = match &r.pick {
@@ -618,9 +622,9 @@ fn result_rows(
     }
     // Last results stay, dimmed, until the newer ones land.
     if dim { list = list.opacity(0.5); }
-    let mut rows = el().w_full().py(6.0);
+    let mut rows = el().w_full().pt(top_pad).pb(6.0);
     if let Some(y) = hl_y {
-        rows = rows.child(el().key(format!("{prefix}/highlight")).absolute(0.0, y + 6.0).w_full().h(PALETTE_ROW_H).radius(8.0).fill(t.control_track));
+        rows = rows.child(el().key(format!("{prefix}/highlight")).absolute(0.0, y + top_pad).w_full().h(PALETTE_ROW_H).radius(8.0).fill(t.control_track));
     }
     rows.child(col().w_full().child(list).children(note))
 }
@@ -658,7 +662,7 @@ fn palette(s: &State, ui: &Ui) -> El {
     let has_items = results.iter().any(|r| matches!(r.pick, crate::Pick::Item(_) | crate::Pick::Profile(_)));
     let note = search_note(ui, &p.search, has_items, &term, "palette", s.offline);
     let dim = p.search.waiting && p.search.hits.is_some() && !has_items;
-    let rows = result_rows(s, ui, &results, p.sel, "palette", crate::palette_hover, crate::palette_pick, dim, note);
+    let rows = result_rows(s, ui, &results, p.sel, "palette", crate::palette_hover, crate::palette_pick, dim, note, 6.0, 0.0);
 
     let card = col().key("palette/card").w(560.0).radius(14.0).fill(t.card).border(1.0, t.card_border)
         .shadow(18.0, 48.0, t.shadow).clip_rounded(14.0)
