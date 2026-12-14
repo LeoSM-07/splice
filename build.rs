@@ -8,6 +8,17 @@ fn main() {
         println!("cargo:rerun-if-env-changed=MPV_PREFIX");
     }
 
+    if target_os == "ios" {
+        // The device build links the Swift runtime overlay (`@rpath/libswiftCoreMedia.dylib`)
+        // through one of the system frameworks. rustc adds no LC_RPATH of its own, so dyld stops
+        // at "no LC_RPATH's found" and the app exits immediately after launch. Xcode-built apps
+        // carry these two search paths; the Swift libraries themselves ship with iOS under
+        // /usr/lib/swift. The simulator runs on macOS, which already finds them, so it never
+        // needed this; the entries are harmless there and keep both builds identical.
+        println!("cargo:rustc-link-arg-bins=-Wl,-rpath,@executable_path/Frameworks");
+        println!("cargo:rustc-link-arg-bins=-Wl,-rpath,/usr/lib/swift");
+    }
+
     // The edition is chosen at build time; changing it must rebuild even when no source changed.
     println!("cargo:rerun-if-env-changed=SPLICE_EDITION");
     println!("cargo:rustc-check-cfg=cfg(splice_dev)");

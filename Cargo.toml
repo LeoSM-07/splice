@@ -37,6 +37,11 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 rune-core = { git = "https://github.com/anomalyco/rune", rev = "d81a070ccbb97d4352779c2a7dce3fdb587ee5d2", default-features = false }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+# `webgl` keeps the player usable in browsers without WebGPU (Firefox today, older Chrome): a
+# single WebGL2 canvas can draw the video surface underneath the player chrome, while the CPU 2D
+# fallback puts surfaces on an overlay canvas the chrome cannot paint over. Only the browser
+# build wants the WebGL backend, so the feature lives on the wasm-target dependency.
+rune = { git = "https://github.com/anomalyco/rune", rev = "d81a070ccbb97d4352779c2a7dce3fdb587ee5d2", features = ["webgl"] }
 wasm-bindgen = "0.2.130"
 wasm-bindgen-futures = "0.4.80"
 js-sys = "0.3.107"

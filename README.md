@@ -28,7 +28,7 @@ builds for trying a branch before merge: [docs/dev-builds.md](docs/dev-builds.md
 changes go in [CHANGELOG.md](CHANGELOG.md), which the app embeds for its "What's new" sheet and
 the release job uses as the GitHub release body.
 
-Splice (Web) MVP (browse + sign-in, no video yet): [docs/web-mvp.md](docs/web-mvp.md) —
+Splice (Web) MVP (browse + sign-in + video): [docs/web-mvp.md](docs/web-mvp.md) —
 build with `scripts/web-build.sh`.
 
 Splice (iOS) initial port (browse, sign-in and playback in the system player; no downloads yet):
