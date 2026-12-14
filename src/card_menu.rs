@@ -1,6 +1,7 @@
-//! Right-click menus on cards (Home rows, library grids) and episode rows: play or resume, go to
-//! the show / season / page, watched and favourite marks, Remove from Continue Watching, and
-//! Download / its pause, resume or delete, and Delete from server behind a confirmation dialog.
+//! Right-click menus on cards (Home rows, library grids) and episode rows, and the "…" menu on a
+//! detail page: play or resume, go to the show / season / page, watched and favourite marks,
+//! Remove from Continue Watching / reset progress, Download / its pause, resume or delete, and
+//! Delete from server behind a confirmation dialog.
 //!
 //! The menu is an in-app popover, not a native one: a themed surface on a window-sized scrim,
 //! built from Rune `El`s. It opens at the pointer, grows in on the app's popup spring, follows the
@@ -14,7 +15,7 @@ use crate::downloads::{self as dl, Status};
 use crate::icons;
 use crate::popover;
 use crate::{Load, State, Tab};
-use rune::{El, PointerPress, Tx, Vec2, row};
+use rune::{Align, El, PointerPress, Side, Tx, Vec2, row};
 use rune_kit_core::{Button, ButtonVariant, Dialog, Kit};
 use rune_kit_core::glyphs::{CIRCLE_CHECK, CLOCK, EYE_OFF, INFO, MINUS, STAR, STAR_FILLED};
 use serde_json::json;
@@ -28,6 +29,9 @@ pub enum Place {
     Card(bool),
     /// An episode row on its series' page (already there, so no "Go to").
     Episode,
+    /// The item's own detail page: Play / Resume and Download already sit in its action row,
+    /// and nothing there should navigate to the page the person is already looking at.
+    Detail,
 }
 
 /// What a menu acts on: a card's item or an episode row.
@@ -66,6 +70,16 @@ impl Target {
         }
     }
 
+    /// The item a detail page itself shows. It carries no card: the page is already open, so
+    /// none of the menu's navigation rows apply.
+    pub fn detail(info: &Info) -> Target {
+        Target {
+            id: info.id.clone(), kind: info.kind.clone(), title: info.title.clone(), sub: info.year.clone(),
+            played: info.played, favorite: info.favorite, position: info.resume, can_delete: info.can_delete,
+            item: None, series: None,
+        }
+    }
+
     /// The display name, for the delete dialog.
     pub fn name(&self) -> String {
         if self.kind == "Episode" && !self.sub.is_empty() { self.sub.clone() } else { self.title.clone() }
@@ -95,8 +109,11 @@ fn download_rows(_s: &State, _t: &Target) -> Vec<popover::Item> { Vec::new() }
 /// The menu's rows, in the same order (and groups) as the old native menu had. `group` separates
 /// a row from the one before with a hairline in the shared menu renderer.
 fn items(t: &Target, place: Place, downloading: Vec<popover::Item>) -> Vec<popover::Item> {
+    // The detail page's own action row already carries Play / Resume and Download, and there is
+    // nowhere for "Go to" to go: its menu is only the marks and what changes the item itself.
+    let detail = place == Place::Detail;
     let resume = if t.played { 0.0 } else { t.position };
-    let play = if !playable(&t.kind) { vec![] } else if resume > 0.0 {
+    let play = if detail || !playable(&t.kind) { vec![] } else if resume > 0.0 {
         vec![
             popover::Item::new("play", format!("Resume from {}", crate::playback::clock(resume))).glyph(&CLOCK),
             popover::Item::new("restart", "Play from beginning").glyph(&icons::REFRESH),
@@ -106,7 +123,7 @@ fn items(t: &Target, place: Place, downloading: Vec<popover::Item>) -> Vec<popov
     };
 
     let mut go = vec![];
-    if let (Some(it), false) = (&t.item, place == Place::Episode) {
+    if !detail && let (Some(it), false) = (&t.item, place == Place::Episode) {
         if it.kind == "Episode" {
             if it.series_id.is_some() { go.push(popover::Item::new("show", "Go to show").glyph(&icons::TV)); }
             if it.season_id.is_some() {
@@ -125,10 +142,16 @@ fn items(t: &Target, place: Place, downloading: Vec<popover::Item>) -> Vec<popov
         if t.favorite { popover::Item::new("unfavorite", "Remove from favorites").glyph(&STAR).tint(crate::view::heart_red()) }
         else { popover::Item::new("favorite", "Add to favorites").glyph(&STAR_FILLED) },
     ];
-    if place == Place::Card(true) {
-        marks.push(popover::Item::new("remove-resume", "Remove from Continue Watching").glyph(&MINUS));
+    // A card in Continue Watching, or a playable item's detail page, can reset the item's
+    // progress (a series has no position of its own). The detail page says what the action does
+    // there, without claiming the item is still in the Home row.
+    if place == Place::Card(true) || (detail && playable(&t.kind)) {
+        let label = if detail { "Reset progress" } else { "Remove from Continue Watching" };
+        marks.push(popover::Item::new("remove-resume", label).glyph(&MINUS));
     }
 
+    // The action row already has the detail page's own Download control.
+    let downloading = if detail { Vec::new() } else { downloading };
     // This Mac's copy, as it stands (none of it in the web build).
     let del = if t.can_delete { vec![popover::Item::new("delete", "Delete from server…").glyph(&icons::TRASH).danger()] } else { vec![] };
 
@@ -147,6 +170,16 @@ pub fn open(s: &mut State, t: Target, place: Place, press: PointerPress, tx: &mu
     let rows = items(&t, place, download_rows(s, &t));
     if rows.is_empty() { return; }
     let menu = popover::Menu::new("Menu", 256.0, popover::Anchor::Point(Vec2::new(press.x, press.y)), rows).instant();
+    crate::menu::open(s, menu, crate::menu::Action::Card(t), tx);
+}
+
+/// Opens the item's own actions against the detail page's "…" button, as a dropdown from it.
+/// It shares [`items`] and [`pick`] with the card menus: only the place changes what is listed.
+pub fn open_button(s: &mut State, t: Target, anchor: &str, tx: &mut Tx) {
+    let rows = items(&t, Place::Detail, Vec::new());
+    if rows.is_empty() { return; }
+    let menu = popover::Menu::new("Actions", 256.0,
+        popover::Anchor::Element { key: anchor.to_owned(), side: Side::Bottom, align: Align::End }, rows);
     crate::menu::open(s, menu, crate::menu::Action::Card(t), tx);
 }
 
@@ -274,11 +307,11 @@ fn patch(s: &mut State, id: &str, f: impl Fn(&mut Marks)) {
     if let Some(d) = &mut s.detail {
         for e in d.episodes.values_mut() { if let Load::Ready(eps) = e { eps.iter_mut().for_each(&on_episode); } }
     }
-    // A movie's page resumes from where its card now says.
+    // A movie's page resumes from where its card now says, and its own menu toggles the marks.
     let resume = |info: &mut api::Info| if info.id == id {
-        let mut m = Marks { played: false, favorite: false, position: info.resume, progress: None };
+        let mut m = Marks { played: info.played, favorite: info.favorite, position: info.resume, progress: None };
         f(&mut m);
-        info.resume = m.position;
+        (info.played, info.favorite, info.resume) = (m.played, m.favorite, m.position);
     };
     if let Some(i) = s.infos.get_mut(id) { resume(i); }
     if let Some(d) = &mut s.detail && let Load::Ready(i) = &mut d.info { resume(i); }
