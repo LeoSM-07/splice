@@ -126,11 +126,13 @@ fn plaque_busy(s: &State) -> bool {
 
 /// Folds the detail page away. A close whose handover would retarget one still in flight (a
 /// rapid open then close, or two pages in a row) drops the stored source first, so the poster's
-/// last render carries no `matched` id and the close is a normal transition.
+/// last render carries no `matched` id and the close is a normal transition. The same goes for a
+/// poster the reader has scrolled out of the viewport: it has no shared id to fly back from, and
+/// starting the flight at its off-screen rect would send the card in from above the window.
 fn plaque_close(s: &mut State) {
     let flying = s.detail.as_ref().is_some_and(|d| d.from.is_some());
     if flying {
-        if plaque_busy(s) {
+        if plaque_busy(s) || !s.plaque_onscreen {
             if let Some(d) = s.detail.as_mut() { d.from = None; }
         } else {
             s.plaque = Some(Instant::now());
@@ -258,6 +260,10 @@ pub struct State {
     pub detail: Option<Detail>,
     /// When the current poster handover started (see `PLAQUE_SETTLE`).
     plaque: Option<Instant>,
+    /// Whether the open page's poster is in the window's viewport (see `view::hero`): the shared
+    /// id is only on it while it is, so a page closed with its poster scrolled out of view has
+    /// no flight to hand back and closes plainly instead of flying in from off screen.
+    pub(crate) plaque_onscreen: bool,
     pub playing: Option<playback::Playing>,
     pub palette: Option<Palette>,
     /// The titlebar search: its query stays when the popover closes.
@@ -337,6 +343,7 @@ impl State {
             similar: HashMap::new(),
             detail: None,
             plaque: None,
+            plaque_onscreen: false,
             playing: None,
             palette: None,
             nav_search: NavSearch::default(),
@@ -1000,6 +1007,9 @@ pub fn open_from(s: &mut State, it: &Item, from: Option<CardSource>, tx: Option<
     let from = from.filter(|_| !busy);
     s.plaque = from.as_ref().map(|_| Instant::now());
     if busy && let Some(tx) = tx { tx.settle(); }
+    // A page opens at the top, where its poster is on screen; the view's intersection observer
+    // corrects this if the window is small enough that it isn't.
+    s.plaque_onscreen = true;
     let (id, want_season) = match it.kind.as_str() {
         "Episode" => (it.series_id.clone().unwrap_or_else(|| it.id.clone()), it.season_id.clone()),
         "Season" => (it.series_id.clone().unwrap_or_else(|| it.id.clone()), Some(it.id.clone())),
