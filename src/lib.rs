@@ -2232,6 +2232,14 @@ fn on_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
         tx.animated();
         return true;
     }
+    // Escape leaves a detail page, as the titlebar's Back does (Settings owns it above, and
+    // dialogs, menus and the search popover claim it before this).
+    if s.screen == Screen::Main && s.detail.is_some() && s.menu.is_none()
+        && s.palette.is_none() && !s.nav_search.open && ev.key == rune::Key::Escape {
+        close_detail(s);
+        tx.animated();
+        return true;
+    }
     match ev.key {
         // ⌘[ goes back: out of the player, else off the detail page.
         rune::Key::Command('[') if s.playing.is_some() => { playback::stop(s, Some(tx)); return true; }

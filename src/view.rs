@@ -1099,9 +1099,17 @@ fn detail(s: &State, ui: &Ui, d: &Detail) -> El {
             c.child(recommendations(s, ui, d)).child(cast(s, ui, info))
         }
     };
-    el().key(format!("detail/{}", d.id)).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(ui.t.card)
-        .transition(sheet_transition())
-        .on_escape(|s: &mut State, _: &mut Tx| crate::close_detail(s))
+    let detail = el().key(format!("detail/{}", d.id)).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(ui.t.card)
+        .transition(sheet_transition());
+    // Settings is drawn over the detail page, which stays mounted underneath so it returns
+    // intact. Only the visible page may claim Escape; otherwise it would close the show behind
+    // Settings instead of Settings itself.
+    let detail = if s.screen == Screen::Main {
+        detail.on_escape(|s: &mut State, _: &mut Tx| crate::close_detail(s))
+    } else {
+        detail.inert()
+    };
+    detail
         .child(col().key("detail/scroll").w_full().h_full().scroll(ScrollSpec::default())
             .on_scroll_offset(|pos| crate::images::note_scroll_y(pos.offset[1]))
             .child(body.pb(40.0)))
