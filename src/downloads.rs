@@ -16,18 +16,28 @@
 //!
 //! Two downloads run at once, each on its own thread; the rest wait in order. Workers post
 //! progress to the UI thread at most four times a second.
+//!
+//! The downloads folder is watched (FSEvents on macOS, through `notify`) while a profile is open.
+//! Deleting or moving a download's media file out from under the app drops it from the index and
+//! the page right away, and deleting a partial `.part` file cancels its download; the app's own
+//! writes (part files, the atomic index rewrite, artwork) never remove anything. The index is
+//! rewritten if it disappears, since the files it names are still there.
 
 use crate::api::{self, Episode, Info, Season, Session};
 use crate::State;
+use notify::{RecommendedWatcher, RecursiveMode, Watcher as _};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const CONCURRENT: usize = 2;
+
+/// How long the watcher waits for a burst of filesystem events to go quiet before applying it.
+const WATCH_DEBOUNCE: Duration = Duration::from_millis(120);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Status { Queued, Downloading, Paused, Failed, Done }
@@ -102,6 +112,10 @@ pub struct Downloads {
     pub checking: bool,
     last_save: Option<Instant>,
     flushing: bool,
+    /// The filesystem watch on the downloads folder, and the token its updates carry (stale
+    /// updates from a folder that has since been closed or swapped are dropped).
+    watch: Option<RecommendedWatcher>,
+    watch_token: u64,
 }
 
 impl Downloads {
@@ -133,6 +147,22 @@ impl Downloads {
     fn stop(&mut self, id: &str) {
         if let Some((_, flag)) = self.running.remove(id) { flag.store(true, Ordering::Relaxed); }
         self.speed.remove(id);
+    }
+
+    /// Forgets the download `id` and whatever of its files remain (the media file, its `.part`,
+    /// subtitle sidecars, artwork no other entry still names). The same cleanup serves Delete and
+    /// a file that vanished from the folder behind the app's back.
+    fn forget(&mut self, id: &str) {
+        self.stop(id);
+        let Some(pos) = self.entries.iter().position(|e| e.id == id) else { return };
+        let e = self.entries.remove(pos);
+        if let Some(dir) = &self.dir {
+            let mut files: Vec<String> = e.subs.clone();
+            if let Some(f) = &e.file { files.push(f.clone()); files.push(format!("{f}.part")); }
+            for f in files { let _ = std::fs::remove_file(dir.join(f)); }
+        }
+        let kept: HashSet<&String> = self.entries.iter().flat_map(|e| e.art.iter()).collect();
+        for url in e.art.iter().filter(|u| !kept.contains(u)) { let _ = std::fs::remove_file(art_path(url)); }
     }
 }
 
@@ -314,9 +344,135 @@ pub fn open(s: &mut State) {
     }
     let pending = read("pending.json").and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     s.dl = Downloads { dir: Some(dir), entries, pending, ..Default::default() };
+    // Deleted while the app wasn't watching: a finished download whose media file is gone goes
+    // now, so a launch never lists a file that isn't there.
+    if drop_missing_files(&mut s.dl) { s.dl.save(); }
     *SERVER.lock().unwrap() = session.server.clone();
+    start_watch(s);
     pump(s);
     flush(s);
+}
+
+/// The launch-time sweep: finished downloads whose media file is gone were deleted (or moved)
+/// while the app wasn't watching, so they're forgotten; subtitle sidecars that vanished are
+/// dropped from their entry. Downloads still under way are left alone — a queued one has no
+/// file yet, and the watcher covers those while the app runs.
+fn drop_missing_files(dl: &mut Downloads) -> bool {
+    let Some(dir) = dl.dir.clone() else { return false };
+    let missing: Vec<String> = dl.entries.iter()
+        .filter(|e| e.status == Status::Done && e.file.as_ref().is_none_or(|f| !dir.join(f).exists()))
+        .map(|e| e.id.clone()).collect();
+    let mut changed = !missing.is_empty();
+    for id in missing { dl.forget(&id); }
+    for e in &mut dl.entries {
+        let before = e.subs.len();
+        e.subs.retain(|f| dir.join(f).exists());
+        changed |= e.subs.len() != before;
+    }
+    changed
+}
+
+// ── Watching the folder ───────────────────────────────────────────────────────────────
+
+/// Starts the filesystem watch on this profile's downloads folder (the downloads root, so the
+/// folder can be recreated without losing the watch). Events are debounced on their own thread
+/// and handed to the UI as one update per burst.
+fn start_watch(s: &mut State) {
+    let (Some(h), Some(dir)) = (s.handle.clone(), s.dl.dir.clone()) else { return };
+    let root = root();
+    let _ = std::fs::create_dir_all(&root);
+    let token = WATCH_TOKEN.fetch_add(1, Ordering::Relaxed);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let Ok(mut watcher) = notify::recommended_watcher(move |res: notify::Result<notify::Event>| { let _ = tx.send(res); }) else { return };
+    if watcher.watch(&root, RecursiveMode::Recursive).is_err() { return; }
+    if api::env_os("SPLICE_DEBUG").is_some() { eprintln!("splice: watching {}", dir.display()); }
+    s.dl.watch_token = token;
+    s.dl.watch = Some(watcher);
+    let spawned = std::thread::Builder::new().name("downloads-watch".into()).spawn(move || loop {
+        let mut paths: Vec<PathBuf> = Vec::new();
+        match rx.recv() {
+            Ok(Ok(e)) => paths.extend(e.paths),
+            Ok(Err(_)) => continue,
+            // The watcher went away with the profile.
+            Err(_) => break,
+        }
+        while let Ok(ev) = rx.recv_timeout(WATCH_DEBOUNCE) {
+            if let Ok(e) = ev { paths.extend(e.paths); }
+        }
+        let (h, dir) = (h.clone(), dir.clone());
+        h.update_if(move |s, tx| {
+            let changed = apply_events(s, &dir, &paths, token);
+            if changed { tx.animated(); }
+            changed
+        });
+    }).is_ok();
+    if !spawned { s.dl.watch = None; }
+}
+
+static WATCH_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+/// Applies one debounced burst of filesystem events for the open profile's folder. A finished
+/// download whose media file went, or a partial one whose own `.part` file went, is forgotten
+/// (a running worker is stopped first); subtitle sidecars that vanished are dropped from their
+/// entry; an index that vanished is written again from what still exists. Returns whether the
+/// view has anything new to draw.
+fn apply_events(s: &mut State, dir: &Path, paths: &[PathBuf], token: u64) -> bool {
+    if s.dl.watch_token != token || s.dl.dir.as_deref() != Some(dir) { return false; }
+    // The folder itself went (moved to the Trash, say): everything in it went with it.
+    if !dir.exists() {
+        if s.dl.entries.is_empty() { return false; }
+        let ids: Vec<String> = s.dl.entries.iter().map(|e| e.id.clone()).collect();
+        for id in &ids { s.dl.forget(id); }
+        s.dl.confirm = None;
+        s.dl.save();
+        pump(s);
+        return true;
+    }
+    // The names in this profile's folder that the burst touched. Paths elsewhere (another
+    // profile, the artwork folder, the index's temp file) are ignored.
+    let touched: HashSet<&std::ffi::OsStr> = paths.iter()
+        .filter_map(|p| p.strip_prefix(dir).ok())
+        .filter(|p| p.components().count() == 1)
+        .filter_map(|p| p.file_name())
+        .collect();
+    let mut missing: Vec<String> = Vec::new();
+    for e in &s.dl.entries {
+        let Some(file) = &e.file else { continue };
+        let done = dir.join(file);
+        let part = dir.join(format!("{file}.part"));
+        let gone = if e.status == Status::Done {
+            // The media file is the download. Checking every burst, not only the touched
+            // names, keeps a coalesced event report from hiding a deletion.
+            !done.exists()
+        } else {
+            // A partial download is only gone when its own file was the one removed: a
+            // queued entry may have no `.part` yet, and the app's own part writes touch it.
+            let touched_file = touched.contains(std::ffi::OsStr::new(file.as_str()));
+            let touched_part = touched.contains(std::ffi::OsStr::new(&format!("{file}.part")));
+            (touched_file || touched_part) && !part.exists() && !done.exists()
+        };
+        if gone { missing.push(e.id.clone()); }
+    }
+    let mut changed = !missing.is_empty();
+    if changed {
+        // A delete confirmation open on one of them has nothing left to delete.
+        if let Some(c) = &mut s.dl.confirm {
+            c.ids.retain(|id| !missing.contains(id));
+            if c.ids.is_empty() { s.dl.confirm = None; }
+        }
+        for id in &missing { s.dl.forget(id); }
+        pump(s);
+    }
+    // Sidecars the store points at that vanished go with the burst; they're not essential to
+    // playing the download, so the entry stays.
+    for e in &mut s.dl.entries {
+        let before = e.subs.len();
+        e.subs.retain(|f| dir.join(f).exists());
+        changed |= e.subs.len() != before;
+    }
+    // What the index names still exists, so an index that vanished is written again.
+    if changed || !dir.join("index.json").exists() { s.dl.save(); }
+    changed
 }
 
 /// Signing out (or switching servers) stops the workers (their files stay for the next sign-in).
@@ -468,19 +624,7 @@ pub fn ask_delete(s: &mut State, ids: Vec<String>, title: String) {
 
 pub fn delete(s: &mut State, ids: &[String]) {
     s.dl.confirm = None;
-    let dir = s.dl.dir.clone();
-    for id in ids {
-        s.dl.stop(id);
-        let Some(pos) = s.dl.entries.iter().position(|e| &e.id == id) else { continue };
-        let e = s.dl.entries.remove(pos);
-        if let Some(dir) = &dir {
-            let mut files: Vec<String> = e.subs.clone();
-            if let Some(f) = &e.file { files.push(f.clone()); files.push(format!("{f}.part")); }
-            for f in files { let _ = std::fs::remove_file(dir.join(f)); }
-        }
-        let kept: HashSet<&String> = s.dl.entries.iter().flat_map(|e| e.art.iter()).collect();
-        for url in e.art.iter().filter(|u| !kept.contains(u)) { let _ = std::fs::remove_file(art_path(url)); }
-    }
+    for id in ids { s.dl.forget(id); }
     s.dl.save();
     pump(s);
 }
