@@ -11,7 +11,7 @@ use crate::icons;
 use crate::popover;
 use crate::{Detail, Grid, Load, Screen, State, Tab};
 use rune::tok::{self, TextStyle, Theme};
-use rune::{Align, Color, Cx, El, Icon, ScrollSpec, Side, Span, Spring, SpringPair, SurfaceFit, Transition, Tx, col, el, icon, row, text, text_input};
+use rune::{Align, Color, Cx, El, Icon, IntersectionSpec, ScrollSpec, Side, Span, Spring, SpringPair, SurfaceFit, Transition, Tx, col, el, icon, row, text, text_input};
 use rune_kit_core::{IconButton, Kit, Palette, ScrollBar, ScrollBarStyle, SegmentedControl, SegmentedMetrics};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1053,8 +1053,15 @@ fn hero(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
         None => plaque_id(who, "-", &d.id),
     };
     let poster = picture(s, ui, s.poster_url(info.poster.as_ref()), info.poster_hash.as_ref(), &info.title)
-        .key("detail/poster").matched(plaque).matched_motion(FLY)
-        .size(140.0, 210.0).radius(8.0).clip_rounded(8.0);
+        .key("detail/poster")
+        .size(140.0, 210.0).radius(8.0).clip_rounded(8.0)
+        // The shared id lives on the poster only while it is in the viewport. Scrolled out of
+        // view, the last frame before a close carries no id (this observer re-runs the view on
+        // the crossing), so going back has no partner to fly from and the page just crossfades;
+        // starting a flight from the poster's off-screen rect is what sent the card in from
+        // above the window. A partly visible poster still intersects, so it still flies.
+        .on_intersection(IntersectionSpec::new(), |s: &mut State, e, _| s.plaque_onscreen = e.is_intersecting);
+    let poster = if s.plaque_onscreen { poster.matched(plaque).matched_motion(FLY) } else { poster };
     let block = col().gap(10.0).shrink().grow(1.0).min_w(0.0).child(title_box).child(meta_line).child(genre_line);
     let over = row().key("hero/over").pin(Some(32.0), None, Some(32.0), Some(24.0)).gap(24.0).items_end().child(poster).child(block);
 
