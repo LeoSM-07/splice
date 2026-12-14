@@ -165,10 +165,12 @@ pub(crate) fn heart_red() -> Color { Color::srgb(0xE5484D) }
 pub(crate) fn online_green() -> Color { Color::srgb(0x6AD586) }
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
+    crate::images::begin_view();
     // `APPEARANCE` forces dark for now (see `main::forced_dark`); everything below still has
     // both palettes, so returning `None` here restores system matching.
     let dark = crate::forced_dark().unwrap_or_else(|| cx.system_dark());
     let (w, h) = cx.window_size();
+    crate::images::set_viewport(w, h);
     NAV_NARROW.store(w < 860.0, Ordering::Relaxed);
     if crate::set_scale(cx.env().scale) { s.scale_changed(); }
     let t = theme(dark);
@@ -320,22 +322,26 @@ pub(crate) fn backdrop_blur(s: &State, hash: Option<&String>) -> Option<rune::Im
 fn image_fade() -> Transition { Transition::opacity().springs(SpringPair::new(Spring::new(0.3, 0.0), Spring::new(0.25, 0.0))) }
 
 /// A picture: its BlurHash at once, the image fading in over it once decoded (a letter when
-/// there's neither).
-pub(crate) fn picture(s: &State, ui: &Ui, url: Option<String>, hash: Option<&String>, fallback: &str) -> El {
+/// there's neither). `id` names its visibility watcher: the body is keyed by the URL so a URL
+/// change (a resize bucket or a new image tag) mounts a fresh observer and schedules right away.
+pub(crate) fn picture(s: &State, ui: &Ui, id: String, url: Option<String>, hash: Option<&String>, fallback: &str) -> El {
     let img = url.as_ref().and_then(|u| s.images.get(u)).filter(|i| i.is_ready());
     let placeholder = blur(s, hash);
-    let mut base = el().fill(ui.t.control_track).center();
+    let mut body = el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(ui.t.control_track).center();
     match &placeholder {
-        Some(b) => base = base.child(el().key("pic/blur").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).pixels_fit(b.pixels(), SurfaceFit::Fill)),
-        None if img.is_none() => base = base.child(text(fallback.chars().next().map(String::from).unwrap_or_default())
+        Some(b) => body = body.child(el().key("pic/blur").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).pixels_fit(b.pixels(), SurfaceFit::Fill)),
+        None if img.is_none() => body = body.child(text(fallback.chars().next().map(String::from).unwrap_or_default())
             .key("pic/letter").font(H1).color(ui.t.text_secondary)),
         None => {}
     }
-    if let (Some(img), Some(url)) = (img, url) {
-        base = base.child(el().key(format!("pic/{url}")).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+    if let (Some(img), Some(url)) = (img, url.clone()) {
+        body = body.child(el().key(format!("pic/{url}")).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
             .pixels_fit(img.pixels(), SurfaceFit::Fill).transition(image_fade()));
     }
-    base
+    if let Some(url) = url {
+        body = crate::images::attach_watch(body, &id, &[url], ui.w, ui.h);
+    }
+    el().child(body)
 }
 
 // ── Setup ────────────────────────────────────────────────────────────────────────────
@@ -503,12 +509,17 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
     let mut browse = match s.tab {
         // The rows bare the page's left/right inset themselves (so they can bleed to the panel
         // edges); only the top and bottom inset stays on the page.
-        Tab::Home => page_scroll(ui, col().key("scroll/home").w_full().h_full().scroll(ScrollSpec::default())
-            .child(home(s, ui).w_full().py(PAD))),
+        Tab::Home => crate::images::with_root("scroll/home", || page_scroll(ui, col().key("scroll/home").w_full().h_full().scroll(ScrollSpec::default())
+            .on_scroll_offset(|pos| crate::images::note_scroll_y(pos.offset[1]))
+            .child(home(s, ui).w_full().py(PAD)))),
         #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
-        Tab::Downloads => page_scroll(ui, col().key("scroll/downloads").w_full().h_full().scroll(ScrollSpec::default())
-            .child(crate::downloads_view::page(s, ui).w_full().padding(PAD))),
-        _ => library(s, ui),
+        Tab::Downloads => crate::images::with_root("scroll/downloads", || page_scroll(ui, col().key("scroll/downloads").w_full().h_full().scroll(ScrollSpec::default())
+            .on_scroll_offset(|pos| crate::images::note_scroll_y(pos.offset[1]))
+            .child(crate::downloads_view::page(s, ui).w_full().padding(PAD)))),
+        _ => {
+            let root = format!("scroll/{}", crate::kind(s.tab));
+            crate::images::with_root(&root, || library(s, ui))
+        }
     };
     if s.detail.is_some() || settings { browse = browse.inert(); }
     // Key the page by the signed-in user too. Switching profiles keeps the tab, so with only the
@@ -521,7 +532,7 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
         .fill(t.card).border(1.0, t.card_border)
         .child(page);
     if let Some(d) = &s.detail {
-        panel = panel.child(detail(s, ui, d));
+        panel = panel.child(crate::images::with_boost(0, || crate::images::with_root("detail/scroll", || detail(s, ui, d))));
     }
     // The shell appears at once and only the keyed page animates. Left on the default fade, a
     // shell that mounts (coming back from "Who's watching?" or sign-in) faded the whole window —
@@ -681,7 +692,7 @@ fn result_rows(
         }
         if i == sel { hl_y = Some(y); }
         let thumb: El = match &r.pick {
-            crate::Pick::Item(_) => picture(s, ui, s.poster_url(r.image.as_ref()), r.hash.as_ref(), &r.label).size(26.0, 39.0).radius(4.0).clip_rounded(4.0),
+            crate::Pick::Item(_) => picture(s, ui, format!("{prefix}/{}", r.key), s.poster_url_w(r.image.as_ref(), 26.0), r.hash.as_ref(), &r.label).size(26.0, 39.0).radius(4.0).clip_rounded(4.0),
             crate::Pick::Tab(tab) => el().size(26.0, 26.0).center().child(icon(match tab { Tab::Home => &icons::HOME, Tab::Movies => &icons::FILM, Tab::Shows => &icons::TV, Tab::Downloads => &icons::DOWNLOAD }, 15.0).color(t.text_secondary)),
             // A profile shows the same avatar (or initials) as the account menu.
             crate::Pick::Profile(id) => s.profiles.get(id).map_or_else(|| el().size(26.0, 26.0),
@@ -853,7 +864,9 @@ fn page_scroll(ui: &Ui, viewport: El) -> El {
 }
 
 fn library(s: &State, ui: &Ui) -> El {
-    let shell = |key: String, body: El| col().key(key).w_full().h_full().scroll(ScrollSpec::default()).child(body.w_full().padding(PAD));
+    let shell = |key: String, body: El| col().key(key).w_full().h_full().scroll(ScrollSpec::default())
+        .on_scroll_offset(|pos| crate::images::note_scroll_y(pos.offset[1]))
+        .child(body.w_full().padding(PAD));
     let kind = crate::kind(s.tab);
     match &s.libs {
         None | Some(Load::Loading) => return shell(format!("scroll/{kind}"), status(ui, "Loading…", false, crate::retry)),
@@ -931,7 +944,7 @@ fn plaque_id(who: &str, page: &str, card: &str) -> String { format!("plaque/{who
 /// names the shared-element id its picture shares with the item's detail poster; `None` for a
 /// card that must not own one (the rows on a detail page share the tree with its own poster).
 fn poster(s: &State, ui: &Ui, scope: &str, it: &Item, w: f32, page: Option<&str>) -> El {
-    let url = s.poster_url(it.image.as_ref());
+    let url = s.poster_url_w(it.image.as_ref(), w);
     let (card, hover, target) = (it.clone(), it.clone(), crate::card_menu::Target::item(it));
     let place = crate::card_menu::Place::Card(scope == crate::card_menu::CONTINUE_WATCHING);
     let who = s.session.as_ref().map(|x| x.user_id.as_str()).unwrap_or_default();
@@ -954,7 +967,7 @@ fn poster(s: &State, ui: &Ui, scope: &str, it: &Item, w: f32, page: Option<&str>
         el().key(format!("plaque-gap/{}", it.id)).size(w, w * 1.5).radius(8.0).clip_rounded(8.0)
             .fill(ui.t.control_track)
     } else {
-        let pic = picture(s, ui, url, it.image_hash.as_ref(), &it.title)
+        let pic = picture(s, ui, format!("card/{}/{}", page.unwrap_or(scope), it.id), url, it.image_hash.as_ref(), &it.title)
             .key(format!("plaque-pic/{}", it.id)).size(w, w * 1.5).radius(8.0).clip_rounded(8.0)
             // Rune takes a flight's curve from the element that *arrives*: closing, that is this
             // picture, so it names the same spring the page's poster does. On the default reflow
@@ -1046,7 +1059,9 @@ fn detail(s: &State, ui: &Ui, d: &Detail) -> El {
     el().key(format!("detail/{}", d.id)).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(ui.t.card)
         .transition(sheet_transition())
         .on_escape(|s: &mut State, _: &mut Tx| crate::close_detail(s))
-        .child(col().key("detail/scroll").w_full().h_full().scroll(ScrollSpec::default()).child(body.pb(40.0)))
+        .child(col().key("detail/scroll").w_full().h_full().scroll(ScrollSpec::default())
+            .on_scroll_offset(|pos| crate::images::note_scroll_y(pos.offset[1]))
+            .child(body.pb(40.0)))
 }
 
 /// A labelled, horizontally scrolling shelf. The viewport spans the page edge to edge and the
@@ -1100,9 +1115,9 @@ fn cast(s: &State, ui: &Ui, info: &Info) -> El {
 
 /// A round avatar with the person's initial when Jellyfin has no picture, their name and role.
 fn person_card(s: &State, ui: &Ui, p: &Person) -> El {
-    let mut c = col().key(format!("cast/{}:{}", p.id, p.role.as_deref().unwrap_or_default()))
-        .w(CAST_W).gap(6.0).items_center();
-    c = c.child(picture(s, ui, s.avatar_url(p.image.as_ref()), None, &p.name)
+    let key = format!("cast/{}:{}", p.id, p.role.as_deref().unwrap_or_default());
+    let mut c = col().key(key.clone()).w(CAST_W).gap(6.0).items_center();
+    c = c.child(picture(s, ui, format!("person/{key}"), s.avatar_url_w(p.image.as_ref(), CAST_D), None, &p.name)
         .size(CAST_D, CAST_D).radius(CAST_D / 2.0).clip_rounded(CAST_D / 2.0));
     c = c.child(text(p.name.as_str()).font(SMALL).color(ui.t.text).wrap().max_lines(2).center());
     let sub = p.role.as_deref().filter(|r| !r.is_empty())
@@ -1121,8 +1136,10 @@ fn hero(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
     let hero_w = (ui.w - 2.0 * INSET).max(0.0);
     let ready = |url: Option<String>| url.and_then(|u| s.images.get(&u)).filter(|i| i.is_ready());
     // The full backdrop, else the small one fetched first (or while hovering the card).
-    let full = s.backdrop_url(info.backdrop.as_ref());
+    let full = s.backdrop_url_w(info.backdrop.as_ref(), ui.w);
     let low = s.backdrop_low_url(info.backdrop.as_ref());
+    let logo = s.logo_url_w(info.logo.as_ref(), 360.0);
+    let hero_urls: Vec<String> = [low.clone(), full.clone(), logo.clone()].into_iter().flatten().collect();
     let mut stage = el().key("detail/hero").w_full().h(hero_h).fill(t.control_track);
     // BlurHash, then the small backdrop, then the full one: each fades in over the last. The
     // blur decodes at the backdrop's own aspect and takes the same focal crop as the pictures
@@ -1141,6 +1158,11 @@ fn hero(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
                 .key(format!("{stage_key}/{url}")).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).transition(image_fade()));
         }
     }
+    // The same visibility watcher and priority queue as every other picture: the hero's low,
+    // full and logo images are scheduled when the hero is on screen, at the right sizes.
+    let stage = if hero_urls.is_empty() { stage } else {
+        crate::images::attach_watch(stage, &format!("detail/{}/hero", d.id), &hero_urls, ui.w, ui.h)
+    };
     // The scrim and the poster/title row are keyed: the blurred, small and full backdrops mount
     // between them over the first frames, and unkeyed children are matched by position, so the
     // scrim would be handed an image layer's `image_fade()` transition (and an image layer the
@@ -1151,7 +1173,7 @@ fn hero(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
         .linear_gradient(std::f32::consts::PI, [(0.0, t.card.alpha(0.0)), (0.55, t.card.alpha(0.55)), (1.0, t.card)]);
 
     // Title box: the logo once decoded, else the name, in a box of one height.
-    let title = match ready(s.logo_url(info.logo.as_ref())) {
+    let title = match ready(logo) {
         Some(img) => swap("title/logo".into(), el().w(360.0).h(TITLE_BOX_H).pixels_fit(img.pixels(), SurfaceFit::Fit)
             .surface_anchor(rune::Align::Start, rune::Align::End).label(info.title.as_str())),
         None => swap("title/text".into(), text(info.title.as_str()).font(HERO).color(t.text).wrap().max_lines(2).max_w(720.0)),
@@ -1205,7 +1227,7 @@ fn hero(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
         Some(from) => plaque_id(who, &from.page, &from.card),
         None => plaque_id(who, "-", &d.id),
     };
-    let poster = picture(s, ui, s.poster_url(info.poster.as_ref()), info.poster_hash.as_ref(), &info.title)
+    let poster = picture(s, ui, format!("detail/{}/poster", d.id), s.poster_url_w(info.poster.as_ref(), 140.0), info.poster_hash.as_ref(), &info.title)
         .key("detail/poster")
         .size(140.0, 210.0).radius(8.0).clip_rounded(8.0)
         // The shared id lives on the poster only while it is in the viewport. Scrolled out of
@@ -1469,7 +1491,7 @@ fn episode(s: &State, ui: &Ui, e: &Episode, info: &Info, season_id: Option<Strin
     let series = info.title.as_str();
     let t = &ui.t;
     let (w, h) = (STILL_W, STILL_H);
-    let still = marks(ui, picture(s, ui, s.still_url(e.still.as_ref()), e.still_hash.as_ref(), &e.title)
+    let still = marks(ui, picture(s, ui, format!("episode/{}", e.id), s.still_url_w(e.still.as_ref(), STILL_W), e.still_hash.as_ref(), &e.title)
         .size(w, h).radius(6.0).clip_rounded(6.0), w, e.played, e.progress);
     let title = match e.number {
         Some(n) => format!("{n}. {}", e.title),

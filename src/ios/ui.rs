@@ -31,6 +31,7 @@ pub struct Frame {
     pub t: Theme,
     pub dark: bool,
     pub w: f32,
+    pub h: f32,
     pub top: f32,
     pub right: f32,
     /// Bottom chrome: the home-indicator safe area, or the native tab bar's measured height
@@ -169,8 +170,9 @@ fn image_fade() -> Transition {
 }
 
 /// A picture from `s.images`, with its BlurHash underneath while it arrives. `fallback` is the
-/// letter drawn when there is neither.
-pub fn picture(s: &State, u: &Frame, url: Option<String>, hash: Option<&String>, fallback: &str, w: f32, h: f32, radius: f32) -> El {
+/// letter drawn when there is neither. `id` names its visibility watcher; see the desktop
+/// `view::picture`.
+pub fn picture(s: &State, u: &Frame, id: String, url: Option<String>, hash: Option<&String>, fallback: &str, w: f32, h: f32, radius: f32) -> El {
     let ready = url.as_ref().and_then(|u| s.images.get(u)).filter(|i| i.is_ready());
     let ready = ready.filter(|i| {
         // A width/height of one pixel is a fixture or a broken image, not a poster: don't smear
@@ -179,24 +181,28 @@ pub fn picture(s: &State, u: &Frame, url: Option<String>, hash: Option<&String>,
         w > 2 && h > 2
     });
     let blur = view::blur(s, hash);
-    let mut base = el().size(w, h).radius(radius).clip_rounded(radius).fill(u.t.control_track).center();
+    let mut body = el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).w_full().h_full().fill(u.t.control_track).center();
     match &blur {
-        Some(b) => base = base.child(el().key("pic/blur").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).pixels_fit(b.pixels(), SurfaceFit::Fill)),
-        None if ready.is_none() => base = base.child(text(fallback.chars().next().map(String::from).unwrap_or_default())
+        Some(b) => body = body.child(el().key("pic/blur").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).pixels_fit(b.pixels(), SurfaceFit::Fill)),
+        None if ready.is_none() => body = body.child(text(fallback.chars().next().map(String::from).unwrap_or_default())
             .key("pic/letter").font(TITLE).color(u.t.text_secondary)),
         None => {}
     }
-    if let (Some(img), Some(url)) = (ready, url) {
-        base = base.child(el().key(format!("pic/{url}")).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+    if let (Some(img), Some(url)) = (ready, url.clone()) {
+        body = body.child(el().key(format!("pic/{url}")).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
             .pixels_fit(img.pixels(), SurfaceFit::Fill).transition(image_fade()));
     }
-    base
+    if let Some(url) = url {
+        body = crate::images::attach_watch(body, &id, &[url], u.w, u.h);
+    }
+    el().size(w, h).radius(radius).clip_rounded(radius).child(body)
 }
 
 /// A wide, short backdrop band (the pushed detail page's hero): the picture covers the band but
 /// is anchored at the desktop hero's focal point rather than centred, so faces in the backdrop's
 /// upper third are not cropped away. Its BlurHash, decoded at the same aspect, sits underneath.
-pub fn backdrop(s: &State, u: &Frame, url: Option<String>, hash: Option<&String>, fallback: &str, w: f32, h: f32) -> El {
+pub fn backdrop(s: &State, u: &Frame, id: String, url: Option<String>, hash: Option<&String>, fallback: &str, w: f32, h: f32) -> El {
+    let watch_url = url.clone();
     let ready = url.as_ref().and_then(|u| s.images.get(u)).filter(|i| i.is_ready());
     let ready = ready.filter(|i| {
         // A fixture's 1×1 image is not a backdrop: leave the blur or letter showing.
@@ -216,16 +222,21 @@ pub fn backdrop(s: &State, u: &Frame, url: Option<String>, hash: Option<&String>
         base = base.child(crate::view::backdrop_layer(img, w, h)
             .key(format!("pic/{url}")).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).transition(image_fade()));
     }
-    base
+    // Schedule the backdrop through the same visibility watcher and priority queue as every other
+    // picture: it loads when the hero is on screen, at the width it is drawn.
+    match watch_url {
+        Some(url) => crate::images::attach_watch(base, &id, &[url], u.w, u.h),
+        None => base,
+    }
 }
 
 /// A poster card: 2:3 art, a progress bar and watched mark, title and subtitle. The whole card is
 /// one 44+ pt target; a long press opens the item's action sheet.
-pub fn poster(s: &State, u: &Frame, it: &Item, w: f32) -> El {
+pub fn poster(s: &State, u: &Frame, ctx: &str, it: &Item, w: f32) -> El {
     let h = (w * 1.5).round();
     let target = crate::card_menu::Target::item(it);
     let card = it.clone();
-    let mut art = picture(s, u, s.poster_url(it.image.as_ref()), it.image_hash.as_ref(), &it.title, w, h, 10.0);
+    let mut art = picture(s, u, format!("ios/poster/{ctx}/{}", it.id), s.poster_url_w(it.image.as_ref(), w), it.image_hash.as_ref(), &it.title, w, h, 10.0);
     if let Some(p) = it.progress.filter(|_| !it.played) {
         art = art
             .child(el().pin(Some(0.0), None, Some(0.0), Some(0.0)).h(3.0).fill(u.t.edge))
@@ -247,23 +258,28 @@ pub fn poster(s: &State, u: &Frame, it: &Item, w: f32) -> El {
 }
 
 /// A horizontal shelf of poster cards, edge to edge with the page margin inside the strip.
-pub fn poster_shelf(s: &State, u: &Frame, items: &[Item], w: f32) -> El {
+pub fn poster_shelf(s: &State, u: &Frame, ctx: &str, items: &[Item], w: f32) -> El {
     el().w_full().scroll_x().child(
-        items.iter().fold(row().gap(12.0), |r, it| r.child(poster(s, u, it, w))).pl(MARGIN).pr(MARGIN),
+        items.iter().fold(row().gap(12.0), |r, it| r.child(poster(s, u, ctx, it, w))).pl(MARGIN).pr(MARGIN),
     )
 }
 
 pub fn avatar(s: &State, u: &Frame, p: &Profile, d: f32) -> El {
     let url = p.image_tag.as_ref().and_then(|tag| {
         let server = s.profiles.current().map(|v| v.url.as_str()).unwrap_or_default();
-        (!server.is_empty()).then(|| api::user_image_url(server, &p.user_id, tag, (d * crate::scale()) as u32))
+        (!server.is_empty()).then(|| api::user_image_url(server, &p.user_id, tag, crate::bucket(d * crate::scale())))
     });
     let img = url.as_ref().and_then(|x| s.images.get(x)).filter(|i| i.is_ready());
-    let base = el().size(d, d).radius(d / 2.0).clip_rounded(d / 2.0).fill(u.t.control_track).center().a11y_hidden();
+    let mut body = el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).w_full().h_full()
+        .radius(d / 2.0).clip_rounded(d / 2.0).fill(u.t.control_track).center();
     match img {
-        Some(img) => base.pixels_fit(img.pixels(), SurfaceFit::Fill),
-        None => base.child(text(initials(&p.name)).font(TextStyle::new((d * 0.36).round(), 600.0)).color(u.t.text_secondary)),
+        Some(img) => body = body.pixels_fit(img.pixels(), SurfaceFit::Fill),
+        None => body = body.child(text(initials(&p.name)).font(TextStyle::new((d * 0.36).round(), 600.0)).color(u.t.text_secondary)),
     }
+    if let Some(url) = url {
+        body = crate::images::attach_watch(body, &format!("ios/avatar/{}/{}", p.user_id, d.round() as u32), &[url], u.w, u.h);
+    }
+    el().size(d, d).radius(d / 2.0).clip_rounded(d / 2.0).a11y_hidden().child(body)
 }
 
 pub fn initials(name: &str) -> String {

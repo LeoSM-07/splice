@@ -244,21 +244,23 @@ impl Profiles {
 
 // ── Avatars ──────────────────────────────────────────────────────────────────────────
 
-/// The avatar's URL (one size for every place it shows), when the user has one.
-fn avatar_url(s: &State, p: &Profile) -> Option<String> {
-    avatar_url_on(p, s.profiles.url())
+/// The avatar's URL sized for a `d` pt circle, when the user has one.
+pub(crate) fn avatar_url(s: &State, p: &Profile, d: f32) -> Option<String> {
+    avatar_url_on(p, s.profiles.url(), d)
 }
 
 /// As `avatar_url`, for a profile on any known server (the Accounts page lists them all).
-fn avatar_url_on(p: &Profile, server: &str) -> Option<String> {
+fn avatar_url_on(p: &Profile, server: &str, d: f32) -> Option<String> {
     let tag = p.image_tag.as_deref()?;
-    Some(api::user_image_url(server, &p.user_id, tag, crate::bucket(96.0 * crate::scale())))
+    let px = crate::bucket(d * crate::scale());
+    Some(api::user_image_url(server, &p.user_id, tag, px))
 }
 
-/// Queues every profile's avatar on the current server (already decoded or asked for ones are
-/// skipped).
+/// Queues every profile's avatar in headless scenes; normal async rendering requests each
+/// avatar from its visible element's watcher (so it is right-sized and visibility-prioritised).
 pub fn want_avatars(s: &mut State) {
-    let urls = s.profiles.list().iter().filter_map(|p| avatar_url(s, p)).collect();
+    if !s.sync { return; }
+    let urls = s.profiles.list().iter().filter_map(|p| avatar_url(s, p, 96.0)).collect();
     s.want_urls(urls, false);
 }
 
@@ -266,7 +268,7 @@ pub fn want_avatars(s: &mut State) {
 pub fn want_all_avatars(s: &mut State) {
     let mut urls = Vec::new();
     for server in &s.profiles.servers {
-        urls.extend(server.list.iter().filter_map(|p| avatar_url_on(p, &server.url)));
+        urls.extend(server.list.iter().filter_map(|p| avatar_url_on(p, &server.url, 96.0)));
     }
     s.want_urls(urls, false);
 }
@@ -284,12 +286,18 @@ pub fn avatar(s: &State, ui: &Ui, p: &Profile, d: f32) -> El {
 
 /// As `avatar`, for a profile on any known server.
 pub fn avatar_for(s: &State, ui: &Ui, p: &Profile, server: &str, d: f32) -> El {
-    let img = avatar_url_on(p, server).and_then(|u| s.images.get(&u)).filter(|i| i.is_ready());
-    let base = el().size(d, d).radius(d / 2.0).clip_rounded(d / 2.0).fill(ui.t.control_track).center().a11y_hidden();
+    let url = avatar_url_on(p, server, d);
+    let img = url.as_ref().and_then(|u| s.images.get(u)).filter(|i| i.is_ready());
+    let mut body = el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).w_full().h_full()
+        .radius(d / 2.0).clip_rounded(d / 2.0).fill(ui.t.control_track).center();
     match img {
-        Some(img) => base.pixels_fit(img.pixels(), SurfaceFit::Fill),
-        None => base.child(text(initials(&p.name)).font(TextStyle::new((d * 0.38).round(), 600.0)).color(ui.t.text_secondary)),
+        Some(img) => body = body.pixels_fit(img.pixels(), SurfaceFit::Fill),
+        None => body = body.child(text(initials(&p.name)).font(TextStyle::new((d * 0.38).round(), 600.0)).color(ui.t.text_secondary)),
     }
+    if let Some(url) = url {
+        body = crate::images::attach_watch(body, &format!("avatar/{}/{}", p.user_id, d.round() as u32), &[url], ui.w, ui.h);
+    }
+    el().size(d, d).radius(d / 2.0).clip_rounded(d / 2.0).a11y_hidden().child(body)
 }
 
 // ── Signing in, switching, signing out ───────────────────────────────────────────────

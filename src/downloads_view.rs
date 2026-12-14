@@ -281,7 +281,7 @@ pub fn page(s: &State, ui: &Ui) -> El {
         let count = format!("{} {}", eps.len(), if eps.len() == 1 { "episode" } else { "episodes" });
         let header = row().key(format!("downloads/show/{series_id}")).role("link").label(name.as_str()).focusable(true)
             .gap(12.0).items_center().pb(6.0).cursor(Cursor::Pointer)
-            .child(picture(s, ui, s.poster_url(first.poster.as_ref()), None, &name).size(36.0, 54.0).radius(4.0).clip_rounded(4.0))
+            .child(picture(s, ui, format!("downloads/show/{series_id}"), s.poster_url_w(first.poster.as_ref(), 36.0), None, &name).size(36.0, 54.0).radius(4.0).clip_rounded(4.0))
             .child(col().gap(2.0).child(text(name.as_str()).font(H2).color(t.text)).child(text(count).font(SMALL).color(t.text_secondary)))
             .on_press(move |s: &mut State, tx: &mut rune::Tx| crate::open_item(s, &item, Some(tx)));
         c = c.child(eps.iter().fold(col().w_full().gap(6.0).child(header), |col, e| col.child(entry_row(s, ui, e))));
@@ -299,9 +299,9 @@ fn entry_row(s: &State, ui: &Ui, e: &Entry) -> El {
     let t = &ui.t;
     let episode = e.kind == "Episode";
     let thumb = if episode {
-        picture(s, ui, s.still_url(e.still.as_ref()), None, &e.title).size(128.0, 72.0)
+        picture(s, ui, format!("downloads/{}", e.id), s.still_url_w(e.still.as_ref(), 128.0), None, &e.title).size(128.0, 72.0)
     } else {
-        picture(s, ui, s.poster_url(e.poster.as_ref()), None, &e.title).size(48.0, 72.0)
+        picture(s, ui, format!("downloads/{}", e.id), s.poster_url_w(e.poster.as_ref(), 48.0), None, &e.title).size(48.0, 72.0)
     }.radius(6.0).clip_rounded(6.0);
     let title = if episode {
         match e.code() { c if c.is_empty() => e.title.clone(), c => format!("{c} · {}", e.title) }
