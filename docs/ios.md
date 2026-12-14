@@ -30,8 +30,10 @@ Simulator and uses Rune's UIKit shell; the remaining work is listed at the end.
   refreshed. An episode that plays to its end goes straight on to the next one.
 - **Servers**: list every known server with reachability, switch, add, rename, remove with a
   confirmation sheet.
-- **Platform behaviour**: bottom tab bar (Home / Movies / Shows / Search / Profile), safe areas
-  top and bottom, software-keyboard padding on forms and sheets, light/dark following the system,
+- **Platform behaviour**: a native UIKit bottom tab bar (Home / Movies / Shows / Search /
+  Profile) — on iOS 26+ the floating Liquid Glass capsule, with UIKit's selection animation and
+  haptics, SF Symbols and Dynamic Type — over Rune content that scrolls behind it; safe areas top
+  and bottom, software-keyboard padding on forms and sheets, light/dark following the system,
   44 pt controls, long-press for item actions, bottom sheets with a scrim and grabber, and a
   left-edge swipe (or Back chevron) to pop a detail page.
 - **Shared layers unchanged**: API, HTTP (`ureq`), cache, store, profiles, servers and search are
@@ -141,8 +143,14 @@ Screenshots from this pass live in `docs/`:
 ## How the port is wired
 
 - `src/ios/` exists only for `cfg(target_os = "ios")`:
-  - `mod.rs` — iOS `Ui` state (tab, detail trail, sheet), tab bar, detail push/pop, edge-swipe
-    back, toast placement, debug start positions, `AppSpec`/hooks.
+  - `mod.rs` — iOS `Ui` state (tab, detail trail, sheet), tab selection, detail push/pop,
+    edge-swipe back, toast placement, debug start positions, `AppSpec`/hooks.
+  - `host.rs` — the one place that reaches into Rune's UIKit host: the root view controller, the
+    clear container between `RuneIosViewController` and `RuneView`, and `present` for UIKit
+    controllers (video playback). Keeping native chrome beside the Metal view, rather than inside
+    it, is what keeps it in the VoiceOver tree and under a UIKit presentation.
+  - `tab_bar.rs` — the standalone `UITabBar`: SF Symbol items, the `UITabBarDelegate` → Rune app
+    handle bridge, two-way selection/visibility sync, and the measured height used by the layout.
   - `ui.rs` — iOS type scale, nav bars, 44 pt buttons, poster/avatar/BlurHash widgets, status and
     list rows.
   - `setup.rs` — server and sign-in forms.
@@ -163,6 +171,46 @@ Screenshots from this pass live in `docs/`:
   purpose string, icon, bundle id, signing).
 - Images use the existing native image pool (`ImageCache::load`) and `s.images`; the web-only
   `ImageCache::url` path is not used.
+
+### The native tab bar
+
+The bottom bar is a real `UITabBar`, not a Rune-drawn strip. UIKit owns the Liquid Glass material
+and floating capsule (iOS 26+), the selection capsule's animation and haptic, hit testing, the SF
+Symbol artwork, Dynamic Type and the accessibility labels.
+
+- **Why a standalone `UITabBar` and not a `UITabBarController`.** A tab bar controller wants to
+  own the view controllers, and all five tabs would have to share or swap the single `RuneView`.
+  Reparenting the Metal view on every tab change would break Rune's display link, safe-area
+  accounting and the `RuneIosViewController` that owns system chrome. A standalone bar is the
+  supported seam for exactly this: UIKit draws and handles the control, the app owns routing.
+- **Why a sibling of `RuneView` and not a subview.** `RuneView` overrides
+  `accessibilityElements` with its AccessKit tree; VoiceOver does not descend into subviews of a
+  view that publishes its own element list. `host.rs` therefore puts a clear `UIView` between
+  `RuneIosViewController` and `RuneView` and hosts the bar there alongside it. The bar is a
+  normal UIKit view in the container's accessibility tree, and a UIKit presentation (the future
+  player) covers it like a system tab bar. The reparenting leaves Rune's bounds, safe area,
+  `CAMetalLayer` and responder chain to `RuneIosViewController` intact. Upstream, a scene-delegate
+  hook for app-owned sibling views would remove even this reparenting; the pinned Rune revision
+  has none, and the container is the smallest seam that preserves Rune's window, scene and chrome
+  controller.
+- **Two-way selection.** Taps arrive in `tabBar:didSelectItem:`, are converted to an `ios::Tab`
+  and pushed through the Rune `AppHandle` into `ios::select_tab`. Every frame calls `tab_bar::sync`
+  so state changes made in Rust (a profile switch resets Home, sign-out, the debug launch
+  positions) move the bar's selected item too. Programmatic `selectedItem` changes do not fire the
+  delegate, so this does not echo.
+- **Height and content behind the glass.** The bar's height is measured from
+  `-[UITabBar sizeThatFits:]` (83 pt including the 34 pt home indicator on a 390 pt iPhone under
+  iOS 26) and held in an Auto Layout constraint. The page container is full-height, so Rune's
+  content paints behind the glass; `ui::Frame::bottom` carries the measured height and pages add
+  it as trailing content padding, which lets the last row scroll clear of the bar. The bar is
+  hidden on detail pages and while a sheet is open, as before.
+- **Not available.** Shrink-on-scroll (`tabBarMinimizeBehavior`) is a `UITabBarController`
+  feature that watches a `UIScrollView` in the selected controller; Rune scrolls its own content,
+  so there is nothing UIKit can observe and no public API to drive the compact state on a
+  standalone bar. The iOS 26 search-tab role (`UITab`'s `.search`) is likewise controller-only,
+  so Search stays a normal tab. Both are noted in `tab_bar.rs`.
+- **Older iOS.** The same control is a standard translucent tab bar on iOS 15–18; there is no
+  Rune-drawn fallback and no `UIDesignRequiresCompatibility` opt-out.
 
 ## Video playback
 
@@ -224,9 +272,9 @@ for those formats, and the player looks like iOS rather than like Splice's deskt
 Things done in this repo that belong upstream in Rune:
 
 1. **Presenting a `UIViewController`.** Rune has no public hook for it (its own pickers walk the
-   responder chain privately: `platform/ios/files.rs::presenting_view_controller`). `player.rs`
-   finds the key window's top controller through `UIApplication.connectedScenes`. A
-   `rune::ios::present(vc)` / `Tx::present_view_controller`, or a public
+   responder chain privately: `platform/ios/files.rs::presenting_view_controller`). `host.rs`
+   finds the key window's root/top controller through `UIApplication.connectedScenes` and
+   presents from it. A `rune::ios::present(vc)` / `Tx::present_view_controller`, or a public
    `presenting_view_controller()`, would replace that.
 2. **`Handle::update` while the view is off screen.** Its docs say updates run "even while no
    window shows", but on iOS they wait for the display link, which stops under a full-screen
@@ -290,7 +338,8 @@ was exercised through `SPLICE_IOS_CLOSE_AFTER`, which dismisses the controller t
    non-secret profile metadata in JSON.
 4. **Storage**: move images to Caches, exclude downloads from backup, handle memory warnings.
 5. **Polish**: pull-to-refresh, iPad split view/sidebar, native share sheet, VoiceOver pass,
-   Dynamic Type audit, haptics on long-press and tab changes, a real empty/loading skeleton for
-   every page.
+   Dynamic Type audit, haptics on long-press, a real empty/loading skeleton for every page. Tab
+   bar shrink-on-scroll needs Rune to expose a scroll-offset signal the host can drive (a
+   standalone `UITabBar` has no public compact-state API).
 6. **Packaging**: device signing, TestFlight, a demo server/credentials for review, privacy
    manifest audit, licence/acknowledgements, and a CI job that builds the simulator `.app`.

@@ -1,20 +1,29 @@
 //! Splice for iOS: a native phone shell around the shared data layer.
 //!
 //! The web and macOS editions keep the desktop layout in `view.rs`. iOS does not shrink that
-//! layout down: it gets its own bottom tab bar (Home / Movies / Shows / Search / Profile), a
+//! layout down: it gets its own bottom tabs (Home / Movies / Shows / Search / Profile), a
 //! navigation stack with iOS-style push/pop and an edge-swipe back, safe areas, 44 pt targets,
 //! phone-sized poster grids, and bottom sheets where the desktop uses popovers. The API, cache,
 //! profiles, servers and search pipeline are the shared modules; only the UI is forked here.
 //!
-//! Video plays in the system player (`player.rs`, AVKit) driven by `playback_ios.rs`. There are
-//! no downloads: the macOS download modules are not built here.
+//! The tab bar is a real UIKit `UITabBar` hosted next to Rune's `CAMetalLayer` view (see
+//! `tab_bar.rs` and `host.rs`), not a Rune-drawn strip: iOS 26+ draws it as a Liquid Glass
+//! capsule that Rune's content scrolls behind, and UIKit owns its selection animation, haptics,
+//! SF Symbols, Dynamic Type and accessibility. Rune keeps the selected tab, and the bar follows
+//! state changes made in Rust.
+//!
+//! Video plays in the system player (`player.rs`, AVKit) driven by `playback_ios.rs`, presented
+//! through the same UIKit host (`host::present`), so the tab bar sits under it and returns when
+//! it closes. There are no downloads: the macOS download modules are not built here.
 
 mod account;
 mod browse;
 mod detail;
+pub(crate) mod host;
 pub mod player;
 mod sheet;
 mod setup;
+mod tab_bar;
 mod ui;
 
 use crate::api::Item;
@@ -40,6 +49,28 @@ impl Tab {
             Tab::Movies => Some(BrowseTab::Movies),
             Tab::Shows => Some(BrowseTab::Shows),
             Tab::Search | Tab::Profile => None,
+        }
+    }
+
+    /// Position in the native bar. Keep in step with `tab_bar::TABS` and `from_index`.
+    fn index(self) -> usize {
+        match self {
+            Tab::Home => 0,
+            Tab::Movies => 1,
+            Tab::Shows => 2,
+            Tab::Search => 3,
+            Tab::Profile => 4,
+        }
+    }
+
+    fn from_index(index: usize) -> Option<Self> {
+        match index {
+            0 => Some(Tab::Home),
+            1 => Some(Tab::Movies),
+            2 => Some(Tab::Shows),
+            3 => Some(Tab::Search),
+            4 => Some(Tab::Profile),
+            _ => None,
         }
     }
 }
@@ -173,7 +204,9 @@ pub fn select_tab(s: &mut State, tab: Tab, tx: &mut Tx) {
     }
     s.ios.tab = tab;
     s.ios.sheet = None;
-    tx.haptic(rune::Haptic::Selection);
+    // The native tab bar plays UIKit's own selection haptic; no extra Rune haptic here. Animate
+    // the page swap so a tap in the bar feels the same as one in a native app.
+    tx.animated();
     match tab {
         Tab::Home | Tab::Movies | Tab::Shows => crate::open_tab(s, tab.browse().unwrap_or(BrowseTab::Home)),
         Tab::Search => {
@@ -203,21 +236,28 @@ pub fn run() {
     };
     let app = App::new(spec).color_scheme(ColorScheme::System);
     let handle = app.handle();
+    tab_bar::set_app_handle(handle.clone());
     let ready = handle.clone();
     app.init(move || State::new(Some(handle)))
-        .on_ready(move |_| ready.update(|s, _| {
-            if s.tab == BrowseTab::Downloads { s.tab = BrowseTab::Home; }
-            crate::profiles::want_avatars(s);
-            if s.screen == Screen::Main {
-                match s.tab {
-                    BrowseTab::Home => crate::load_home(s, false),
-                    _ => crate::load_libs(s, false),
+        .on_ready(move |_| {
+            // The window is up now. Hop off the current Rune frame before touching the UIKit
+            // hierarchy (the container reparents RuneView), then ask Rune for a frame so the
+            // measured tab bar inset and the selected item are applied.
+            tab_bar::install_soon();
+            ready.update(|s, _| {
+                if s.tab == BrowseTab::Downloads { s.tab = BrowseTab::Home; }
+                crate::profiles::want_avatars(s);
+                if s.screen == Screen::Main {
+                    match s.tab {
+                        BrowseTab::Home => crate::load_home(s, false),
+                        _ => crate::load_libs(s, false),
+                    }
+                    crate::load_index(s);
                 }
-                crate::load_index(s);
-            }
-            #[cfg(debug_assertions)]
-            debug_start(s);
-        }))
+                #[cfg(debug_assertions)]
+                debug_start(s);
+            });
+        })
         .on_focus(|s, focused, tx| {
             if !focused { return; }
             // iOS has no downloads, so it never goes offline and always refreshes from the server.
@@ -316,6 +356,13 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let (w, _h) = cx.window_size();
     if crate::set_scale(cx.env().scale) { s.scale_changed(); }
     let [top, right, bottom, left] = cx.safe_area();
+    // The bar is chrome only on the signed-in browse pages. Detail pages take the whole screen
+    // (Back is in their nav bar) and a sheet dims the app behind it, so both hide the bar.
+    let show_bar = s.screen == Screen::Main && s.detail.is_none() && s.ios.sheet.is_none();
+    tab_bar::sync(s.ios.tab, show_bar);
+    // UIKit's measured bar height includes the home indicator. Reserve it as the page's bottom
+    // padding, but keep the scroll view itself full height so content paints behind the glass.
+    let bottom = if show_bar { bottom.max(tab_bar::height()) } else { bottom };
     let u = ui::Frame {
         t: crate::view::theme(dark), dark, w, top, right, bottom, left,
         keyboard: cx.keyboard_inset(), reduced: cx.is_reduced_motion(),
@@ -346,8 +393,6 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
 }
 
 fn main(s: &State, u: &ui::Frame) -> El {
-    let has_detail = s.detail.is_some();
-    let tab_h = if has_detail { 0.0 } else { ui::TAB_H + u.bottom };
     let who = s.session.as_ref().map(|x| x.user_id.as_str()).unwrap_or_default();
     let page = match s.ios.tab {
         Tab::Home => browse::home(s, u),
@@ -356,15 +401,17 @@ fn main(s: &State, u: &ui::Frame) -> El {
         Tab::Search => browse::search(s, u),
         Tab::Profile => account::profile(s, u),
     };
+    // Full-bleed: the page and its scroll view run to the screen edge; only their content gets
+    // `u.bottom` padding, so posters and lists glide under the glass bar. The bar itself is a
+    // UIKit sibling of RuneView (see `tab_bar.rs`).
     let content = el().key(format!("ios/page/{:?}/{who}", s.ios.tab))
-        .pin(Some(u.left), Some(u.top), Some(u.right), Some(tab_h))
+        .pin(Some(u.left), Some(u.top), Some(u.right), Some(0.0))
         .transition(ui::fade())
         .child(page);
     let mut root = el().key("ios/main").w_full().h_full().fill(u.t.bg).child(content);
-    if !has_detail { root = root.child(browse::tab_bar(s, u)); }
     // The detail page is a layer over the browse page (which stays mounted, so its scroll
     // position survives Back). It is only mounted while a page is open; an empty full-screen
-    // layer would otherwise sit over the tab bar.
+    // layer would otherwise sit over the browse page and swallow touches.
     if let Some(d) = &s.detail {
         let dir = s.ios.detail_dir;
         let layer = el().key("ios/detail-layer").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
@@ -387,7 +434,7 @@ fn toast(s: &State, u: &ui::Frame) -> Option<El> {
         _ => u.t.text_secondary,
     };
     Some(el().key(format!("ios/toast/{}", t.kind.label()))
-        .pin(None, None, Some(16.0 + u.right), Some(ui::TAB_H + u.bottom + 10.0))
+        .pin(None, None, Some(16.0 + u.right), Some(u.bottom + 10.0))
         .min_h(44.0).max_w(u.w - 32.0).px(16.0).py(10.0).radius(22.0).center()
         .fill(u.t.card).border(1.0, u.t.card_border)
         .shadow(10.0, 24.0, u.t.shadow)

@@ -19,8 +19,6 @@ pub const BODY_STRONG: TextStyle = TextStyle::new(16.0, 600.0);
 pub const SMALL: TextStyle = TextStyle::new(13.0, 400.0);
 pub const CAPTION: TextStyle = TextStyle::new(11.5, 500.0);
 
-/// The tab bar's content height, above the home-indicator inset.
-pub const TAB_H: f32 = 50.0;
 /// The navigation bar's content height, below the status-bar inset.
 pub const NAV_H: f32 = 44.0;
 /// Minimum touch target (Apple HIG).
@@ -35,6 +33,9 @@ pub struct Frame {
     pub w: f32,
     pub top: f32,
     pub right: f32,
+    /// Bottom chrome: the home-indicator safe area, or the native tab bar's measured height
+    /// (which already includes the home indicator) while the bar is on screen. Pages add this as
+    /// trailing content padding so the last row can scroll clear of the glass.
     pub bottom: f32,
     pub left: f32,
     pub keyboard: f32,
@@ -268,5 +269,3 @@ pub fn action_row(u: &Frame, key: &str, label: &str, glyph: Option<&'static Icon
         .child(text(label).font(BODY).color(color).grow(1.0).truncate())
 }
 
-/// A thin hairline pinned over an image, for the tab bar and navigation bars.
-pub fn hairline(u: &Frame) -> Color { u.t.separator }

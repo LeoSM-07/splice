@@ -25,12 +25,16 @@ ring = "0.17"
 # (FSEvents on macOS). Downloads don't exist on the web, so this stays native-only.
 notify = "9"
 
-# The iOS player bridges to AVKit the way Rune's own iOS backend reaches UIKit: objc2 messaging
-# and a defined delegate class. Same versions as Rune's (already in the lock).
+# UIKit bridges: the native tab bar and the AVKit player both message UIKit through objc2, with
+# versions matching Rune's own objc2 stack so Cargo reuses the same crates. `rune-core` is Rune's
+# own crate and is already in the graph; it gives us a main-queue hop for installing view
+# hierarchy changes outside a Rune frame.
 [target.'cfg(target_os = "ios")'.dependencies]
-objc2 = "0.6"
 block2 = "0.6"
+objc2 = "0.6"
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFCGTypes"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSString", "NSURL"] }
+rune-core = { git = "https://github.com/anomalyco/rune", rev = "d81a070ccbb97d4352779c2a7dce3fdb587ee5d2", default-features = false }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = "0.2.130"

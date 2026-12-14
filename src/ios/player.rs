@@ -11,9 +11,9 @@
 //! code (`platform/ios/files.rs`, `photos.rs`): `objc2` `msg_send!` against runtime-looked-up
 //! classes, and `define_class!` for the delegate, with no generated framework bindings.
 //!
-//! Rune has no public hook for presenting a `UIViewController` over its view, so
-//! [`top_controller`] finds the key window's top-most controller itself. That (and a
-//! `Tx::present_view_controller`-style API) is the piece that would belong upstream in Rune.
+//! Rune has no public hook for presenting a `UIViewController` over its view, so presentation
+//! goes through [`crate::ios::host`], the one UIKit seam Splice owns: the player is presented
+//! from the root controller, above the native tab bar, which returns when it is dismissed.
 
 use block2::{Block, RcBlock};
 use objc2::rc::Retained;
@@ -124,7 +124,8 @@ define_class!(
             let done = done.copy();
             let finish = done.clone();
             // SAFETY: AVKit hands us its live controller on the main thread.
-            let presented = unsafe { !vc.is_null() && present(&*vc, Some(RcBlock::new(move || finish.call((Bool::YES,))))) };
+            let restored = RcBlock::new(move || finish.call((Bool::YES,)));
+            let presented = unsafe { !vc.is_null() && crate::ios::host::present_with(&*vc, true, Some(&restored)) };
             // Nothing to present over: let AVKit end PiP without restoring.
             if !presented { done.call((Bool::NO,)); }
         }
@@ -172,64 +173,6 @@ unsafe fn describe_error(err: *mut AnyObject) -> Option<String> {
 }
 
 // ── Presenting over Rune's view ────────────────────────────────────────────────────────────
-
-/// The key window's top-most view controller: Rune's host controller, or whatever it has
-/// presented (a sheet), skipping one that is on its way out.
-unsafe fn top_controller() -> Option<*mut AnyObject> {
-    let app_cls = class(c"UIApplication")?;
-    let scene_cls = class(c"UIWindowScene")?;
-    // SAFETY: UIKit queries on the main thread; every pointer is checked before use.
-    unsafe {
-        let app: *mut AnyObject = msg_send![app_cls, sharedApplication];
-        if app.is_null() { return None; }
-        let scenes: *mut AnyObject = msg_send![app, connectedScenes];
-        let scenes: *mut AnyObject = msg_send![scenes, allObjects];
-        let n: usize = msg_send![scenes, count];
-        let mut fallback: *mut AnyObject = ptr::null_mut();
-        let mut window: *mut AnyObject = ptr::null_mut();
-        'scenes: for i in 0..n {
-            let scene: *mut AnyObject = msg_send![scenes, objectAtIndex: i];
-            let is_window_scene: Bool = msg_send![scene, isKindOfClass: scene_cls];
-            if !is_window_scene.as_bool() { continue; }
-            let windows: *mut AnyObject = msg_send![scene, windows];
-            let m: usize = msg_send![windows, count];
-            for j in 0..m {
-                let w: *mut AnyObject = msg_send![windows, objectAtIndex: j];
-                let key: Bool = msg_send![w, isKeyWindow];
-                if key.as_bool() { window = w; break 'scenes; }
-                if fallback.is_null() { fallback = w; }
-            }
-        }
-        if window.is_null() { window = fallback; }
-        if window.is_null() { return None; }
-        let mut vc: *mut AnyObject = msg_send![window, rootViewController];
-        if vc.is_null() { return None; }
-        loop {
-            let next: *mut AnyObject = msg_send![vc, presentedViewController];
-            if next.is_null() { break; }
-            let leaving: Bool = msg_send![next, isBeingDismissed];
-            if leaving.as_bool() { break; }
-            vc = next;
-        }
-        Some(vc)
-    }
-}
-
-/// Presents `vc` full screen over the top-most controller. False when there is nothing to
-/// present over.
-unsafe fn present(vc: &AnyObject, completion: Option<RcBlock<dyn Fn()>>) -> bool {
-    // SAFETY: main-thread UIKit calls on live objects.
-    unsafe {
-        let Some(top) = top_controller() else { return false };
-        if ptr::eq(top, vc) {
-            if let Some(c) = completion { c.call(()); }
-            return true;
-        }
-        let done: *const Block<dyn Fn()> = completion.as_deref().map_or(ptr::null(), |b| b as *const _);
-        let _: () = msg_send![top, presentViewController: vc, animated: Bool::YES, completion: done];
-        true
-    }
-}
 
 // ── Audio session ──────────────────────────────────────────────────────────────────────────
 
@@ -320,7 +263,7 @@ pub fn open() -> bool {
         // UIModalPresentationFullScreen
         let _: () = msg_send![&*vc, setModalPresentationStyle: 0isize];
         let _: () = msg_send![&*vc, setAllowsPictureInPicturePlayback: Bool::YES];
-        if !present(&vc, None) {
+        if !crate::ios::host::present(&vc, true) {
             audio_session(false);
             return false;
         }
