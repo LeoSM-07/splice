@@ -2069,6 +2069,7 @@ pub fn palette_results(s: &State) -> Vec<Row> {
         let info = match &pick {
             Pick::Tab(_) => "Page".to_owned(),
             Pick::CheckUpdates if updates => s.updates.info(),
+            Pick::CheckUpdates if cfg!(target_os = "windows") => "Unavailable on Windows".to_owned(),
             Pick::CheckUpdates => "No update feed".to_owned(),
             Pick::WhatsNew => "Release notes".to_owned(),
             Pick::Settings => "Accounts".to_owned(),
@@ -2585,6 +2586,12 @@ fn run_desktop() {
         ],
         ..AppSpec::new(APP_NAME, (1100.0, 760.0), || unreachable!(), view::view)
     };
+    // Windows: give every window (taskbar, Alt-Tab) the app icon from the same master PNG the
+    // About screen uses. macOS takes its icon from the app bundle.
+    #[cfg(target_os = "windows")]
+    {
+        let _ = rune::set_app_icon(include_bytes!("../macos/AppIcon-1024.png").to_vec());
+    }
     // Draw the top nav as the titlebar: the traffic lights sit over it and the nav keeps clear
     // of them through `Cx::chrome_insets`. `APPEARANCE` also pins the native appearance, so the
     // titlebar, traffic lights and native menus share the palette the view draws with.
