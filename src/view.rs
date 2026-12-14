@@ -806,7 +806,11 @@ fn poster(s: &State, ui: &Ui, scope: &str, it: &Item, w: f32, page: Option<&str>
             .fill(ui.t.control_track)
     } else {
         let pic = picture(s, ui, url, it.image_hash.as_ref(), &it.title)
-            .key(format!("plaque-pic/{}", it.id)).size(w, w * 1.5).radius(8.0).clip_rounded(8.0);
+            .key(format!("plaque-pic/{}", it.id)).size(w, w * 1.5).radius(8.0).clip_rounded(8.0)
+            // Rune takes a flight's curve from the element that *arrives*: closing, that is this
+            // picture, so it names the same spring the page's poster does. On the default reflow
+            // spring the return is slower and stays lifted longer (`PLAQUE_SETTLE`).
+            .matched_motion(FLY);
         match plaque { Some(id) => pic.matched(id), None => pic }
     };
     let source = page.map(|page| crate::CardSource { page: page.to_string(), card: it.id.clone() });
@@ -821,7 +825,7 @@ fn poster(s: &State, ui: &Ui, scope: &str, it: &Item, w: f32, page: Option<&str>
         .cursor(rune::Cursor::Pointer)
         // The detail page's backdrop starts loading while the pointer rests on the card.
         .on_hover(move |s: &mut State| crate::prefetch(s, &hover))
-        .on_press(move |s: &mut State| crate::open_from(s, &card, source.clone()))
+        .on_press(move |s: &mut State, tx: &mut Tx| crate::open_from(s, &card, source.clone(), Some(tx)))
         .on_secondary_press(move |s: &mut State, press: rune::PointerPress, tx: &mut Tx| crate::card_menu::open(s, target.clone(), place, press, tx))
 }
 

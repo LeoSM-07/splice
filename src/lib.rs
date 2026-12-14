@@ -111,12 +111,15 @@ pub struct CardSource {
     pub card: String,
 }
 
-/// How long a poster handover can still be moving. Opening or closing a page inside this window
-/// retargets the shared-element spring mid-flight (which can strand a poster), so those
-/// transitions go plain: the `matched` id is dropped and the poster enters or leaves by itself.
-const PLAQUE_SETTLE: Duration = Duration::from_millis(350);
+/// How long a poster handover is still *in the air*. The picture looks landed after ~0.3 s, but
+/// Rune keeps a matched flight raised above the whole window (outside every clip and above every
+/// later sibling, a full-screen page included) until its screen path ends — measured at ~0.6 s,
+/// the spring's settle tail. Opening a page inside that tail paints the old poster over the new
+/// page (it then sits there, at rest, until the path ends), so those opens go plain: the
+/// `matched` id is dropped and the running flight is landed in the same commit (`open_from`).
+const PLAQUE_SETTLE: Duration = Duration::from_millis(750);
 
-/// Whether a poster handover started recently enough to still be in flight.
+/// Whether a poster handover started recently enough to still be lifted.
 fn plaque_busy(s: &State) -> bool {
     s.plaque.is_some_and(|t| t.elapsed() < PLAQUE_SETTLE)
 }
@@ -981,16 +984,22 @@ fn seed(it: &Item, id: &str) -> Info {
 }
 
 /// Opens a card: movies and series as themselves, an episode or season as its series.
-pub fn open_item(s: &mut State, it: &Item) { open_from(s, it, None) }
+pub fn open_item(s: &mut State, it: &Item, tx: Option<&mut rune::Tx>) { open_from(s, it, None, tx) }
 
 /// As `open_item`, for a card on a page: `from` names that page and the exact card (their page
 /// and item id), so that one card's picture flies into this page's poster and back (`poster`,
 /// `plaque_id`). Every other way into a page (search, a "Go to" row, a related card) passes
 /// `None` and the poster enters by itself.
-pub fn open_from(s: &mut State, it: &Item, from: Option<CardSource>) {
-    // A handover still in flight must not be retargeted at this page's poster: open plain.
-    let from = from.filter(|_| !plaque_busy(s));
+///
+/// A handover started moments ago is still lifted above the window (see `PLAQUE_SETTLE`), so a
+/// page opened inside that tail lands it first (`tx.settle` ends every running screen path in
+/// this commit, and `landing` also skips matching) and opens without a handover. Otherwise the
+/// old poster would be left flying — and, once landed, sitting — over the page just opened.
+pub fn open_from(s: &mut State, it: &Item, from: Option<CardSource>, tx: Option<&mut rune::Tx>) {
+    let busy = plaque_busy(s);
+    let from = from.filter(|_| !busy);
     s.plaque = from.as_ref().map(|_| Instant::now());
+    if busy && let Some(tx) = tx { tx.settle(); }
     let (id, want_season) = match it.kind.as_str() {
         "Episode" => (it.series_id.clone().unwrap_or_else(|| it.id.clone()), it.season_id.clone()),
         "Season" => (it.series_id.clone().unwrap_or_else(|| it.id.clone()), Some(it.id.clone())),
@@ -1164,7 +1173,7 @@ pub fn retry_detail(s: &mut State) {
     if info_failed {
         s.fresh.remove(&format!("info-{id}"));
         let it = Item { id, ..Default::default() };
-        open_item(s, &it);
+        open_item(s, &it, None);
     } else if seasons_failed {
         load_seasons(s, true);
     } else if let Some(season) = season {
@@ -1189,7 +1198,7 @@ pub fn reopen_detail(s: &mut State) {
     };
     // The page stays where it was opened from, so its poster still flies back to that card.
     let from = d.from.clone();
-    open_from(s, &it, from);
+    open_from(s, &it, from, None);
 }
 
 /// After the player closes: Continue Watching, Next Up and resume points have moved, so those
@@ -1704,7 +1713,7 @@ fn choose(s: &mut State, pick: Pick, tx: &mut rune::Tx) {
     s.nav_search.search.cancel(&mut s.search);
     match pick {
         Pick::Tab(t) => open_tab(s, t),
-        Pick::Item(it) => open_item(s, &it),
+        Pick::Item(it) => open_item(s, &it, Some(tx)),
         Pick::Refresh => refresh(s),
         Pick::SignOut => sign_out(s),
         // The same path the account menu takes, so the palette closes over a normal switch.
@@ -1857,27 +1866,27 @@ fn run_app() {
                 scene_session(s);
                 open_tab(s, Tab::Movies);
                 let f9 = match s.grids.values().next() { Some(Load::Ready(g)) => g.items.iter().find(|i| i.title == "F9").cloned(), _ => None };
-                if let Some(it) = f9 { open_item(s, &it); }
+                if let Some(it) = f9 { open_item(s, &it, None); }
             }),
             // The series of the first Next Up episode, loading for real (run with --realtime).
             ("detail-async", |s| {
                 scene_session(s);
                 s.sync = false;
                 let ep = match &s.home { Some(Load::Ready(rows)) => rows.iter().flat_map(|r| r.1.iter()).find(|i| i.kind == "Episode").cloned(), _ => None };
-                if let Some(it) = ep { open_item(s, &it); }
+                if let Some(it) = ep { open_item(s, &it, None); }
             }),
             // SPLICE_TEST_ITEM's series with its first season loaded (pick another from a script).
             ("detail-season-switch", |s| {
                 scene_session(s);
                 let id = api::env_var("SPLICE_TEST_ITEM").unwrap_or_default();
                 let it = Item { id, kind: "Series".into(), title: "Test".into(), ..Default::default() };
-                open_item(s, &it);
+                open_item(s, &it, None);
                 s.sync = false;
             }),
             ("detail-episode", |s| {
                 scene_session(s);
                 let ep = match &s.home { Some(Load::Ready(rows)) => rows[1].1.first().cloned(), _ => None };
-                if let Some(it) = ep { open_item(s, &it); }
+                if let Some(it) = ep { open_item(s, &it, None); }
             }),
             // Plays the first Continue Watching item: run with --realtime and SPLICE_TEST_SILENT=1.
             ("play", |s| {
