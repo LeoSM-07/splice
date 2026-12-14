@@ -226,7 +226,7 @@ pub fn run() {
         setup: Some(|s, waker| {
             s.waker = Some(waker.clone());
             s.search.set_waker(waker.clone());
-            s.image_cache(Some(waker));
+            s.init_image_cache(waker);
             s.start_image_pool();
             #[cfg(not(target_arch = "wasm32"))]
             std::thread::spawn(crate::cache::trim_images);
@@ -352,8 +352,10 @@ fn debug_start(s: &mut State) {
 }
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
+    crate::images::begin_view();
     let dark = cx.system_dark();
-    let (w, _h) = cx.window_size();
+    let (w, h) = cx.window_size();
+    crate::images::set_viewport(w, h);
     if crate::set_scale(cx.env().scale) { s.scale_changed(); }
     let [top, right, bottom, left] = cx.safe_area();
     // The bar is chrome only on the signed-in browse pages. Detail pages take the whole screen
@@ -364,14 +366,14 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     // padding, but keep the scroll view itself full height so content paints behind the glass.
     let bottom = if show_bar { bottom.max(tab_bar::height()) } else { bottom };
     let u = ui::Frame {
-        t: crate::view::theme(dark), dark, w, top, right, bottom, left,
+        t: crate::view::theme(dark), dark, w, h, top, right, bottom, left,
         keyboard: cx.keyboard_inset(), reduced: cx.is_reduced_motion(),
     };
     let page = match s.screen {
         Screen::Server | Screen::Login => setup::view(s, &u),
         Screen::Main => main(s, &u),
-        Screen::Profiles => account::who(s, &u),
-        Screen::Servers => account::servers(s, &u),
+        Screen::Profiles => crate::images::with_root("ios/who", || account::who(s, &u)),
+        Screen::Servers => crate::images::with_root("ios/servers/scroll", || account::servers(s, &u)),
     };
     let page = if s.screen == Screen::Main {
         page
@@ -395,11 +397,11 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
 fn main(s: &State, u: &ui::Frame) -> El {
     let who = s.session.as_ref().map(|x| x.user_id.as_str()).unwrap_or_default();
     let page = match s.ios.tab {
-        Tab::Home => browse::home(s, u),
-        Tab::Movies => browse::library(s, u, BrowseTab::Movies),
-        Tab::Shows => browse::library(s, u, BrowseTab::Shows),
-        Tab::Search => browse::search(s, u),
-        Tab::Profile => account::profile(s, u),
+        Tab::Home => crate::images::with_root("ios/home", || browse::home(s, u)),
+        Tab::Movies => crate::images::with_root("ios/scroll/movies", || browse::library(s, u, BrowseTab::Movies)),
+        Tab::Shows => crate::images::with_root("ios/scroll/shows", || browse::library(s, u, BrowseTab::Shows)),
+        Tab::Search => crate::images::with_root("ios/search", || browse::search(s, u)),
+        Tab::Profile => crate::images::with_root("ios/profile", || account::profile(s, u)),
     };
     // Full-bleed: the page and its scroll view run to the screen edge; only their content gets
     // `u.bottom` padding, so posters and lists glide under the glass bar. The bar itself is a
@@ -417,7 +419,7 @@ fn main(s: &State, u: &ui::Frame) -> El {
         let layer = el().key("ios/detail-layer").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
             .transition(ui::fade())
             .child(
-                detail::view(s, u, d)
+                crate::images::with_boost(0, || crate::images::with_root("ios/detail/scroll", || detail::view(s, u, d)))
                     .key(format!("ios/detail/{}", d.id))
                     .transition(Transition::asymmetric(ui::push_transition(u, dir), ui::push_transition(u, -dir))),
             );

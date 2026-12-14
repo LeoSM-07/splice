@@ -71,7 +71,8 @@ pub fn who(s: &State, u: &ui::Frame) -> El {
             .child(text(server_url(s)).font(CAPTION).color(u.t.text_secondary).truncate()))
         .child(text("›").font(TextStyle::new(20.0, 400.0)).color(u.t.text_secondary)));
     body = body.child(el().h(24.0 + u.bottom));
-    el().key("ios/who").w_full().h_full().scroll(ScrollSpec::default()).child(body)
+    el().key("ios/who").w_full().h_full().scroll(ScrollSpec::default())
+        .on_scroll_offset(|pos| crate::images::note_scroll_y(pos.offset[1])).child(body)
 }
 
 pub fn profile(s: &State, u: &ui::Frame) -> El {
@@ -125,7 +126,8 @@ pub fn profile(s: &State, u: &ui::Frame) -> El {
         .child(text("Browse only for now: video playback and downloads aren't available on iOS yet.")
             .font(SMALL).color(u.t.text_secondary).wrap()));
     body = body.child(el().h(28.0 + u.bottom));
-    el().key("ios/profile").w_full().h_full().scroll(ScrollSpec::default()).child(body)
+    el().key("ios/profile").w_full().h_full().scroll(ScrollSpec::default())
+        .on_scroll_offset(|pos| crate::images::note_scroll_y(pos.offset[1])).child(body)
 }
 
 fn reach(s: &State, url: &str) -> Reach {
@@ -200,5 +202,5 @@ pub fn servers(s: &State, u: &ui::Frame) -> El {
     col().key("ios/servers").w_full().h_full().fill(u.t.bg)
         .child(col().w_full().pt(u.top).pl(u.left).pr(u.right).child(ui::nav_bar(u, "Servers", add)))
         .child(el().key("ios/servers/scroll").w_full().grow(1.0).min_h(0.0)
-            .scroll(ScrollSpec::default()).child(body))
+            .scroll(ScrollSpec::default()).on_scroll_offset(|pos| crate::images::note_scroll_y(pos.offset[1])).child(body))
 }

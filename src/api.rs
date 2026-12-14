@@ -424,9 +424,26 @@ pub fn library_page(s: &Session, lib: &Library, start: usize, limit: usize) -> R
     Ok((items(&v), v["TotalRecordCount"].as_u64().unwrap_or(0) as usize))
 }
 
-/// `kind` is Primary, Backdrop or Logo; `width` in pixels.
-pub fn image_url(s: &Session, kind: &str, (id, tag): &(String, String), width: u32) -> String {
-    format!("{}/Items/{id}/Images/{kind}?fillWidth={width}&quality=90&tag={tag}", s.server)
+/// JPEG/WebP quality requested for Jellyfin images. 80 is visually clean at the on-screen
+/// sizes the app asks for and meaningfully smaller than Jellyfin's default 90.
+pub const QUALITY_POSTER: u32 = 80;
+pub const QUALITY_BACKDROP: u32 = 80;
+pub const QUALITY_STILL: u32 = 80;
+pub const QUALITY_AVATAR: u32 = 80;
+pub const QUALITY_LOGO: u32 = 85;
+/// A quick, cheap stand-in decoded while the full backdrop is on its way.
+pub const QUALITY_LOW: u32 = 60;
+
+/// `kind` is Primary, Backdrop or Logo; `width`/`height` are the box in pixels. `fillWidth` +
+/// `fillHeight` let Jellyfin scale and crop server-side to the exact pixels the view draws, and
+/// `tag` keeps the URL stable for the browser/disk cache until the image changes.
+pub fn image_url(s: &Session, kind: &str, (id, tag): &(String, String), width: u32, height: u32, quality: u32) -> String {
+    let size = if height > 0 {
+        format!("fillWidth={width}&fillHeight={height}")
+    } else {
+        format!("fillWidth={width}")
+    };
+    format!("{}/Items/{id}/Images/{kind}?{size}&quality={quality}&tag={tag}", s.server)
 }
 
 pub(crate) fn ticks(v: &Value) -> f64 { v.as_f64().unwrap_or(0.0) / 10_000_000.0 }
@@ -908,7 +925,7 @@ pub fn me(s: &Session) -> Result<(String, Option<String>), String> {
 
 /// A user's avatar, square, `size` pixels.
 pub fn user_image_url(server: &str, user_id: &str, tag: &str, size: u32) -> String {
-    format!("{server}/Users/{user_id}/Images/Primary?tag={tag}&fillWidth={size}&fillHeight={size}&quality=90")
+    format!("{server}/Users/{user_id}/Images/Primary?tag={tag}&fillWidth={size}&fillHeight={size}&quality={QUALITY_AVATAR}")
 }
 
 #[cfg(test)]

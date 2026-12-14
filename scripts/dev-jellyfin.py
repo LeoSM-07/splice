@@ -5,7 +5,10 @@ data to sign in, browse Home, Movies/Shows, open a detail page, search, and play
     python3 scripts/dev-jellyfin.py --port 18097 [--media DIR] [--bind 0.0.0.0]
 
 Then in the app enter http://127.0.0.1:18097 and sign in with any username and password. Images
-are a tiny placeholder; posters fall back to the app's BlurHash/grey placeholders. Not a Jellyfin
+are a tiny placeholder; posters fall back to the app's BlurHash/grey placeholders. For image-load
+testing (`--slow KBPS`, `--image-delay MS`, `--real-images`) it instead generates deterministic
+coloured PNGs sized to the client's `fillWidth`/`fillHeight`, with an optional global bandwidth
+cap and per-request latency, so prioritisation and progressive reveal are visible. Not a Jellyfin
 implementation: it answers only the routes the clients use.
 
 Playback: with ffmpeg on PATH, the first start generates a five-minute test clip (a seconds
@@ -20,13 +23,19 @@ and the progress bars follow along.
 """
 import argparse
 import base64
+import colorsys
+import hashlib
 import json
 import os
+import random
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import threading
+import time
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
@@ -35,11 +44,110 @@ PNG = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
 )
 
+# Image test knobs, set from the command line.
+IMAGE_DELAY_MS = 0
+IMAGE_RATE_BPS = 0
+IMAGE_REAL = False
+
+# ── Generated test images and BlurHashes ─────────────────────────────────────────────
+
+_B83 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz#$%*+,-.:;=?@[]^_{|}~"
+
+def _b83(value, length):
+    return "".join(_B83[(value // (83 ** (length - 1 - i))) % 83] for i in range(length))
+
+def color_for(key):
+    """A saturated colour derived deterministically from `key`."""
+    h = hashlib.sha256(key.encode()).digest()
+    hue = h[0] / 255.0
+    sat = 0.45 + (h[1] / 255.0) * 0.4
+    val = 0.5 + (h[2] / 255.0) * 0.4
+    r, g, b = colorsys.hsv_to_rgb(hue, sat, val)
+    return int(r * 255), int(g * 255), int(b * 255)
+
+def blurhash_for(tag):
+    """A 1×1 BlurHash encoding the solid average colour of the image with `tag`."""
+    r, g, b = color_for(tag)
+    return "00" + _b83((r << 16) | (g << 8) | b, 4)
+
+def _png(width, height, data):
+    def chunk(kind, payload):
+        return struct.pack(">I", len(payload)) + kind + payload + struct.pack(">I", zlib.crc32(kind + payload) & 0xFFFFFFFF)
+    raw = bytearray()
+    stride = width * 3
+    for y in range(height):
+        raw.append(0)
+        raw.extend(data[y * stride:(y + 1) * stride])
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(raw), 3)) + chunk(b"IEND", b"")
+
+_IMAGE_CACHE = {}
+_IMAGE_LOCK = threading.Lock()
+
+def generated_png(key, width, height):
+    """A deterministic gradient poster with item-specific noise bands (and thus file size)."""
+    width = max(8, min(int(width), 1024))
+    height = max(8, min(int(height), 1024))
+    cache_key = (key, width, height)
+    with _IMAGE_LOCK:
+        if cache_key in _IMAGE_CACHE:
+            return _IMAGE_CACHE[cache_key]
+    r, g, b = color_for(key)
+    seed = int.from_bytes(hashlib.sha256(key.encode()).digest()[:8], "big")
+    rnd = random.Random(seed)
+    noise_frac = 0.04 + (seed % 15) * 0.012  # 4%..21% noisy rows: varied PNG sizes
+    raw = bytearray(width * height * 3)
+    pos = 0
+    for y in range(height):
+        t = y / max(height - 1, 1)
+        if rnd.random() < noise_frac:
+            row = rnd.randbytes(width * 3)
+        else:
+            scale = 0.45 + 0.55 * t
+            row = bytes((int(r * scale), int(g * scale), int(b * scale))) * width
+        raw[pos:pos + width * 3] = row
+        pos += width * 3
+    png = _png(width, height, raw)
+    with _IMAGE_LOCK:
+        _IMAGE_CACHE[cache_key] = png
+    return png
+
+class BandwidthLimiter:
+    """Global token-slot scheduler: all streamed image chunks share one byte rate."""
+    def __init__(self, kbps):
+        self.rate = max(1, int(kbps * 1024))
+        self.lock = threading.Lock()
+        self.next_free = time.monotonic()
+
+    def write(self, wfile, data):
+        chunk = 4096
+        for off in range(0, len(data), chunk):
+            piece = data[off:off + chunk]
+            now = time.monotonic()
+            with self.lock:
+                start = max(now, self.next_free)
+                duration = len(piece) / self.rate
+                self.next_free = start + duration
+            if start > now:
+                time.sleep(start - now)
+            wfile.write(piece)
+            wfile.flush()
+
+LIMITER = None
+
 def item(id, kind, name, year=None, **extra):
+    tags = {"Primary": f"{id}-tag"} if kind != "Episode" else {}
+    backs = [f"{id}-back"] if kind in ("Movie", "Series") else []
+    hashes = {}
+    if "Primary" in tags:
+        hashes["Primary"] = {tags["Primary"]: blurhash_for(tags["Primary"])}
+    if backs:
+        hashes["Backdrop"] = {backs[0]: blurhash_for(backs[0])}
     d = {
         "Id": id, "Type": kind, "Name": name, "ProductionYear": year,
-        "ImageTags": {"Primary": f"{id}-tag"} if kind != "Episode" else {},
-        "BackdropImageTags": [f"{id}-back"] if kind in ("Movie", "Series") else [],
+        "ImageTags": tags,
+        "BackdropImageTags": backs,
+        "ImageBlurHashes": hashes,
         "UserData": {"Played": False, "IsFavorite": False, "PlaybackPositionTicks": 0},
         "CanDelete": False, "OriginalTitle": name,
     }
@@ -105,10 +213,19 @@ def episodes(series):
                       Overview=f"{title} — a sample episode used by the web MVP fixture.",
                       RunTimeTicks=3000000000, CanDelete=True)
             ep["SeriesPrimaryImageTag"] = f"{series}-tag"
+            still_tag = f"{ep['Id']}-still"
+            ep["ImageTags"] = {"Primary": still_tag}
+            ep["ImageBlurHashes"] = {
+                "Primary": {
+                    f"{series}-tag": blurhash_for(f"{series}-tag"),
+                    still_tag: blurhash_for(still_tag),
+                }
+            }
             out.append(ep)
     return out
 
 ALL_EPISODES = {s["Id"]: episodes(s["Id"]) for s in SERIES}
+EPISODE_IDS = {e["Id"] for eps in ALL_EPISODES.values() for e in eps}
 
 def series_item(series_id):
     return next((s for s in SERIES if s["Id"] == series_id), None)
@@ -486,13 +603,57 @@ class Handler(BaseHTTPRequestHandler):
                     if e["Id"] == wanted:
                         return self.send_json(ud(e))
             return self.send_json({}, 404)
-        if re.match(r"^/Items/[^/]+/Images/", path) or re.match(r"^/Users/[^/]+/Images/", path):
+        m = re.match(r"^/(?:Items|Users)/([^/]+)/Images/([^/]+)$", path)
+        if m:
+            if IMAGE_DELAY_MS > 0:
+                time.sleep(IMAGE_DELAY_MS / 1000.0)
+            image_id, kind = m.group(1), m.group(2)
+            tag = (query.get("tag") or [image_id])[0]
+            data = PNG
+            if IMAGE_REAL:
+                def q_int(*names):
+                    for name in names:
+                        vals = query.get(name)
+                        if vals:
+                            try:
+                                v = int(vals[0])
+                                if v > 0:
+                                    return v
+                            except ValueError:
+                                pass
+                    return None
+                width = q_int("fillWidth", "maxWidth", "width")
+                height = q_int("fillHeight", "maxHeight", "height")
+                if width is None and height is None:
+                    width = 320
+                # Aspect as height/width for a missing dimension.
+                if kind == "Backdrop":
+                    h_over_w = 9.0 / 16.0
+                elif kind == "Logo":
+                    h_over_w = 1.0 / 3.0
+                elif image_id in EPISODE_IDS:
+                    h_over_w = 9.0 / 16.0
+                else:
+                    h_over_w = 3.0 / 2.0
+                if height is None:
+                    height = max(8, int(round((width or 320) * h_over_w)))
+                if width is None:
+                    width = max(8, int(round((height or 320) / h_over_w)))
+                data = generated_png(tag, width, height)
             self.send_response(200)
             self.cors()
             self.send_header("Content-Type", "image/png")
-            self.send_header("Content-Length", str(len(PNG)))
+            self.send_header("Content-Length", str(len(data)))
+            if IMAGE_REAL:
+                self.send_header("Cache-Control", "public, max-age=3600")
             self.end_headers()
-            self.wfile.write(PNG)
+            try:
+                if LIMITER is not None:
+                    LIMITER.write(self.wfile, data)
+                else:
+                    self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
             return
         return self.send_json({}, 404)
 
@@ -502,8 +663,19 @@ if __name__ == "__main__":
     parser.add_argument("--bind", default="127.0.0.1", help="0.0.0.0 to reach it from a phone on the LAN")
     parser.add_argument("--media", default=os.path.expanduser("~/Library/Caches/splice-dev-jellyfin"),
                         help="where the generated test clip lives")
+    parser.add_argument("--image-delay", type=int, default=0, metavar="MS",
+                        help="artificial delay before every image response")
+    parser.add_argument("--slow", type=int, default=0, metavar="KBPS",
+                        help="serve generated, request-sized PNGs through one shared KB/s bandwidth cap")
+    parser.add_argument("--real-images", action="store_true",
+                        help="serve generated, request-sized coloured PNGs instead of the 1x1 placeholder")
     args = parser.parse_args()
     MEDIA = args.media
+    IMAGE_DELAY_MS = max(0, args.image_delay)
+    IMAGE_RATE_BPS = max(0, args.slow) * 1024
+    IMAGE_REAL = args.real_images or IMAGE_RATE_BPS > 0
+    if IMAGE_RATE_BPS > 0:
+        LIMITER = BandwidthLimiter(args.slow)
     make_media(MEDIA)
     print(f"Splice dev Jellyfin on http://{args.bind}:{args.port} (any username/password); media in {MEDIA}",
           flush=True)
