@@ -53,11 +53,14 @@ The mini has no Apple account and no signing identity, so the work is split:
   ad-hoc signs, and zips it to
   `target/dev-deploy/ios/SpliceDev-iOS-<branch>-<commit>.zip`.
 - **On the laptop**, through the mesh: finds the connected iPhone with
-  `xcrun devicectl list devices`, finds a development profile for `app.splice.ios.dev` that
-  includes that phone, or creates one with Xcode's automatic signing
-  (`xcodebuild -allowProvisioningUpdates -allowProvisioningDeviceRegistration` on a small
-  generated placeholder app), embeds it, codesigns once with the Apple Development identity,
-  installs with `xcrun devicectl device install app`, and launches the app.
+  `xcrun devicectl list devices`, finds a development profile that covers that phone — an
+  app-specific one for `app.splice.ios.dev`, or the team wildcard profile Xcode's automatic
+  signing hands out for an app with no special capabilities — or creates one with Xcode's
+  automatic signing (`xcodebuild -allowProvisioningUpdates -allowProvisioningDeviceRegistration`
+  on a small generated placeholder app). A wildcard profile is embedded as-is and the app is
+  signed with its own bundle id, exactly as Xcode signs such an app. Then it codesigns once with
+  the Apple Development identity, installs with `xcrun devicectl device install app`, and
+  launches the app.
 
 The archive is reused or refused by commit exactly like the Mac path, so `--build-only` while
 the laptop is asleep and `--skip-build` later is the intended pattern. `--dry-run` prints the

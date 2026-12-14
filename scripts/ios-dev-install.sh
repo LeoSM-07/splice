@@ -285,8 +285,10 @@ note "$IDENTITY"
 DEFAULT_PROFILE_DIRS="$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles:$HOME/Library/MobileDevice/Provisioning Profiles"
 PROFILE_DIRS="${SPLICE_IOS_PROFILE_DIRS:-$DEFAULT_PROFILE_DIRS}"
 
-# Looks for a development profile for the bundle id that includes this phone and has not
-# expired. Prints "path<TAB>expiry<TAB>team" or a one-line reason for not finding one.
+# Looks for a development profile that covers this phone and has not expired: an app-specific
+# one for the bundle id, or the team wildcard ("iOS Team Provisioning Profile: *"), which Xcode's
+# automatic signing hands out for an app that needs no special capabilities. Prints
+# "path<TAB>expiry<TAB>team<TAB>kind" (kind: explicit|wildcard) or a one-line reason.
 scan_profile() {
   /usr/bin/python3 - "$BUNDLE_ID" "$UDID" "$TEAM_ID" "$PROFILE_DIRS" <<'PY'
 import datetime
@@ -322,9 +324,15 @@ for directory in dirs:
         if not app_id:
             continue
         if app_id.endswith("*"):
-            continue
-        if not (app_id == "%s.%s" % (team_id, bundle_id) or app_id.endswith("." + bundle_id)):
-            continue
+            # The team wildcard authorises any bundle id in the team. Xcode signs such an app
+            # with its concrete application-identifier, so it installs like any other build.
+            if app_id != "%s.*" % team_id:
+                continue
+            wildcard = True
+        else:
+            if not (app_id == "%s.%s" % (team_id, bundle_id) or app_id.endswith("." + bundle_id)):
+                continue
+            wildcard = False
         teams = profile.get("TeamIdentifier") or []
         if isinstance(teams, str):
             teams = [teams]
@@ -345,14 +353,19 @@ for directory in dirs:
             stamp = expiration.astimezone(utc).strftime("%Y-%m-%d")
         else:
             stamp = "unknown"
-        candidates.append((expiration if isinstance(expiration, datetime.datetime) else now, path, stamp))
+        candidates.append((
+            expiration if isinstance(expiration, datetime.datetime) else now,
+            path, stamp, wildcard,
+        ))
 
 if candidates:
-    _, path, stamp = max(candidates, key=lambda c: c[0])
-    print("%s\t%s\t%s" % (path, stamp, team_id))
+    # An app-specific profile beats the team wildcard; the newest wins within each kind.
+    candidates.sort(key=lambda c: (not c[3], c[0]))
+    _, path, stamp, wildcard = candidates[-1]
+    print("%s\t%s\t%s\t%s" % (path, stamp, team_id, "wildcard" if wildcard else "explicit"))
     sys.exit(0)
 if expired:
-    print("every profile for %s has expired; open Xcode once and Run on the iPhone to renew it" % bundle_id)
+    print("every profile that covers this iPhone has expired; open Xcode once and Run on the iPhone to renew it")
 elif wrong_device:
     print("a profile for %s exists but does not include this iPhone (%s); connect it, open Xcode once and Run, so the profile is refreshed" % (bundle_id, udid))
 elif seen == 0:
@@ -724,16 +737,38 @@ if [ "$PROFILE_OK" != 1 ]; then
     exit 1
   fi
 fi
-IFS="$(printf '\t')" read -r PROFILE_PATH PROFILE_EXP _PROFILE_TEAM <<<"$PROFILE_LINE"
-step "profile: $PROFILE_PATH (expires $PROFILE_EXP)"
+IFS="$(printf '\t')" read -r PROFILE_PATH PROFILE_EXP _PROFILE_TEAM PROFILE_KIND <<<"$PROFILE_LINE"
+case "$PROFILE_KIND" in
+  wildcard) step "profile: team wildcard $(basename "$PROFILE_PATH") (expires $PROFILE_EXP)" ;;
+  *) step "profile: $PROFILE_PATH (expires $PROFILE_EXP)" ;;
+esac
 
 # ── Embed the profile and its entitlements ──────────────────────────────────────────
 cp "$PROFILE_PATH" "$APP/embedded.mobileprovision"
 security cms -D -i "$PROFILE_PATH" >"$WORK/profile.plist"
 plutil -extract Entitlements xml1 -o "$WORK/entitlements.plist" "$WORK/profile.plist"
 PROFILE_APPID="$(plutil -extract Entitlements.application-identifier raw "$WORK/profile.plist")"
-[ "$PROFILE_APPID" = "$TEAM_ID.$BUNDLE_ID" ] \
-  || die "the profile is for $PROFILE_APPID, but the app is $TEAM_ID.$BUNDLE_ID"
+if [ "$PROFILE_KIND" = wildcard ]; then
+  # The wildcard profile authorises TEAM.*; the app is signed for its own bundle id, which is
+  # what Xcode does too (concrete application-identifier, team id, get-task-allow). The keychain
+  # groups the profile carries for the team are dropped, as Xcode drops them for an app that
+  # does not use the keychain.
+  /usr/bin/python3 - "$WORK/entitlements.plist" "$TEAM_ID" "$BUNDLE_ID" <<'PY'
+import plistlib
+import sys
+
+path, team, bundle = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(path, "rb") as handle:
+    entitlements = plistlib.load(handle)
+entitlements["application-identifier"] = "%s.%s" % (team, bundle)
+entitlements.pop("keychain-access-groups", None)
+with open(path, "wb") as handle:
+    plistlib.dump(entitlements, handle)
+PY
+else
+  [ "$PROFILE_APPID" = "$TEAM_ID.$BUNDLE_ID" ] \
+    || die "the profile is for $PROFILE_APPID, but the app is $TEAM_ID.$BUNDLE_ID"
+fi
 
 # ── Sign, install, launch ───────────────────────────────────────────────────────────
 if [ "$DRY_RUN" = 1 ]; then
