@@ -1,32 +1,742 @@
-//! Playback on the web and iOS: video is outside these editions' first pass, so the player's
-//! state type stays (the browse view is built around it) but pressing Play/Resume only shows a
-//! notice. The native player (`playback.rs`, libmpv, `player_view` and `player_api`) is compiled
-//! out on wasm and iOS.
+//! The player in a browser. A detached `<video>` decodes (the original file when the browser can
+//! play it, otherwise Jellyfin's HLS through hls.js or Safari's native HLS), a small JS bridge in
+//! `playback_web.js` pushes every decoded frame into a Rune `NativeSurface`, and this module maps
+//! that element onto the same `Playing` state, commands and reports the desktop player uses, so
+//! `player_view` draws the identical chrome on both editions. The browser does the decoding and
+//! the canvas does the compositing: nothing is layered over the UI, and full screen, the
+//! accessibility mirror and the menus all keep working.
 
+use crate::api::{self, Playback};
+use crate::player_api::{self as papi, Meta, QueueEp};
+use crate::player_state::{Snapshot, Track};
 use crate::State;
-use rune::{KeyEvent, Tx};
+use rune::time::Instant;
+use rune::{Key, KeyEvent, NativeSurface, Tx, WakeKey};
+use serde_json::json;
+use std::sync::Mutex;
+use std::sync::OnceLock;
+use std::time::Duration;
+use wasm_bindgen::JsValue;
 
-/// A playing item. Nothing constructs one on the web yet; the field stays so the page is laid
-/// out and the player code can land later without reshaping `State`.
-pub struct Playing;
-
-pub fn play(s: &mut State, _item_id: String, _title: String, _subtitle: String, _resume: f64) {
-    crate::toast::no_video(s);
+#[wasm_bindgen::prelude::wasm_bindgen(module = "/src/playback_web.js")]
+extern "C" {
+    #[wasm_bindgen::prelude::wasm_bindgen(js_name = videoCreate)]
+    fn video_create(surface_id: &str) -> String;
+    #[wasm_bindgen::prelude::wasm_bindgen(js_name = videoLoad)]
+    fn video_load(id: &str, url: &str, hls: bool, start: f64);
+    #[wasm_bindgen::prelude::wasm_bindgen(js_name = videoSnapshot)]
+    fn video_snapshot(id: &str) -> JsValue;
+    #[wasm_bindgen::prelude::wasm_bindgen(js_name = videoCommand)]
+    fn video_command(id: &str, name: &str, value: &str) -> String;
+    #[wasm_bindgen::prelude::wasm_bindgen(js_name = videoDispose)]
+    fn video_dispose(id: &str);
+    #[wasm_bindgen::prelude::wasm_bindgen(js_name = videoCaps)]
+    fn video_caps() -> JsValue;
 }
 
-pub fn stop(_s: &mut State, _tx: Option<&mut Tx>) {}
+pub struct Playing {
+    instance: u64,
+    pub item_id: String,
+    pub title: String,
+    pub subtitle: String,
+    /// Seconds to start at (the resume point), also after a restart.
+    resume: f64,
+    pub surface: NativeSurface,
+    pub player: Option<WebPlayer>,
+    pb: Option<Playback>,
+    pub snap: Snapshot,
+    pub error: Option<String>,
+    /// Seek bar / volume being dragged, in seconds / percent.
+    pub scrub: Option<f64>,
+    pub vol_scrub: Option<f64>,
+    /// Last pointer move or key: the controls hide 3 s after it while playing.
+    pub active: Instant,
+    pub full_screen: bool,
+    /// Favourite flag, chapters and trickplay, once fetched.
+    pub meta: Option<Meta>,
+    pub favorite: bool,
+    /// The series' episodes (empty for a movie, or until they arrive).
+    pub queue: Vec<QueueEp>,
+    pub queue_open: bool,
+    /// Pointer over the seek bar: (x, bar width) in points.
+    pub hover: Option<(f32, f32)>,
+    /// Where a drag on the seek bar is: (x, bar width).
+    pub drag: Option<(f32, f32)>,
+    /// The speed pill: the speed it announced and when it was last pressed.
+    pub speed_notice: Option<(f64, Instant)>,
+    last_scrub_seek: Instant,
+    /// Trickplay sheets asked for, oldest first.
+    sheets: Vec<String>,
+    started: bool,
+    last_report: Instant,
+    last_paused: bool,
+    /// The server is transcoding to HLS rather than sending the original file.
+    pub transcode: bool,
+    /// The streaming cap this playback asked for, in bits/s (0 for Auto).
+    pub quality: u32,
+    /// Jellyfin stream indices the play was asked for, kept across a restart.
+    audio: Option<i64>,
+    sub: Option<i64>,
+    /// This browser has an HLS path (native, or MediaSource for hls.js).
+    hls: bool,
+}
 
-pub fn poke(_s: &mut State) {}
+impl Playing {
+    pub fn local(&self) -> bool { false }
 
-/// The native player retires its speed pill here; the web has no player, so there is nothing to
-/// expire and no wake to ask for.
-pub fn tick(_s: &mut State, _tx: &mut Tx) -> bool { false }
+    pub fn controls_visible(&self) -> bool {
+        self.snap.paused || self.player.is_none() || self.error.is_some() || self.scrub.is_some()
+            || self.queue_open || self.hover.is_some() || self.active.elapsed() < Duration::from_secs(3)
+    }
 
-pub fn set_track(_s: &mut State, _kind: &str, _id: &str) {}
+    pub fn position(&self) -> f64 { self.scrub.unwrap_or(self.snap.time) }
 
-pub fn on_key(_s: &mut State, _ev: &KeyEvent, _tx: &mut Tx) -> bool { false }
+    fn cmd(&self, name: &str, value: &str) {
+        if let Some(p) = &self.player { p.command(name, value); }
+    }
+
+    /// Where the current item sits in `queue`.
+    pub fn queue_index(&self) -> Option<usize> { self.queue.iter().position(|e| e.id == self.item_id) }
+    pub fn prev(&self) -> Option<&QueueEp> { self.queue_index().and_then(|i| i.checked_sub(1)).and_then(|i| self.queue.get(i)) }
+    pub fn next(&self) -> Option<&QueueEp> { self.queue_index().and_then(|i| self.queue.get(i + 1)) }
+
+    /// The chapter playing at `secs`, if the item has chapters.
+    pub fn chapter_at(&self, secs: f64) -> Option<&str> {
+        let ch = &self.meta.as_ref()?.chapters;
+        ch.iter().rev().find(|c| c.0 <= secs + 0.01).map(|c| c.1.as_str()).filter(|n| !n.is_empty())
+    }
+}
+
+/// The JS side's handle on one detached `<video>`, its frame pump, and the Rune surface the
+/// frames land in.
+pub struct WebPlayer {
+    id: String,
+    /// Kept so dropping the player unregisters the surface with Rune's JS bridge.
+    _surface: rune::web::WebSurfaceHandle,
+}
+
+impl WebPlayer {
+    fn start(surface: &NativeSurface, surface_id: &str, url: &str, hls: bool, at: f64) -> Result<Self, String> {
+        let handle = rune::web::register_surface(surface_id, surface)?;
+        let id = video_create(surface_id);
+        if id.is_empty() { return Err("The browser couldn't make a video element.".into()); }
+        video_load(&id, url, hls, at);
+        Ok(WebPlayer { id, _surface: handle })
+    }
+
+    fn snapshot(&self) -> (Snapshot, bool, Option<String>) {
+        let value = video_snapshot(&self.id);
+        let field = |name: &str| js_sys::Reflect::get(&value, &JsValue::from_str(name)).ok();
+        let number = |name: &str| field(name).and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let flag = |name: &str| field(name).and_then(|v| v.as_bool()).unwrap_or(false);
+        let error = field("error").and_then(|v| v.as_string()).filter(|e| !e.is_empty());
+        (Snapshot {
+            time: number("time"),
+            duration: number("duration"),
+            paused: flag("paused"),
+            volume: number("volume"),
+            muted: flag("muted"),
+            speed: number("rate"),
+            buffering: flag("buffering"),
+            buffered: number("buffered"),
+            tracks: Vec::new(),
+            loaded: flag("loaded"),
+            hdr: flag("hdr"),
+        }, flag("ended"), error)
+    }
+
+    fn command(&self, name: &str, value: &str) -> Option<String> {
+        let error = video_command(&self.id, name, value);
+        (!error.is_empty()).then_some(error)
+    }
+}
+
+impl Drop for WebPlayer {
+    fn drop(&mut self) { video_dispose(&self.id); }
+}
+
+// ── Preferences: skip lengths, subtitle look and the streaming cap ───────────────────
+
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Prefs {
+    pub skip_back: u32,
+    pub skip_forward: u32,
+    /// Kept for parity with the desktop's player.json; the browser burns subtitles in.
+    pub sub_scale: f64,
+    pub sub_pos: u32,
+    /// The streaming cap, in bits/s (0 is Auto).
+    pub quality: u32,
+}
+
+impl Default for Prefs {
+    fn default() -> Self { Prefs { skip_back: 10, skip_forward: 30, sub_scale: 1.0, sub_pos: 100, quality: 0 } }
+}
+
+pub const SKIPS: [u32; 6] = [5, 10, 15, 20, 30, 60];
+
+// ── Streaming quality ────────────────────────────────────────────────────────────────
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Quality {
+    pub bits: u32,
+    pub height: Option<u32>,
+    pub name: &'static str,
+    pub short: &'static str,
+}
+
+pub const QUALITIES: [Quality; 6] = [
+    Quality { bits: 0, height: None, name: "Auto (browser)", short: "Auto" },
+    Quality { bits: 20_000_000, height: None, name: "20 Mbps", short: "20 Mbps" },
+    Quality { bits: 10_000_000, height: Some(1080), name: "10 Mbps 1080p", short: "1080p" },
+    Quality { bits: 6_000_000, height: Some(720), name: "6 Mbps 720p", short: "720p" },
+    Quality { bits: 3_000_000, height: Some(720), name: "3 Mbps 720p", short: "720p" },
+    Quality { bits: 1_500_000, height: Some(480), name: "1.5 Mbps 480p", short: "480p" },
+];
+
+pub fn quality(bits: u32) -> Quality { QUALITIES.into_iter().find(|q| q.bits == bits).unwrap_or(QUALITIES[0]) }
+
+static PREFS: OnceLock<Mutex<Prefs>> = OnceLock::new();
+
+pub fn prefs() -> Prefs {
+    *PREFS.get_or_init(|| {
+        let p = crate::store::read("player.json")
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        Mutex::new(p)
+    }).lock().unwrap()
+}
+
+pub fn set_prefs(s: &mut State, f: impl FnOnce(&mut Prefs)) {
+    prefs();
+    let p = {
+        let mut g = PREFS.get().unwrap().lock().unwrap();
+        f(&mut g);
+        *g
+    };
+    let _ = s;
+    if let Ok(bytes) = serde_json::to_vec_pretty(&p) { crate::store::write("player.json", &bytes); }
+}
+
+static INSTANCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Plays `item_id` from `resume` seconds.
+pub fn play(s: &mut State, item_id: String, title: String, subtitle: String, resume: f64) {
+    start(s, item_id, title, subtitle, resume, None, None, None);
+}
+
+/// [`play`], carrying the selected audio/subtitle indices and the media source across a restart
+/// (a quality or track change).
+fn start(
+    s: &mut State,
+    item_id: String,
+    title: String,
+    subtitle: String,
+    resume: f64,
+    audio: Option<i64>,
+    sub: Option<i64>,
+    source: Option<String>,
+) {
+    if s.playing.is_some() { stop(s, None); }
+    let Some(session) = s.session.clone() else { return };
+    let cap = quality(prefs().quality);
+    let caps = caps();
+    let instance = INSTANCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    s.playing = Some(Playing {
+        instance, item_id: item_id.clone(), title, subtitle, resume, surface: NativeSurface::new(), player: None,
+        pb: None, snap: Snapshot { paused: false, speed: 1.0, volume: 100.0, ..Default::default() },
+        error: None, scrub: None, vol_scrub: None, active: Instant::now(), full_screen: false,
+        meta: None, favorite: false, queue: Vec::new(), queue_open: false, hover: None, drag: None,
+        speed_notice: None, last_scrub_seek: Instant::now(), sheets: Vec::new(),
+        started: false, last_report: Instant::now(), last_paused: false,
+        transcode: false, quality: cap.bits, audio, sub, hls: caps.hls,
+    });
+    load_meta(s, instance, item_id.clone());
+    if let Some(msg) = mixed_content(&session) {
+        if let Some(p) = s.playing.as_mut() { p.error = Some(msg); }
+        return;
+    }
+    let opts = api::StreamOpts {
+        max_bitrate: cap.bits as u64,
+        max_height: cap.height,
+        start: resume,
+        audio_index: audio,
+        subtitle_index: sub,
+        source_id: source,
+    };
+    let handle = s.handle.clone();
+    // What the browser can play has to be probed before leaving the UI thread: the profile rides
+    // on this call, and hls.js may not exist yet (it is lazy).
+    crate::task::spawn("playback-info", move || {
+        let r = api::playback_browser(&session, &item_id, &opts, caps);
+        let Some(h) = handle else { return };
+        h.update(move |s, _| begin(s, instance, r));
+    });
+}
+
+/// A hosted page can't load `http://` media; say so before the video element fails silently.
+fn mixed_content(session: &api::Session) -> Option<String> {
+    let caps = caps();
+    (caps.page_https && session.server.starts_with("http://")).then(|| format!(
+        "This page is served over HTTPS, so the browser blocks media from the http:// server {}. \
+         Use an https:// server address (or open the page over http://localhost).",
+        session.server
+    ))
+}
+
+fn caps() -> api::BrowserCaps {
+    let value = video_caps();
+    let field = |name: &str| js_sys::Reflect::get(&value, &JsValue::from_str(name)).ok().and_then(|v| v.as_bool()).unwrap_or(false);
+    api::BrowserCaps {
+        hevc: field("hevc"),
+        av1: field("av1"),
+        webm: field("webm"),
+        hls: field("hls"),
+        page_https: field("pageHttps"),
+    }
+}
+
+/// The audio and subtitle rows the shared chrome draws, from the media source's streams.
+fn tracks_from(pb: &Playback, audio: Option<i64>, sub: Option<i64>) -> Vec<Track> {
+    pb.streams.iter().filter_map(|s| {
+        let kind = match s.kind.as_str() {
+            "Audio" => "audio",
+            "Subtitle" if s.text => "sub",
+            _ => return None,
+        };
+        Some(Track {
+            id: s.index,
+            kind: kind.into(),
+            title: s.title.clone(),
+            lang: s.language.clone(),
+            codec: s.codec.clone(),
+            selected: if kind == "audio" { audio == Some(s.index) } else { sub == Some(s.index) },
+            external: false,
+            channels: None,
+        })
+    }).collect()
+}
+
+fn default_audio(pb: &Playback) -> Option<i64> {
+    pb.default_audio
+        .or_else(|| pb.streams.iter().find(|s| s.kind == "Audio").map(|s| s.index))
+}
+
+/// Starts the video for what `play` found to play.
+fn begin(s: &mut State, instance: u64, r: Result<Playback, String>) {
+    let Some(p) = s.playing.as_mut().filter(|p| p.instance == instance) else { return };
+    match r {
+        Err(e) => p.error = Some(e),
+        Ok(pb) => {
+            if pb.transcode && !p.hls {
+                p.error = Some("This browser can't play the server's HLS transcode (no native HLS and no MediaSource). Safari, Chrome, Edge and Firefox are supported.".into());
+                return;
+            }
+            if p.audio.is_none() { p.audio = default_audio(&pb); }
+            let surface_id = format!("splice-player-{instance}");
+            match WebPlayer::start(&p.surface, &surface_id, &pb.url, pb.transcode, p.resume) {
+                Ok(player) => {
+                    p.player = Some(player);
+                    p.transcode = pb.transcode;
+                    p.snap.tracks = tracks_from(&pb, p.audio, p.sub);
+                    p.pb = Some(pb);
+                }
+                Err(e) => p.error = Some(e),
+            }
+        }
+    }
+    let started = s.playing.as_ref().is_some_and(|p| p.instance == instance && p.player.is_some());
+    if started && let Some(h) = s.handle.clone() { schedule_tick(h, instance); }
+}
+
+/// A snapshot-and-report tick while a stream is open, so the paused, buffering and stalled states
+/// still update (a paused `<video>` pushes no frames, so Rune's push-driven wakes stop). Each
+/// tick schedules the next while this instance is still the one playing.
+fn schedule_tick(h: rune::AppHandle<State>, instance: u64) {
+    let _ = rune::task::spawn_after("player-tick", Duration::from_millis(400), move || {
+        let next = h.clone();
+        h.update(move |s, tx| {
+            if s.playing.as_ref().is_some_and(|p| p.instance == instance) {
+                tick(s, tx);
+                schedule_tick(next, instance);
+            }
+        });
+    });
+}
+
+/// Fetches the item's favourite flag, chapters and trickplay, then the series' episodes.
+fn load_meta(s: &mut State, instance: u64, item_id: String) {
+    let (Some(session), Some(h)) = (s.session.clone(), s.handle.clone()) else { return };
+    crate::task::spawn("player-meta", move || {
+        let meta = match papi::meta(&session, &item_id) {
+            Ok(m) => m,
+            Err(e) => { eprintln!("splice: item meta: {e}"); return; }
+        };
+        let series = meta.series_id.clone();
+        h.update(move |s, _| {
+            let Some(p) = s.playing.as_mut().filter(|p| p.instance == instance) else { return };
+            p.favorite = meta.favorite;
+            p.meta = Some(meta);
+        });
+        let Some(series) = series else { return };
+        match papi::series_episodes(&session, &series) {
+            Ok(eps) => h.update(move |s, _| {
+                let urls = eps.iter().filter_map(|e| s.still_url(e.still.as_ref())).collect();
+                s.want_urls(urls, false);
+                let Some(p) = s.playing.as_mut().filter(|p| p.instance == instance) else { return };
+                if p.queue != eps { p.queue = eps; }
+            }),
+            Err(e) => eprintln!("splice: series episodes: {e}"),
+        }
+    });
+}
+
+/// Plays another episode of the queue, keeping the queue, its panel and full screen.
+pub fn jump(s: &mut State, id: &str) {
+    let Some(p) = s.playing.as_ref() else { return };
+    let Some(ep) = p.queue.iter().find(|e| e.id == id).cloned() else { return };
+    if ep.id == p.item_id { return; }
+    let (queue, open, full, title) = (p.queue.clone(), p.queue_open, p.full_screen, p.title.clone());
+    let resume = if ep.played { 0.0 } else { ep.resume };
+    play(s, ep.id.clone(), title, ep.title.clone(), resume);
+    if let Some(n) = s.playing.as_mut() {
+        n.queue = queue;
+        n.queue_open = open;
+        n.full_screen = full;
+    }
+}
+
+pub fn play_prev(s: &mut State) {
+    if let Some(id) = s.playing.as_ref().and_then(|p| p.prev()).map(|e| e.id.clone()) { jump(s, &id); }
+}
+pub fn play_next(s: &mut State) {
+    if let Some(id) = s.playing.as_ref().and_then(|p| p.next()).map(|e| e.id.clone()) { jump(s, &id); }
+}
+
+pub fn toggle_queue(s: &mut State, tx: &mut Tx) {
+    with(s, |p| p.queue_open = !p.queue_open);
+    if let Some(p) = s.playing.as_ref().filter(|p| p.queue_open)
+        && let Some(i) = p.queue_index()
+    {
+        tx.scroll_key_to(format!("player/queue/{}", p.queue[i].id), 0.0);
+    }
+}
+
+/// Flips the favourite flag at once and on the server; a failure puts it back.
+pub fn toggle_favorite(s: &mut State) {
+    let (Some(p), Some(session), Some(h)) = (s.playing.as_mut(), s.session.clone(), s.handle.clone()) else { return };
+    p.favorite = !p.favorite;
+    let (id, on, instance) = (p.item_id.clone(), p.favorite, p.instance);
+    crate::task::spawn("favorite", move || {
+        if let Err(e) = papi::set_favorite(&session, &id, on) {
+            eprintln!("splice: favourite: {e}");
+            h.update(move |s, _| if let Some(p) = s.playing.as_mut().filter(|p| p.instance == instance) { p.favorite = !on });
+        }
+    });
+}
+
+/// The pointer over the seek bar (`None` when it leaves); asks for the trickplay sheet under it.
+pub fn hover_seek(s: &mut State, at: Option<(f32, f32)>) {
+    let Some(p) = s.playing.as_mut() else { return };
+    p.hover = at;
+    p.active = Instant::now();
+    let Some((x, w)) = p.drag.or(at) else { return };
+    let secs = (x / w.max(1.0)).clamp(0.0, 1.0) as f64 * p.snap.duration;
+    want_sheet(s, secs);
+}
+
+fn want_sheet(s: &mut State, secs: f64) {
+    let Some(url) = sheet_url(s, secs) else { return };
+    let Some(p) = s.playing.as_mut() else { return };
+    if p.sheets.last() == Some(&url) { return; }
+    p.sheets.retain(|u| *u != url);
+    p.sheets.push(url.clone());
+    let old: Vec<String> = if p.sheets.len() > 3 { p.sheets.drain(..p.sheets.len() - 3).collect() } else { vec![] };
+    for u in old { s.images.remove(&u); s.requested.remove(&u); }
+    s.want_urls(vec![url], true);
+}
+
+pub fn sheet_url(s: &State, secs: f64) -> Option<String> {
+    let p = s.playing.as_ref()?;
+    let tp = p.meta.as_ref()?.trickplay.as_ref()?;
+    Some(papi::trickplay_url(s.session.as_ref()?, &p.item_id, tp, tp.locate(secs).0))
+}
+
+/// A drag on the seek bar: previews where it is, and seeks exactly on release.
+pub fn drag_seek(s: &mut State, x: f32, w: f32, up: bool, cancelled: bool) {
+    let Some(p) = s.playing.as_mut() else { return };
+    let at = (x / w.max(1.0)).clamp(0.0, 1.0) as f64 * p.snap.duration;
+    p.active = Instant::now();
+    if up {
+        p.scrub = None;
+        p.drag = None;
+        if !cancelled { seek_to(s, at); }
+        return;
+    }
+    p.scrub = Some(at);
+    p.drag = Some((x, w));
+    if p.last_scrub_seek.elapsed() >= Duration::from_millis(200) {
+        p.last_scrub_seek = Instant::now();
+        p.cmd("seek", &format!("{at:.3}"));
+    }
+    want_sheet(s, at);
+}
+
+/// Sends a report in the background with the current position.
+fn report(s: &mut State, path: &'static str, event: Option<&str>) {
+    let (Some(p), Some(session)) = (s.playing.as_mut(), s.session.clone()) else { return };
+    let Some(pb) = &p.pb else { return };
+    p.last_report = Instant::now();
+    p.last_paused = p.snap.paused;
+    let mut body = json!({
+        "ItemId": pb.item_id,
+        "MediaSourceId": pb.media_source_id,
+        "PlaySessionId": pb.play_session_id,
+        "PositionTicks": (p.snap.time * 10_000_000.0) as i64,
+        "IsPaused": p.snap.paused,
+        "IsMuted": p.snap.muted,
+        "VolumeLevel": p.snap.volume.round() as i64,
+        "PlaybackRate": p.snap.speed,
+        "PlayMethod": if pb.transcode { "Transcode" } else { "DirectPlay" },
+        "CanSeek": true,
+    });
+    if let Some(e) = event { body["EventName"] = json!(e); }
+    crate::task::spawn("player-report", move || {
+        if let Err(e) = api::report(&session, path, body) {
+            eprintln!("splice: report {path}: {e}");
+        }
+    });
+}
+
+/// Leaves the player: reports where it stopped and refreshes resume points.
+pub fn stop(s: &mut State, tx: Option<&mut Tx>) {
+    let Some(mut p) = s.playing.take() else { return };
+    for u in p.sheets.drain(..) { s.images.remove(&u); s.requested.remove(&u); }
+    if p.full_screen && let Some(tx) = tx { tx.set_full_screen(false); }
+    let session = s.session.clone();
+    let encoding = p.pb.as_ref().filter(|pb| pb.transcode).map(|pb| pb.play_session_id.clone());
+    let stopped = match (&p.pb, p.started) {
+        (Some(pb), true) => Some(json!({
+            "ItemId": pb.item_id,
+            "MediaSourceId": pb.media_source_id,
+            "PlaySessionId": pb.play_session_id,
+            "PositionTicks": (p.snap.time * 10_000_000.0) as i64,
+        })),
+        _ => None,
+    };
+    // Tear the <video> down now: it owns the frame pump and any HLS.js worker.
+    drop(p.player.take());
+    let handle = s.handle.clone();
+    crate::task::spawn("player-stop", move || {
+        if let (Some(session), Some(ps)) = (&session, encoding) { api::stop_transcode(session, &ps); }
+        if let (Some(session), Some(body)) = (&session, stopped) {
+            if let Err(e) = api::report(session, "Playing/Stopped", body) {
+                eprintln!("splice: report stopped: {e}");
+            }
+        }
+        if let Some(h) = handle {
+            h.update(move |s, _| crate::refresh_after_playback(s));
+        }
+    });
+}
+
+// ── Commands ─────────────────────────────────────────────────────────────────────────
+
+fn with(s: &mut State, f: impl FnOnce(&mut Playing)) {
+    if let Some(p) = s.playing.as_mut() { p.active = Instant::now(); f(p); }
+}
+
+pub fn toggle_pause(s: &mut State) {
+    with(s, |p| {
+        p.snap.paused = !p.snap.paused;
+        p.cmd(if p.snap.paused { "pause" } else { "play" }, "");
+    })
+}
+
+pub fn seek_by(s: &mut State, secs: f64) {
+    with(s, |p| {
+        let at = (p.snap.time + secs).clamp(0.0, p.snap.duration.max(0.0));
+        p.snap.time = at;
+        p.cmd("seek", &format!("{at:.3}"));
+        // The next tick sends a Progress report at the new position, as mpv's Seeked does.
+        p.last_report = Instant::now() - Duration::from_secs(11);
+    })
+}
+
+pub fn seek_to(s: &mut State, secs: f64) {
+    with(s, |p| {
+        p.snap.time = secs;
+        p.cmd("seek", &format!("{secs:.3}"));
+        p.last_report = Instant::now() - Duration::from_secs(11);
+    })
+}
+
+pub fn set_volume(s: &mut State, v: f64) {
+    with(s, |p| {
+        let v = v.clamp(0.0, 100.0);
+        p.snap.volume = v;
+        p.cmd("volume", &format!("{v:.0}"));
+        if v > 0.0 { p.snap.muted = false; }
+    })
+}
+
+pub fn toggle_mute(s: &mut State) {
+    with(s, |p| {
+        p.snap.muted = !p.snap.muted;
+        p.cmd("mute", if p.snap.muted { "1" } else { "0" });
+    })
+}
+
+pub fn set_speed(s: &mut State, v: f64) {
+    with(s, |p| {
+        let v = (v * 100.0).round() / 100.0;
+        let v = v.clamp(0.5, 3.0);
+        p.snap.speed = v;
+        p.speed_notice = Some((v, Instant::now()));
+        p.cmd("rate", &format!("{v}"));
+    })
+}
+
+/// `kind` is "aid" or "sid"; `id` "no" turns subtitles off. A track change restarts the stream at
+/// the same position (the server burns the new subtitle in, or transcodes the new audio).
+pub fn set_track(s: &mut State, kind: &str, id: &str) {
+    let Some(p) = s.playing.as_ref() else { return };
+    let value = if id == "no" { None } else { id.parse::<i64>().ok() };
+    let (audio, sub) = match kind {
+        "aid" if value.is_some() => (value, p.sub),
+        "sid" => (p.audio, value),
+        _ => return,
+    };
+    restart(s, audio, sub);
+}
+
+/// Restarts the current item at its position with the given streams (a quality or track change).
+fn restart(s: &mut State, audio: Option<i64>, sub: Option<i64>) {
+    let Some(p) = s.playing.as_ref() else { return };
+    let (item_id, title, subtitle) = (p.item_id.clone(), p.title.clone(), p.subtitle.clone());
+    let at = if p.snap.loaded { p.snap.time } else { p.resume };
+    let (queue, open, full) = (p.queue.clone(), p.queue_open, p.full_screen);
+    let source = p.pb.as_ref().map(|pb| pb.media_source_id.clone());
+    start(s, item_id, title, subtitle, at, audio, sub, source);
+    if let Some(n) = s.playing.as_mut() {
+        n.queue = queue;
+        n.queue_open = open;
+        n.full_screen = full;
+    }
+}
+
+/// Changes the streaming cap; a stream that is already playing restarts at the same position.
+pub fn set_quality(s: &mut State, bits: u32) {
+    if prefs().quality == bits { return; }
+    set_prefs(s, |p| p.quality = bits);
+    let Some(p) = s.playing.as_ref() else { return };
+    let (audio, sub) = (p.audio, p.sub);
+    restart(s, audio, sub);
+}
+
+pub fn poke(s: &mut State) {
+    if let Some(p) = s.playing.as_mut() { p.active = Instant::now(); }
+}
+
+const SPEED_NOTICE: Duration = Duration::from_millis(750);
+const SPEED_WAKE: WakeKey = WakeKey::new(0x7370_6c69_6365_7370);
+
+/// Runs on every `poll` and on the player's own ticker: reads the `<video>` snapshot into `snap`,
+/// sends the Playing / Progress reports the desktop player sends, and retires the speed pill.
+pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
+    let mut changed = false;
+    if let Some(p) = s.playing.as_mut()
+        && let Some((_, shown)) = p.speed_notice
+    {
+        let now = Instant::now();
+        let due = shown + SPEED_NOTICE;
+        if now >= due {
+            p.speed_notice = None;
+            changed = true;
+        } else {
+            tx.wake_after_key(SPEED_WAKE, due - now);
+        }
+    }
+    let mut what: Option<(&'static str, Option<&'static str>)> = None;
+    let mut stop_now = false;
+    if let Some(p) = s.playing.as_mut()
+        && let Some(player) = &p.player
+    {
+        let (mut snap, ended, error) = player.snapshot();
+        snap.tracks = p.snap.tracks.clone();
+        if let Some(e) = error && p.error.as_deref() != Some(e.as_str()) {
+            p.error = Some(e);
+        }
+        if snap != p.snap {
+            p.snap = snap;
+            changed = true;
+        }
+        if ended {
+            stop_now = true;
+        } else if !p.started && p.snap.loaded {
+            p.started = true;
+            what = Some(("Playing", None));
+        } else if p.started && p.snap.paused != p.last_paused {
+            what = Some(("Playing/Progress", Some(if p.snap.paused { "pause" } else { "unpause" })));
+        } else if p.started && p.last_report.elapsed() >= Duration::from_secs(10) {
+            what = Some(("Playing/Progress", Some("timeupdate")));
+        }
+    }
+    if stop_now {
+        stop(s, Some(tx));
+        return true;
+    }
+    if let Some((path, event)) = what { report(s, path, event); }
+    changed
+}
+
+pub fn toggle_full_screen(s: &mut State, tx: &mut Tx) {
+    with(s, |p| { p.full_screen = !p.full_screen; tx.set_full_screen(p.full_screen) })
+}
+
+pub const SPEEDS: [f64; 6] = [0.5, 1.0, 1.5, 2.0, 2.5, 3.0];
+
+/// Player keys: Space, ←/→ (the skip lengths), ↑/↓ (volume), F, M, S/D (speed ∓0.5×), R (1×), Escape.
+pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.playing.is_none() || ev.mods.cmd || ev.mods.ctrl { return false; }
+    let speed = s.playing.as_ref().map_or(1.0, |p| p.snap.speed);
+    let volume = s.playing.as_ref().map_or(100.0, |p| p.snap.volume);
+    match &ev.key {
+        Key::Text(t) if t == " " => toggle_pause(s),
+        Key::Left => seek_by(s, -(prefs().skip_back as f64)),
+        Key::Right => seek_by(s, prefs().skip_forward as f64),
+        Key::Up => set_volume(s, volume + 5.0),
+        Key::Down => set_volume(s, volume - 5.0),
+        Key::Escape if s.playing.as_ref().is_some_and(|p| p.queue_open) => toggle_queue(s, tx),
+        Key::Escape => {
+            if s.playing.as_ref().is_some_and(|p| p.full_screen) { toggle_full_screen(s, tx); } else { stop(s, Some(tx)); }
+        }
+        Key::Text(t) => match t.to_lowercase().as_str() {
+            "f" => toggle_full_screen(s, tx),
+            "m" => toggle_mute(s),
+            "s" => set_speed(s, speed - 0.5),
+            "d" => set_speed(s, speed + 0.5),
+            "r" => set_speed(s, 1.0),
+            "q" => toggle_queue(s, tx),
+            "n" if ev.mods.shift => play_next(s),
+            "p" if ev.mods.shift => play_prev(s),
+            _ => return false,
+        },
+        _ => return false,
+    }
+    tx.instant();
+    true
+}
 
 pub fn clock(secs: f64) -> String {
     let t = secs.max(0.0) as u64;
     if t >= 3600 { format!("{}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60) } else { format!("{}:{:02}", t / 60, t % 60) }
+}
+
+/// The local wall-clock time `secs` from now, as "11:39 PM".
+pub fn ends_at(secs: f64) -> String {
+    let at = js_sys::Date::new(&JsValue::from_f64(js_sys::Date::now() + secs.max(0.0) * 1000.0));
+    let h = at.get_hours();
+    let m = at.get_minutes();
+    format!("{}:{m:02} {}", if h % 12 == 0 { 12 } else { h % 12 }, if h < 12 { "AM" } else { "PM" })
 }

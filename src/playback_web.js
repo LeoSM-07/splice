@@ -1,0 +1,358 @@
+// Browser playback for Splice (Web).
+//
+// One detached <video> per play: direct plays get the original file's URL, transcoded streams get
+// Jellyfin's HLS through hls.js (loaded lazily from a pinned CDN build) or Safari's native HLS.
+// Every decoded frame is pushed into the player's Rune NativeSurface, so the canvas draws the
+// video and the desktop player chrome sits over it, and the Rust side polls this module for the
+// snapshot the chrome shows (time, duration, pause, volume, buffered range, errors).
+//
+// No tokens travel through here: the Rust side puts api_key= into every URL, since a media
+// element cannot send an Authorization header.
+
+const HLS_URL = 'https://cdn.jsdelivr.net/npm/hls.js@1.6.15/dist/hls.min.js';
+
+const players = new Map();
+let nextId = 1;
+let hlsPromise = null;
+
+function ensureHls() {
+    if (globalThis.Hls) return Promise.resolve(globalThis.Hls);
+    if (hlsPromise) return hlsPromise;
+    hlsPromise = new Promise((resolve, reject) => {
+        const script = document.createElement('script');
+        script.src = HLS_URL;
+        script.async = true;
+        script.crossOrigin = 'anonymous';
+        script.onload = () => {
+            if (globalThis.Hls) resolve(globalThis.Hls);
+            else reject(new Error('hls.js loaded but exports no Hls'));
+        };
+        script.onerror = () => {
+            hlsPromise = null;
+            reject(new Error('hls.js could not be fetched'));
+        };
+        document.head.append(script);
+    });
+    return hlsPromise;
+}
+
+function mixedHint() {
+    if (location.protocol !== 'https:') return '';
+    return ' The page is served over HTTPS, so an http:// Jellyfin server is blocked as mixed content; use an https:// server address.';
+}
+
+function describeMediaError(p) {
+    const v = p.video;
+    const e = v.error;
+    // The element's own error says more than a play() rejection ("no supported source" is
+    // Chrome's generic text for a 404, a CORS block and a mixed-content block alike).
+    if (!e) return p.error || '';
+    switch (e.code) {
+        case 1: return 'Playback was aborted.';
+        case 2: return 'The video could not be loaded from the server. It may be unreachable, or the server may not allow cross-origin media.' + mixedHint();
+        case 3: return 'The browser could not decode this video.';
+        case 4: return 'This video is not playable in this browser: its format is unsupported, the server blocked the request, or the page is mixed content.' + mixedHint();
+        default: return e.message || 'Playback failed.';
+    }
+}
+
+function pushFrame(p) {
+    if (!p || p.disposed) return;
+    const v = p.video;
+    if (v.readyState < 2 || !v.videoWidth || !v.videoHeight) return;
+    try {
+        globalThis.rune.surface(p.surfaceId).push(v);
+    } catch (e) {
+        // The surface may not be registered yet, or the app may have moved on; the next frame
+        // tries again. A CORS-tainted frame would throw here too: the Rust error text explains.
+    }
+}
+
+function pump(p) {
+    if (!p || p.disposed) return;
+    pushFrame(p);
+    if (p.video.paused || p.video.ended) {
+        p.pumping = false;
+        return;
+    }
+    // One frame loop per video: begin(), the `playing` event and a resumed command all ask for
+    // one, but only the first arms the callback.
+    if (p.pumping) return;
+    p.pumping = true;
+    const again = () => {
+        p.pumping = false;
+        pump(p);
+    };
+    if (typeof p.video.requestVideoFrameCallback === 'function') {
+        p.rvfc = p.video.requestVideoFrameCallback(again);
+    } else {
+        p.rvfc = requestAnimationFrame(again);
+    }
+}
+
+function applyStart(p) {
+    if (p.appliedStart || p.start <= 1) return;
+    const v = p.video;
+    const duration = v.duration;
+    if (Number.isFinite(duration) && duration > 0 && p.start >= duration - 1) {
+        p.appliedStart = true;
+        return;
+    }
+    try {
+        if (v.seekable && v.seekable.length) {
+            const end = v.seekable.end(v.seekable.length - 1);
+            if (p.start <= end + 1) {
+                v.currentTime = p.start;
+                p.appliedStart = true;
+            }
+        } else if (Number.isFinite(duration) && duration > p.start) {
+            v.currentTime = p.start;
+            p.appliedStart = true;
+        }
+    } catch (e) {
+        // The stream may not have a seekable range yet; the retry below tries again.
+    }
+}
+
+function begin(p) {
+    if (p.disposed) return;
+    const v = p.video;
+    applyStart(p);
+    // An HLS transcode's timeline and seekable range settle a little after metadata; keep
+    // trying for a few seconds, then leave playback where the server started it.
+    let tries = 0;
+    const retry = () => {
+        if (p.disposed || p.appliedStart || tries++ >= 12) return;
+        applyStart(p);
+        if (!p.appliedStart) setTimeout(retry, 400);
+    };
+    if (!p.appliedStart) setTimeout(retry, 300);
+    const play = () => {
+        let promise;
+        try {
+            promise = v.play();
+        } catch (e) {
+            p.error = String(e && e.message ? e.message : e);
+            return;
+        }
+        if (promise && typeof promise.catch === 'function') {
+            promise.catch((err) => {
+                // A blocked autoplay is not an error: the chrome shows Play, and pressing it
+                // (a user gesture) starts the stream.
+                if (err && (err.name === 'NotAllowedError' || err.name === 'AbortError')) return;
+                p.error = err && err.message ? err.message : String(err);
+            });
+        }
+    };
+    play();
+    pump(p);
+}
+
+function clearHls(p) {
+    if (!p.hls) return;
+    try { p.hls.destroy(); } catch (e) {}
+    p.hls = null;
+}
+
+export function videoCreate(surfaceId) {
+    const id = 'splice-video-' + nextId++;
+    const video = document.createElement('video');
+    // Set crossOrigin before any src so a cross-origin stream uploads to WebGPU/WebGL2 without
+    // tainting; Jellyfin answers Access-Control-Allow-Origin: *.
+    video.crossOrigin = 'anonymous';
+    video.preload = 'auto';
+    video.controls = false;
+    video.playsInline = true;
+    video.setAttribute('playsinline', '');
+    const p = {
+        id, surfaceId, video, hls: null, error: '', start: 0, appliedStart: false,
+        disposed: false, rvfc: 0, pumping: false, mediaRecovered: false,
+    };
+    video.addEventListener('loadedmetadata', () => applyStart(p));
+    video.addEventListener('loadeddata', () => pushFrame(p));
+    video.addEventListener('seeked', () => { pushFrame(p); });
+    // A resume after a pause re-arms the frame pump: the loop stops while paused.
+    video.addEventListener('playing', () => pump(p));
+    video.addEventListener('ended', () => pushFrame(p));
+    video.addEventListener('error', () => { p.error = describeMediaError(p); });
+    players.set(id, p);
+    // Test hooks only: the automation mirror has no handle on a detached <video>, so an
+    // automated browser can still read the element it is exercising.
+    if (globalThis.RUNE_AUTOMATION) {
+        globalThis.__spliceVideo = video;
+        globalThis.__splicePlayer = p;
+    }
+    return id;
+}
+
+export function videoLoad(id, url, hls, start) {
+    const p = players.get(id);
+    if (!p) return;
+    p.url = url;
+    p.start = Number(start) || 0;
+    p.error = '';
+    p.appliedStart = false;
+    if (!hls) {
+        p.video.src = url;
+        p.video.load();
+        begin(p);
+        return;
+    }
+    const native = p.video.canPlayType('application/vnd.apple.mpegurl') || p.video.canPlayType('application/x-mpegURL');
+    if (native) {
+        p.video.src = url;
+        p.video.load();
+        begin(p);
+        return;
+    }
+    ensureHls().then((Hls) => {
+        if (p.disposed) return;
+        if (!Hls.isSupported()) {
+            p.error = 'This browser has no MediaSource support, so the server\'s HLS transcode cannot play. Safari plays HLS natively; Chrome, Edge and Firefox use hls.js.' + mixedHint();
+            return;
+        }
+        const h = new Hls({ enableWorker: true, lowLatencyMode: false, backBufferLength: 30 });
+        p.hls = h;
+        h.on(Hls.Events.MANIFEST_PARSED, () => { if (!p.disposed) begin(p); });
+        h.on(Hls.Events.ERROR, (_event, data) => {
+            if (p.disposed || !data || !data.fatal) return;
+            if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+                if (!p.mediaRecovered) {
+                    p.mediaRecovered = true;
+                    try { h.recoverMediaError(); return; } catch (e) {}
+                }
+                p.error = 'The browser could not decode the transcoded stream.';
+            } else if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+                p.error = 'The stream could not be loaded from the server. It may be unreachable, or the server may not allow cross-origin media.' + mixedHint();
+            } else {
+                p.error = 'HLS playback failed (' + (data.details || data.type || 'unknown error') + ').';
+            }
+        });
+        h.loadSource(url);
+        h.attachMedia(p.video);
+    }).catch((err) => {
+        if (p.disposed) return;
+        p.error = 'Could not load the HLS player from its CDN (' + (err && err.message ? err.message : err) + '). Check the network or a content blocker.';
+    });
+}
+
+export function videoSnapshot(id) {
+    const p = players.get(id);
+    if (!p) return { error: 'The player went away.' };
+    const v = p.video;
+    let buffered = 0;
+    try {
+        for (let i = 0; i < v.buffered.length; i++) {
+            const start = v.buffered.start(i);
+            const end = v.buffered.end(i);
+            if (start <= v.currentTime + 0.5 && end >= v.currentTime) {
+                buffered = Math.max(buffered, end - v.currentTime);
+            }
+        }
+    } catch (e) {}
+    const duration = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : 0;
+    const time = Number.isFinite(v.currentTime) ? v.currentTime : 0;
+    return {
+        time,
+        duration,
+        paused: v.paused,
+        volume: Math.round(v.volume * 100),
+        muted: v.muted,
+        rate: v.playbackRate,
+        buffered,
+        loaded: v.readyState >= 2 && v.videoWidth > 0,
+        buffering: !v.paused && !v.ended && v.readyState < 3 && time > 0,
+        ended: v.ended,
+        width: v.videoWidth,
+        height: v.videoHeight,
+        hdr: false,
+        error: describeMediaError(p),
+    };
+}
+
+export function videoCommand(id, name, value) {
+    const p = players.get(id);
+    if (!p) return 'The player went away.';
+    const v = p.video;
+    try {
+        switch (name) {
+            case 'play': {
+                const promise = v.play();
+                if (promise && typeof promise.catch === 'function') {
+                    promise.catch((err) => {
+                        if (err && err.name !== 'NotAllowedError' && err.name !== 'AbortError') {
+                            p.error = err && err.message ? err.message : String(err);
+                        }
+                    });
+                }
+                break;
+            }
+            case 'pause': v.pause(); break;
+            case 'seek': {
+                const at = Number(value);
+                if (Number.isFinite(at)) v.currentTime = Math.max(0, at);
+                break;
+            }
+            case 'rate': {
+                const rate = Number(value);
+                if (Number.isFinite(rate)) v.playbackRate = Math.min(4, Math.max(0.25, rate));
+                break;
+            }
+            case 'volume': {
+                const volume = Number(value) / 100;
+                if (Number.isFinite(volume)) {
+                    v.volume = Math.min(1, Math.max(0, volume));
+                    if (volume > 0) v.muted = false;
+                }
+                break;
+            }
+            case 'mute': v.muted = value === '1' || value === 'true'; break;
+            default: return 'Unknown player command: ' + name;
+        }
+    } catch (e) {
+        return e && e.message ? e.message : String(e);
+    }
+    return '';
+}
+
+export function videoDispose(id) {
+    const p = players.get(id);
+    if (!p) return;
+    p.disposed = true;
+    players.delete(id);
+    if (p.rvfc) {
+        try {
+            if (typeof p.video.cancelVideoFrameCallback === 'function') p.video.cancelVideoFrameCallback(p.rvfc);
+            else cancelAnimationFrame(p.rvfc);
+        } catch (e) {}
+        p.rvfc = 0;
+    }
+    clearHls(p);
+    try {
+        p.video.pause();
+        p.video.removeAttribute('src');
+        p.video.load();
+    } catch (e) {}
+}
+
+/// What this browser can decode, for the PlaybackInfo device profile, and how the page is served
+/// (mixed content). Called once per play from Rust.
+export function videoCaps() {
+    const video = document.createElement('video');
+    const can = (type) => {
+        try { return video.canPlayType(type) !== ''; } catch (e) { return false; }
+    };
+    const mse = (type) => {
+        try { return typeof MediaSource !== 'undefined' && MediaSource.isTypeSupported(type); } catch (e) { return false; }
+    };
+    const h264 = 'video/mp4; codecs="avc1.42E01E"';
+    const hlsNative = can('application/vnd.apple.mpegurl');
+    return {
+        h264: can(h264) || mse(h264),
+        av1: can('video/mp4; codecs="av01.0.05M.08"') || mse('video/mp4; codecs="av01.0.05M.08"'),
+        webm: mse('video/webm; codecs="vp9"') || can('video/webm; codecs="vp9"'),
+        hevc: can('video/mp4; codecs="hvc1.1.6.L93.B0"') || mse('video/mp4; codecs="hvc1.1.6.L93.B0"'),
+        hls: hlsNative || mse(h264),
+        pageHttps: location.protocol === 'https:',
+    };
+}

@@ -16,16 +16,17 @@ mod icons;
 mod menu;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 mod mpv;
-// macOS plays through libmpv (`playback.rs`); iOS through AVKit (`playback_ios.rs`); the web
-// build has no video yet.
+// macOS plays through libmpv (`playback.rs`), iOS through AVKit (`playback_ios.rs`), the web
+// through the browser's `<video>` (`playback_web.rs`). The player screen is shared by macOS and
+// web; iOS has its own native chrome.
 #[cfg_attr(target_arch = "wasm32", path = "playback_web.rs")]
 #[cfg_attr(target_os = "ios", path = "playback_ios.rs")]
 mod playback;
-#[cfg(not(target_arch = "wasm32"))]
 mod player_api;
-#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+#[cfg(not(target_os = "ios"))]
 mod player_icons;
-#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+mod player_state;
+#[cfg(not(target_os = "ios"))]
 mod player_view;
 mod popover;
 mod profiles;

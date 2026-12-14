@@ -103,9 +103,17 @@ impl Request {
 }
 
 fn describe_js(value: &JsValue) -> String {
-    value.as_string().or_else(|| {
+    let text = value.as_string().or_else(|| {
         value.dyn_ref::<js_sys::Error>().map(|e| String::from(e.message()))
-    }).unwrap_or_else(|| "network error".into())
+    }).unwrap_or_else(|| "network error".into());
+    // Chromium/Firefox report every blocked or unreachable fetch as a bare TypeError. Say what
+    // the reader can act on instead: the common causes for a page like this one.
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("failed to fetch") || lower.contains("networkerror") || lower.contains("load failed") {
+        "the browser blocked the request (the server may be offline, may not allow cross-origin requests, or the page and server may be mixed content)".into()
+    } else {
+        text
+    }
 }
 
 pub fn get(url: &str) -> Request { request("GET", url) }

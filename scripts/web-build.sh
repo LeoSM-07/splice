@@ -113,11 +113,11 @@ HTML
 
 echo
 echo "Built $out/"
-echo "Serve it (WebGPU needs localhost or HTTPS; a plain LAN HTTP origin needs --webgl):"
+echo "Serve it (WebGPU needs localhost or HTTPS; the WebGL2 fallback is compiled in):"
 echo "  python3 -m http.server $port --directory $out"
 echo "  open http://localhost:$port/"
 echo
-echo "Video playback is a stub in this MVP; downloads are a desktop feature, not part of the web build. See docs/web-mvp.md."
+echo "Video uses the browser's decoder and Jellyfin HLS through hls.js; downloads are a desktop feature. See docs/web-mvp.md."
 
 if $serve; then
     echo
