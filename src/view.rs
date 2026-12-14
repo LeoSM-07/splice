@@ -1101,10 +1101,10 @@ fn detail(s: &State, ui: &Ui, d: &Detail) -> El {
     };
     let detail = el().key(format!("detail/{}", d.id)).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(ui.t.card)
         .transition(sheet_transition());
-    // Settings is drawn over the detail page, which stays mounted underneath so it returns
-    // intact. Only the visible page may claim Escape; otherwise it would close the show behind
-    // Settings instead of Settings itself.
-    let detail = if s.screen == Screen::Main {
+    // Settings and the player are drawn over the detail page, which stays mounted underneath so
+    // it returns intact. Only the visible page may claim Escape; otherwise it would close the
+    // show behind Settings or the player instead of that surface.
+    let detail = if s.screen == Screen::Main && s.playing.is_none() {
         detail.on_escape(|s: &mut State, _: &mut Tx| crate::close_detail(s))
     } else {
         detail.inert()

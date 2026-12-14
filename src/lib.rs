@@ -2200,6 +2200,33 @@ fn nav_focused(tx: &rune::Tx) -> bool {
     tx.focused() == Some(NAV_INPUT) || tx.focused() == Some(NAV_POPOVER_INPUT)
 }
 
+/// Which screen-level back action owns a key press, if any. The player covers the screen
+/// beneath it: while it is open, Escape and ⌘[ belong to the player (closing its own menu, queue
+/// or chapters first, then leaving playback), never to the hidden page underneath.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScreenBack { Settings, Detail }
+
+fn screen_back(
+    playing: bool,
+    screen: Screen,
+    detail: bool,
+    menu: bool,
+    palette: bool,
+    nav_search: bool,
+    key: &rune::Key,
+) -> Option<ScreenBack> {
+    if playing { return None; }
+    if screen == Screen::Settings && !menu
+        && matches!(key, rune::Key::Escape | rune::Key::Command('[')) {
+        return Some(ScreenBack::Settings);
+    }
+    if screen == Screen::Main && detail && !menu && !palette && !nav_search
+        && *key == rune::Key::Escape {
+        return Some(ScreenBack::Detail);
+    }
+    None
+}
+
 /// App keys: ⌘K (palette), ⌘F (titlebar search), ⌘1–4 (pages), then the player's. Plain keys
 /// belong to a focused text field, so typing never reaches the app's shortcuts.
 fn on_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
@@ -2223,22 +2250,25 @@ fn on_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
         _ => {}
     }
     if tx.text_focused() { return false; }
-    // Settings' Back: Escape and ⌘[ leave it, exactly as they leave a detail page. A focused
-    // field keeps its own Escape (the search, a card's rename), and an open card menu closes
-    // first.
-    if s.screen == Screen::Settings && s.menu.is_none()
-        && matches!(ev.key, rune::Key::Escape | rune::Key::Command('[')) {
-        settings::close(s);
-        tx.animated();
-        return true;
-    }
-    // Escape leaves a detail page, as the titlebar's Back does (Settings owns it above, and
-    // dialogs, menus and the search popover claim it before this).
-    if s.screen == Screen::Main && s.detail.is_some() && s.menu.is_none()
-        && s.palette.is_none() && !s.nav_search.open && ev.key == rune::Key::Escape {
-        close_detail(s);
-        tx.animated();
-        return true;
+    match screen_back(s.playing.is_some(), s.screen, s.detail.is_some(), s.menu.is_some(),
+        s.palette.is_some(), s.nav_search.open, &ev.key)
+    {
+        // Settings' Back: Escape and ⌘[ leave it, exactly as they leave a detail page. A focused
+        // field keeps its own Escape (the search, a card's rename), and an open card menu closes
+        // first.
+        Some(ScreenBack::Settings) => {
+            settings::close(s);
+            tx.animated();
+            return true;
+        }
+        // Escape leaves a detail page, as the titlebar's Back does (Settings owns it above, and
+        // dialogs, menus and the search popover claim it before this).
+        Some(ScreenBack::Detail) => {
+            close_detail(s);
+            tx.animated();
+            return true;
+        }
+        None => {}
     }
     match ev.key {
         // ⌘[ goes back: out of the player, else off the detail page.
@@ -2626,4 +2656,30 @@ pub fn start() { run_app(); }
 pub fn start() {
     rune::task::start_runners();
     run_app();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn player_owns_escape_before_the_screen_beneath() {
+        let esc = rune::Key::Escape;
+        let back = |playing, screen, detail, menu, palette, nav_search, key| {
+            screen_back(playing, screen, detail, menu, palette, nav_search, key)
+        };
+        // A detail page under the player never claims Escape: the player closes itself.
+        assert_eq!(back(true, Screen::Main, true, false, false, false, &esc), None);
+        assert_eq!(back(false, Screen::Main, true, false, false, false, &esc), Some(ScreenBack::Detail));
+        // Settings under the player stands down too, for Escape and ⌘[.
+        assert_eq!(back(true, Screen::Settings, false, false, false, false, &esc), None);
+        assert_eq!(back(true, Screen::Settings, false, false, false, false, &rune::Key::Command('[')), None);
+        assert_eq!(back(false, Screen::Settings, false, false, false, false, &esc), Some(ScreenBack::Settings));
+        assert_eq!(back(false, Screen::Settings, false, false, false, false, &rune::Key::Command('[')), Some(ScreenBack::Settings));
+        // Menus, the palette and the titlebar search still claim Escape first.
+        assert_eq!(back(false, Screen::Main, true, true, false, false, &esc), None);
+        assert_eq!(back(false, Screen::Main, true, false, true, false, &esc), None);
+        assert_eq!(back(false, Screen::Main, true, false, false, true, &esc), None);
+        assert_eq!(back(false, Screen::Main, true, false, false, false, &rune::Key::Command('[')), None);
+    }
 }
