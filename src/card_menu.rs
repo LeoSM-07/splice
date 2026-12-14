@@ -16,7 +16,7 @@ use crate::popover;
 use crate::{Load, State, Tab};
 use rune::{El, PointerPress, Tx, Vec2, row};
 use rune_kit_core::{Button, ButtonVariant, Dialog, Kit};
-use rune_kit_core::glyphs::{CIRCLE_CHECK, CLOCK, EYE_OFF, INFO, MINUS, STAR, STAR_FILLED};
+use rune_kit_core::glyphs::{CIRCLE_CHECK, CLOCK, EYE_OFF, INFO, MINUS};
 use serde_json::json;
 
 pub const CONTINUE_WATCHING: &str = "Continue Watching";
@@ -121,9 +121,9 @@ fn items(t: &Target, place: Place, downloading: Vec<popover::Item>) -> Vec<popov
     let mut marks = vec![
         if t.played { popover::Item::new("unwatched", "Mark as unwatched").glyph(&EYE_OFF) }
         else { popover::Item::new("watched", "Mark as watched").glyph(&CIRCLE_CHECK) },
-        // Favourited: the star in the heart's red, the same "on" mark as the player's.
-        if t.favorite { popover::Item::new("unfavorite", "Remove from favorites").glyph(&STAR).tint(crate::view::heart_red()) }
-        else { popover::Item::new("favorite", "Add to favorites").glyph(&STAR_FILLED) },
+        // Filled star to add, hollow star to remove; both in the menu's normal icon ink.
+        if t.favorite { popover::Item::new("unfavorite", "Remove from favorites").glyph(&icons::STAR) }
+        else { popover::Item::new("favorite", "Add to favorites").glyph(&icons::STAR_FILLED) },
     ];
     if place == Place::Card(true) {
         marks.push(popover::Item::new("remove-resume", "Remove from Continue Watching").glyph(&MINUS));
@@ -146,7 +146,7 @@ fn items(t: &Target, place: Place, downloading: Vec<popover::Item>) -> Vec<popov
 pub fn open(s: &mut State, t: Target, place: Place, press: PointerPress, tx: &mut Tx) {
     let rows = items(&t, place, download_rows(s, &t));
     if rows.is_empty() { return; }
-    let menu = popover::Menu::new("Menu", 256.0, popover::Anchor::Point(Vec2::new(press.x, press.y)), rows).instant();
+    let menu = popover::Menu::new("Menu", 160.0, popover::Anchor::Point(Vec2::new(press.x, press.y)), rows).instant();
     crate::menu::open(s, menu, crate::menu::Action::Card(t), tx);
 }
 
