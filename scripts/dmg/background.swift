@@ -1,7 +1,7 @@
 // Render the Splice DMG background at 1x and @2x and combine the pair into a HiDPI TIFF.
 // Everything is drawn with CoreGraphics/CoreText at 660x400 pt so the same code produces
 // pixel-exact 1x (660x400) and 2x (1320x800) copies. The artwork mirrors the app window:
-// a #080808 titlebar band with the "Splice" wordmark at the top right, and the app's inset
+// a #080808 titlebar band with the "Splice" wordmark at the top left, and the app's inset
 // #161616 panel (inset 8, radius 12, 1 pt hairline border) below it.
 //
 // Usage: swift scripts/dmg/background.swift [out-dir]
@@ -169,12 +169,12 @@ func render(scale: CGFloat) -> CGImage {
         ctx.fillPath()
     }
 
-    // 3. "Splice" wordmark in the titlebar band, top right, in the app's titlebar type
-    //    (Inter semibold 14, #f0f0f0).
+    // 3. "Splice" wordmark in the titlebar band, top left, in the app's titlebar type
+    //    (Inter semibold 14, #f0f0f0), inset 16 pt from the panel's left edge like the app's
+    //    titlebar title padding and centred vertically in the band.
     let wordmark = makeLine("Splice", font: semibold, color: textPrimary)
-    let wordmarkWidth = lineWidth(wordmark)
     let wordmarkBaseline = barH / 2 + CTFontGetCapHeight(semibold) / 2
-    draw(wordmark, x: W - 16 - wordmarkWidth, baselineTop: wordmarkBaseline, in: ctx)
+    draw(wordmark, x: panelRect.minX + 16, baselineTop: wordmarkBaseline, in: ctx)
 
     // 4. Clean accent arrow between the two icon slots, solid shaft and head like the app's
     //    play glyph, centred on the icon line.
