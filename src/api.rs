@@ -912,6 +912,83 @@ pub fn source(s: &Session, item: &str) -> Result<Source, String> {
     Ok(Source { media_source_id: ms, ext: if ext.is_empty() { "mkv".into() } else { ext }, size: src["Size"].as_u64().unwrap_or(0), subs })
 }
 
+/// What planning a download needs from PlaybackInfo: the server-reported file size, runtime and
+/// bitrate (for estimates when the item will be transcoded).
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug, Default)]
+pub struct Probe {
+    pub size: Option<u64>,
+    pub runtime: Option<f64>,
+    pub bitrate: Option<u64>,
+}
+
+/// PlaybackInfo without a DeviceProfile: the server reports the media source's own `Size`,
+/// runtime and bitrate. Used by travel-mode planning to weigh items against a size budget.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn probe(s: &Session, item: &str) -> Result<Probe, String> {
+    let v: Value = crate::http::post(&format!("{}/Items/{item}/PlaybackInfo?userId={}", s.server, s.user_id))
+        .set("Authorization", &auth(&s.device_id, s.token.as_deref()))
+        .send_json(serde_json::json!({ "UserId": s.user_id })).map_err(describe)?
+        .into_json().map_err(|e| e.to_string())?;
+    let src = &v["MediaSources"][0];
+    let runtime = src["RunTimeTicks"].as_u64().or_else(|| v["RunTimeTicks"].as_u64())
+        .map(|t| t as f64 / 10_000_000.0);
+    let stream_bps: u64 = src["MediaStreams"].as_array().map(|a| a.iter().filter_map(|m| m["BitRate"].as_u64()).sum()).unwrap_or(0);
+    let bitrate = src["Bitrate"].as_u64().filter(|b| *b > 0).or((stream_bps > 0).then_some(stream_bps));
+    Ok(Probe {
+        size: src["Size"].as_u64().filter(|n| *n > 0),
+        runtime,
+        bitrate,
+    })
+}
+
+/// Target video bitrates (bits per second) for the lower download qualities.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn quality_bitrate(height: u32) -> u64 {
+    match height { 1080 => 5_000_000, 720 => 3_000_000, _ => 1_500_000 }
+}
+
+/// A transcoded download's HLS stream: the PlaybackInfo source id and the server's
+/// `TranscodingUrl` for a device that can't direct play the original.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct Transcode { pub media_source_id: String, pub url: String }
+
+/// Asks the server to transcode `item` down to `height` as HLS. The device profile lists no
+/// direct-play containers, so the server answers with a `TranscodingUrl` (as it does for a
+/// client that needs a remux). The download worker turns the HLS playlist into one local file.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn transcoded_source(s: &Session, item: &str, height: u32) -> Result<Transcode, String> {
+    let bps = quality_bitrate(height);
+    let body = serde_json::json!({
+        "UserId": s.user_id,
+        "DeviceProfile": {
+            "DirectPlayProfiles": [],
+            "TranscodingProfiles": [{
+                "Type": "Video", "Protocol": "hls", "Container": "ts",
+                "VideoCodec": "h264", "AudioCodec": "aac", "MaxHeight": height,
+            }],
+            "MaxStreamingBitrate": bps, "MaxStaticBitrate": bps,
+        }
+    });
+    let v: Value = crate::http::post(&format!("{}/Items/{item}/PlaybackInfo?userId={}", s.server, s.user_id))
+        .set("Authorization", &auth(&s.device_id, s.token.as_deref()))
+        .send_json(body).map_err(describe)?
+        .into_json().map_err(|e| e.to_string())?;
+    let src = &v["MediaSources"][0];
+    let media_source_id = src["Id"].as_str().ok_or("This item has nothing to download.")?.to_string();
+    let url = src["TranscodingUrl"].as_str().ok_or("The server didn't offer a lower-quality download.")?.to_string();
+    Ok(Transcode { media_source_id, url })
+}
+
+/// Favourites (the user's favourites list, movies and shows), for travel-mode priority.
+pub fn favorites(s: &Session) -> Result<Vec<Item>, String> {
+    let v = get(s, &format!(
+        "/Items?userId={}&Filters=IsFavorite&Recursive=true&IncludeItemTypes=Movie,Series&SortBy=SortName&{FIELDS}",
+        s.user_id
+    ))?;
+    Ok(items(&v))
+}
+
 /// The original file, as is (`static=true`): what downloads fetch, with HTTP ranges.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn file_url(s: &Session, item: &str, ms: &str) -> String {

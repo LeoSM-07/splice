@@ -10,9 +10,12 @@ mod edition;
 mod downloads;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 mod downloads_view;
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+mod smart_downloads;
 #[cfg_attr(target_arch = "wasm32", path = "http_web.rs")]
 mod http;
 mod icons;
+mod labs;
 mod menu;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 mod mpv;
@@ -301,6 +304,9 @@ pub struct State {
     pub menu: Option<menu::Open>,
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
     pub dl: downloads::Downloads,
+    /// Smart Downloads / Travel mode (behind the Smart Downloads lab), per profile.
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+    pub smart: smart_downloads::Smart,
     /// The server didn't answer the last request: cached pages show, with a small indicator.
     pub offline: bool,
     /// The foot of the window's one notice (offline, back online).
@@ -383,6 +389,8 @@ impl State {
             menu: None,
             #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
             dl: downloads::Downloads::default(),
+            #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+            smart: smart_downloads::Smart::default(),
             offline: false,
             toast: toast::Notices::default(),
             updates: update::Updates::default(),
@@ -1279,6 +1287,8 @@ pub fn reopen_detail(s: &mut State) {
 /// After the player closes: Continue Watching, Next Up and resume points have moved, so those
 /// refetch now (in the background, the screen keeps what it shows until they land).
 pub fn refresh_after_playback(s: &mut State) {
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+    crate::smart_downloads::after_playback(s);
     refresh_home(s);
     let Some(d) = s.detail.as_ref() else { return };
     let (id, season) = (d.id.clone(), d.season.clone());
@@ -1412,6 +1422,8 @@ fn poll(s: &mut State, _: f64, tx: &mut rune::Tx) -> bool {
     // The toast's own deadlines and the player's speed pill both expire on the app clock.
     let mut changed = toast::tick(s, tx);
     changed |= playback::tick(s, tx);
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+    { changed |= crate::smart_downloads::tick(s, tx); }
     let Some((term, result)) = s.search.take() else { return changed };
     // A search that couldn't reach the server is an outage noticed immediately: the shell swaps
     // to Downloads (and either search closes) on the same animated commit.
@@ -2062,6 +2074,40 @@ fn run_desktop() {
                         crate::task::spawn("test-stop", move || { rune::task::sleep(Duration::from_secs(secs)); h.update(|s, _| playback::stop(s, None)); });
                     }
                 }
+            }),
+            // Smart Downloads on the Downloads page: a smart show's next episodes (Smart label)
+            // beside an ordinary download, staged done for the snapshot (no worker in a scene).
+            #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+            ("smart-downloads", |s| {
+                scene_session(s);
+                s.sync = true;
+                if let Some(session) = s.session.clone() {
+                    crate::smart_downloads::set_show(s, "s1", "Severance", true);
+                    if let Ok(info) = api::info(&session, "m1") {
+                        downloads::add(s, vec![downloads::movie(&info)]);
+                    }
+                }
+                for e in &mut s.dl.entries {
+                    if e.status != downloads::Status::Done {
+                        e.status = downloads::Status::Done;
+                        let mb = if e.smart { 734_003_200 } else { 1_468_006_400 };
+                        e.total = mb;
+                        e.done = mb;
+                    }
+                }
+                s.tab = Tab::Downloads;
+            }),
+            // The travel-mode plan dialog, computed against the test server.
+            #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+            ("travel-plan", |s| {
+                scene_session(s);
+                s.sync = true;
+                open_tab(s, Tab::Downloads);
+                crate::smart_downloads::open_travel(s);
+                if let Some(tr) = s.smart.travel.as_mut() {
+                    if let Some(v) = api::env_var("SPLICE_TRAVEL_BUDGET").and_then(|v| v.parse().ok()) { tr.budget_gb = v; }
+                }
+                crate::smart_downloads::preview_plan(s);
             }),
             ("paged", |s| {
                 scene_session(s);

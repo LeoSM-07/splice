@@ -37,6 +37,9 @@ pub enum Action {
     /// Every download of a season (only Delete).
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
     Season { ids: Vec<String>, name: String },
+    /// Smart Downloads settings (global when `series` is None, else one show's rule).
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+    Smart { series: Option<String> },
     /// A server card's "…" menu on the Servers page (Rename / Remove).
     Server { url: String },
 }
@@ -195,6 +198,8 @@ fn choose(s: &mut State, id: &str, tx: &mut Tx) {
         },
         #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
         Action::Season { ids, name } => if id == "delete" { crate::downloads::ask_delete(s, ids, name) },
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+        Action::Smart { series } => crate::smart_downloads::pick_menu(s, series.as_deref(), id),
         Action::Server { url } => crate::servers::pick_menu(s, &url, id, tx),
     }
 }

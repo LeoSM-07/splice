@@ -75,6 +75,12 @@ pub struct Entry {
     /// Artwork URLs copied for offline use.
     #[serde(default)]
     pub art: Vec<String>,
+    /// Queued by Smart Downloads (marked "Smart" on the Downloads page; managed by its show's rule).
+    #[serde(default)]
+    pub smart: bool,
+    /// A lower-quality transcoded download's max height (None = the original file).
+    #[serde(default)]
+    pub quality: Option<u32>,
 }
 
 impl Entry {
@@ -120,6 +126,8 @@ pub struct Downloads {
 
 impl Downloads {
     pub fn get(&self, id: &str) -> Option<&Entry> { self.entries.iter().find(|e| e.id == id) }
+    /// This profile's downloads folder (the per-profile index and smart settings live here).
+    pub fn dir(&self) -> Option<&PathBuf> { self.dir.as_ref() }
     fn get_mut(&mut self, id: &str) -> Option<&mut Entry> { self.entries.iter_mut().find(|e| e.id == id) }
 
     /// A download is queued or writing: an update must not restart the app under it.
@@ -356,6 +364,7 @@ pub fn open(s: &mut State) {
     start_watch(s);
     pump(s);
     flush(s);
+    crate::smart_downloads::open(s);
 }
 
 /// The launch-time sweep: finished downloads whose media file is gone were deleted (or moved)
@@ -483,6 +492,7 @@ fn apply_events(s: &mut State, dir: &Path, paths: &[PathBuf], token: u64) -> boo
 /// Signing out (or switching servers) stops the workers (their files stay for the next sign-in).
 pub fn close(s: &mut State) {
     for (_, (_, flag)) in s.dl.running.drain() { flag.store(true, Ordering::Relaxed); }
+    crate::smart_downloads::close(s);
     s.dl = Downloads::default();
     s.offline = false;
     s.offline_return = None;
@@ -497,6 +507,7 @@ fn blank(id: &str, kind: &str) -> Entry {
         season: None, number: None, year: String::new(), runtime: None, overview: String::new(), poster: None, still: None,
         backdrop: None, logo: None, file: None, media_source_id: None, subs: vec![], total: 0, done: 0,
         status: Status::Queued, error: None, resume: 0.0, added: now(), art: vec![],
+        smart: false, quality: None,
     }
 }
 
@@ -634,6 +645,17 @@ pub fn delete(s: &mut State, ids: &[String]) {
     pump(s);
 }
 
+/// Forgets these downloads without asking (Smart Downloads' watched-episode cleanup).
+pub fn remove(s: &mut State, ids: &[String]) {
+    if ids.is_empty() { return; }
+    for id in ids { s.dl.forget(id); }
+    s.dl.save();
+    pump(s);
+}
+
+/// Writes the index now (Smart Downloads changed a flag or setting).
+pub fn persist(s: &mut State) { s.dl.save(); }
+
 /// Starts queued downloads while fewer than two run.
 pub fn pump(s: &mut State) {
     if s.offline || s.handle.is_none() || s.sync { return; }
@@ -709,6 +731,15 @@ fn on_msg(s: &mut State, tx: &mut rune::Tx, id: &str, token: u64, m: Msg) {
 fn work(session: &Session, dir: &std::path::Path, entry: Entry, stop: &AtomicBool, send: &dyn Fn(Msg)) -> Result<(), (String, bool)> {
     let fail = |e: String| { let off = api::unreachable(&e); (e, off) };
     std::fs::create_dir_all(dir).map_err(|e| (e.to_string(), false))?;
+    // A lower-quality download: the server transcodes to HLS; the worker joins the segments
+    // into one local `.ts` file. The original-quality path below is unchanged.
+    if let (Some(height), None) = (entry.quality, &entry.file) {
+        let tr = api::transcoded_source(session, &entry.id, height).map_err(fail)?;
+        let file = format!("{}.ts", entry.id);
+        let total = entry.total.max(1);
+        send(Msg::Meta { file: file.clone(), media_source_id: tr.media_source_id.clone(), total, subs: vec![] });
+        return work_hls(session, dir, &entry.id, &file, &tr.url, stop, send, total);
+    }
     let (file, ms, mut total) = match (&entry.file, &entry.media_source_id) {
         (Some(f), Some(ms)) => (f.clone(), ms.clone(), entry.total),
         _ => {
@@ -778,6 +809,84 @@ fn work(session: &Session, dir: &std::path::Path, entry: Entry, stop: &AtomicBoo
     if total > 0 && have < total { return Err(("The download stopped early; it will continue.".into(), true)); }
     if api::env_os("SPLICE_DEBUG").is_some() { eprintln!("splice: download {} complete, {have} bytes", entry.id); }
     finish(have)
+}
+
+/// Fetches an HLS playlist (a master playlist's first variant, then its segments) and appends
+/// the segments to one `.part` file, renamed to `file` when complete.
+#[allow(clippy::too_many_arguments)]
+fn work_hls(
+    session: &Session, dir: &Path, id: &str, file: &str, url: &str, stop: &AtomicBool,
+    send: &dyn Fn(Msg), est_total: u64,
+) -> Result<(), (String, bool)> {
+    let agent = api::download_agent();
+    let root = session.server.trim_end_matches('/');
+    let absolute = |u: &str| -> String {
+        if u.starts_with("http://") || u.starts_with("https://") { u.to_string() }
+        else if u.starts_with('/') { format!("{root}{u}") }
+        else { format!("{root}/{u}") }
+    };
+    let resolve = |base: &str, u: &str| -> String {
+        if u.starts_with("http://") || u.starts_with("https://") { u.to_string() }
+        else if u.starts_with('/') { format!("{root}{u}") }
+        else {
+            let dir = base.rsplit_once('/').map(|(d, _)| d).unwrap_or(root);
+            format!("{dir}/{u}")
+        }
+    };
+    let fetch_text = |u: &str| -> Result<String, (String, bool)> {
+        let resp = agent.get(u).set("Authorization", &api::auth_header(session)).call()
+            .map_err(|e| { let m = api::describe_error(e); let off = api::unreachable(&m); (m, off) })?;
+        let mut text = String::new();
+        resp.into_reader().read_to_string(&mut text).map_err(|e| (e.to_string(), true))?;
+        Ok(text)
+    };
+    let base = absolute(url);
+    let master = fetch_text(&base)?;
+    // A master playlist names a variant stream; a media playlist has segments directly.
+    let first_uri = |text: &str| text.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#')).map(String::from);
+    let is_master = master.contains("#EXT-X-STREAM-INF");
+    let (playlist_url, playlist) = if is_master {
+        let variant = first_uri(&master).map(|u| resolve(&base, &u)).ok_or(("The server sent an empty download playlist.".to_string(), false))?;
+        let text = fetch_text(&variant)?;
+        (variant, text)
+    } else {
+        (base.clone(), master)
+    };
+    let segments: Vec<String> = playlist.lines().map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(|u| resolve(&playlist_url, u)).collect();
+    if segments.is_empty() { return Err(("The server sent an empty download playlist.".into(), false)); }
+    let part = dir.join(format!("{file}.part"));
+    let mut out = std::fs::File::create(&part).map_err(|e| (e.to_string(), false))?;
+    let mut have = 0u64;
+    let (mut last, mut last_bytes) = (Instant::now(), 0u64);
+    for seg in segments {
+        if stop.load(Ordering::Relaxed) { let _ = out.flush(); return Ok(()); }
+        let resp = agent.get(&seg).set("Authorization", &api::auth_header(session)).call()
+            .map_err(|e| { let m = api::describe_error(e); let off = api::unreachable(&m); (m, off) })?;
+        let mut reader = resp.into_reader();
+        let mut buf = vec![0u8; 128 * 1024];
+        loop {
+            let n = reader.read(&mut buf).map_err(|e| { let _ = out.flush(); (format!("Couldn't reach the server ({e})."), true) })?;
+            if n == 0 { break; }
+            out.write_all(&buf[..n]).map_err(|e| (format!("Couldn't save the file ({e})."), false))?;
+            have += n as u64;
+            let dt = last.elapsed().as_secs_f64();
+            if dt >= 0.25 {
+                let speed = (have - last_bytes) as f64 / dt;
+                send(Msg::Progress { done: have, total: est_total.max(have), speed });
+                (last, last_bytes) = (Instant::now(), have);
+            }
+        }
+    }
+    out.sync_all().ok();
+    drop(out);
+    std::fs::rename(&part, dir.join(file)).map_err(|e| (e.to_string(), false))?;
+    send(Msg::Meta { file: file.to_string(), media_source_id: String::new(), total: have, subs: vec![] });
+    send(Msg::Progress { done: have, total: have, speed: 0.0 });
+    if api::env_os("SPLICE_DEBUG").is_some() { eprintln!("splice: download {id} (transcoded) complete, {have} bytes"); }
+    send(Msg::Finished);
+    Ok(())
 }
 
 // ── Playback ──────────────────────────────────────────────────────────────────────────
