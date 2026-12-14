@@ -165,6 +165,13 @@ pub(crate) fn describe(e: crate::http::Error) -> String {
     match e {
         crate::http::Error::Status(401) => "Wrong username or password.".into(),
         crate::http::Error::Status(code) => format!("The server answered {code}."),
+        // The browser's `fetch` path has a deadline; name the server and the likely cause, since
+        // Chrome's Local Network Access prompt is the usual reason a LAN address never answers.
+        #[cfg(target_arch = "wasm32")]
+        crate::http::Error::Timeout(server) => format!(
+            "Couldn't reach {server}. If it's on your local network, your browser may be blocking it. \
+             Allow local network access for this site, or use an https address."
+        ),
         crate::http::Error::Transport(t) => format!("Couldn't reach the server ({t})."),
     }
 }
@@ -174,9 +181,44 @@ pub fn normalize(url: &str) -> String {
     if u.starts_with("http://") || u.starts_with("https://") { u.into() } else { format!("http://{u}") }
 }
 
+/// Whether the page itself is served over HTTPS: media and `fetch` from an http:// server are
+/// then blocked as mixed content, before Jellyfin can answer.
+#[cfg(target_arch = "wasm32")]
+fn page_is_https() -> bool {
+    js_sys::Reflect::get(&js_sys::global(), &"location".into()).ok()
+        .and_then(|l| js_sys::Reflect::get(&l, &"protocol".into()).ok())
+        .and_then(|p| p.as_string())
+        .is_some_and(|p| p == "https:")
+}
+
+/// A loopback address: browsers treat `http://localhost`, `127.0.0.1` and `[::1]` as potentially
+/// trustworthy, so they are not mixed content even on an https page (the preview deploy and the
+/// local fixture rely on this).
+#[cfg(target_arch = "wasm32")]
+fn is_loopback(server: &str) -> bool {
+    let Some(rest) = server.strip_prefix("http://") else { return false };
+    let host = rest.split('/').next().unwrap_or(rest);
+    // Keep a bracketed IPv6 host whole; a host:port drops the port.
+    let host = if host.starts_with('[') {
+        host.split(']').next().map_or(host, |h| &host[..h.len() + 1])
+    } else {
+        host.rsplit_once(':').map_or(host, |(h, port)| {
+            if port.chars().all(|c| c.is_ascii_digit()) { h } else { host }
+        })
+    };
+    matches!(host, "localhost" | "127.0.0.1" | "[::1]")
+}
+
 /// Checks `/System/Info/Public`; returns (normalized URL, server name).
 pub fn check_server(url: &str) -> Result<(String, String), String> {
     let server = normalize(url);
+    #[cfg(target_arch = "wasm32")]
+    if server.starts_with("http://") && !is_loopback(&server) && page_is_https() {
+        return Err(format!(
+            "This page is served over HTTPS, so the browser blocks the http:// server {server}. \
+             Use an https:// server address, or a localhost address."
+        ));
+    }
     let v: Value = crate::http::get(&format!("{server}/System/Info/Public")).call().map_err(describe)?
         .into_json().map_err(|_| "That doesn't look like a Jellyfin server.".to_string())?;
     let name = v["ServerName"].as_str().ok_or("That doesn't look like a Jellyfin server.")?;
@@ -431,11 +473,12 @@ pub fn image_url(s: &Session, kind: &str, (id, tag): &(String, String), width: u
 
 pub(crate) fn ticks(v: &Value) -> f64 { v.as_f64().unwrap_or(0.0) / 10_000_000.0 }
 
-/// A media source's streams, enough to map mpv's selected tracks back to Jellyfin's indices.
+/// A media source's streams, enough to map mpv's selected tracks back to Jellyfin's indices, and
+/// for the browser player to build its audio and subtitle menus.
 #[derive(Clone, Debug)]
 pub struct MediaStream {
     pub index: i64,
-    /// "Video", "Audio" or "Subtitle", as Jellyfin spells them.
+    /// "Video", "Audio" or "Subtitle", as Jellyfin spells it.
     pub kind: String,
     pub language: Option<String>,
     pub title: Option<String>,
@@ -611,13 +654,108 @@ fn device_profile(o: &StreamOpts) -> Value {
     profile
 }
 
+/// What the browser's media stack can decode and play, asked of it before PlaybackInfo is sent.
+/// `hls` is true when the browser plays `.m3u8` natively (Safari) or has MediaSource for hls.js
+/// (Chrome, Firefox, Edge).
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+#[derive(Clone, Copy, Debug)]
+pub struct BrowserCaps {
+    /// HEVC/H.265 in MP4 (Safari on recent hardware), so the server needn't transcode it.
+    pub hevc: bool,
+    /// AV1 in MP4 or WebM.
+    pub av1: bool,
+    /// VP8/VP9 in WebM.
+    pub webm: bool,
+    /// Some HLS path exists: native, or MediaSource for hls.js.
+    pub hls: bool,
+    /// The page itself is served over HTTPS (so http:// media is blocked as mixed content).
+    pub page_https: bool,
+}
+
+/// The device profile a browser can honour: MP4 with H.264/AAC direct plays nearly everywhere,
+/// WebM and (when probed as supported) AV1/HEVC are added, and anything else is transcoded to HLS
+/// (H.264/AAC stereo, in MPEG-TS) for hls.js or Safari's native HLS player. Subtitle profiles
+/// ask the server to burn text subtitles into that transcode, since a captured video frame has
+/// no browser-drawn captions in it.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn browser_device_profile(o: &StreamOpts, caps: BrowserCaps) -> Value {
+    let cap = if o.max_bitrate == 0 { NO_BITRATE_LIMIT } else { o.max_bitrate };
+    let mut direct = vec![
+        json!({ "Container": "mp4,m4v,mov", "VideoCodec": "h264", "AudioCodec": "aac,mp3", "Type": "Video" }),
+    ];
+    if caps.webm {
+        direct.push(json!({ "Container": "webm", "VideoCodec": "vp8,vp9", "AudioCodec": "vorbis,opus", "Type": "Video" }));
+    }
+    if caps.av1 {
+        direct.push(json!({ "Container": "mp4,webm", "VideoCodec": "av1", "AudioCodec": "aac,opus,vorbis,flac", "Type": "Video" }));
+    }
+    if caps.hevc {
+        direct.push(json!({ "Container": "mp4,m4v,mov", "VideoCodec": "hevc", "AudioCodec": "aac,mp3,ac3,eac3", "Type": "Video" }));
+    }
+    let mut profile = json!({
+        "Name": crate::APP_NAME,
+        "MaxStreamingBitrate": cap,
+        "MaxStaticBitrate": cap,
+        "MusicStreamingTranscodingBitrate": 320_000,
+        "MaxStaticMusicBitrate": cap,
+        "DirectPlayProfiles": direct,
+        "TranscodingProfiles": [{
+            "Container": "ts",
+            "Type": "Video",
+            "VideoCodec": "h264",
+            "AudioCodec": "aac",
+            "Protocol": "hls",
+            "Context": "Streaming",
+            "MaxAudioChannels": "2",
+            "MinSegments": 1,
+            "BreakOnNonKeyFrames": true
+        }],
+        "SubtitleProfiles": [
+            { "Format": "vtt", "Method": "Encode" },
+            { "Format": "webvtt", "Method": "Encode" },
+            { "Format": "srt", "Method": "Encode" },
+            { "Format": "subrip", "Method": "Encode" },
+            { "Format": "ass", "Method": "Encode" },
+            { "Format": "ssa", "Method": "Encode" },
+            { "Format": "pgssub", "Method": "Encode" },
+            { "Format": "dvdsub", "Method": "Encode" },
+            { "Format": "dvbsub", "Method": "Encode" }
+        ]
+    });
+    if let Some(height) = o.max_height {
+        let width = (height * 16 / 9 + 1) & !1;
+        profile["CodecProfiles"] = json!([{
+            "Type": "Video",
+            "Codec": "h264",
+            "Container": "ts",
+            "Conditions": [
+                { "Condition": "LessThanEqual", "Property": "Width", "Value": width.to_string(), "IsRequired": false },
+                { "Condition": "LessThanEqual", "Property": "Height", "Value": height.to_string(), "IsRequired": false }
+            ]
+        }]);
+    }
+    profile
+}
+
 /// `PlaybackInfo` picks the media source and the play method. A direct play keeps today's
 /// `static=true` URL (mpv plays the original file); otherwise mpv gets the server's HLS stream.
 pub fn playback(s: &Session, item: &str, o: &StreamOpts) -> Result<Playback, String> {
+    playback_info(s, item, o, device_profile(o))
+}
+
+/// [`playback`] with the browser-aware profile: a direct play when the browser's codecs cover the
+/// file, otherwise the server's HLS (which Safari plays natively and Chrome/Firefox through
+/// hls.js). The server is told to burn text subtitles into a transcode.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub fn playback_browser(s: &Session, item: &str, o: &StreamOpts, caps: BrowserCaps) -> Result<Playback, String> {
+    playback_info(s, item, o, browser_device_profile(o, caps))
+}
+
+fn playback_info(s: &Session, item: &str, o: &StreamOpts, profile: Value) -> Result<Playback, String> {
     let mut body = json!({
         "UserId": s.user_id,
         "MaxStreamingBitrate": if o.max_bitrate == 0 { NO_BITRATE_LIMIT } else { o.max_bitrate },
-        "DeviceProfile": device_profile(o),
+        "DeviceProfile": profile,
         "EnableDirectPlay": true,
         "EnableDirectStream": true,
         "EnableTranscoding": true,
