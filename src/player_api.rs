@@ -1,8 +1,10 @@
 //! What the player asks Jellyfin besides the stream: the item's favourite flag, chapters and
 //! trickplay tiles, the series' episodes for the queue, and the favourite toggle.
 
-use crate::api::{Session, auth, describe, get, tag, ticks};
+use crate::api::{LiveTranscode, MediaStream, PlayMethod, Playback, Session, auth, describe, get, tag, ticks};
 use serde_json::Value;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 
 /// Trickplay tiles at one width: sheets of `cols × rows` thumbnails, one every `interval` s.
 #[derive(Clone, Debug)]
@@ -117,4 +119,318 @@ pub fn set_favorite(s: &Session, id: &str, on: bool) -> Result<(), String> {
     let req = if on { crate::http::post(&url) } else { crate::http::request("DELETE", &url) };
     req.set("Authorization", &auth(&s.device_id, s.token.as_deref())).call().map_err(describe)?;
     Ok(())
+}
+
+// ── Subtitles: the player's C key and the subtitle track memory ───────────────────────
+
+/// One subtitle track as the toggle sees it: the decoder's track id, the label the menu shows
+/// and whether it is selected now.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SubTrack {
+    pub id: i64,
+    pub label: String,
+    pub selected: bool,
+}
+
+/// What pressing the subtitles key does.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SubtitleToggle {
+    /// Subtitles are on: turn them off and remember which track was showing.
+    Off { id: i64 },
+    /// Subtitles are off: turn on this track.
+    On { id: i64, label: String },
+    /// The item has no subtitle tracks.
+    NoTracks,
+}
+
+/// Picks the next subtitle state: on → off (remembering the active track); off → the last-used
+/// track for the item, else the server's preferred/default track, else the first one available.
+pub fn subtitle_toggle(tracks: &[SubTrack], last_used: Option<i64>, preferred: Option<i64>) -> SubtitleToggle {
+    if let Some(t) = tracks.iter().find(|t| t.selected) {
+        return SubtitleToggle::Off { id: t.id };
+    }
+    let Some(first) = tracks.first() else { return SubtitleToggle::NoTracks };
+    let pick = last_used.and_then(|id| tracks.iter().find(|t| t.id == id))
+        .or_else(|| preferred.and_then(|id| tracks.iter().find(|t| t.id == id)))
+        .unwrap_or(first);
+    SubtitleToggle::On { id: pick.id, label: pick.label.clone() }
+}
+
+static LAST_SUBTITLE: OnceLock<Mutex<HashMap<String, i64>>> = OnceLock::new();
+
+fn subtitle_memory() -> &'static Mutex<HashMap<String, i64>> {
+    LAST_SUBTITLE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// The subtitle track last used for `item_id`, if the user has toggled or picked one this run.
+pub fn last_subtitle(item_id: &str) -> Option<i64> {
+    subtitle_memory().lock().ok()?.get(item_id).copied()
+}
+
+/// Remembers `track` as the subtitle track to restore for `item_id`.
+pub fn remember_subtitle(item_id: &str, track: i64) {
+    if let Ok(mut map) = subtitle_memory().lock() {
+        map.insert(item_id.to_string(), track);
+    }
+}
+
+// ── Transcode info: the badge's hover card ───────────────────────────────────────────
+
+/// Everything the player's transcode popover shows, already in plain language.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TranscodeDetails {
+    pub method: PlayMethod,
+    /// The badge text beside "Ends at …" ("Transcoding", "Transcoding · 1080p", "Direct stream").
+    pub badge: String,
+    pub headline: String,
+    /// Friendly "why" lines mapped from Jellyfin's TranscodeReasons.
+    pub reasons: Vec<String>,
+    /// "Video: HEVC 4K → H.264 1080p" or "Video: passed through unchanged".
+    pub video: String,
+    pub audio: String,
+    pub bitrate: Option<String>,
+    pub hardware: Option<String>,
+    /// A one-line suggestion when the conversion is avoidable by a setting here.
+    pub tip: Option<String>,
+}
+
+/// Builds the badge and popover text for `method`, using what `PlaybackInfo` returned and, when
+/// the popover is open, the live session's `TranscodingInfo`.
+pub fn transcode_details(pb: &Playback, live: Option<&LiveTranscode>, method: PlayMethod, quality_cap: Option<&str>) -> TranscodeDetails {
+    let info = &pb.transcode_info;
+    let mut reasons: Vec<String> = info.reasons.clone();
+    if let Some(live) = live {
+        for r in &live.reasons {
+            if !reasons.contains(r) { reasons.push(r.clone()); }
+        }
+    }
+    let video_stream = pb.streams.iter().find(|s| s.kind.eq_ignore_ascii_case("video"));
+    let audio_stream = pb.streams.iter().find(|s| s.kind.eq_ignore_ascii_case("audio"));
+    let badge = match method {
+        PlayMethod::DirectPlay => String::new(),
+        PlayMethod::DirectStream => "Direct stream".into(),
+        PlayMethod::Transcode => match quality_cap {
+            Some(q) => format!("Transcoding · {q}"),
+            None => "Transcoding".into(),
+        },
+    };
+    let headline = match method {
+        PlayMethod::DirectPlay => String::new(),
+        PlayMethod::DirectStream => "Your server is repackaging this video".into(),
+        PlayMethod::Transcode => "Your server is converting this video".into(),
+    };
+    let mut why: Vec<String> = reasons.iter().map(|r| reason_line(r, info, video_stream, audio_stream)).collect();
+    let mut seen = Vec::new();
+    why.retain(|line| if seen.contains(line) { false } else { seen.push(line.clone()); true });
+    if why.is_empty() {
+        why.push(match method {
+            PlayMethod::DirectStream => "The video and audio are being put in a container this device can play.".into(),
+            _ => "This stream is being converted so it plays smoothly on this device.".into(),
+        });
+    }
+
+    let video_direct = if method == PlayMethod::DirectStream { Some(true) }
+        else { live.and_then(|l| l.video_direct).or(info.video_direct) };
+    let audio_direct = if method == PlayMethod::DirectStream { Some(true) }
+        else { live.and_then(|l| l.audio_direct).or(info.audio_direct) };
+
+    let video = if video_direct == Some(true) {
+        "Video: passed through unchanged".to_string()
+    } else {
+        let out_codec = live.and_then(|l| l.video_codec.as_deref())
+            .or(info.output_video_codec.as_deref()).map(codec_label).unwrap_or_else(|| "H.264".into());
+        let out_res = live.and_then(|l| resolution_label(l.width, l.height))
+            .or_else(|| resolution_label(info.output_width, info.output_height))
+            .or_else(|| quality_cap.and_then(quality_resolution).map(String::from));
+        let dest = join_parts(&[Some(out_codec), out_res]);
+        let src = video_stream.map(source_video_label);
+        match src {
+            Some(src) if !src.is_empty() && src != dest => format!("Video: {src} → {dest}"),
+            Some(src) if !src.is_empty() => format!("Video: re-encoded as {src}"),
+            _ => format!("Video: {dest}"),
+        }
+    };
+    let audio = if audio_direct == Some(true) {
+        "Audio: passed through unchanged".to_string()
+    } else {
+        let out_codec = live.and_then(|l| l.audio_codec.as_deref())
+            .or(info.output_audio_codec.as_deref()).map(codec_label).unwrap_or_else(|| "AAC".into());
+        let out_ch = live.and_then(|l| l.audio_channels).or(info.output_audio_channels).unwrap_or(2);
+        let dest = join_parts(&[Some(out_codec), channels_label(Some(out_ch))]);
+        let src = audio_stream.map(source_audio_label);
+        match src {
+            Some(src) if !src.is_empty() && src != dest => format!("Audio: {src} → {dest}"),
+            Some(src) if !src.is_empty() => format!("Audio: re-encoded as {src}"),
+            _ => format!("Audio: {dest}"),
+        }
+    };
+    let bitrate = live.and_then(|l| l.bitrate)
+        .or_else(|| {
+            let sum = info.video_bitrate.unwrap_or(0).saturating_add(info.audio_bitrate.unwrap_or(0));
+            (sum > 0).then_some(sum)
+        })
+        .map(|bps| format!("Bitrate: {}", format_bitrate(bps)))
+        .or_else(|| info.source_bitrate.map(|bps| format!("Source bitrate: {}", format_bitrate(bps))));
+    let hardware = live.and_then(|l| l.hardware_acceleration.as_deref()).filter(|h| !h.is_empty())
+        .map(|h| format!("Hardware acceleration: {}", hardware_label(h)));
+    let quality_reason = reasons.iter().any(|r| matches!(r.as_str(),
+        "ContainerBitrateExceedsLimit" | "VideoBitrateNotSupported" | "AudioBitrateNotSupported"
+        | "VideoResolutionNotSupported"));
+    let tip = (quality_cap.is_some() || quality_reason)
+        .then(|| "Direct play avoids this. Choose Original quality, or use a format your device supports".to_string());
+    TranscodeDetails { method, badge, headline, reasons: why, video, audio, bitrate, hardware, tip }
+}
+
+fn reason_line(r: &str, info: &crate::api::TranscodeInfo, video: Option<&MediaStream>, audio: Option<&MediaStream>) -> String {
+    let container = info.source_container.split(',').next().unwrap_or_default().trim().to_ascii_uppercase();
+    let video_codec = video.and_then(|s| s.codec.as_deref()).map(codec_label);
+    let audio_codec = audio.and_then(|s| s.codec.as_deref()).map(codec_label);
+    match r {
+        "ContainerNotSupported" => if container.is_empty() { "This container isn't supported".into() } else { format!("Container {container} isn't supported") },
+        "VideoCodecNotSupported" => match video_codec {
+            Some(c) => format!("Video format {c} isn't supported here"),
+            None => "Video format isn't supported here".into(),
+        },
+        "AudioCodecNotSupported" => match audio_codec {
+            Some(c) => format!("Audio format {c} isn't supported"),
+            None => "Audio format isn't supported".into(),
+        },
+        "VideoProfileNotSupported" => match video.and_then(|s| s.profile.as_deref()) {
+            Some(p) => format!("Video profile {p} isn't supported here"),
+            None => "Video profile isn't supported here".into(),
+        },
+        "AudioProfileNotSupported" => "Audio profile isn't supported".into(),
+        "VideoLevelNotSupported" => "Video level isn't supported here".into(),
+        "AudioLevelNotSupported" => "Audio level isn't supported".into(),
+        "AudioChannelsNotSupported" => match audio.and_then(|s| channels_label(s.channels)) {
+            Some(ch) => format!("Audio layout {ch} isn't supported"),
+            None => "Audio channels aren't supported".into(),
+        },
+        "VideoResolutionNotSupported" => match video.and_then(|s| resolution_label(s.width, s.height)) {
+            Some(res) => format!("Video resolution {res} isn't supported"),
+            None => "Video resolution isn't supported here".into(),
+        },
+        "VideoBitDepthNotSupported" => "Video bit depth isn't supported here".into(),
+        "VideoFramerateNotSupported" => "Video frame rate isn't supported here".into(),
+        "VideoRotationNotSupported" => "Rotated video isn't supported".into(),
+        "VideoBitrateNotSupported" => "Video bitrate is over the quality limit you chose".into(),
+        "AudioBitrateNotSupported" => "Audio bitrate is over the quality limit you chose".into(),
+        "AudioSampleRateNotSupported" => "Audio sample rate isn't supported".into(),
+        "AudioBitDepthNotSupported" => "Audio bit depth isn't supported".into(),
+        "ContainerBitrateExceedsLimit" => "Over the quality limit you chose".into(),
+        "VideoCodecTagNotSupported" => "Video format tag isn't supported here".into(),
+        "VideoRangeTypeNotSupported" | "VideoHdrNotSupported" | "VideoDynamicRangeTypeNotSupported" => match video.and_then(|s| s.video_range.as_deref()) {
+            Some(range) if !range.eq_ignore_ascii_case("SDR") => format!("{range} video isn't supported here"),
+            _ => "HDR video isn't supported here".into(),
+        },
+        "SubtitleCodecNotSupported" | "SubtitleFormatNotSupported" => "Subtitles are being burned in".into(),
+        other => {
+            let words = humanize(other);
+            if words.is_empty() { "This stream needs converting".into() } else { format!("{} isn't supported here", words) }
+        }
+    }
+}
+
+fn humanize(code: &str) -> String {
+    let mut out = String::new();
+    for (i, c) in code.chars().enumerate() {
+        if c.is_uppercase() && i > 0 { out.push(' '); out.push(c.to_ascii_lowercase()); }
+        else if i == 0 { out.push(c.to_ascii_uppercase()); }
+        else { out.push(c); }
+    }
+    out
+}
+
+fn codec_label(codec: &str) -> String {
+    match codec.to_ascii_lowercase().as_str() {
+        "h264" | "avc" | "avc1" => "H.264".into(),
+        "hevc" | "h265" | "hev1" | "hvc1" => "HEVC".into(),
+        "av1" => "AV1".into(),
+        "vp8" => "VP8".into(),
+        "vp9" => "VP9".into(),
+        "mpeg2video" => "MPEG-2".into(),
+        "mpeg4" => "MPEG-4".into(),
+        "vc1" => "VC-1".into(),
+        "aac" => "AAC".into(),
+        "ac3" => "AC-3".into(),
+        "eac3" => "E-AC-3".into(),
+        "dts" => "DTS".into(),
+        "truehd" => "TrueHD".into(),
+        "flac" => "FLAC".into(),
+        "alac" => "ALAC".into(),
+        "opus" => "Opus".into(),
+        "mp3" => "MP3".into(),
+        "webvtt" | "vtt" => "WebVTT".into(),
+        "subrip" | "srt" => "SRT".into(),
+        "ass" | "ssa" => "ASS".into(),
+        other => other.to_ascii_uppercase(),
+    }
+}
+
+fn resolution_label(width: Option<u32>, height: Option<u32>) -> Option<String> {
+    let (w, h) = (width.unwrap_or(0), height.unwrap_or(0));
+    if h == 0 && w == 0 { return None; }
+    if h >= 2000 || w >= 3500 { return Some("4K".into()); }
+    if h > 0 { return Some(format!("{h}p")); }
+    if w >= 1920 { return Some("1080p".into()); }
+    None
+}
+
+fn quality_resolution(short: &str) -> Option<&'static str> {
+    match short { "1080p" => Some("1080p"), "720p" => Some("720p"), "480p" => Some("480p"), _ => None }
+}
+
+fn channels_label(channels: Option<u32>) -> Option<String> {
+    let n = channels?;
+    Some(match n {
+        1 => "mono".into(),
+        2 => "stereo".into(),
+        3 => "2.1".into(),
+        6 => "5.1".into(),
+        7 => "6.1".into(),
+        8 => "7.1".into(),
+        n => format!("{n} channels"),
+    })
+}
+
+fn source_video_label(s: &MediaStream) -> String {
+    let codec = s.codec.as_deref().map(codec_label);
+    let res = resolution_label(s.width, s.height);
+    join_parts(&[codec, res])
+}
+
+fn source_audio_label(s: &MediaStream) -> String {
+    let codec = s.codec.as_deref().map(codec_label);
+    let ch = channels_label(s.channels);
+    join_parts(&[codec, ch])
+}
+
+fn join_parts(parts: &[Option<String>]) -> String {
+    parts.iter().flatten().filter(|p| !p.is_empty()).cloned().collect::<Vec<_>>().join(" ")
+}
+
+fn format_bitrate(bps: u64) -> String {
+    if bps >= 1_000_000 {
+        let mbps = bps as f64 / 1_000_000.0;
+        format!("{mbps:.1} Mbps")
+    } else if bps >= 1_000 {
+        format!("{} kbps", (bps as f64 / 1_000.0).round() as u64)
+    } else {
+        format!("{bps} bps")
+    }
+}
+
+fn hardware_label(hw: &str) -> String {
+    match hw.to_ascii_lowercase().as_str() {
+        "none" => "None (software encoding)".into(),
+        "videotoolbox" => "VideoToolbox".into(),
+        "nvenc" => "NVIDIA NVENC".into(),
+        "qsv" => "Intel Quick Sync".into(),
+        "vaapi" => "VA-API".into(),
+        "amf" => "AMD AMF".into(),
+        "mediafoundation" => "Media Foundation".into(),
+        "mediacodec" => "Android MediaCodec".into(),
+        "v4l2m2m" => "V4L2 M2M".into(),
+        _ => hw.to_string(),
+    }
 }

@@ -18,6 +18,9 @@ const SMALL: TextStyle = TextStyle::new(12.5, 500.0);
 const TINY: TextStyle = TextStyle::new(11.5, 600.0);
 const TITLE: TextStyle = TextStyle::new(16.0, 650.0);
 const TIME: TextStyle = TextStyle::new(12.5, 600.0);
+const INFO_TITLE: TextStyle = TextStyle::new(14.0, 650.0);
+const INFO_BODY: TextStyle = TextStyle::new(12.5, 450.0);
+const INFO_SMALL: TextStyle = TextStyle::new(11.5, 450.0);
 
 /// The queue panel's width.
 const QUEUE_W: f32 = 360.0;
@@ -94,8 +97,18 @@ pub fn player(s: &State, p: &Playing, lead: f32, ui: &Ui) -> El {
         stage = stage.child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().child(spinner()));
     }
     if visible { stage = stage.child(top_bar(p, lead)).child(bottom_bar(s, p)); }
-    // The speed key's announcement stays up whatever the chrome is doing, above the bars.
-    if let Some((speed, _)) = p.speed_notice { stage = stage.child(speed_pill(speed)); }
+    // The speed and subtitles keys' pills stay up whatever the chrome is doing, above the bars.
+    let (speed_up, sub_up) = (p.speed_notice.is_some(), p.sub_notice.is_some());
+    if let Some((speed, _)) = p.speed_notice {
+        stage = stage.child(speed_pill(speed, if sub_up { 112.0 } else { 80.0 }));
+    }
+    if let Some((notice, _)) = &p.sub_notice {
+        stage = stage.child(notice_pill("player/sub-notice", notice, notice, if speed_up { 112.0 } else { 80.0 }));
+    }
+    // The transcode badge's info popover: mounted while the badge is hovered, polled only then.
+    if p.transcode_info_open && let Some(details) = p.transcode_details() {
+        stage = stage.child(transcode_popover(&details, ui));
+    }
 
     // The queue: always mounted while there is one, so opening and closing spring its width
     // (the video and the control bar give way beside it).
@@ -116,18 +129,60 @@ fn top_bar(p: &Playing, lead: f32) -> El {
             .child(text(p.subtitle.as_str()).font(SMALL).color(white(0.7)).truncate()))
 }
 
-/// The speed key's pill ("1.25×") in the video's top-left corner: small, translucent, and below
-/// the bar so it can sit beside the chrome rather than under the Back button. Mounted only while
-/// `speed_notice` is fresh, so its opacity transition fades it in on a press and out when it
-/// expires.
-fn speed_pill(speed: f64) -> El {
-    let label = format!("{}×", trim(speed));
+/// A minimal translucent pill in the video's top-left corner (the speed and subtitles keys'
+/// announcements), small and below the bar so it sits beside the chrome rather than under the
+/// Back button. Mounted only while its notice is fresh, so its opacity transition fades it in on
+/// a press and out when it expires.
+fn notice_pill(key: &str, label: &str, status: &str, top: f32) -> El {
     let fade = SpringPair::new(Spring::new(0.16, 0.0), Spring::new(0.16, 0.0));
-    row().key("player/speed").role("status").label(format!("Speed {label}"))
-        .pin(Some(16.0), Some(80.0), None, None).h(26.0).min_w(60.0).px(10.0).center().radius(13.0)
+    row().key(key).role("status").label(status.to_owned())
+        .pin(Some(16.0), Some(top), None, None).h(26.0).min_w(60.0).px(10.0).center().radius(13.0)
         .fill(black(0.55)).inert()
         .transition(Transition::opacity().springs(fade))
-        .child(text(label).font(TINY).font_features([(*b"tnum", 1)]).color(white(0.92)).a11y_hidden())
+        .child(text(label.to_owned()).font(TINY).font_features([(*b"tnum", 1)]).color(white(0.92)).a11y_hidden())
+}
+
+/// The speed key's pill ("1.25×") in the video's top-left corner.
+fn speed_pill(speed: f64, top: f32) -> El {
+    let label = format!("{}×", trim(speed));
+    notice_pill("player/speed", &label, &format!("Speed {label}"), top)
+}
+
+/// The transcode badge's hover card: plain-language why, what and how, in the player chrome's
+/// compact type and muted ink.
+fn transcode_popover(d: &crate::player_api::TranscodeDetails, ui: &Ui) -> El {
+    let t = &ui.t;
+    let mut body = col().w_full().gap(7.0)
+        .child(text(d.headline.clone()).font(INFO_TITLE).color(white(0.96)).wrap().max_w(312.0));
+    if !d.reasons.is_empty() {
+        let mut why = col().w_full().gap(3.0);
+        for line in &d.reasons {
+            why = why.child(text(format!("• {line}")).font(INFO_BODY).color(white(0.72)).wrap().max_w(312.0));
+        }
+        body = body.child(why);
+    }
+    body = body.child(el().w_full().h(1.0).fill(white(0.10)));
+    let mut what = col().w_full().gap(3.0)
+        .child(text(d.video.clone()).font(INFO_BODY).color(white(0.9)).wrap().max_w(312.0))
+        .child(text(d.audio.clone()).font(INFO_BODY).color(white(0.9)).wrap().max_w(312.0));
+    if let Some(bitrate) = &d.bitrate {
+        what = what.child(text(bitrate.clone()).font(INFO_BODY).color(white(0.9)));
+    }
+    if let Some(hw) = &d.hardware {
+        what = what.child(text(hw.clone()).font(INFO_BODY).color(white(0.9)));
+    }
+    body = body.child(what);
+    if let Some(tip) = &d.tip {
+        body = body.child(el().w_full().h(1.0).fill(white(0.10)))
+            .child(text(tip.clone()).font(INFO_SMALL).color(white(0.62)).wrap().max_w(312.0));
+    }
+    let panel = popover::surface::<State>(&ui.k, t, "player/transcode-info", "Transcoding information", 340.0)
+        .child(col().w_full().px(14.0).pt(11.0).pb(10.0).child(body));
+    if ui.reduced {
+        panel.anchored_fit("player/transcode", Side::Top, Align::Start, 8.0).anchored_round()
+    } else {
+        popover::place(panel, "player/transcode", Side::Top, Align::Start, 8.0)
+    }
 }
 
 fn bottom_bar(s: &State, p: &Playing) -> El {
@@ -162,18 +217,20 @@ fn bottom_bar(s: &State, p: &Playing) -> El {
         left = left.child(el().ml(10.0).px(6.0).py(2.0).radius(4.0).fill(white(0.14))
             .child(text("HDR").font(TINY).color(white(0.9))));
     }
-    // A transcoded stream: say so, with the cap it was asked for. Direct play stays unmarked.
-    if p.transcode {
-        let q = pb::quality(p.quality);
-        let label = if q.bits == 0 { "Transcoding".to_string() } else { format!("Transcoding · {}", q.short) };
-        left = left.child(el().ml(10.0).px(6.0).py(2.0).radius(4.0).fill(white(0.14))
+    // A converted or repackaged stream: say which, with the cap it was asked for. Direct play
+    // stays unmarked. Hovering the badge shows the full info popover (see `transcode_popover`).
+    if let Some(details) = p.transcode_details() {
+        let label = details.badge;
+        left = left.child(row().key("player/transcode").role("status").label(label.clone())
+            .ml(10.0).px(6.0).py(2.0).radius(4.0).fill(white(0.14)).items_center().cursor(Cursor::Pointer)
+            .on_hover_change(|s: &mut State, inside: bool, tx: &mut Tx| pb::hover_transcode(s, inside, tx))
             .child(text(label).font(TINY).color(white(0.9))));
     }
 
     // Right: favourite, subtitles, volume, queue, settings, full screen.
     let has_subs = p.snap.tracks.iter().any(|t| t.kind == "sub");
     let subs_on = p.snap.tracks.iter().any(|t| t.kind == "sub" && t.selected);
-    let cc = round("player/subs", if subs_on { &ic::CC_ON } else { &ic::CC }, "Subtitles", 24.0);
+    let cc = round("player/subs", if subs_on { &ic::CC_ON } else { &ic::CC }, "Subtitles (C)", 24.0);
     let cc = if has_subs { cc.on_press(|s: &mut State, tx: &mut Tx| subs_menu(s, tx)) } else { dimmed(cc) };
     let vol = if p.snap.muted { 0.0 } else { p.vol_scrub.unwrap_or(p.snap.volume) };
     let vol_icon = if vol <= 0.0 { &ic::VOLUME_OFF } else if vol < 50.0 { &ic::VOLUME_LOW } else { &ic::VOLUME_HIGH };
