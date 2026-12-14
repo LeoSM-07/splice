@@ -39,6 +39,17 @@ impl Trickplay {
 pub struct Meta {
     pub favorite: bool,
     pub series_id: Option<String>,
+    /// The item's own title ("Name": a movie's title or an episode's name).
+    pub name: String,
+    /// Jellyfin's item type: "Movie", "Episode", "Episode" carries the fields below too.
+    pub kind: String,
+    /// An episode's series title, season and episode numbers (None/empty for movies).
+    pub series_name: Option<String>,
+    pub season: Option<u64>,
+    pub number: Option<u64>,
+    /// Primary image reference (id, tag) for the item: poster for a movie, still (or the
+    /// series' poster when the episode has no still) for an episode.
+    pub image: Option<(String, String)>,
     /// (start seconds, name), in order.
     pub chapters: Vec<(f64, String)>,
     pub trickplay: Option<Trickplay>,
@@ -64,9 +75,20 @@ pub fn meta(s: &Session, id: &str) -> Result<Meta, String> {
     let chapters = v["Chapters"].as_array().map(|c| c.iter().map(|x| {
         (ticks(&x["StartPositionTicks"]), x["Name"].as_str().unwrap_or_default().to_string())
     }).collect()).unwrap_or_default();
+    let own = v["ImageTags"]["Primary"].as_str().map(|t| (id.to_string(), t.to_string()));
+    let series_poster = match (v["SeriesId"].as_str(), v["SeriesPrimaryImageTag"].as_str()) {
+        (Some(sid), Some(t)) => Some((sid.to_string(), t.to_string())),
+        _ => None,
+    };
     Ok(Meta {
         favorite: v["UserData"]["IsFavorite"].as_bool().unwrap_or(false),
         series_id: v["SeriesId"].as_str().map(String::from),
+        name: v["Name"].as_str().unwrap_or_default().to_string(),
+        kind: v["Type"].as_str().unwrap_or_default().to_string(),
+        series_name: v["SeriesName"].as_str().filter(|s| !s.is_empty()).map(String::from),
+        season: v["ParentIndexNumber"].as_u64(),
+        number: v["IndexNumber"].as_u64(),
+        image: own.or(series_poster),
         chapters,
         trickplay: trickplay(&v["Trickplay"]),
     })

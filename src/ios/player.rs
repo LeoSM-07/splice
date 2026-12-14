@@ -263,6 +263,9 @@ pub fn open() -> bool {
         // UIModalPresentationFullScreen
         let _: () = msg_send![&*vc, setModalPresentationStyle: 0isize];
         let _: () = msg_send![&*vc, setAllowsPictureInPicturePlayback: Bool::YES];
+        // AVKit publishes the item's externalMetadata (title, episode line, artwork) to Now
+        // Playing and routes media keys itself; set explicitly to document the default.
+        let _: () = msg_send![&*vc, setUpdatesNowPlayingInfoCenter: Bool::YES];
         if !crate::ios::host::present(&vc, true) {
             audio_session(false);
             return false;

@@ -172,6 +172,7 @@ pub fn set_prefs(s: &mut State, f: impl FnOnce(&mut Prefs)) {
         *g
     };
     with(s, |pl| apply_sub_prefs(pl, &p));
+    crate::now_playing::sync(s);
     std::thread::spawn(move || {
         let path = prefs_path();
         let _ = std::fs::create_dir_all(path.parent().unwrap());
@@ -228,6 +229,7 @@ fn start(
         started: false, last_report: Instant::now(), last_paused: false, local: local.is_some(),
         transcode: false, quality: cap.bits, subs_applied: false,
     });
+    crate::now_playing::sync(s);
     load_meta(s, instance, item_id.clone());
     if let Some((path, media_source_id, subs)) = local {
         if api::env_os("SPLICE_DEBUG").is_some() { eprintln!("splice: playing from disk {path}"); }
@@ -282,6 +284,7 @@ pub fn set_quality(s: &mut State, bits: u32) {
         n.queue_open = open;
         n.full_screen = full;
     }
+    crate::now_playing::sync(s);
 }
 
 /// The Jellyfin indices of the audio and subtitle mpv has selected, matched against the media
@@ -504,6 +507,7 @@ fn begin(s: &mut State, instance: u64, r: Result<Playback, String>, sub_files: V
             }
         }
     }
+    crate::now_playing::sync(s);
 }
 
 
@@ -520,6 +524,7 @@ fn load_meta(s: &mut State, instance: u64, item_id: String) {
             let Some(p) = s.playing.as_mut().filter(|p| p.instance == instance) else { return };
             p.favorite = meta.favorite;
             p.meta = Some(meta);
+            crate::now_playing::sync(s);
         });
         let Some(series) = series else { return };
         match papi::series_episodes(&session, &series) {
@@ -527,7 +532,7 @@ fn load_meta(s: &mut State, instance: u64, item_id: String) {
                 let urls: Vec<String> = eps.iter().filter_map(|e| s.still_url_w(e.still.as_ref(), 120.0)).collect();
                 s.request_images(urls, crate::images::TIER_BACKGROUND);
                 let Some(p) = s.playing.as_mut().filter(|p| p.instance == instance) else { return };
-                if p.queue != eps { p.queue = eps; }
+                if p.queue != eps { p.queue = eps; crate::now_playing::sync(s); }
             }),
             Err(e) => eprintln!("splice: series episodes: {e}"),
         }
@@ -547,6 +552,7 @@ pub fn jump(s: &mut State, id: &str) {
         n.queue_open = open;
         n.full_screen = full;
     }
+    crate::now_playing::sync(s);
 }
 
 pub fn play_prev(s: &mut State) {
@@ -662,6 +668,7 @@ fn on_event(s: &mut State, instance: u64, ev: Event, tx: &mut Tx) {
             p.error = Some(error.unwrap_or_else(|| "Playback stopped.".into()));
         }
     }
+    crate::now_playing::sync(s);
 }
 
 /// Sends a report in the background with the current position.
@@ -700,6 +707,7 @@ fn report(s: &mut State, path: &'static str, event: Option<&str>) {
 /// Leaves the player: reports where it stopped and refreshes resume points.
 pub fn stop(s: &mut State, tx: Option<&mut Tx>) {
     let Some(mut p) = s.playing.take() else { return };
+    crate::now_playing::closed(s);
     for u in p.sheets.drain(..) { s.forget_image(&u); }
     if p.full_screen && let Some(tx) = tx { tx.set_full_screen(false); }
     let (session, player) = (s.session.clone(), p.player.take());
@@ -751,10 +759,17 @@ fn with(s: &mut State, f: impl FnOnce(&mut Playing)) {
     if let Some(p) = s.playing.as_mut() { p.active = Instant::now(); f(p); }
 }
 
-pub fn toggle_pause(s: &mut State) { with(s, |p| { p.snap.paused = !p.snap.paused; p.cmd(&["cycle", "pause"]) }) }
-pub fn seek_by(s: &mut State, secs: f64) { with(s, |p| p.cmd(&["seek", &format!("{secs}"), "relative+exact"])) }
+pub fn toggle_pause(s: &mut State) {
+    with(s, |p| { p.snap.paused = !p.snap.paused; p.cmd(&["cycle", "pause"]) });
+    crate::now_playing::sync(s);
+}
+pub fn seek_by(s: &mut State, secs: f64) {
+    with(s, |p| p.cmd(&["seek", &format!("{secs}"), "relative+exact"]));
+    crate::now_playing::sync(s);
+}
 pub fn seek_to(s: &mut State, secs: f64) {
-    with(s, |p| { p.snap.time = secs; p.cmd(&["seek", &format!("{secs:.3}"), "absolute+exact"]) })
+    with(s, |p| { p.snap.time = secs; p.cmd(&["seek", &format!("{secs:.3}"), "absolute+exact"]) });
+    crate::now_playing::sync(s);
 }
 pub fn set_volume(s: &mut State, v: f64) {
     with(s, |p| {
@@ -772,7 +787,8 @@ pub fn set_speed(s: &mut State, v: f64) {
         // Announce it in the video's corner; pressing again restarts the pill's timer.
         p.speed_notice = Some(Notice::new(v));
         if let Some(m) = &p.player { m.set("speed", &format!("{v}")); }
-    })
+    });
+    crate::now_playing::sync(s);
 }
 /// `kind` is "aid" or "sid"; `id` "no" turns subtitles off. Updates the track list at once so
 /// the controls and the subtitles key see the choice before the decoder's next snapshot, and
@@ -898,6 +914,7 @@ const TRANSCODE_WAKE: WakeKey = WakeKey::new(0x7472_616e_7363_6f64);
 /// transitions fade out on the animated commit), asks the runtime for wakes at those deadlines,
 /// and polls the live transcode session only while its card is open.
 pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
+    crate::now_playing::tick(s, tx);
     let Some(p) = s.playing.as_mut() else { return false };
     let now = Instant::now();
     let mut changed = false;

@@ -357,3 +357,124 @@ export function videoCaps() {
         pageHttps: location.protocol === 'https:',
     };
 }
+
+// ── Now Playing (Media Session API) and Screen Wake Lock ────────────────────────────────
+//
+// Rust pushes a small info object whenever playback state changes (not every frame) and a
+// wake-lock request while video is actively playing. Hardware media keys and OS Now Playing
+// controls call the action handlers, which route back into Rune's state through the app-handle
+// hook installed by now_playing.rs, so pause/seek/next behave exactly like the in-app controls.
+
+let mediaState = null;
+let mediaCommandHook = null;
+let wakeLock = null;
+let wakeWanted = false;
+let wakePending = false;
+
+export function nowPlayingSetCommandHook(cb) {
+    mediaCommandHook = cb;
+}
+
+function sendMediaCommand(name, value) {
+    if (typeof mediaCommandHook !== 'function') return;
+    try { mediaCommandHook(name, Number.isFinite(Number(value)) ? Number(value) : 0); } catch (e) {}
+}
+
+function installMediaSessionHandlers() {
+    if (!('mediaSession' in navigator) || !navigator.mediaSession) return;
+    const ms = navigator.mediaSession;
+    const set = (action, handler) => {
+        try { ms.setActionHandler(action, handler); } catch (e) {}
+    };
+    set('play', () => sendMediaCommand('play', 0));
+    set('pause', () => sendMediaCommand('pause', 0));
+    set('seekbackward', (details) => sendMediaCommand('seekbackward', (details && details.seekOffset) || (mediaState && mediaState.skipBack) || 10));
+    set('seekforward', (details) => sendMediaCommand('seekforward', (details && details.seekOffset) || (mediaState && mediaState.skipForward) || 30));
+    set('seekto', (details) => {
+        if (details && Number.isFinite(details.seekTime)) sendMediaCommand('seekto', details.seekTime);
+    });
+    set('previoustrack', () => { if (!mediaState || mediaState.hasPrev) sendMediaCommand('previoustrack', 0); });
+    set('nexttrack', () => { if (!mediaState || mediaState.hasNext) sendMediaCommand('nexttrack', 0); });
+}
+
+export function nowPlayingUpdate(json) {
+    let info;
+    try { info = JSON.parse(json); } catch (e) { return; }
+    mediaState = info;
+    if (!('mediaSession' in navigator) || !navigator.mediaSession) return;
+    const ms = navigator.mediaSession;
+    try {
+        const artwork = info.artworkUrl ? [{ src: info.artworkUrl }] : [];
+        ms.metadata = new MediaMetadata({
+            title: info.title || '',
+            artist: info.artist || '',
+            album: info.album || '',
+            artwork,
+        });
+    } catch (e) {
+        // MediaMetadata may be unavailable in older browsers; the controls still work.
+    }
+    try {
+        ms.playbackState = info.playing ? 'playing' : (info.paused || info.error ? 'paused' : 'none');
+    } catch (e) {}
+    try {
+        if (Number.isFinite(info.duration) && info.duration > 0 && Number.isFinite(info.position)) {
+            const position = Math.min(Math.max(info.position, 0), info.duration);
+            const playbackRate = Number.isFinite(info.rate) && info.rate > 0 ? info.rate : 1;
+            ms.setPositionState({ duration: info.duration, position, playbackRate });
+        }
+    } catch (e) {
+        // setPositionState throws for non-finite values in some engines; ignore.
+    }
+}
+
+export function nowPlayingClear() {
+    mediaState = null;
+    if (!('mediaSession' in navigator) || !navigator.mediaSession) return;
+    const ms = navigator.mediaSession;
+    try { ms.metadata = null; } catch (e) {}
+    try { ms.playbackState = 'none'; } catch (e) {}
+    try { ms.setPositionState(); } catch (e) {}
+}
+
+function requestWakeLock() {
+    if (!wakeWanted || wakeLock || wakePending) return;
+    if (!('wakeLock' in navigator) || !navigator.wakeLock) return;
+    if (document.visibilityState !== 'visible') return;
+    wakePending = true;
+    try {
+        navigator.wakeLock.request('screen').then((lock) => {
+            wakePending = false;
+            if (!wakeWanted) {
+                try { lock.release(); } catch (e) {}
+                return;
+            }
+            wakeLock = lock;
+            lock.addEventListener('release', () => {
+                if (wakeLock === lock) wakeLock = null;
+            });
+        }).catch((err) => {
+            wakePending = false;
+            if (globalThis.SPLICE_DEBUG) console.warn('splice: wake lock request failed', err);
+        });
+    } catch (e) {
+        wakePending = false;
+    }
+}
+
+export function nowPlayingWake(want) {
+    wakeWanted = !!want;
+    if (wakeWanted) {
+        requestWakeLock();
+    } else if (wakeLock) {
+        const lock = wakeLock;
+        wakeLock = null;
+        try { lock.release(); } catch (e) {}
+    }
+}
+
+document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && wakeWanted) requestWakeLock();
+});
+
+installMediaSessionHandlers();

@@ -19,6 +19,7 @@ mod menu;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 mod mpv;
 mod notices;
+mod now_playing;
 // macOS plays through libmpv (`playback.rs`), iOS through AVKit (`playback_ios.rs`), the web
 // through the browser's `<video>` (`playback_web.rs`). The player screen is shared by macOS and
 // web; iOS has its own native chrome.
@@ -2300,6 +2301,7 @@ fn run_desktop() {
     // titlebar, traffic lights and native menus share the palette the view draws with.
     let app = App::new(spec).color_scheme(APPEARANCE).titlebar(rune::Titlebar::new(view::BAR_H));
     let handle = app.handle();
+    now_playing::init(handle.clone());
     let ready = handle.clone();
     app.init(move || State::new(Some(handle)))
         // After the first frame: load (or revalidate) the current page, leaving open overlays be.
@@ -2317,6 +2319,8 @@ fn run_desktop() {
             if !focused { return; }
             if s.offline { tx.animated(); check_now(s); } else { refresh_home(s) }
         })
+        // Releasing the display-sleep hold and clearing Now Playing before the process exits.
+        .on_quit(|s, _| now_playing::shutdown(s))
         .run();
 }
 // ── Entry points ─────────────────────────────────────────────────────────────────────
