@@ -10,6 +10,8 @@
 //! - **macOS**: an IOKit `PreventUserIdleDisplaySleep` power assertion (libmpv's
 //!   `stop-screensaver` doesn't work for render-API embedding, which is why the display kept
 //!   dimming) and MediaPlayer's `MPNowPlayingInfoCenter` + `MPRemoteCommandCenter`.
+//! - **Linux**: MPRIS 2.2 (`org.mpris.MediaPlayer2.splice`) over the session D-Bus and Rune's
+//!   cross-platform `KeepAwakeGuard` for display sleep inhibition (`now_playing_linux.rs`).
 //! - **Web**: the Screen Wake Lock API and `navigator.mediaSession` (driven from
 //!   `playback_web.js`; remote commands route back into Rune's state through an app-handle
 //!   callback).
@@ -24,8 +26,8 @@ use rune::Tx;
 /// pretending to play.
 pub const BUFFERING_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// The reason string macOS shows in `pmset -g assertions` beside the power assertion.
-#[cfg(target_os = "macos")]
+/// The reason string shown in the OS power diagnostics beside the display-sleep assertion.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub const ASSERTION_REASON: &str = "Splice is playing video";
 
 /// One key per deadline, so the buffering-grace wake replaces only its own pending wake.
@@ -232,7 +234,9 @@ pub fn init(handle: rune::AppHandle<State>) {
     mac::init(handle);
     #[cfg(target_arch = "wasm32")]
     web::init(handle);
-    #[cfg(not(any(target_os = "macos", target_arch = "wasm32", target_os = "ios")))]
+    #[cfg(target_os = "linux")]
+    linux::init(handle);
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_arch = "wasm32", target_os = "ios")))]
     let _ = handle;
 }
 
@@ -246,6 +250,8 @@ pub fn sync(s: &mut State) {
         let mut pres = presentation(s);
         #[cfg(target_os = "macos")]
         mac::prepare_artwork(&mut pres);
+        #[cfg(target_os = "linux")]
+        linux::prepare_artwork(&mut pres);
         #[cfg(target_arch = "wasm32")]
         if let Some(p) = &mut pres { p.artwork_ready = p.artwork_url.is_some(); }
 
@@ -391,9 +397,11 @@ pub fn handle_remote(s: &mut State, name: &str, value: f64, tx: &mut Tx) {
 fn platform_wake(desired: bool) -> bool {
     #[cfg(target_os = "macos")]
     { mac::set_wake(desired) }
+    #[cfg(target_os = "linux")]
+    { linux::set_wake(desired) }
     #[cfg(target_arch = "wasm32")]
     { web::set_wake(desired); desired }
-    #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_arch = "wasm32")))]
     { let _ = desired; false }
 }
 
@@ -403,9 +411,11 @@ fn platform_wake(desired: bool) -> bool {
 fn platform_publish(p: Option<&Presentation>) {
     #[cfg(target_os = "macos")]
     mac::publish(p);
+    #[cfg(target_os = "linux")]
+    linux::publish(p);
     #[cfg(target_arch = "wasm32")]
     web::publish(p);
-    #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_arch = "wasm32")))]
     let _ = p;
 }
 
@@ -414,7 +424,15 @@ fn platform_publish(p: Option<&Presentation>) {
 fn platform_close() {
     #[cfg(target_os = "macos")]
     mac::close_only();
+    #[cfg(target_os = "linux")]
+    linux::clear();
 }
+
+// ── Linux backend: MPRIS over the session D-Bus + Rune keep-awake ──────────────────────
+
+#[cfg(target_os = "linux")]
+#[path = "now_playing_linux.rs"]
+mod linux;
 
 // ── Web backend: Media Session + Screen Wake Lock, driven from playback_web.js ──────────
 
