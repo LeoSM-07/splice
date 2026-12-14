@@ -67,7 +67,7 @@ fn meta(info: &Info, d: &Detail) -> String {
 }
 
 fn hero(s: &State, u: &ui::Frame, d: &Detail, info: &Info) -> El {
-    let backdrop = ui::picture(s, u, s.backdrop_url(info.backdrop.as_ref()), info.backdrop_hash.as_ref(), &info.title, u.w, HERO_H, 0.0);
+    let backdrop = ui::backdrop(s, u, s.backdrop_url(info.backdrop.as_ref()), info.backdrop_hash.as_ref(), &info.title, u.w, HERO_H);
     let scrim = el().key("ios/detail/scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .linear_gradient(std::f32::consts::PI, [
             (0.0, u.t.bg.alpha(0.0)),

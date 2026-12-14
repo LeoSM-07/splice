@@ -11,7 +11,7 @@ use crate::icons;
 use crate::popover;
 use crate::{Detail, Grid, Load, Screen, State, Tab};
 use rune::tok::{self, TextStyle, Theme};
-use rune::{Align, Color, Cx, El, Icon, IntersectionSpec, ScrollSpec, Side, Span, Spring, SpringPair, SurfaceFit, Transition, Tx, col, el, icon, row, text, text_input};
+use rune::{Align, Color, Cx, El, Icon, IntersectionSpec, PixelsWrap, ScrollSpec, Side, Span, Spring, SpringPair, SurfaceFit, Transition, Tx, col, el, icon, row, text, text_input};
 use rune_kit_core::{IconButton, Kit, Palette, ScrollBar, ScrollBarStyle, SegmentedControl, SegmentedMetrics};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -260,6 +260,46 @@ fn blur_sized(s: &State, hash: Option<&String>, w: u32, h: u32) -> Option<rune::
 
 /// A square BlurHash for cards, posters and stills.
 pub(crate) fn blur(s: &State, hash: Option<&String>) -> Option<rune::Image> { blur_sized(s, hash, 24, 24) }
+
+/// A Jellyfin backdrop's aspect (16:9). The blur is decoded at it so the focal crop below shows
+/// the same part of the placeholder as of the real picture.
+pub(crate) const BACKDROP_ASPECT: f32 = 16.0 / 9.0;
+
+/// Where the backdrop's focal point sits vertically: 0.0 is the top edge, 0.5 the centre.
+///
+/// The detail hero is a wide, short band (about 2:1 at the default window, wider on a large
+/// screen) drawn over a 16:9 backdrop, so roughly half the picture's height is cropped away. A
+/// centred crop cuts faces and heads in the upper third (the bottom is under the dark scrim
+/// anyway), so the band keeps the picture anchored near its top. Not 0.0: a hard top anchor
+/// wastes the band on sky and headroom.
+pub(crate) const HERO_FOCAL_Y: f32 = 0.2;
+
+/// The rect a backdrop is drawn into to cover `w` × `h` with [`HERO_FOCAL_Y`] of the image.
+///
+/// `El::pixels_wrap` takes an explicit rect, so it can express the fractional anchor that
+/// `surface_anchor`'s `Align` (start, centre or end) cannot. The element clips what hangs out.
+pub(crate) fn backdrop_rect(w: f32, h: f32, (iw, ih): (u32, u32)) -> [f32; 4] {
+    let (iw, ih) = (iw as f32, ih as f32);
+    if iw <= 0.0 || ih <= 0.0 || !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+        return [0.0, 0.0, w.max(0.0), h.max(0.0)];
+    }
+    let k = (w / iw).max(h / ih);
+    let (dw, dh) = (iw * k, ih * k);
+    [-(dw - w) * 0.5, -(dh - h) * HERO_FOCAL_Y, dw, dh]
+}
+
+/// One backdrop layer: `img` drawn to cover `w` × `h` at the hero's focal point. Pinned to its
+/// stage and clipped by it, so overhanging top and bottom never paint outside the band.
+pub(crate) fn backdrop_layer(img: &rune::Image, w: f32, h: f32) -> El {
+    el().pixels_wrap(img.pixels(), backdrop_rect(w, h, img.pixels().size()), PixelsWrap::Extend)
+}
+
+/// A backdrop's BlurHash, decoded at the backdrop's own aspect (so the focal crop below matches
+/// the picture that fades in over it).
+pub(crate) fn backdrop_blur(s: &State, hash: Option<&String>) -> Option<rune::Image> {
+    let h = (24.0 / BACKDROP_ASPECT).round() as u32;
+    blur_sized(s, hash, 24, h)
+}
 
 /// How a decoded picture comes in over its placeholder: a fade, no movement.
 fn image_fade() -> Transition { Transition::opacity().springs(SpringPair::new(Spring::new(0.3, 0.0), Spring::new(0.25, 0.0))) }
@@ -994,27 +1034,28 @@ fn hero(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
     let t = &ui.t;
     // The same height whether or not a backdrop exists or has arrived.
     let hero_h = (ui.w * 9.0 / 16.0).clamp(320.0, 520.0);
+    // The page sits in the inset panel: the hero runs its full width, not the window's.
+    let hero_w = (ui.w - 2.0 * INSET).max(0.0);
     let ready = |url: Option<String>| url.and_then(|u| s.images.get(&u)).filter(|i| i.is_ready());
     // The full backdrop, else the small one fetched first (or while hovering the card).
     let full = s.backdrop_url(info.backdrop.as_ref());
     let low = s.backdrop_low_url(info.backdrop.as_ref());
     let mut stage = el().key("detail/hero").w_full().h(hero_h).fill(t.control_track);
-    // BlurHash, then the small backdrop, then the full one: each fades in over the last. Decode
-    // the blur at this stage's aspect so its Fill framing matches the arriving image exactly:
-    // the crossfade stays a crossfade, with no apparent zoom from a stretched square blur.
-    let bw = 24u32;
-    let bh = (bw as f32 * hero_h / ui.w).round().max(4.0) as u32;
-    if let Some(b) = blur_sized(s, info.backdrop_hash.as_ref(), bw, bh) {
-        stage = stage.child(el().key("hero/blur").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).pixels_fit(b.pixels(), SurfaceFit::Fill));
+    // BlurHash, then the small backdrop, then the full one: each fades in over the last. The
+    // blur decodes at the backdrop's own aspect and takes the same focal crop as the pictures
+    // arriving over it, so the crossfade stays a crossfade (no apparent zoom or vertical jump).
+    if let Some(b) = backdrop_blur(s, info.backdrop_hash.as_ref()) {
+        stage = stage.child(backdrop_layer(&b, hero_w, hero_h)
+            .key("hero/blur").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)));
     }
-    // Each stage is its own element, pinned to the same box and filled the same way, so the
+    // Each stage is its own element, pinned to the same box and cropped the same way, so the
     // small and full backdrops crossfade in place: the small one stays under the full one until
     // it fades out, and neither ever changes size or position.
     for (stage_key, url) in [("hero/low", low), ("hero/full", full)] {
         if let Some(img) = ready(url.clone()) {
             let url = url.unwrap_or_default();
-            stage = stage.child(el().key(format!("{stage_key}/{url}")).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .pixels_fit(img.pixels(), SurfaceFit::Fill).transition(image_fade()));
+            stage = stage.child(backdrop_layer(img, hero_w, hero_h)
+                .key(format!("{stage_key}/{url}")).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).transition(image_fade()));
         }
     }
     // The scrim and the poster/title row are keyed: the blurred, small and full backdrops mount
