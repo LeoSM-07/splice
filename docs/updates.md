@@ -338,13 +338,16 @@ The spike makes the script release-ready without changing local behaviour:
   defaults point at this repository's latest release, so any bundle made by the script can check
   for updates; a bare `cargo run` has no bundle and stays off unless the `SPLICE_UPDATE_*`
   environment variables are set.
-- `CODESIGN_IDENTITY` switches from ad-hoc to a Developer ID: nested dylibs are signed first with
-  the identity and a timestamp, then the executable and the bundle with `--options runtime` and
-  `--timestamp`. The default (`-`) preserves the current ad-hoc path. `--deep` is kept only for
+- `CODESIGN_IDENTITY` switches from ad-hoc to a Developer ID: every Mach-O in the bundle (the
+  executable and each dylib `dylibbundler` copied, including LuaJIT) is signed first with the
+  identity, `--options runtime` and `--timestamp`, then the bundle itself. The main executable and
+  the bundle carry `macos/Splice.entitlements` (JIT + unsigned executable memory for LuaJIT); no
+  library-validation exception is needed because every nested Mach-O is signed by the same team.
+  The default (`-`) preserves the ad-hoc path without entitlements. `--deep` is kept only for
   verification.
-- Still to add: an entitlements file if a future feature needs one, a `PACKAGE=1` mode that emits
-  the zip/DMG, and a `--version`/`--build` check that fails if `Info.plist` and the manifest differ.
-  The workflow currently does the zip/DMG/notarize steps, which keeps the local script fast.
+- Still to add: a `PACKAGE=1` mode that emits the zip/DMG, and a `--version`/`--build` check that
+  fails if `Info.plist` and the manifest differ. The workflow currently does the zip/DMG/notarize
+  steps, which keeps the local script fast.
 
 A release build must be done on an **arm64** macOS runner for the arm64 asset: `dylibbundler`
 copies `/opt/homebrew` dylibs, and those are arm64. A universal app would require universal
@@ -364,16 +367,18 @@ libmpv/ffmpeg (and every transitive dylib) before `lipo`; until then the manifes
    variable cannot silently produce an unupdatable app. The bundle's name, executable and
    identifier are discovered from the built `.app`, so renaming the product never touches the
    release plumbing; `ASSET` only prefixes the published files (`Splice-…`).
-2. **sign** (`environment: release`): download the artifact and unpack it. If the Apple
-   Developer ID secrets are present, import the `.p12` into a throwaway keychain, re-sign every
-   nested dylib and the bundle inside-out with the Developer ID, hardened runtime, and timestamps,
-   then zip and submit to `notarytool`, staple the app, build the DMG, and sign/notarize/staple
-   it. If they are absent, the step logs an ad-hoc notice and the build job's signature is kept
-   as-is. Either way it writes `latest.json` with the zip/DMG size and SHA-256 (version and build
-   read back from the stamped bundle), signs `latest.json` with the Ed25519 key to
-   `latest.json.sig`, signs the zip for `appcast.xml`, writes `SHA256SUMS`, and verifies that the
-   signing key matches the key embedded in the app. It checks out no repository code: it only
-   handles files produced by the build job and the workflow's own commands.
+2. **sign** (`environment: release`): download the artifact and unpack it. If the Developer ID
+   secrets are present, import the `.p12` into a throwaway keychain, discover the identity from
+   its team id, and re-sign every Mach-O and the bundle inside-out with hardened runtime,
+   timestamps, and the LuaJIT entitlements. Then zip and submit the app to `notarytool`, staple
+   it, repack the updater zip from the stapled app, build the DMG, and sign/notarize/staple the
+   DMG too. The temporary keychain is deleted with `if: always()`. If the secrets are absent, the
+   step logs an ad-hoc notice and the build job's signature is kept as-is. Either way it writes
+   `latest.json` with the zip/DMG size and SHA-256 (version and build read back from the stamped
+   bundle), signs `latest.json` with the Ed25519 key to `latest.json.sig`, signs the zip for
+   `appcast.xml`, writes `SHA256SUMS`, and verifies that the signing key matches the key embedded
+   in the app. It checks out no repository code: it only handles files produced by the build job
+   and the workflow's own commands.
 3. **publish** (`contents: write`): download the artifact and `gh release create --draft`, upload
    all assets, then `gh release edit --draft=false --latest` (or `--prerelease` for a tag with a
    `-tail`). Re-running is idempotent: an existing release is updated with `--clobber` instead of
@@ -388,8 +393,8 @@ Required setup:
 | --- | --- | --- |
 | variable | `UPDATE_PUBKEY` | Base64 32-byte Ed25519 public key; mirrors the value in `Info.plist`. |
 | secret | `UPDATE_SIGNING_KEY` | PKCS#8 Ed25519 private key. Generate offline; never commit. |
-| secret (optional) | `APPLE_CERT_P12`, `APPLE_CERT_P12_PASSWORD`, `APPLE_SIGNING_IDENTITY` | Developer ID Application certificate + its password and exact identity string. Omit for an ad-hoc release. |
-| secret (optional) | `APPLE_NOTARY_KEY_P8` (base64), `APPLE_NOTARY_KEY_ID`, `APPLE_NOTARY_ISSUER_ID` | App Store Connect API key; avoids an Apple ID password and 2FA in CI. Omit for an ad-hoc release. |
+| secret (optional) | `MACOS_CERT_P12_BASE64`, `MACOS_CERT_PASSWORD`, `APPLE_TEAM_ID` | Developer ID Application certificate (`.p12`, base64) and its password; `APPLE_TEAM_ID` selects the identity from the certificate. Omit all three for an ad-hoc release. |
+| secret (optional) | `NOTARY_KEY_P8_BASE64`, `NOTARY_KEY_ID`, `NOTARY_ISSUER_ID` | App Store Connect API key (base64 `.p8`), its key id, and the issuer UUID; avoids an Apple ID password and 2FA in CI. Omit all three for an ad-hoc release. |
 | environment | `release` | Created with no protection rules; add reviewers/tag restrictions when Developer ID secrets are added. |
 
 Generate the key pair once (OpenSSL 3+):
@@ -410,13 +415,15 @@ overridden at runtime with `SPLICE_UPDATE_*` for testing.
 The workflow uses OpenSSL 3 (`brew --prefix openssl@3`) for `pkeyutl -sign -rawin`; macOS's
 LibreSSL cannot sign Ed25519. In a hardened pipeline, install/pin that tool before secrets are in
 the environment, or replace it with a small statically linked signer. Actions should be pinned to
-commit SHAs rather than `@v4` in the real repository; the skeleton keeps tags for readability.
+commit SHAs rather than a movable major tag (`@v7`) in the real repository; the skeleton keeps tags
+for readability.
 
 Without a Developer ID certificate in the `release` environment the sign job still writes and signs
 `latest.json`, but it skips the keychain, the notarization submissions, and the DMG's signature; the
-journal carries a warning. That keeps a first public release possible before the certificate
-exists. Users of such a build see Gatekeeper's "unidentified developer" prompt, so treat it as a
-development release and add the Apple secrets before pointing anyone at the feed.
+journal carries a warning. Signing without the notarization secrets keeps the signed app, zip and
+DMG but skips `notarytool`, with a warning. That keeps a first public release possible before the
+certificate exists. Users of an ad-hoc build see Gatekeeper's "unidentified developer" prompt, so
+treat it as a development release and add the Apple secrets before pointing anyone at the feed.
 
 ### Verify a published feed
 
@@ -472,7 +479,8 @@ Files:
 - `src/view.rs` — a disabled palette row dims and does not hover/pick.
 - `Cargo.toml` — direct `base64` and `ring` (both already in the dependency graph).
 - `build.rs` — bakes `SPLICE_GIT_COMMIT` for `cargo run`; a bundled app reads `SpliceGitCommit`.
-- `scripts/bundle-macos.sh` — version/build env, update metadata, Developer ID signing path.
+- `scripts/bundle-macos.sh` — version/build env, update metadata, inside-out Developer ID signing path.
+- `macos/Splice.entitlements` — hardened-runtime JIT entitlements for Homebrew's LuaJIT-backed libmpv.
 - `.github/workflows/release.yml` — the skeleton above.
 
 Configuration:
@@ -590,9 +598,12 @@ or persist a rollout bucket; those are the next steps.
 - The bundle carries libmpv and its dylibs, so it is tens of megabytes. Deltas (Sparkle
   `generate_appcast`, or an `ocpatch`-style patcher) are a later optimisation; full-zip updates are
   simpler and easier to verify.
-- Every Mach-O in `Contents/Frameworks` must be signed with the team identity and a timestamp for
-  notarization; `dylibbundler` output is not automatically timestamped. The sign job re-signs them
-  inside-out, and `--deep` is used only for verification.
+- Every Mach-O in `Contents/Frameworks` must be signed with the team identity, hardened runtime and
+  a timestamp for notarization; `dylibbundler` output is not automatically timestamped. The sign
+  job re-signs every Mach-O inside-out (no `--deep` to sign), and `--deep` is used only for
+  verification. Homebrew's libmpv links LuaJIT, so the hardened runtime needs the JIT entitlements
+  in `macos/Splice.entitlements`; library validation stays enabled because every nested Mach-O is
+  signed by this team.
 
 ### Behaviour and UX
 

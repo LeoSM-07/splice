@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Homebrew's libmpv links LuaJIT, whose JIT needs writable/executable memory. The hardened
+	     runtime blocks that by default, so a notarized build must opt in. Keep this file in sync
+	     with the heredoc in .github/workflows/release.yml (the sign job runs without a checkout).
+	     There is deliberately no disable-library-validation: every Mach-O in the bundle is signed
+	     by this team, so library validation still applies. -->
+	<key>com.apple.security.cs.allow-jit</key>
+	<true/>
+	<key>com.apple.security.cs.allow-unsigned-executable-memory</key>
+	<true/>
+</dict>
+</plist>
