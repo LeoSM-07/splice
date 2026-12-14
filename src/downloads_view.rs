@@ -9,9 +9,7 @@ use crate::api::{Episode, Info, Item};
 use crate::downloads::{self as dl, Entry, Status};
 use crate::icons;
 use crate::popover;
-use crate::view::{BODY, H1, SMALL, STRONG, Ui, button_icon, picture};
-#[cfg(not(target_arch = "wasm32"))]
-use crate::view::{H2, status};
+use crate::view::{BODY, H1, H2, SMALL, STRONG, Ui, button_icon, picture, status};
 use crate::State;
 use rune::{Align, Cursor, El, Icon, Side, Tx, col, el, icon, row, text};
 use rune_kit_core::{Button, ButtonVariant, Dialog, ProgressCircle};
@@ -194,15 +192,12 @@ pub fn confirm(s: &State, ui: &Ui, layer: &mut Vec<El>) {
 pub fn page(s: &State, ui: &Ui) -> El {
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = s;
         let t = &ui.t;
         return col().gap(12.0)
             .child(text("Downloads").font(H1).color(t.text))
             .child(text("Downloads aren't available on the web yet. Everything streams from your Jellyfin server while the browser is online.")
                 .font(SMALL).color(t.text_secondary).wrap());
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
     let t = &ui.t;
     let entries = &s.dl.entries;
     let summary = if entries.is_empty() { String::new() } else {
@@ -261,7 +256,6 @@ pub fn page(s: &State, ui: &Ui) -> El {
         c = c.child(eps.iter().fold(col().w_full().gap(6.0).child(header), |col, e| col.child(entry_row(s, ui, e))));
     }
     c
-    }
 }
 
 fn action(ui: &Ui, key: String, glyph: &'static Icon, label: &str) -> El {

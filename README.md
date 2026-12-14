@@ -22,3 +22,6 @@ cargo run -- --realtime --script flow.json --snap out.png --at 5   # real async 
 Toolchain: Rust (via rustup; Rune pins 1.99.x upstream, stable 1.100 works).
 
 Releases and the in-app updater: [docs/updates.md](docs/updates.md).
+
+Web MVP (browse + sign-in, no video yet): [docs/web-mvp.md](docs/web-mvp.md) — build with
+`scripts/web-build.sh`.
