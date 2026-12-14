@@ -285,6 +285,12 @@ pub fn signed_in(s: &mut State, session: Session) {
     s.pass_in = TextEdit::new("");
     s.server = Some((session.server.clone(), session.server_name.clone()));
     s.server_in = TextEdit::new(&session.server);
+    #[cfg(target_os = "ios")]
+    {
+        s.ios.tab = crate::ios::Tab::Home;
+        s.ios.details.clear();
+        s.ios.sheet = None;
+    }
     activate(s, session);
 }
 
@@ -292,6 +298,15 @@ pub fn signed_in(s: &mut State, session: Session) {
 fn activate(s: &mut State, session: Session) {
     crate::clear(s);
     s.set_session(session);
+    #[cfg(target_os = "ios")]
+    {
+        // A profile switch always lands on Home; the iOS tab and the shared tab must agree or
+        // Home would mount without its rows being loaded.
+        s.tab = crate::Tab::Home;
+        s.ios.tab = crate::ios::Tab::Home;
+        s.ios.details.clear();
+        s.ios.sheet = None;
+    }
     let tab = s.tab;
     open_tab(s, tab);
     crate::load_index(s);

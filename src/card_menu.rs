@@ -9,7 +9,7 @@
 //! answers refetch in the background.
 
 use crate::api::{self, Episode, Info, Item};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 use crate::downloads::{self as dl, Status};
 use crate::icons;
 use crate::popover;
@@ -45,7 +45,7 @@ pub struct Target {
     /// The card, for the "Go to" items.
     item: Option<Item>,
     /// An episode row's series and season, which its download needs.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg_attr(any(target_arch = "wasm32", target_os = "ios"), allow(dead_code))]
     series: Option<(Info, Option<String>, Episode)>,
 }
 
@@ -75,7 +75,7 @@ impl Target {
 fn playable(kind: &str) -> bool { matches!(kind, "Movie" | "Episode" | "Video" | "MusicVideo") }
 
 /// "Download", or what this Mac's copy is doing (Pause / Resume / Retry / Delete download).
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 fn download_rows(s: &State, t: &Target) -> Vec<popover::Item> {
     if !playable(&t.kind) { return vec![]; }
     let trash = || popover::Item::new("delete-download", "Delete download").glyph(&icons::TRASH).danger();
@@ -89,7 +89,7 @@ fn download_rows(s: &State, t: &Target) -> Vec<popover::Item> {
 }
 
 /// The web build has no downloads, so no card offers one.
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", target_os = "ios"))]
 fn download_rows(_s: &State, _t: &Target) -> Vec<popover::Item> { Vec::new() }
 
 /// The menu's rows, in the same order (and groups) as the old native menu had. `group` separates
@@ -190,13 +190,13 @@ pub fn pick(s: &mut State, t: &Target, id: &str, tx: &mut Tx) {
             drop_from_resume(s, &t.id);
             write(s, "POST", format!("/UserItems/{}/UserData", t.id), Some(json!({ "PlaybackPositionTicks": 0 })));
         }
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
         "download" => download(s, t),
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
         "pause-download" => dl::pause(s, &t.id),
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
         "resume-download" => dl::resume(s, &t.id),
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
         "delete-download" => dl::ask_delete(s, vec![t.id.clone()], t.name()),
         "delete" => s.confirm_delete = Some(t.clone()),
         _ => {}
@@ -205,7 +205,7 @@ pub fn pick(s: &mut State, t: &Target, id: &str, tx: &mut Tx) {
 
 /// Queues the download. A card knows too little for the downloads list (the episode's still
 /// and number, the series' page), so its details are fetched first; an episode row has them.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 fn download(s: &mut State, t: &Target) {
     if let Some((info, season, e)) = &t.series { return dl::add(s, vec![dl::episode(info, season.clone(), e)]); }
     let Some(session) = s.session.clone() else { return };

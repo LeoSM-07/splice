@@ -2,26 +2,26 @@ mod api;
 mod cache;
 mod card_menu;
 mod changelog;
-// Downloads (files on disk, offline playback, the Downloads page) are the desktop app's. The
-// web build has none of it: the modules are compiled out there and the shared UI asks
+// Downloads (files on disk, offline playback, the Downloads page) are the macOS app's. The web
+// and iOS builds have none of it: the modules are compiled out there and the shared UI asks
 // [`DOWNLOADS`] before it offers any of it.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 mod downloads;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 mod downloads_view;
 #[cfg_attr(target_arch = "wasm32", path = "http_web.rs")]
 mod http;
 mod icons;
 mod menu;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 mod mpv;
-#[cfg_attr(target_arch = "wasm32", path = "playback_web.rs")]
+#[cfg_attr(any(target_arch = "wasm32", target_os = "ios"), path = "playback_web.rs")]
 mod playback;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 mod player_api;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 mod player_icons;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 mod player_view;
 mod popover;
 mod profiles;
@@ -29,9 +29,13 @@ mod servers;
 mod store;
 mod task;
 mod toast;
-#[cfg_attr(target_arch = "wasm32", path = "update_web.rs")]
+#[cfg_attr(any(target_arch = "wasm32", target_os = "ios"), path = "update_web.rs")]
 mod update;
 mod view;
+// The iOS edition's native UI (bottom tabs, push navigation, sheets). Desktop and web keep
+// `view.rs`; this module only exists when building for iOS.
+#[cfg(target_os = "ios")]
+mod ios;
 
 use api::{Episode, Info, Item, Library, Season, Session};
 use rune::{App, AppHandle, AppSpec, ColorScheme, Image, ImageCache, TextEdit, Waker};
@@ -42,16 +46,18 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// The edition's product name, as the window title (and the Jellyfin device profile) shows it.
+#[cfg(target_os = "ios")]
+pub(crate) const APP_NAME: &str = "Splice (iOS)";
 #[cfg(target_arch = "wasm32")]
 pub(crate) const APP_NAME: &str = "Splice (Web)";
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 pub(crate) const APP_NAME: &str = "Splice (Desktop)";
 
 /// Whether this build has downloads at all: the Downloads page, the download controls, offline
-/// playback. Downloads are the desktop app's (files on disk, threads, `ureq`); the web build
-/// compiles them out, so shared UI that only refers to the tab, its glyph or its commands skips
-/// them through this one flag rather than a `cfg` per call site.
-pub(crate) const DOWNLOADS: bool = cfg!(not(target_arch = "wasm32"));
+/// playback. Downloads are the macOS app's (files on disk, threads, `ureq`); the web and iOS
+/// builds compile them out, so shared UI that only refers to the tab, its glyph or its commands
+/// skips them through this one flag rather than a `cfg` per call site.
+pub(crate) const DOWNLOADS: bool = cfg!(not(any(target_arch = "wasm32", target_os = "ios")));
 
 /// The app's appearance, forced dark for now. Every light-mode path (the theme, the `dark`/`light`
 /// branches, the light palette) stays in the code; flip this back to `ColorScheme::System` to
@@ -75,13 +81,13 @@ pub enum Load<T> { Loading, Ready(T), Failed(String) }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tab { Home, Movies, Shows, Downloads }
 
-/// The pages on ⌘1…, in the nav's order. The web build has no Downloads page, so it has no ⌘4.
-#[cfg(not(target_arch = "wasm32"))]
+/// The pages on ⌘1…, in the nav's order. The web and iOS builds have no Downloads page, so no ⌘4.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 const TAB_SHORTCUTS: [Tab; 4] = [Tab::Home, Tab::Movies, Tab::Shows, Tab::Downloads];
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", target_os = "ios"))]
 const TAB_SHORTCUTS: [Tab; 3] = [Tab::Home, Tab::Movies, Tab::Shows];
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Screen { Server, Login, Main, Profiles, Servers }
 
 pub type Rows = Vec<(String, Vec<Item>)>;
@@ -293,7 +299,7 @@ pub struct State {
     pub confirm_delete: Option<card_menu::Target>,
     /// The one open in-app overlay menu (cards, downloads, player), a themed popover.
     pub menu: Option<menu::Open>,
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
     pub dl: downloads::Downloads,
     /// The server didn't answer the last request: cached pages show, with a small indicator.
     pub offline: bool,
@@ -336,6 +342,10 @@ pub struct State {
     pub adding_server: bool,
     /// "Who's watching?" shows each profile's Sign out.
     pub who_manage: bool,
+    /// iOS-only UI state: the selected bottom tab, the detail stack and the open sheet. Desktop
+    /// and web never touch it.
+    #[cfg(target_os = "ios")]
+    pub ios: ios::Ui,
 }
 
 impl State {
@@ -371,7 +381,7 @@ impl State {
             search: rune::Latest::default().debounce(Duration::from_millis(200)),
             confirm_delete: None,
             menu: None,
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
             dl: downloads::Downloads::default(),
             offline: false,
             toast: toast::Notices::default(),
@@ -396,6 +406,8 @@ impl State {
             adding: false,
             adding_server: false,
             who_manage: false,
+            #[cfg(target_os = "ios")]
+            ios: ios::Ui::default(),
         };
         if let Some(v) = s.profiles.current() {
             let (url, name, active, any) = (v.url.clone(), v.name.clone(), v.active_session(), !v.list.is_empty());
@@ -424,7 +436,7 @@ impl State {
         self.server_in = TextEdit::new(&session.server);
         self.session = Some(session);
         self.screen = Screen::Main;
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
         downloads::open(self);
     }
 
@@ -561,7 +573,7 @@ impl State {
             if !self.sync && self.image_jobs.is_none() { continue; }
             if self.images.contains_key(&url) || !self.requested.insert(url.clone()) { continue; }
             if self.sync {
-                let bytes = cache::image_get(&url).or_else(|| downloads::art_get(&url)).or_else(|| {
+                let bytes = cache::image_get(&url).or_else(|| downloaded_art(&url)).or_else(|| {
                     let b = api::bytes(&url).ok()?;
                     cache::image_put(&url, &b);
                     Some(b)
@@ -601,7 +613,7 @@ impl State {
                 std::thread::spawn(move || loop {
                     let (generation, url) = jobs.pop();
                     // Disk first; the network only for what was never fetched.
-                    let bytes = match cache::image_get(&url).or_else(|| downloads::art_get(&url)) {
+                    let bytes = match cache::image_get(&url).or_else(|| downloaded_art(&url)) {
                         Some(b) => { debug_count(true); b }
                         None => match api::bytes(&url) {
                             Ok(b) => { debug_count(false); cache::image_put(&url, &b); b }
@@ -651,16 +663,23 @@ fn note_reach<T>(s: &mut State, r: &Result<T, String>) {
 // are the few hooks the shared code calls, as no-ops there, so that code needs no `cfg` of its own.
 
 /// The server stopped (or started) answering: swap to the offline shell or back.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 fn set_offline(s: &mut State, offline: bool) { downloads::set_offline(s, offline); }
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", target_os = "ios"))]
 fn set_offline(_s: &mut State, _offline: bool) {}
 
 /// The manual Refresh while offline: ask the server whether it's back.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 fn check_now(s: &mut State) { downloads::check_now(s); }
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", target_os = "ios"))]
 fn check_now(_s: &mut State) {}
+
+/// Artwork cached beside a download (macOS only). The web and iOS builds have no downloads, so
+/// there is no such cache to look in.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+fn downloaded_art(url: &str) -> Option<Vec<u8>> { downloads::art_get(url) }
+#[cfg(target_os = "ios")]
+fn downloaded_art(_url: &str) -> Option<Vec<u8>> { None }
 
 /// Image downloads, newest request first: what the person just opened (its batch) is fetched
 /// before what earlier pages asked for, in the order it asked.
@@ -734,7 +753,7 @@ pub fn sign_out(s: &mut State) {
 /// Drops everything the active profile loaded and its answers still on their way. Decoded
 /// images stay: they're keyed by URL, the same for every profile.
 pub(crate) fn clear(s: &mut State) {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
     downloads::close(s);
     s.index.clear();
     s.generation += 1;
@@ -789,7 +808,7 @@ pub fn open_tab(s: &mut State, tab: Tab) {
         Tab::Home => refresh_home(s),
         Tab::Movies | Tab::Shows => load_libs(s, false),
         Tab::Downloads => {
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
             {
                 let urls = s.dl.entries.iter().flat_map(|e| [s.poster_url(e.poster.as_ref()), s.still_url(e.still.as_ref())]).flatten().collect();
                 s.want_urls(urls, false);
@@ -1111,7 +1130,7 @@ fn load_seasons(s: &mut State, force: bool) {
     let id = d.id.clone();
     // Offline the picker is the downloads: only seasons with a downloaded episode, never the
     // server's list nor a stale cached one. (The web build has no downloads, so no offline.)
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
     if s.offline {
         let list = downloads::seasons(s, &id);
         set_seasons(s, &id, list);
@@ -1154,7 +1173,7 @@ pub fn pick_season(s: &mut State, season: String) {
     d.season = Some(season.clone());
     let id = d.id.clone();
     // Offline the list is what was downloaded for this season, never the server's or the cache's.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
     if s.offline {
         let eps = downloads::episodes(s, &id, &season);
         set_episodes(s, &id, &season, eps);
@@ -1593,7 +1612,7 @@ fn local_matches(s: &State, q: &str) -> Vec<(i32, Item)> {
 
 /// The downloaded items the offline searches look through: each movie, and one show per series
 /// with downloaded episodes (matching how Downloads groups them).
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 fn downloaded_items(s: &State) -> Vec<Item> {
     let mut out: Vec<Item> = Vec::new();
     let mut seen: HashMap<String, usize> = HashMap::new();
@@ -1629,7 +1648,7 @@ fn downloaded_items(s: &State) -> Vec<Item> {
 
 /// What's downloaded matching `q`, best matches first, fuzzily like the online index (title, year,
 /// kind). Offline, this is the whole search index: no server request is made.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 fn downloaded_matches(s: &State, q: &str) -> Vec<(i32, Item)> {
     let mut found: Vec<(i32, Item)> = downloaded_items(s).into_iter()
         .filter_map(|it| Some((item_score(&it, q)?, it)))
@@ -1644,9 +1663,9 @@ fn downloaded_matches(s: &State, q: &str) -> Vec<(i32, Item)> {
 fn item_rows(s: &State, q: &str, hits: &Option<Result<Vec<Item>, String>>) -> Vec<Row> {
     // Offline, only downloaded titles are asked (`downloaded_matches`), never the server. The
     // web build has no downloads and never goes offline.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
     let mut items = if s.offline { downloaded_matches(s, q) } else { local_matches(s, q) };
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(target_arch = "wasm32", target_os = "ios"))]
     let mut items = local_matches(s, q);
     if !s.offline && let Some(Ok(hits)) = hits {
         let have: HashSet<String> = items.iter().map(|(_, i)| i.id.clone()).collect();
@@ -1683,7 +1702,7 @@ pub fn palette_results(s: &State) -> Vec<Row> {
         ]);
     }
     // Downloads are the desktop's; the web build has no page for them to open.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
     commands.push(("Downloads", Pick::Tab(Tab::Downloads)));
     commands.extend([
         ("Refresh", Pick::Refresh),
@@ -1861,6 +1880,16 @@ fn scene_session(s: &mut State) {
 }
 
 fn run_app() {
+    // The iOS edition has its own native shell (bottom tabs, pushed detail pages, sheets) and a
+    // plain `App` without a titlebar or traffic lights. The desktop spec stays untouched.
+    #[cfg(target_os = "ios")]
+    ios::run();
+    #[cfg(not(target_os = "ios"))]
+    run_desktop();
+}
+
+#[cfg(not(target_os = "ios"))]
+fn run_desktop() {
     let spec = AppSpec::<State> {
         min_size: Some((520.0, 400.0)),
         on_key: Some(on_key),
