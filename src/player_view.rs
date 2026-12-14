@@ -18,10 +18,6 @@ const SMALL: TextStyle = TextStyle::new(12.5, 500.0);
 const TINY: TextStyle = TextStyle::new(11.5, 600.0);
 const TITLE: TextStyle = TextStyle::new(16.0, 650.0);
 const TIME: TextStyle = TextStyle::new(12.5, 600.0);
-/// The transcode card matches the menus' prose setting: regular-weight 13 pt text, with the
-/// title one step heavier.
-const INFO_TITLE: TextStyle = TextStyle::new(13.0, 480.0);
-const INFO_BODY: TextStyle = TextStyle::new(13.0, 440.0);
 
 /// The queue panel's width.
 const QUEUE_W: f32 = 360.0;
@@ -150,26 +146,28 @@ fn speed_pill(speed: f64, top: f32) -> El {
     notice_pill("player/speed", &label, &format!("Speed {label}"), top)
 }
 
-/// The transcode badge's hover card: a short medium-weight title, scannable bullet lines in
-/// regular muted prose type, and an optional muted tip, anchored above the seek bar.
+/// The transcode badge's hover card: the menu rows' exact type (regular weight throughout; the
+/// title is distinguished only by primary ink) and one secondary ink for every other line, on
+/// the shared popover surface at the same horizontal inset as menu rows. Anchored just above
+/// the pill, start-aligned with it.
 fn transcode_popover(d: &crate::player_api::TranscodeDetails, ui: &Ui) -> El {
     let t = &ui.t;
     let mut lines = col().w_full().gap(2.0);
     for line in &d.lines {
-        lines = lines.child(text(format!("• {line}")).font(INFO_BODY).color(white(0.62)).wrap().max_w(312.0));
+        lines = lines.child(text(format!("• {line}")).font(popover::LABEL).color(t.text_secondary).wrap().max_w(312.0));
     }
     let mut body = col().w_full().gap(5.0)
-        .child(text(d.title.clone()).font(INFO_TITLE).color(white(0.95)).wrap().max_w(312.0))
+        .child(text(d.title.clone()).font(popover::LABEL).color(popover::menu_text(t)).wrap().max_w(312.0))
         .child(lines);
     if let Some(tip) = &d.tip {
-        body = body.child(text(tip.clone()).font(INFO_BODY).color(white(0.45)).wrap().max_w(312.0));
+        body = body.child(text(tip.clone()).font(popover::LABEL).color(t.text_secondary).wrap().max_w(312.0));
     }
     let panel = popover::surface::<State>(&ui.k, t, "player/transcode-info", "Transcoding information", 340.0)
-        .child(col().w_full().px(14.0).pt(11.0).pb(12.0).child(body));
+        .child(col().w_full().mx(popover::INSET).px(popover::ROW_PX).py(10.0).child(body));
     if ui.reduced {
-        panel.anchored_fit("player/seek", Side::Top, Align::Center, 8.0).anchored_round()
+        panel.anchored_fit("player/transcode", Side::Top, Align::Start, 7.0).anchored_round()
     } else {
-        popover::place(panel, "player/seek", Side::Top, Align::Center, 8.0)
+        popover::place(panel, "player/transcode", Side::Top, Align::Start, 7.0)
     }
 }
 
