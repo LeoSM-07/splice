@@ -751,7 +751,7 @@ pub fn page_section(s: &State, ui: &Ui) -> El {
         if st.only_power { "syncs on power" } else { "syncs whenever online" });
     if let Some(m) = &s.smart.message { sub.push_str(&format!(" · {m}")); }
     if st.default_on { sub.push_str(" · on for shows you're watching"); }
-    let mut body = col().w_full().gap(8.0).padding(14.0).radius(10.0).fill(t.control_track.alpha(0.5))
+    let mut body = col().w_full().gap(8.0).padding(14.0).radius(10.0).fill(t.control_track)
         .child(head.child(el().grow(1.0))
             .child(row().gap(6.0).items_center()
                 .child(if s.smart.syncing { text("Syncing…").font(HINT).color(t.text_secondary) } else { el() })
@@ -884,9 +884,9 @@ pub fn dialog(s: &State, ui: &Ui, layer: &mut Vec<El>) {
                 return;
             };
             let mut body = col().w_full().gap(12.0);
-            body = body.child(text(format!("{} {}", plan.items.len(), if plan.items.len() == 1 { "item" } else { "items" }))
+            body = body.child(text(plan.summary())
                 .font(TextStyle::new(20.0, 650.0)).color(t.text));
-            body = body.child(text(format!("{} · {} budget · {} of {} candidates{}", dl::size(plan.total), format!("{} GB", plan.budget_gb),
+            body = body.child(text(format!("{} budget · {} of {} candidates fit{}", format!("{} GB", plan.budget_gb),
                 plan.items.len(), plan.candidates, if plan.truncated { " · budget reached" } else { "" }))
                 .font(SMALL).color(t.text_secondary).wrap());
             for (group, count, bytes) in plan.groups() {
@@ -901,7 +901,7 @@ pub fn dialog(s: &State, ui: &Ui, layer: &mut Vec<El>) {
             if plan.items.is_empty() {
                 body = body.child(text("Nothing fits in this budget. Try a larger budget.").font(SMALL).color(t.text_secondary).wrap());
             } else {
-                let mut list = col().w_full().gap(6.0).padding(10.0).radius(8.0).fill(t.control_track.alpha(0.5));
+                let mut list = col().w_full().gap(6.0).padding(10.0).radius(8.0).fill(t.control_track);
                 for it in plan.items.iter().take(8) {
                     let e = &it.entry;
                     let name = if e.kind == "Episode" { format!("{} · {}", e.series, e.title) } else { e.title.clone() };

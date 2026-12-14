@@ -733,9 +733,9 @@ fn work(session: &Session, dir: &std::path::Path, entry: Entry, stop: &AtomicBoo
     std::fs::create_dir_all(dir).map_err(|e| (e.to_string(), false))?;
     // A lower-quality download: the server transcodes to HLS; the worker joins the segments
     // into one local `.ts` file. The original-quality path below is unchanged.
-    if let (Some(height), None) = (entry.quality, &entry.file) {
+    if let Some(height) = entry.quality {
         let tr = api::transcoded_source(session, &entry.id, height).map_err(fail)?;
-        let file = format!("{}.ts", entry.id);
+        let file = entry.file.clone().filter(|f| f.ends_with(".ts")).unwrap_or_else(|| format!("{}.ts", entry.id));
         let total = entry.total.max(1);
         send(Msg::Meta { file: file.clone(), media_source_id: tr.media_source_id.clone(), total, subs: vec![] });
         return work_hls(session, dir, &entry.id, &file, &tr.url, stop, send, total);
@@ -882,7 +882,6 @@ fn work_hls(
     out.sync_all().ok();
     drop(out);
     std::fs::rename(&part, dir.join(file)).map_err(|e| (e.to_string(), false))?;
-    send(Msg::Meta { file: file.to_string(), media_source_id: String::new(), total: have, subs: vec![] });
     send(Msg::Progress { done: have, total: have, speed: 0.0 });
     if api::env_os("SPLICE_DEBUG").is_some() { eprintln!("splice: download {id} (transcoded) complete, {have} bytes"); }
     send(Msg::Finished);
