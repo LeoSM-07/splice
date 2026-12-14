@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="100 100 824 824">
+<defs>
+    <linearGradient id="slab" x1="0" y1="100" x2="0" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#2A2A2A"/>
+      <stop offset="1" stop-color="#121212"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="100" x2="0" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.16"/>
+      <stop offset="0.5" stop-color="#FFFFFF" stop-opacity="0.03"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0.06"/>
+    </linearGradient>
+    <linearGradient id="back" x1="0" y1="232" x2="0" y2="736" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#6A6A6A"/>
+      <stop offset="1" stop-color="#3E3E3E"/>
+    </linearGradient>
+    <linearGradient id="front" x1="0" y1="288" x2="0" y2="792" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#F2F2F2"/>
+      <stop offset="1" stop-color="#ABABAB"/>
+    </linearGradient>
+    <linearGradient id="edge" x1="0" y1="288" x2="0" y2="792" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.9"/>
+      <stop offset="0.25" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="play" x1="0" y1="437" x2="0" y2="643" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#5CACFF"/>
+      <stop offset="1" stop-color="#2F7FE3"/>
+    </linearGradient>
+  </defs>
+
+  
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#slab)"/>
+  <rect x="101.5" y="101.5" width="821" height="821" rx="183.5" fill="none" stroke="url(#rim)" stroke-width="3"/>
+
+  
+  <rect x="360" y="232" width="360" height="504" rx="52" fill="url(#back)"/>
+
+  
+  <rect x="304" y="288" width="360" height="504" rx="52" fill="url(#front)" stroke="#161616" stroke-width="16"/>
+  <rect x="313.5" y="297.5" width="341" height="485" rx="42.5" fill="none" stroke="url(#edge)" stroke-width="3"/>
+
+  
+  <path d="M446 455 L446 625 L566 540 Z" fill="url(#play)" stroke="url(#play)" stroke-width="36" stroke-linejoin="round"/>
+</svg>

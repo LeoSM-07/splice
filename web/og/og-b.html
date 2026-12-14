@@ -1,0 +1,220 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Splice — social card B (product card)</title>
+<style>
+{{BASE_CSS}}
+
+/* Variant B — the brand centred up top, with a cropped hint of the app window below:
+   titlebar (traffic lights, wordmark, Home / Movies / Shows pills, Search ⌘F) over the
+   #161616 panel with "Continue Watching" and abstract poster placeholders, bleeding off the
+   bottom edge. Brand stays inside the central 630 px square. */
+html, body { width: 1200px; height: 630px; }
+.card {
+  position: relative;
+  width: 1200px;
+  height: 630px;
+  background:
+    radial-gradient(560px 280px at 50% 18%, rgba(255, 255, 255, 0.045) 0%, rgba(255, 255, 255, 0) 72%),
+    var(--bg);
+}
+
+.brand {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 46px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 20px;
+  transform: translateX(-4px); /* centre the ink, not the advance box */
+}
+.brand .mark { width: 96px; height: 96px; }
+.brand .wordmark { font-size: 68px; position: relative; top: 2px; }
+.tagline {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 164px;
+  text-align: center;
+  font-size: 25px;
+}
+
+.window {
+  position: absolute;
+  left: 130px;
+  top: 208px;
+  width: 940px;
+  height: 470px;
+}
+.titlebar {
+  position: relative;
+  height: 52px;
+  display: flex;
+  align-items: center;
+  padding: 0 14px 0 20px;
+}
+.traffic { display: flex; align-items: center; gap: 8px; }
+.dot { width: 12px; height: 12px; border-radius: 50%; }
+.dot.r { background: #ff5f57; }
+.dot.y { background: #febc2e; }
+.dot.g { background: #28c840; }
+.app-name {
+  margin-left: 14px;
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--text);
+}
+.nav {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.tab {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  height: 32px;
+  padding: 0 14px;
+  border-radius: 9px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.tab svg { width: 14px; height: 14px; flex: none; }
+.tab.active { background: var(--panel); color: var(--ink); }
+.search {
+  margin-left: auto;
+  width: 162px;
+  height: 28px;
+  padding: 0 4px 0 9px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  border-radius: 7px;
+  background: var(--field);
+  border: 1px solid var(--hairline);
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.search svg { width: 13px; height: 13px; flex: none; }
+.search .placeholder { flex: 1; }
+.search .key {
+  height: 18px;
+  padding: 0 5px;
+  display: flex;
+  align-items: center;
+  border-radius: 4px;
+  background: var(--keycap);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.01em;
+}
+
+.panel {
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  top: 52px;
+  height: 460px; /* runs past the canvas bottom: the window bleeds off the edge */
+  padding: 18px 24px 0;
+  border-radius: 12px;
+  background: var(--panel);
+  border: 1px solid var(--hairline);
+}
+.section-title {
+  margin: 0;
+  font-size: 22px;
+  line-height: 28px;
+  font-weight: 600;
+  letter-spacing: -0.022em;
+  color: var(--ink);
+}
+/* 5 x 156 + 4 x 23.5 = 874 px: fills the panel's inner width exactly. */
+.row { display: flex; gap: 23.5px; margin-top: 15px; }
+.item { width: 156px; }
+.item .poster { width: 156px; height: 234px; border-radius: 9px; }
+.bone {
+  height: 10px;
+  margin-top: 12px;
+  border-radius: 5px;
+  background: var(--bone);
+}
+.bone.dim { height: 7px; margin-top: 8px; border-radius: 4px; background: var(--bone-dim); }
+</style>
+</head>
+<body>
+<main class="card">
+  <div class="brand">
+    <svg class="mark" viewBox="0 0 1024 1024" width="64" height="64" aria-hidden="true">{{LOGO}}</svg>
+    <span class="wordmark">Splice</span>
+  </div>
+  <p class="tagline">A minimal Jellyfin client</p>
+
+  <div class="window" aria-hidden="true">
+    <div class="titlebar">
+      <div class="traffic"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span></div>
+      <span class="app-name">Splice</span>
+      <div class="nav">
+        <span class="tab active">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5 12 3l9 7.5"/><path d="M5.5 9.5V20h13V9.5"/><path d="M10 20v-5.5h4V20"/></svg>
+          Home
+        </span>
+        <span class="tab">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4.5" width="18" height="15" rx="2.5"/><path d="M8 4.5v15M16 4.5v15M3 9.5h5M3 14.5h5M16 9.5h5M16 14.5h5"/></svg>
+          Movies
+        </span>
+        <span class="tab">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="6.5" width="18" height="12.5" rx="2.5"/><path d="m8 2.8 4 3.4 4-3.4"/></svg>
+          Shows
+        </span>
+      </div>
+      <div class="search">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.4 4.4"/></svg>
+        <span class="placeholder">Search</span>
+        <span class="key">⌘F</span>
+      </div>
+    </div>
+    <div class="panel">
+      <h2 class="section-title">Continue Watching</h2>
+      <div class="row">
+        <div class="item">
+          <div class="poster p1"><span class="progress" style="width:34%"></span></div>
+          <div class="bone" style="width:106px"></div>
+          <div class="bone dim" style="width:70px"></div>
+        </div>
+        <div class="item">
+          <div class="poster p2"><span class="progress" style="width:61%"></span></div>
+          <div class="bone" style="width:88px"></div>
+          <div class="bone dim" style="width:82px"></div>
+        </div>
+        <div class="item">
+          <div class="poster p3"><span class="progress" style="width:19%"></span></div>
+          <div class="bone" style="width:116px"></div>
+          <div class="bone dim" style="width:60px"></div>
+        </div>
+        <div class="item">
+          <div class="poster p4"></div>
+          <div class="bone" style="width:78px"></div>
+          <div class="bone dim" style="width:54px"></div>
+        </div>
+        <div class="item">
+          <div class="poster p5"><span class="progress" style="width:46%"></span></div>
+          <div class="bone" style="width:98px"></div>
+          <div class="bone dim" style="width:74px"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</main>
+</body>
+</html>

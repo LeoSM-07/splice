@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Splice — social card A (minimal)</title>
+<style>
+{{BASE_CSS}}
+
+/* Variant A — logo and wordmark centred on black, one quiet line underneath.
+   1200x630; the lockup and line sit inside the central 630 px square. */
+html, body { width: 1200px; height: 630px; }
+.card {
+  position: relative;
+  width: 1200px;
+  height: 630px;
+  padding-bottom: 12px; /* lift the ink to the optical centre */
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+}
+/* Barely-there lift so the black is not dead flat. */
+.card::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(640px 380px at 50% 46%, rgba(255, 255, 255, 0.05) 0%, rgba(255, 255, 255, 0.018) 45%, rgba(255, 255, 255, 0) 74%);
+}
+/* Nudged left 4 px so the ink (not the advance box) is centred on the tagline. */
+.lockup { position: relative; display: flex; align-items: center; gap: 16px; transform: translateX(-4px); }
+.lockup .mark { width: 128px; height: 128px; }
+.lockup .wordmark { font-size: 94px; position: relative; top: 2px; }
+.tagline { position: relative; margin-top: 20px; font-size: 27px; }
+</style>
+</head>
+<body>
+<main class="card">
+  <div class="lockup">
+    <svg class="mark" viewBox="0 0 1024 1024" width="128" height="128" aria-hidden="true">{{LOGO}}</svg>
+    <span class="wordmark">Splice</span>
+  </div>
+  <p class="tagline">A minimal Jellyfin client</p>
+</main>
+</body>
+</html>
