@@ -30,7 +30,7 @@ const ROW_LABEL: TextStyle = TextStyle::new(13.5, 450.0);
 const HEAD_LABEL: TextStyle = TextStyle::new(11.5, 600.0);
 const HINT_LABEL: TextStyle = TextStyle::new(11.5, 400.0);
 const POPOVER_W: f32 = 220.0;
-const LIST_MAX_H: f32 = 312.0;
+const LIST_MAX_H: f32 = 420.0;
 const GRID_MOVE: Spring = Spring::new(0.24, 0.08);
 const POPOVER_HOVER: Spring = Spring::new(0.12, 0.0);
 
@@ -63,7 +63,7 @@ impl LengthBucket {
     fn matches(self, secs: u64) -> bool {
         const M: u64 = 60;
         match self {
-            LengthBucket::Short => secs < 90 * M,
+            LengthBucket::Short => secs > 0 && secs < 90 * M,
             LengthBucket::Medium => (90 * M..=120 * M).contains(&secs),
             LengthBucket::Long => secs > 120 * M,
         }
@@ -917,8 +917,7 @@ impl Panel {
     fn hint(self) -> &'static str {
         match self {
             Panel::Watched | Panel::Sort => "Combines with the active filters",
-            Panel::Length | Panel::Quality => "Matches any selected · combines with other filters",
-            _ => "Matches any selected · combines with other filters",
+            _ => "Any selected · AND with other filters",
         }
     }
 }
@@ -1226,7 +1225,8 @@ struct PanelData {
 }
 
 fn matches_query(label: &str, q: &str) -> bool {
-    q.is_empty() || crate::fuzzy_score(label, q).is_some()
+    if q.is_empty() { return true; }
+    label.to_lowercase().contains(&q.to_lowercase())
 }
 
 fn panel_data(s: &State, lib: &Library, lf: &LibraryFilters, panel: Panel) -> PanelData {
@@ -1504,3 +1504,171 @@ pub fn poster_motion(ui: &Ui) -> Transition {
 }
 
 pub fn grid_move_motion(ui: &Ui) -> Spring { if ui.reduced { Spring::NONE } else { GRID_MOVE } }
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lf() -> LibraryFilters { LibraryFilters::default() }
+
+    #[test]
+    fn runtime_buckets_meet_at_the_edges() {
+        assert!(LengthBucket::Short.matches(89 * 60 + 59));
+        assert!(!LengthBucket::Short.matches(90 * 60));
+        assert!(LengthBucket::Medium.matches(90 * 60));
+        assert!(LengthBucket::Medium.matches(120 * 60));
+        assert!(!LengthBucket::Medium.matches(120 * 60 + 1));
+        assert!(LengthBucket::Long.matches(120 * 60 + 1));
+        assert!(!LengthBucket::Short.matches(0));
+    }
+
+    #[test]
+    fn genre_search_is_a_substring_not_a_subsequence() {
+        assert!(matches_query("Horror", "hor"));
+        assert!(matches_query("Horror", "ORR"));
+        assert!(!matches_query("History", "hor"));
+        assert!(!matches_query("Thriller", "hor"));
+        assert!(matches_query("Science Fiction", ""));
+    }
+
+    #[test]
+    fn summary_is_compact_for_single_pair_and_many() {
+        assert_eq!(summary_list(&[], "Genre"), "Genre");
+        assert_eq!(summary_list(&["Comedy".into()], "Genre"), "Comedy");
+        assert_eq!(summary_list(&["Comedy".into(), "Horror".into()], "Genre"), "Comedy, Horror");
+        assert_eq!(summary_list(&["Comedy".into(), "Drama".into(), "Horror".into()], "Genre"), "Comedy +2");
+    }
+
+    #[test]
+    fn plan_maps_filters_to_query_params_and_client_predicates() {
+        let mut f = FilterSet::default();
+        f.genres.insert("Comedy".into());
+        f.genres.insert("Horror".into());
+        f.decades.insert(2020);
+        f.decades.insert(1990);
+        f.content_ratings.insert("R".into());
+        f.min_score = Some(8);
+        f.watched = Some(WatchedState::InProgress);
+        f.favorites = true;
+        f.studios.insert("A24".into());
+        f.statuses.insert(SeriesStatus::Continuing);
+        let plan = plan_for(&f, Sort { key: SortKey::Rating, dir: SortDir::Desc });
+        assert_eq!(plan.params.genres, vec!["Comedy".to_string(), "Horror".to_string()]);
+        assert_eq!(plan.params.years, vec![1990, 1991, 1992, 1993, 1994, 1995, 1996, 1997, 1998, 1999, 2020, 2021, 2022, 2023, 2024, 2025, 2026, 2027, 2028, 2029]);
+        assert_eq!(plan.params.official_ratings, vec!["R".to_string()]);
+        assert_eq!(plan.params.min_community_rating, Some(8));
+        assert_eq!(plan.params.filters, vec!["IsResumable"]);
+        assert_eq!(plan.params.is_favorite, Some(true));
+        assert_eq!(plan.params.studios, vec!["A24".to_string()]);
+        assert_eq!(plan.params.series_status, vec!["Continuing"]);
+        assert_eq!(plan.params.sort_by, "CommunityRating");
+        assert_eq!(plan.params.sort_order, "Descending");
+        assert!(!plan.full_fetch);
+    }
+
+    #[test]
+    fn quality_maps_to_server_params_until_hdr_needs_the_index() {
+        let mut f = FilterSet::default();
+        f.qualities.insert(Quality::FourK);
+        let p = plan_for(&f, Sort::default());
+        assert_eq!(p.params.is_4k, Some(true));
+        assert!(p.client.qualities.is_empty());
+
+        f.qualities.insert(Quality::Hd);
+        let p = plan_for(&f, Sort::default());
+        assert_eq!(p.params.is_hd, Some(true));
+        assert_eq!(p.params.is_4k, None);
+        assert!(p.client.qualities.is_empty());
+
+        f.qualities.insert(Quality::Hdr);
+        let p = plan_for(&f, Sort::default());
+        assert_eq!(p.params.is_hd, None);
+        assert_eq!(p.params.is_4k, None);
+        assert_eq!(p.client.qualities, vec![Quality::FourK, Quality::Hd, Quality::Hdr]);
+        assert!(p.full_fetch);
+    }
+
+    #[test]
+    fn client_predicate_ors_lengths_and_qualities() {
+        let mut f = FilterSet::default();
+        f.lengths.insert(LengthBucket::Short);
+        f.lengths.insert(LengthBucket::Long);
+        f.qualities.insert(Quality::FourK);
+        f.qualities.insert(Quality::Hdr);
+        f.qualities.insert(Quality::Hd);
+        let p = plan_for(&f, Sort::default());
+        let hd_long = api::IndexRow { runtime: 150 * 60, height: 720, hdr: false, ..Default::default() };
+        assert!(p.client.matches(Some(&hd_long)), "long HD matches both OR groups");
+        let medium = api::IndexRow { runtime: 100 * 60, height: 720, hdr: false, ..Default::default() };
+        assert!(!p.client.matches(Some(&medium)), "90-120 is in neither selected length bucket");
+        let hdr = api::IndexRow { runtime: 70 * 60, height: 1080, hdr: true, ..Default::default() };
+        assert!(p.client.matches(Some(&hdr)), "short HDR matches length and the quality OR");
+        let sd_short = api::IndexRow { runtime: 70 * 60, height: 480, hdr: false, ..Default::default() };
+        assert!(!p.client.matches(Some(&sd_short)), "short SD matches length but no quality");
+        assert!(!p.client.matches(None));
+    }
+
+    #[test]
+    fn watched_maps_to_jellyfin_params() {
+        let mut f = FilterSet::default();
+        f.watched = Some(WatchedState::Unwatched);
+        assert_eq!(plan_for(&f, Sort::default()).params.filters, vec!["IsUnplayed"]);
+        f.watched = Some(WatchedState::Watched);
+        assert_eq!(plan_for(&f, Sort::default()).params.is_played, Some(true));
+        f.watched = None;
+        assert!(plan_for(&f, Sort::default()).params.filters.is_empty());
+        assert_eq!(plan_for(&f, Sort::default()).params.is_played, None);
+    }
+
+    #[test]
+    fn random_fetches_once_and_shuffles_stably() {
+        let lf = LibraryFilters { filter: FilterSet::default(), sort: Sort { key: SortKey::Random, dir: SortDir::Asc } };
+        let p = plan_for(&lf.filter, lf.sort);
+        assert!(p.full_fetch && p.shuffle);
+        assert_eq!(p.params.sort_by, "SortName");
+        let mut a: Vec<Item> = (0..20).map(|i| Item { id: format!("{i}"), ..Default::default() }).collect();
+        let mut b = a.clone();
+        shuffle_deterministic(&mut a, "key");
+        shuffle_deterministic(&mut b, "key");
+        assert_eq!(a.iter().map(|i| &i.id).collect::<Vec<_>>(), b.iter().map(|i| &i.id).collect::<Vec<_>>());
+        let mut original: Vec<Item> = (0..20).map(|i| Item { id: format!("{i}"), ..Default::default() }).collect();
+        original.sort_by_key(|i| i.id.clone());
+        let same = original.iter().zip(a.iter()).all(|(x, y)| x.id == y.id);
+        assert!(!same, "shuffle should actually move items");
+    }
+
+    #[test]
+    fn panel_summaries_are_compact_and_rated_ones_sort_sensibly() {
+        let mut f = FilterSet::default();
+        f.genres.insert("Comedy".into());
+        f.genres.insert("Horror".into());
+        let lf = LibraryFilters { filter: f.clone(), sort: Sort::default() };
+        assert_eq!(panel_summary(Panel::Genre, &lf).0, "Comedy, Horror");
+        f.genres.insert("Drama".into());
+        let lf = LibraryFilters { filter: f, sort: Sort::default() };
+        assert_eq!(panel_summary(Panel::Genre, &lf).0, "Comedy +2");
+        let mut r = FilterSet::default();
+        r.content_ratings.insert("R".into());
+        r.content_ratings.insert("G".into());
+        r.content_ratings.insert("PG-13".into());
+        assert_eq!(sorted_ratings(r.content_ratings.iter()), vec!["G".to_string(), "PG-13".to_string(), "R".to_string()]);
+        r.min_score = Some(8);
+        let lf = LibraryFilters { filter: r, sort: Sort::default() };
+        let (label, active, full) = panel_summary(Panel::Rating, &lf);
+        assert!(active);
+        assert_eq!(label, "8+ · G +2");
+        assert_eq!(full, "8+, G, PG-13, R");
+    }
+
+    #[test]
+    fn sort_defaults_to_title_ascending_and_labels_direction() {
+        assert!(Sort::default().is_default());
+        assert_eq!(Sort::default().summary(), "Sort: Title");
+        let desc = Sort { key: SortKey::Rating, dir: SortDir::Desc };
+        assert_eq!(desc.summary(), "Sort: Rating ↓");
+        assert_eq!(Sort { key: SortKey::Random, ..Default::default() }.summary(), "Sort: Random");
+        assert_eq!(SortKey::from_id("release-date"), Some(SortKey::ReleaseDate));
+        assert_eq!(SortDir::from_id("desc"), Some(SortDir::Desc));
+    }
+}
