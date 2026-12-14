@@ -93,6 +93,14 @@ pub struct Info {
     pub logo: Option<(String, String)>,
     /// Seconds to resume from (0 when not started).
     pub resume: f64,
+    /// The user's marks, so a detail page's menu knows which way they toggle.
+    #[serde(default)]
+    pub played: bool,
+    #[serde(default)]
+    pub favorite: bool,
+    /// Whether the server would let this user delete the item.
+    #[serde(default)]
+    pub can_delete: bool,
     #[serde(default)]
     pub poster_hash: Option<String>,
     #[serde(default)]
@@ -334,7 +342,7 @@ pub(crate) fn tag(v: &Value, id: &str, kind: &str) -> Option<(String, String)> {
 }
 
 pub fn info(s: &Session, id: &str) -> Result<Info, String> {
-    let v = get(s, &format!("/Items/{id}?userId={}&Fields=Genres,Overview,ChildCount,People", s.user_id))?;
+    let v = get(s, &format!("/Items/{id}?userId={}&Fields=Genres,Overview,ChildCount,People,CanDelete", s.user_id))?;
     let str_ = |k: &str| v[k].as_str().unwrap_or_default().to_string();
     let kind = str_("Type");
     let year = match (v["ProductionYear"].as_u64(), v["EndDate"].as_str(), v["Status"].as_str()) {
@@ -358,6 +366,9 @@ pub fn info(s: &Session, id: &str) -> Result<Info, String> {
         logo: tag(&v, id, "Logo"),
         backdrop,
         resume: ticks(&v["UserData"]["PlaybackPositionTicks"]),
+        played: v["UserData"]["Played"].as_bool().unwrap_or(false),
+        favorite: v["UserData"]["IsFavorite"].as_bool().unwrap_or(false),
+        can_delete: v["CanDelete"].as_bool().unwrap_or(false),
         poster_hash: v["ImageTags"]["Primary"].as_str().and_then(|t| blur(&v, "Primary", t)),
         backdrop_hash: v["BackdropImageTags"][0].as_str().or(v["ParentBackdropImageTags"][0].as_str()).and_then(|t| blur(&v, "Backdrop", t)),
         people: people(&v),

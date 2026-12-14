@@ -885,6 +885,9 @@ const OVERVIEW_LH: f32 = 21.0;
 const OVERVIEW_LINES: usize = 4;
 const PLAY_W: f32 = 300.0;
 const PLAY_H: f32 = 40.0;
+/// The action row's "…" button: square, the Download button's height and corner.
+const MORE_KEY: &str = "detail/more";
+const MORE_SIZE: f32 = 40.0;
 /// The season picker sits in a recessed track of the window's deep background (`Theme::bg`,
 /// what the titlebar band uses): 4 pt of it around the kit's control, with corners that follow
 /// the selected pill's (its radius plus the padding) so the roundings stay concentric.
@@ -1103,7 +1106,8 @@ fn hero(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
                 #[cfg(any(target_arch = "wasm32", target_os = "ios"))]
                 let b = None;
                 b
-            }))
+            })
+            .child(more_button(ui, info)))
         .child(overview(s, ui, d, info))
 }
 
@@ -1165,6 +1169,19 @@ fn play_button(_s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
             .on_press(move |s: &mut State| crate::playback::play(s, id.clone(), title.clone(), sub.clone(), resume)),
         None => b,
     }
+}
+
+/// The item's own actions as a dropdown: the square "…" after the last action button, in the
+/// Download button's fill, height and corner. The menu shares the cards' rows and actions, with
+/// the card-only navigation and the action row's own Play / Download left out.
+fn more_button(ui: &Ui, info: &Info) -> El {
+    let t = &ui.t;
+    let target = crate::card_menu::Target::detail(info);
+    el().key(MORE_KEY).role("button").label("More actions").help("More actions").focusable(true)
+        .size(MORE_SIZE, MORE_SIZE).center().radius(8.0)
+        .fill(t.control_off).hover_fill(t.control_track).cursor(rune::Cursor::Pointer)
+        .child(icon(&icons::MORE, 16.0).color(t.text).a11y_hidden())
+        .on_press(move |s: &mut State, tx: &mut Tx| crate::card_menu::open_button(s, target.clone(), MORE_KEY, tx))
 }
 
 /// The picked season's episodes, or — while they load — the season shown before (stale).

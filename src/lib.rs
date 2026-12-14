@@ -1049,6 +1049,7 @@ fn seed(it: &Item, id: &str) -> Info {
         year: if it.kind == "Episode" { String::new() } else { it.year.clone() },
         rating: None, score: None, runtime: None, genres: vec![], overview: String::new(),
         poster: it.image.clone(), backdrop: it.backdrop.clone(), logo: it.logo.clone(), resume: 0.0,
+        played: it.played, favorite: it.favorite, can_delete: it.can_delete,
         poster_hash: it.image_hash.clone(), backdrop_hash: it.backdrop_hash.clone(), people: vec![],
     }
 }
@@ -1974,6 +1975,16 @@ fn run_desktop() {
                 open_tab(s, Tab::Movies);
                 let f9 = match s.grids.values().next() { Some(Load::Ready(g)) => g.items.iter().find(|i| i.title == "F9").cloned(), _ => None };
                 if let Some(it) = f9 { open_item(s, &it, None); }
+            }),
+            // A movie's page, for its action row and "…" menu (the dev fixture has no F9).
+            ("detail-more", |s| {
+                scene_session(s);
+                open_tab(s, Tab::Movies);
+                let movie = match s.grids.values().next() {
+                    Some(Load::Ready(g)) => g.items.iter().find(|i| i.kind == "Movie").cloned(),
+                    _ => None,
+                };
+                if let Some(it) = movie { open_item(s, &it, None); }
             }),
             // The series of the first Next Up episode, loading for real (run with --realtime).
             ("detail-async", |s| {
