@@ -8,7 +8,18 @@ use crate::profiles::Profile;
 use crate::view;
 use crate::State;
 use rune::tok::{self, TextStyle, Theme};
-use rune::{Color, El, Icon, SurfaceFit, Transition, col, el, icon, row, text};
+use rune::{Color, El, Icon, ScrollSpec, SurfaceFit, Transition, col, el, icon, row, text};
+
+/// A page's vertical scroll viewport, keyed `key`; give it a bounded height (`h_full`, or
+/// `grow(1.0).min_h(0.0)` in a column).
+///
+/// It is a `col()` on purpose. On an `el()` (a row) the content column sits on the row's cross
+/// axis and is stretched to exactly the viewport's height; its rows overflow that box, and Rune
+/// measures a viewport's scroll range from its children's boxes, not their overflow, so the range
+/// stays 0 and a drag never scrolls. See "Rune gaps" in docs/ios.md.
+pub fn vscroll(key: impl Into<String>) -> El {
+    col().key(key.into()).w_full().scroll(ScrollSpec::default())
+}
 
 /// iOS type scale (points): a large title, a section title, body, and captions.
 pub const LARGE: TextStyle = TextStyle::new(34.0, 700.0);

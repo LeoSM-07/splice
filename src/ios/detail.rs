@@ -7,7 +7,7 @@ use super::Sheet;
 use crate::api::{Episode, Info, Item, Person};
 use crate::icons;
 use crate::{Detail, Load, State};
-use rune::{col, el, icon, row, text, El, ScrollSpec, TextStyle};
+use rune::{col, el, icon, row, text, El, TextStyle};
 
 const HERO_H: f32 = 268.0;
 const POSTER_W: f32 = 96.0;
@@ -43,7 +43,7 @@ pub fn view(s: &State, u: &ui::Frame, d: &Detail) -> El {
     body = body.child(el().h(32.0 + u.bottom));
     col().key("ios/detail").w_full().h_full().fill(u.t.bg)
         .child(col().w_full().pt(u.top).pl(u.left).pr(u.right).child(ui::nav_bar(u, &title, more)))
-        .child(el().key("ios/detail/scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(body))
+        .child(ui::vscroll("ios/detail/scroll").grow(1.0).min_h(0.0).child(body))
 }
 
 fn item(info: &Info) -> Item {
