@@ -167,6 +167,7 @@ fn watch(instance: u64) {
         if let Some(e) = snap.error.clone() { return Next::Fail(e); }
         if snap.ready && !p.begun && p.pb.is_some() {
             p.begun = true;
+            if let Some(pb) = &p.pb { pick_tracks(pb); }
             if p.resume > 1.0 { player::seek(p.resume); }
             player::play();
             return Next::Nothing;
@@ -183,6 +184,10 @@ fn watch(instance: u64) {
         if !p.started { return Next::Nothing; }
         let paused_changed = snap.paused != p.last_paused;
         let ended = snap.ended;
+        // A jump the clock can't explain is a seek (the scrubber, ±10 s, a chapter): report it
+        // at once, as the desktop does on mpv's `Seeked`.
+        let drift = (snap.time - p.snap.time).abs();
+        let seeked = drift > TICK * snap.rate.abs().max(1.0) * 2.0 + 2.0;
         // A paused player sits still; a playing one moves on (keep the last good duration).
         let duration = if snap.duration > 0.0 { snap.duration } else { p.snap.duration };
         p.snap = Snap { duration, ..snap.clone() };
@@ -192,7 +197,7 @@ fn watch(instance: u64) {
         }
         if paused_changed {
             report(p, "Playing/Progress", Some(if p.snap.paused { "pause" } else { "unpause" }));
-        } else if p.last_report.elapsed() >= REPORT_EVERY {
+        } else if seeked || p.last_report.elapsed() >= REPORT_EVERY {
             report(p, "Playing/Progress", Some("timeupdate"));
         }
         Next::Nothing
@@ -205,6 +210,25 @@ fn watch(instance: u64) {
         Some(Next::Fail(e)) => fail(&e),
         Some(Next::Ended) => { player::clear_ended(); play_on(instance); }
         _ => {}
+    }
+}
+
+/// Selects the audio and subtitles the server chose from the user's Jellyfin preferences
+/// (`DefaultAudioStreamIndex` / `DefaultSubtitleStreamIndex`), when AVFoundation has them as
+/// options: an HLS WebVTT rendition or an embedded track. Burned-in subtitles need nothing, and
+/// AVKit's own menus change either afterwards.
+fn pick_tracks(pb: &Playback) {
+    let stream = |i: Option<i64>| i.and_then(|i| pb.streams.iter().find(|s| s.index == i));
+    let audios = pb.streams.iter().filter(|s| s.kind == "Audio").count();
+    if audios > 1 && let Some(a) = stream(pb.default_audio) {
+        let ok = player::select(player::Media::Audio, a.language.as_deref(), a.title.as_deref());
+        if debug() { eprintln!("splice: audio {:?} {:?}: {ok}", a.language, a.title); }
+    }
+    if let Some(s) = stream(pb.default_subtitle)
+        && matches!(s.delivery.as_deref(), None | Some("Hls") | Some("Embed"))
+    {
+        let ok = player::select(player::Media::Subtitles, s.language.as_deref(), s.title.as_deref());
+        if debug() { eprintln!("splice: subtitles {:?} {:?}: {ok}", s.language, s.title); }
     }
 }
 

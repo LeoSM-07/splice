@@ -442,6 +442,9 @@ pub struct MediaStream {
     pub codec: Option<String>,
     /// A text subtitle (mpv's own tracks, and the ones the server can burn in).
     pub text: bool,
+    /// How the server delivers a subtitle for this playback ("Hls", "Embed", "Encode",
+    /// "External"), when it says.
+    pub delivery: Option<String>,
 }
 
 /// How to ask for an item's stream: the quality cap, where to start and the tracks known to be
@@ -470,6 +473,10 @@ pub struct Playback {
     /// The server is transcoding to HLS rather than sending the original file.
     pub transcode: bool,
     pub streams: Vec<MediaStream>,
+    /// The audio and subtitle streams the server picked from the user's preferences (Jellyfin
+    /// indices into `streams`).
+    pub default_audio: Option<i64>,
+    pub default_subtitle: Option<i64>,
 }
 
 /// Jellyfin's "no limit": high enough that Auto never caps a stream.
@@ -633,7 +640,10 @@ pub fn playback(s: &Session, item: &str, o: &StreamOpts) -> Result<Playback, Str
         title: x["Title"].as_str().filter(|t| !t.is_empty()).map(String::from),
         codec: x["Codec"].as_str().map(String::from),
         text: x["IsTextSubtitleStream"].as_bool().unwrap_or(false),
+        delivery: x["DeliveryMethod"].as_str().map(String::from),
     })).collect();
+    let pick = |k: &str| source[k].as_i64().filter(|i| *i >= 0);
+    let (default_audio, default_subtitle) = (pick("DefaultAudioStreamIndex"), pick("DefaultSubtitleStreamIndex"));
     let direct = source["SupportsDirectPlay"].as_bool().unwrap_or(false);
     let transcode_url = source["TranscodingUrl"].as_str().filter(|u| !u.is_empty())
         .map(|u| with_auth(s, absolute(s, u)));
@@ -651,7 +661,7 @@ pub fn playback(s: &Session, item: &str, o: &StreamOpts) -> Result<Playback, Str
             s.server, s.device_id, s.token.as_deref().unwrap_or_default()
         ),
     };
-    Ok(Playback { item_id: item.into(), url, media_source_id: ms, play_session_id: session, transcode, streams })
+    Ok(Playback { item_id: item.into(), url, media_source_id: ms, play_session_id: session, transcode, streams, default_audio, default_subtitle })
 }
 
 /// A server-relative transcoding URL against the server's base URL.

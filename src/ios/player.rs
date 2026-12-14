@@ -36,6 +36,8 @@ unsafe extern "C" {
     static AVMetadataCommonIdentifierTitle: &'static NSString;
     static AVMetadataIdentifieriTunesMetadataTrackSubTitle: &'static NSString;
     static AVMetadataCommonIdentifierArtwork: &'static NSString;
+    static AVMediaCharacteristicAudible: &'static NSString;
+    static AVMediaCharacteristicLegible: &'static NSString;
 }
 
 #[link(name = "AVFAudio", kind = "framework")]
@@ -412,6 +414,62 @@ unsafe fn set_metadata(item: &AnyObject, meta: &Meta) {
         let array = objc2_foundation::NSArray::from_slice(&refs);
         let _: () = msg_send![item, setExternalMetadata: &*array];
     }
+}
+
+/// An audio or subtitle choice, as AVFoundation groups them.
+#[derive(Clone, Copy, Debug)]
+pub enum Media {
+    Audio,
+    Subtitles,
+}
+
+/// Picks the item's audio or subtitle option in `language` (any ISO 639 form; "eng" matches an
+/// HLS rendition's "en"), preferring one whose name contains `title`. False when the item has no
+/// such option. Call once the item is ready: the options are loaded by then.
+pub fn select(kind: Media, language: Option<&str>, title: Option<&str>) -> bool {
+    ACTIVE.with(|a| {
+        let a = a.borrow();
+        let Some(item) = a.as_ref().and_then(|n| n.item.as_ref()) else { return false };
+        // SAFETY: main-thread AVFoundation reads on the loaded item and its asset.
+        unsafe {
+            let asset: *mut AnyObject = msg_send![&**item, asset];
+            if asset.is_null() { return false; }
+            let ch = match kind { Media::Audio => AVMediaCharacteristicAudible, Media::Subtitles => AVMediaCharacteristicLegible };
+            let group: *mut AnyObject = msg_send![asset, mediaSelectionGroupForMediaCharacteristic: ch];
+            if group.is_null() { return false; }
+            let options: *mut AnyObject = msg_send![group, options];
+            let n: usize = msg_send![options, count];
+            let want = language.map(language_code);
+            let title = title.map(str::to_lowercase);
+            let mut best: Option<(u32, *mut AnyObject)> = None;
+            for i in 0..n {
+                let opt: *mut AnyObject = msg_send![options, objectAtIndex: i];
+                let tag: *mut NSString = msg_send![opt, extendedLanguageTag];
+                let lang = if tag.is_null() { None } else { Some(language_code(&(*tag).to_string())) };
+                let name: *mut NSString = msg_send![opt, displayName];
+                let name = if name.is_null() { String::new() } else { (*name).to_string().to_lowercase() };
+                let mut score = 0;
+                if want.is_some() && lang == want { score += 2; }
+                if let Some(t) = &title && !t.is_empty() && (name.contains(t.as_str()) || t.contains(&name)) { score += 1; }
+                if score > 0 && best.is_none_or(|(b, _)| score > b) { best = Some((score, opt)); }
+            }
+            let Some((_, opt)) = best else { return false };
+            let _: () = msg_send![&**item, selectMediaOption: opt, inMediaSelectionGroup: group];
+            true
+        }
+    })
+}
+
+/// "eng", "en" and "en-US" all as "en", through `NSLocale`.
+fn language_code(s: &str) -> String {
+    let canonical = class(c"NSLocale").and_then(|cls| {
+        let input = NSString::from_str(s);
+        // SAFETY: a class method returning an autoreleased `NSString` (or nil).
+        let out: *mut NSString = unsafe { msg_send![cls, canonicalLanguageIdentifierFromString: &*input] };
+        // SAFETY: a live `NSString`.
+        (!out.is_null()).then(|| unsafe { (*out).to_string() })
+    }).unwrap_or_else(|| s.to_string());
+    canonical.split(['-', '_']).next().unwrap_or_default().to_lowercase()
 }
 
 /// Seeks to `secs`, exactly.

@@ -11,7 +11,7 @@ implementation: it answers only the routes the clients use.
 Playback: with ffmpeg on PATH, the first start generates a five-minute test clip (a seconds
 counter and a beeping tone, H.264/AAC in MP4) and an HLS copy of it with a WebVTT subtitle
 rendition, under --media (default ~/Library/Caches/splice-dev-jellyfin). Every movie and episode
-plays that clip. `PlaybackInfo` reads the client's DeviceProfile: the MP4 items direct play
+plays that clip (except The Zone of Interest, whose stream 404s). `PlaybackInfo` reads the client's DeviceProfile: the MP4 items direct play
 (`/Videos/{id}/stream[.mp4]?static=true`, with HTTP ranges); the "MKV" ones (Blade Runner 2049
 and every Andor episode) direct play only when the profile lists mkv (the desktop's mpv), and
 otherwise get a `TranscodingUrl` to the HLS copy, as a real server's remux would. Playing /
@@ -117,6 +117,8 @@ def series_item(series_id):
 
 CLIP_SECONDS = 300
 CLIP_TICKS = CLIP_SECONDS * 10_000_000
+# A file the server can't read: its stream 404s, so a client's error path can be tried.
+BROKEN_ITEMS = {"m12"}
 # Fake containers: these need a remux for AVPlayer (HLS); everything else is an MP4.
 MKV_ITEMS = {"m2"} | {e["Id"] for e in ALL_EPISODES["s3"]}
 LOCK = threading.Lock()
@@ -285,6 +287,10 @@ def playback_info(item_id, body):
         ],
     }
     if not direct:
+        # Like a real server for a user who wants subtitles: the text track rides in the HLS
+        # playlist as WebVTT.
+        source["DefaultSubtitleStreamIndex"] = 2
+        source["MediaStreams"][2]["DeliveryMethod"] = "Hls"
         source["TranscodingUrl"] = (f"/videos/{item_id}/master.m3u8?MediaSourceId={item_id}"
                                     f"&PlaySessionId={session}&VideoCodec=h264&AudioCodec=aac&api_key=dev-token")
         source["TranscodingSubProtocol"] = "hls"
@@ -366,8 +372,12 @@ class Handler(BaseHTTPRequestHandler):
         the playlists, segments and subtitles beside it). False when `path` isn't one."""
         if not MEDIA:
             return False
-        if re.match(r"^/videos/[^/]+/stream(\.\w+)?$", path, re.I):
+        m = re.match(r"^/videos/([^/]+)/stream(\.\w+)?$", path, re.I)
+        if m:
             print(f"stream {path} range={self.headers.get('Range')}", flush=True)
+            if m.group(1) in BROKEN_ITEMS:
+                self.send_json({}, 404)
+                return True
             self.send_file(os.path.join(MEDIA, "clip.mp4"), "video/mp4", head)
             return True
         m = re.match(r"^/videos/([^/]+)/([\w.]+)$", path, re.I)
