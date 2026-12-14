@@ -405,23 +405,11 @@ fn close_notices(s: &mut State, tx: &mut Tx) {
     tx.focus_when_shown("settings/about/notices", false);
 }
 
-/// The third-party notices dialog, drawn into the window's overlay layer. It uses the shared
-/// popover surface (flat #242424, ring and soft elevation) and a dimmed backdrop.
+/// The third-party notices dialog, drawn into the window's overlay layer.
 pub fn dialog(s: &State, ui: &Ui, layer: &mut Vec<El>) {
     if !s.settings.notices { return; }
     let t = &ui.t;
-    let w = 920.0f32.min((ui.w - 48.0).max(320.0));
-    let max_h = (ui.h * 0.7).max(240.0);
-    let close = el().key("settings/notices/close").role("button").label("Close").help("Close (Esc)").focusable(true)
-        .size(28.0, 28.0).center().radius(7.0).hover_fill(t.control_off).cursor(rune::Cursor::Pointer)
-        .on_press(close_notices)
-        .child(text("×").font(TextStyle::new(20.0, 400.0)).color(t.text_secondary));
-    let head = row().w_full().px(24.0).pt(20.0).pb(14.0).gap(16.0).items_start()
-        .child(col().gap(4.0).grow(1.0).shrink().min_w(0.0)
-            .child(text("Third-party notices").font(TextStyle::new(15.0, 500.0)).color(t.text))
-            .child(text("Splice includes the following open source software.").font(TextStyle::new(12.0, 400.0)).color(t.text_secondary)))
-        .child(close);
-    let mut body = col().w_full().px(24.0).pt(16.0).pb(20.0).gap(24.0);
+    let mut body = col().w_full().gap(24.0);
     for section in crate::notices::sections() {
         let mut group = col().w_full().gap(12.0)
             .child(text(section.title).font(TextStyle::new(13.0, 500.0)).color(t.text));
@@ -440,17 +428,16 @@ pub fn dialog(s: &State, ui: &Ui, layer: &mut Vec<El>) {
         }
         body = body.child(group);
     }
-    let body = body.max_h((max_h - 130.0).max(160.0)).scroll(ScrollSpec::default());
-    let surface = popover::surface::<State>(&ui.k, t, "settings/notices", "Third-party notices", w)
-        .max_h(max_h).focusable(true).on_escape(close_notices)
-        .child(head)
-        .child(el().w_full().h(1.0).fill(t.separator))
-        .child(body);
-    layer.push(el().key("settings/notices/backdrop").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .fill(Color::srgb(0).alpha(0.45))
-        .on_press(|s: &mut State, tx: &mut Tx| close_notices(s, tx))
-        .on_escape(close_notices)
-        .child(row().w_full().h_full().center().child(surface)));
+    layer.push(crate::dialog_modal::build(ui, crate::dialog_modal::Modal {
+        key: "settings/notices",
+        title: "Third-party notices".into(),
+        subtitle: Some("Splice includes the following open source software.".into()),
+        width: 920.0,
+        max_height: ui.h * 0.7,
+        body,
+        footer: None,
+        on_close: close_notices,
+    }));
 }
 
 // ── Playback ────────────────────────────────────────────────────────────────────────

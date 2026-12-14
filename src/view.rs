@@ -222,7 +222,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     crate::settings::dialog(s, &ui, &mut layer);
     // The "What's new" sheet is the last layer: it opens by itself after an update, and nothing
     // should draw over it.
-    crate::changelog::dialog(s, &ui.k, &mut layer);
+    crate::changelog::dialog(s, &ui, &mut layer);
     for e in layer { root = root.child(e); }
     root
 }

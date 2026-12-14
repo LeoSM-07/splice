@@ -7,9 +7,12 @@
 //! first; a fresh install only records the running version, so a first launch stays quiet. The
 //! palette's "What's New…" reopens every release without touching what was recorded.
 
+use crate::dialog_modal::{self, Modal};
+use crate::view::Ui;
 use crate::State;
-use rune::{El, el, row, text};
-use rune_kit_core::{Button, ButtonVariant, Dialog, Kit};
+use rune::tok::TextStyle;
+use rune::{El, Tx, col, el, row, text};
+use rune_kit_core::{Button, ButtonVariant};
 
 /// The changelog, embedded at build time. The parser understands exactly what this file does:
 /// `## X.Y.Z` headings (a date after the version is shown, no date is fine) and `- ` bullets.
@@ -135,52 +138,54 @@ pub fn dismiss(s: &mut State) {
     mark_seen(current());
 }
 
-/// The sheet itself: the app's dialog surface (the same one the delete confirmations use), with
-/// a version heading per release and its bullets. Scrolls when the notes run long; Continue and
-/// Escape close it, Return takes the focused Continue.
-pub fn dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
+fn close_sheet(s: &mut State, _: &mut Tx) { dismiss(s); }
+
+/// The sheet itself: the shared modal chrome with a version heading per release and its
+/// bullets. Scrolls when the notes run long; Continue is the footer action (Return activates
+/// it), and Escape, the backdrop, × and Continue all close it and record the running version.
+pub fn dialog(s: &State, ui: &Ui, layer: &mut Vec<El>) {
     let Some(open) = &s.whats_new else { return };
+    let t = &ui.t;
     let newest = open.sections.first().map(|s| s.version.as_str()).unwrap_or(current());
-    // Children go straight into the dialog's body: its scroll viewport wraps them in a padded
-    // column itself, so spacing is per-element (a nested column would not size its content).
-    let mut children: Vec<El> = Vec::new();
+    let mut content = col().w_full();
     // A dev build says which branch and commit it is, right above the notes.
     if crate::edition::DEV {
-        children.push(text(crate::edition::build_line()).font(DATE).color(k.c.text_faint).mb(14.0));
+        content = content.child(text(crate::edition::build_line()).font(DATE).color(t.text_secondary).mb(16.0));
     }
     for (i, section) in open.sections.iter().enumerate() {
-        if i > 0 { children.push(el().w_full().h(1.0).fill(k.c.border_muted).mt(18.0).mb(18.0)); }
+        if i > 0 { content = content.child(el().w_full().h(1.0).fill(t.separator).mt(18.0).mb(18.0)); }
         let mut head = row().w_full().gap(8.0).items_center().mb(8.0)
-            .child(text(section.version.as_str()).font(HEADING).color(k.c.text_base));
+            .child(text(section.version.as_str()).font(HEADING).color(t.text));
         if let Some(date) = &section.date {
-            head = head.child(text(date.as_str()).font(DATE).color(k.c.text_faint));
+            head = head.child(text(date.as_str()).font(DATE).color(t.text_secondary));
         }
-        children.push(head);
+        content = content.child(head);
         for item in &section.items {
-            children.push(row().w_full().gap(9.0).items_start().mb(6.0)
-                .child(text("•").font(BULLET).color(k.c.text_muted))
-                .child(text(item.as_str()).font(BULLET).color(k.c.text_base).wrap().grow(1.0).shrink().min_w(0.0)));
+            content = content.child(row().w_full().gap(9.0).items_start().mb(6.0)
+                .child(text("•").font(BULLET).color(t.text_secondary))
+                .child(text(item.as_str()).font(BULLET).color(t.text).wrap().grow(1.0).shrink().min_w(0.0)));
         }
     }
     let action = Button::new("Continue").variant(ButtonVariant::Submit)
         .press_on_return(true)
         .on_press(|s: &mut State| dismiss(s))
-        .build(k).key("whats-new/continue").autofocus();
-    let mut sheet = Dialog::new("whats-new/dialog", format!("What's new in {} {newest}", crate::edition::DISPLAY_NAME))
-        .open(true)
-        .width(520.0)
-        .fit()
-        .body_padded(true)
-        .body_scrollable(true)
-        .footer(row().child(action))
-        .on_close(|s: &mut State| dismiss(s));
-    for child in children { sheet = sheet.child(child); }
-    sheet.build(k, layer);
+        .build(&ui.k).key("whats-new/continue").autofocus()
+        .on_escape(close_sheet);
+    layer.push(dialog_modal::build(ui, Modal {
+        key: "whats-new/dialog",
+        title: format!("What's new in {} {newest}", crate::edition::DISPLAY_NAME),
+        subtitle: None,
+        width: 560.0,
+        max_height: ui.h * 0.75,
+        body: content,
+        footer: Some(action),
+        on_close: close_sheet,
+    }));
 }
 
-const HEADING: rune::TextStyle = rune::TextStyle::new(15.0, 650.0);
-const DATE: rune::TextStyle = rune::TextStyle::new(12.5, 400.0);
-const BULLET: rune::TextStyle = rune::TextStyle::new(13.5, 400.0);
+const HEADING: TextStyle = TextStyle::new(14.0, 500.0);
+const DATE: TextStyle = TextStyle::new(12.0, 400.0);
+const BULLET: TextStyle = TextStyle::new(13.0, 400.0);
 
 #[cfg(test)]
 mod tests {
