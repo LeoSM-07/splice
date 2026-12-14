@@ -102,6 +102,7 @@ pub fn player(s: &State, p: &Playing, lead: f32, ui: &Ui) -> El {
     let mut root = row().key("player").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(black(1.0))
         .motion(Spring::new(0.3, 0.0)).child(stage);
     if !p.queue.is_empty() { root = root.child(queue_panel(p, ui.accent())); }
+    if crate::trickplay::has_chapters(s) { root = root.child(crate::trickplay::chapters_panel(s, p, ui.accent())); }
     root
 }
 
@@ -190,6 +191,11 @@ fn bottom_bar(s: &State, p: &Playing) -> El {
         .child(round("player/mute", vol_icon, if p.snap.muted { "Unmute" } else { "Mute" }, 22.0)
             .on_press(|s: &mut State| pb::toggle_mute(s)))
         .child(volume.mr(6.0));
+    if crate::trickplay::has_chapters(s) {
+        right = right.child(round("player/chapters", &ic::CHAPTERS, if p.chapters_open { "Hide Chapters" } else { "Chapters" }, 22.0)
+            .fill(if p.chapters_open { white(0.16) } else { black(0.0) })
+            .on_press(|s: &mut State, tx: &mut Tx| pb::toggle_chapters(s, tx)));
+    }
     if !p.queue.is_empty() {
         right = right.child(round("player/queue", &ic::QUEUE, if p.queue_open { "Hide Queue" } else { "Queue" }, 22.0)
             .fill(if p.queue_open { white(0.16) } else { black(0.0) })
@@ -235,44 +241,15 @@ fn seek_bar(s: &State, p: &Playing) -> El {
             pb::drag_seek(s, d.x, d.w, d.phase == Phase::Up, d.cancelled());
         });
     // Chapter marks.
-    if let Some(m) = &p.meta && dur > 0.0 {
-        for (at, _) in m.chapters.iter().filter(|c| c.0 > 0.5) {
-            let x = (at / dur).clamp(0.0, 1.0) as f32;
+    if crate::labs::enabled(s, crate::labs::Lab::Trickplay) {
+        for x in crate::trickplay::chapter_marks(p) {
             bar = bar.child(el().absolute_frac(x, 0.5).w(2.0).h(thick).offset(-1.0, -thick / 2.0).fill(black(0.55)).inert());
         }
     }
     if let Some((x, w)) = p.drag.or(p.hover) && dur > 0.0 {
-        bar = bar.child(scrub_tip(s, p, x, w));
+        bar = bar.child(crate::trickplay::scrub_tip(s, p, x, w));
     }
     bar
-}
-
-fn scrub_tip(s: &State, p: &Playing, x: f32, w: f32) -> El {
-    let secs = (x / w.max(1.0)).clamp(0.0, 1.0) as f64 * p.snap.duration;
-    let mut tip = col().items_center().gap(6.0);
-    let mut width = 120.0;
-    if let Some(thumb) = trickplay_thumb(s, p, secs) { width = 176.0; tip = tip.child(thumb); }
-    let mut label = col().items_center().gap(1.0).px(8.0).py(4.0).radius(6.0).fill(black(0.82)).max_w(width)
-        .child(text(clock(secs)).font(TIME).color(white(1.0)));
-    if let Some(ch) = p.chapter_at(secs) { label = label.child(text(ch).font(TINY).color(white(0.75)).truncate()); }
-    tip = tip.child(label);
-    let left = (x - width / 2.0).clamp(-12.0, (w - width + 12.0).max(-12.0));
-    col().key("player/scrub-tip").w(width).pin(Some(left), None, None, Some(24.0)).items_center().inert().child(tip)
-}
-
-/// The trickplay tile at `secs`, cut out of its sheet: the sheet drawn whole, offset, inside a
-/// clip the size of one tile.
-fn trickplay_thumb(s: &State, p: &Playing, secs: f64) -> Option<El> {
-    let tp = p.meta.as_ref()?.trickplay.as_ref()?;
-    let url = pb::sheet_url(s, secs)?;
-    let img = s.images.get(&url).filter(|i| i.is_ready())?;
-    let (sheet, c, r) = tp.locate(secs);
-    let tw = 176.0f32;
-    let th = tw * tp.height as f32 / tp.width as f32;
-    let sheet_w = tw * tp.cols as f32;
-    let sheet_h = th * tp.rows_in(sheet) as f32;
-    Some(el().w(tw).h(th).radius(6.0).clip_rounded(6.0).fill(black(1.0))
-        .child(el().absolute(-(c as f32) * tw, -(r as f32) * th).w(sheet_w).h(sheet_h).pixels_fit(img.pixels(), SurfaceFit::Fill)))
 }
 
 // ── Queue ────────────────────────────────────────────────────────────────────────────
