@@ -23,7 +23,9 @@ cargo run -- --realtime --script flow.json --snap out.png --at 5   # real async 
 
 Toolchain: Rust (via rustup; Rune pins 1.99.x upstream, stable 1.100 works).
 
-Releases and the in-app updater: [docs/updates.md](docs/updates.md).
+Releases and the in-app updater: [docs/updates.md](docs/updates.md). User-facing changes go in
+[CHANGELOG.md](CHANGELOG.md), which the app embeds for its "What's new" sheet and the release job
+uses as the GitHub release body.
 
 Splice (Web) MVP (browse + sign-in, no video yet): [docs/web-mvp.md](docs/web-mvp.md) —
 build with `scripts/web-build.sh`.
