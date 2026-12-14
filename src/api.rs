@@ -477,12 +477,87 @@ const NO_BITRATE_LIMIT: u64 = 1_000_000_000;
 
 /// What mpv plays itself, so the original file goes straight through (`DirectPlay`). A superset
 /// of the common cases: an unlisted codec here would make Auto transcode a file mpv plays fine.
+#[cfg(not(target_os = "ios"))]
 const DIRECT_CONTAINERS: &str = "mkv,mp4,m4v,mov,ts,m2ts,webm,avi,flv,wmv,mpg,mpeg,ogv,3gp";
+#[cfg(not(target_os = "ios"))]
 const DIRECT_VIDEO: &str = "h264,hevc,av1,vp8,vp9,mpeg1video,mpeg2video,mpeg4,vc1,wmv2,wmv3,h263";
+#[cfg(not(target_os = "ios"))]
 const DIRECT_AUDIO: &str = "aac,ac3,eac3,dts,truehd,mlp,flac,alac,mp1,mp2,mp3,opus,vorbis,pcm,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le";
+
+/// The device profile for iOS's AVPlayer, which plays far less than mpv: MP4/MOV with
+/// H.264/HEVC and AAC/AC-3/E-AC-3/ALAC/FLAC/MP3 go straight through, and everything else (MKV,
+/// AVI, DTS, TrueHD, VC-1…) becomes HLS in fragmented MP4. The server copies whichever streams
+/// already fit (a remux, `AllowVideoStreamCopy`) and encodes the rest; H.264 is listed first so a
+/// re-encode lands in H.264, which every server can encode. Text subtitles come as WebVTT
+/// renditions in the HLS playlist (AVKit's subtitle menu); bitmap ones are burned in.
+#[cfg(target_os = "ios")]
+fn device_profile(o: &StreamOpts) -> Value {
+    let cap = if o.max_bitrate == 0 { NO_BITRATE_LIMIT } else { o.max_bitrate };
+    let mut codecs = vec![
+        // AVFoundation decodes 8-bit H.264 only (no Hi10P).
+        json!({
+            "Type": "Video",
+            "Codec": "h264",
+            "Conditions": [
+                { "Condition": "LessThanEqual", "Property": "VideoBitDepth", "Value": "8", "IsRequired": false },
+                { "Condition": "LessThanEqual", "Property": "VideoLevel", "Value": "52", "IsRequired": false }
+            ]
+        }),
+        // HEVC in MP4 must be tagged `hvc1` (or Dolby Vision's `dvh1`) for AVFoundation; a
+        // `hev1` file is remuxed by the server rather than played as is.
+        json!({
+            "Type": "Video",
+            "Codec": "hevc",
+            "Conditions": [
+                { "Condition": "EqualsAny", "Property": "VideoCodecTag", "Value": "hvc1|dvh1", "IsRequired": false },
+                { "Condition": "LessThanEqual", "Property": "VideoBitDepth", "Value": "10", "IsRequired": false }
+            ]
+        }),
+    ];
+    if let Some(height) = o.max_height {
+        let width = (height * 16 / 9 + 1) & !1;
+        for c in &mut codecs {
+            if let Some(list) = c["Conditions"].as_array_mut() {
+                list.push(json!({ "Condition": "LessThanEqual", "Property": "Width", "Value": width.to_string(), "IsRequired": false }));
+                list.push(json!({ "Condition": "LessThanEqual", "Property": "Height", "Value": height.to_string(), "IsRequired": false }));
+            }
+        }
+    }
+    json!({
+        "Name": crate::APP_NAME,
+        "MaxStreamingBitrate": cap,
+        "MaxStaticBitrate": cap,
+        "MusicStreamingTranscodingBitrate": 384_000,
+        "MaxStaticMusicBitrate": cap,
+        "DirectPlayProfiles": [{
+            "Container": "mp4,m4v,mov",
+            "Type": "Video",
+            "VideoCodec": "h264,hevc",
+            "AudioCodec": "aac,ac3,eac3,alac,flac,mp3"
+        }],
+        "TranscodingProfiles": [{
+            "Container": "mp4",
+            "Type": "Video",
+            "VideoCodec": "h264,hevc",
+            "AudioCodec": "aac,ac3,eac3",
+            "Protocol": "hls",
+            "Context": "Streaming",
+            "MaxAudioChannels": "6",
+            "MinSegments": 2,
+            "BreakOnNonKeyFrames": true
+        }],
+        "ContainerProfiles": [],
+        "CodecProfiles": codecs,
+        "SubtitleProfiles": [
+            { "Format": "vtt", "Method": "Hls" },
+            { "Format": "mov_text", "Method": "Embed" }
+        ]
+    })
+}
 
 /// The device profile a native Jellyfin client would send: mpv direct plays nearly everything,
 /// and the server transcodes to HLS (h264/aac stereo) only when a quality cap needs it.
+#[cfg(not(target_os = "ios"))]
 fn device_profile(o: &StreamOpts) -> Value {
     let cap = if o.max_bitrate == 0 { NO_BITRATE_LIMIT } else { o.max_bitrate };
     let mut profile = json!({
@@ -563,11 +638,16 @@ pub fn playback(s: &Session, item: &str, o: &StreamOpts) -> Result<Playback, Str
     let transcode_url = source["TranscodingUrl"].as_str().filter(|u| !u.is_empty())
         .map(|u| with_auth(s, absolute(s, u)));
     let transcode = !direct && transcode_url.is_some();
+    // AVFoundation goes by the URL's extension as well as the MIME type: name the MP4 family.
+    #[cfg(target_os = "ios")]
+    let stream = if source["Container"].as_str().is_some_and(|c| c.split(',').any(|c| c == "m4v")) { "stream.m4v" } else { "stream.mp4" };
+    #[cfg(not(target_os = "ios"))]
+    let stream = "stream";
     let url = match transcode_url {
         Some(u) if transcode => u,
         // Direct play, or a server with transcoding off: the original as is.
         _ => format!(
-            "{}/Videos/{item}/stream?static=true&mediaSourceId={ms}&PlaySessionId={session}&DeviceId={}&api_key={}",
+            "{}/Videos/{item}/{stream}?static=true&mediaSourceId={ms}&PlaySessionId={session}&DeviceId={}&api_key={}",
             s.server, s.device_id, s.token.as_deref().unwrap_or_default()
         ),
     };

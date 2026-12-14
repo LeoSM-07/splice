@@ -33,7 +33,11 @@ pub enum Kind {
     /// It answers again: the full app is back.
     Online,
     /// A feature the web build doesn't ship yet was pressed.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     NoVideo,
+    /// The iOS player couldn't start or stopped on an error.
+    #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+    PlayFailed,
 }
 
 impl Kind {
@@ -41,19 +45,15 @@ impl Kind {
         match self {
             Kind::Offline => "You're offline",
             Kind::Online => "Back online",
-            Kind::NoVideo => {
-                #[cfg(target_os = "ios")]
-                { "Video playback isn't available on iOS yet" }
-                #[cfg(not(target_os = "ios"))]
-                { "Video playback isn't available in the web build yet" }
-            }
+            Kind::NoVideo => "Video playback isn't available in the web build yet",
+            Kind::PlayFailed => "This video couldn't be played",
         }
     }
     pub(crate) fn glyph(self) -> &'static Icon {
         match self {
             Kind::Offline => &icons::OFFLINE,
             Kind::Online => &CIRCLE_CHECK,
-            Kind::NoVideo => &icons::PLAY,
+            Kind::NoVideo | Kind::PlayFailed => &icons::PLAY,
         }
     }
     /// The glyph's ink alone: a reconnect wears the online green, a drop the app's danger red.
@@ -63,6 +63,7 @@ impl Kind {
             Kind::Offline => ui.danger(),
             Kind::Online => crate::view::online_green(),
             Kind::NoVideo => ui.t.text_secondary,
+            Kind::PlayFailed => ui.danger(),
         }
     }
 }
@@ -117,9 +118,13 @@ pub fn restored(s: &mut State) {
 /// Signing out: no notice survives into the next profile.
 pub fn clear(s: &mut State) { s.toast = Notices::default(); }
 
-/// The web and iOS builds pressed a feature they don't ship yet.
-#[cfg(any(target_arch = "wasm32", target_os = "ios"))]
+/// The web build pressed a feature it doesn't ship yet.
+#[cfg(target_arch = "wasm32")]
 pub fn no_video(s: &mut State) { s.toast.show(Kind::NoVideo); }
+
+/// The iOS player couldn't play an item (the reason is logged).
+#[cfg(target_os = "ios")]
+pub fn play_failed(s: &mut State) { s.toast.show(Kind::PlayFailed); }
 
 
 /// Runs on every `poll`: show a settled drop, retire an expired notice, and ask for a wake at

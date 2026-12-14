@@ -6,12 +6,13 @@
 //! phone-sized poster grids, and bottom sheets where the desktop uses popovers. The API, cache,
 //! profiles, servers and search pipeline are the shared modules; only the UI is forked here.
 //!
-//! No video and no downloads: `playback_web.rs` (the "not available" stub) is compiled for iOS
-//! too, so every Play press shows a notice, and the macOS download modules are not built here.
+//! Video plays in the system player (`player.rs`, AVKit) driven by `playback_ios.rs`. There are
+//! no downloads: the macOS download modules are not built here.
 
 mod account;
 mod browse;
 mod detail;
+pub mod player;
 mod sheet;
 mod setup;
 mod ui;
@@ -251,7 +252,7 @@ fn debug_start(s: &mut State) {
         "account" => { s.ios.tab = Tab::Profile; s.ios.sheet = Some(Sheet::Account); }
         "servers" => { s.ios.tab = Tab::Profile; crate::servers::open_manage(s); }
         "add-server" => { s.ios.tab = Tab::Profile; crate::servers::open_manage(s); s.ios.sheet = Some(Sheet::AddServer); }
-        "notice" => crate::toast::no_video(s),
+        "notice" => crate::toast::play_failed(s),
         "who" => s.screen = Screen::Profiles,
         "actions" => {
             let tab = BrowseTab::Shows;
@@ -269,6 +270,24 @@ fn debug_start(s: &mut State) {
                         _ => None,
                     }).unwrap_or_else(|| crate::card_menu::Target::item(&item_from_info(info)));
                     s.ios.sheet = Some(Sheet::Actions(target));
+                }
+            }
+        }
+        // `play:<movie or series id>`: open its page and press Play/Resume, as a tap would.
+        // `SPLICE_IOS_SEEK` / `SPLICE_IOS_CLOSE_AFTER` (see `playback_ios.rs`) drive it further.
+        id if id.starts_with("play:") => {
+            let id = &id["play:".len()..];
+            for (tab, ios_tab) in [(BrowseTab::Movies, Tab::Movies), (BrowseTab::Shows, Tab::Shows)] {
+                s.ios.tab = ios_tab;
+                crate::open_tab(s, tab);
+                let item = s.grids.values().find_map(|g| match g {
+                    Load::Ready(g) => g.items.iter().find(|i| i.id == id).cloned(),
+                    _ => None,
+                });
+                if let Some(it) = item {
+                    open_detail(s, &it);
+                    detail::press_play(s);
+                    break;
                 }
             }
         }
@@ -363,7 +382,7 @@ fn main(s: &State, u: &ui::Frame) -> El {
 fn toast(s: &State, u: &ui::Frame) -> Option<El> {
     let t = s.toast.current.as_ref()?;
     let color = match t.kind {
-        crate::toast::Kind::Offline => u.danger(),
+        crate::toast::Kind::Offline | crate::toast::Kind::PlayFailed => u.danger(),
         crate::toast::Kind::Online => u.online(),
         _ => u.t.text_secondary,
     };

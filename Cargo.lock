@@ -3825,9 +3825,12 @@ version = "0.3.0"
 dependencies = [
  "base64",
  "blake3",
+ "block2 0.6.2",
  "blurhash",
  "js-sys",
  "notify",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
  "ring",
  "rune",
  "rune-kit-core",
