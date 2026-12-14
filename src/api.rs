@@ -364,9 +364,17 @@ const FIELDS: &str = "Fields=PrimaryImageAspectRatio,CanDelete&EnableImageTypes=
 
 pub fn home(s: &Session) -> Result<Vec<(String, Vec<Item>)>, String> {
     let u = &s.user_id;
+    let watching = items(&get(s, &format!("/UserItems/Resume?userId={u}&Limit=24&MediaTypes=Video&{FIELDS}"))?);
+    // `enableResumable=false` is what jellyfin-web's Home row sends: without it the server's
+    // next-up episode for a show is the one in progress, so it shows in both rows.
+    let mut next = items(&get(s, &format!(
+        "/Shows/NextUp?userId={u}&Limit=24&enableResumable=false&enableRewatching=false&{FIELDS}"
+    ))?);
+    // A safety net for servers that ignore the flag: no item in both rows.
+    next.retain(|n| !watching.iter().any(|w| w.id == n.id));
     Ok(vec![
-        ("Continue Watching".into(), items(&get(s, &format!("/UserItems/Resume?userId={u}&Limit=24&MediaTypes=Video&{FIELDS}"))?)),
-        ("Next Up".into(), items(&get(s, &format!("/Shows/NextUp?userId={u}&Limit=24&{FIELDS}"))?)),
+        ("Continue Watching".into(), watching),
+        ("Next Up".into(), next),
         ("Recently Added".into(), items(&get(s, &format!("/Items/Latest?userId={u}&Limit=24&{FIELDS}"))?)),
     ])
 }
