@@ -512,9 +512,9 @@ fn nav_search_popover(s: &State, ui: &Ui) -> El {
         search_note(ui, &n.search, has_items, &term, "nav-search", s.offline)
     };
     let dim = n.search.waiting && n.search.hits.is_some() && !has_items;
-    // Surface inset (3) + top pad (3) + header pad (8) + glyph offset (2) matches the 16 pt
+    // Surface inset (2) + top pad (4) + header pad (8) + glyph offset (2) matches the 16 pt
     // left inset (6 + 10), and later group headers sit 6 pt further down to keep the same gap.
-    let rows = result_rows(s, ui, &results, n.sel, "nav-search", crate::nav_hover, crate::nav_pick, dim, note, 3.0, 6.0);
+    let rows = result_rows(s, ui, &results, n.sel, "nav-search", crate::nav_hover, crate::nav_pick, dim, note, 4.0, 6.0);
 
     let field = nav_narrow().then(|| {
         row().key("nav-search/field").w_full().px(10.0).py(8.0).gap(8.0).items_center()

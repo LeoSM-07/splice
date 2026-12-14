@@ -16,31 +16,38 @@ use rune::{Align, Color, El, Icon, Key, KeyEvent, Shadow, Side, Spring, SpringPa
 use rune_kit_core::Kit;
 use rune_kit_core::glyphs::{CHECK, CHEVRON_RIGHT};
 
-/// From the surface's edge to a row's highlight, and the panel's padding above the first row,
-/// below the last and around separators (opencode's menus are tight).
-pub const INSET: f32 = 3.0;
-pub const ROW_R: f32 = 6.0;
-/// A row's height: about 1.9× the label's line height, opencode's compact rows.
-pub const ROW_H: f32 = 30.0;
+/// From the surface's edge to a row's highlight, and the panel's padding above the first row and
+/// below the last (opencode's `menu-v2`: 2 pt inset, 28 pt rows, 4 pt row corners, 6 pt surface
+/// corners, 12 pt before the label and 6 pt after the row's end).
+pub const INSET: f32 = 2.0;
+pub const ROW_R: f32 = 4.0;
+pub const ROW_H: f32 = 28.0;
 /// The surface's corner radius (a row's is `SURFACE_R - INSET`, concentric).
-pub const SURFACE_R: f32 = 10.0;
-/// A row's side padding, between its highlight and its icon/label.
+pub const SURFACE_R: f32 = 6.0;
+/// A row's leading and trailing padding, between its highlight and its icon/label.
 pub const ROW_PX: f32 = 12.0;
+pub const ROW_PR: f32 = 6.0;
+/// A separator block's height: a 1 pt hairline with 4 pt above and below.
+pub const SEP_H: f32 = 9.0;
 /// The gap between a row's icon, label and trailing mark; and the icon sizes.
-const GAP: f32 = 9.0;
-const GLYPH: f32 = 15.0;
-const CHECK_W: f32 = 14.0;
-const CHEVRON_W: f32 = 12.0;
+const GAP: f32 = 8.0;
+const GLYPH: f32 = 16.0;
+const CHECK_W: f32 = 16.0;
+const CHEVRON_W: f32 = 16.0;
 /// The widest a menu grows to fit its longest row before labels truncate.
 const MAX_W: f32 = 360.0;
-/// opencode's row type: 13 / 440 on a 16 pt line, with a slight negative tracking.
-const LABEL: TextStyle = TextStyle::new(13.0, 440.0).lh(16.0).tracking(-0.04);
+/// OpenCode's row type: 13 pt Inter on a 16 pt line with slight negative tracking. Splice's
+/// static Inter faces only offer 400/500/600, so 440 selects Medium and reads heavier; Regular
+/// at 12.8 matches OpenCode's sampled cap height (19 px at 2x) and advance widths (e.g. "Rename"
+/// 95 px) closely.
+const LABEL: TextStyle = TextStyle::new(12.8, 400.0).lh(16.0).tracking(-0.04);
 
 fn is_dark(t: &Theme) -> bool { t.bg.to_oklab()[0] < 0.5 }
 
-/// opencode's menu palette: a #242424 panel in dark, white in light, with its hover and
+/// opencode's menu palette: a #242424 panel in dark, white in light, with its text, hover and
 /// separator tokens. Kept local to the menus so the rest of the app's theme is free.
 pub fn menu_bg(t: &Theme) -> Color { if is_dark(t) { Color::srgb(0x242424) } else { Color::srgb(0xffffff) } }
+pub fn menu_text(t: &Theme) -> Color { if is_dark(t) { Color::srgb(0xfafafa) } else { Color::srgb(0x161616) } }
 pub fn hover_bg(t: &Theme) -> Color {
     if is_dark(t) { Color::WHITE.alpha(0.10) } else { Color::BLACK.alpha(0.04) }
 }
@@ -48,43 +55,36 @@ pub fn sep_color(t: &Theme) -> Color {
     if is_dark(t) { Color::WHITE.alpha(0.08) } else { Color::BLACK.alpha(0.08) }
 }
 
-/// The menu surface's edge: a crisp 1 pt inner ring (white 12% in dark, black 10% in light).
-/// Drawn as a real border rather than a half-point shadow ring so it is always at least one
-/// device pixel at 1x and 2x.
-pub fn menu_border(t: &Theme) -> Color {
-    if is_dark(t) { Color::WHITE.alpha(0.12) } else { Color::BLACK.alpha(0.10) }
-}
-
-/// The menu surface's floating elevation in our own theme tokens: two soft dark drops (a far
-/// lift and a tighter near drop), a crisp contact drop to seat it on the page, and a 1 pt inset
-/// top highlight (white 7% in dark). Light mode uses faint black drops and a hairline inset.
+/// The menu surface's floating elevation, OpenCode's `--v2-elevation-floating` tokens: two soft
+/// dark drops (far lift and near drop), a half-point ring and, in dark only, a half-point top
+/// highlight. No full border: the ring is sub-pixel and reads as a faint top edge, sides barely
+/// there, and the drops drawing after it dim the sides and bottom further, as in OpenCode.
 pub fn menu_elevation(t: &Theme) -> [Shadow; 4] {
     let drop = |y: f32, blur: f32, color: Color| Shadow { y, blur, color, ..Shadow::default() };
     if is_dark(t) {
         [
-            drop(8.0, 16.0, Color::BLACK.alpha(0.32)),
+            drop(8.0, 16.0, Color::BLACK.alpha(0.30)),
             drop(4.0, 8.0, Color::BLACK.alpha(0.30)),
-            drop(1.0, 2.0, Color::BLACK.alpha(0.35)),
-            Shadow { inset: true, y: 1.0, color: Color::WHITE.alpha(0.07), ..Shadow::default() },
+            Shadow { spread: 0.5, color: Color::WHITE.alpha(0.16), ..Shadow::default() },
+            Shadow { y: -0.5, color: Color::WHITE.alpha(0.06), ..Shadow::default() },
         ]
     } else {
         [
-            drop(8.0, 16.0, Color::BLACK.alpha(0.05)),
-            drop(4.0, 8.0, Color::BLACK.alpha(0.09)),
-            drop(1.0, 2.0, Color::BLACK.alpha(0.08)),
-            Shadow { inset: true, y: 1.0, color: Color::BLACK.alpha(0.02), ..Shadow::default() },
+            drop(8.0, 16.0, Color::BLACK.alpha(0.04)),
+            drop(4.0, 8.0, Color::BLACK.alpha(0.08)),
+            Shadow { spread: 0.5, color: Color::BLACK.alpha(0.12), ..Shadow::default() },
+            Shadow::default(),
         ]
     }
 }
 
-/// The surface: a panel with opencode's floating elevation, a 1 pt inner ring, a top highlight
-/// and a 10 pt corner. No self clip: Rune clips outer shadows to `clip_rounded`, so the rounded
-/// fill stays unclipped (its rows are inset and need no clip).
-/// Rows carry their own inset (`line`), so the group separators can run the full width. Presses
-/// on its own empty space stop here, so they don't reach the scrim under it.
+/// The surface: OpenCode's #242424 panel with its floating elevation and 6 pt corners. No self
+/// clip: Rune clips outer shadows to `clip_rounded`, so the rounded fill stays unclipped (its
+/// rows are inset and need no clip). Rows carry their own inset (`line`), so the separators can
+/// run the full width. Presses on its own empty space stop here, so they don't reach the scrim.
 pub fn surface<S: 'static>(k: &Kit, t: &Theme, key: &str, label: &str, w: f32) -> El {
     let e = col().key(key.to_owned()).role("menu").label(label.to_owned()).w(w).pt(INSET).pb(INSET)
-        .radius(SURFACE_R).fill(menu_bg(t)).border(1.0, menu_border(t))
+        .radius(SURFACE_R).fill(menu_bg(t))
         .on_press(|_: &mut S| {});
     k.elevate(e, &menu_elevation(t))
 }
@@ -94,7 +94,7 @@ pub fn surface<S: 'static>(k: &Kit, t: &Theme, key: &str, label: &str, w: f32) -
 /// advances never trigger a needless truncation.
 pub fn fit_width(rows: &[Item], min: f32) -> f32 {
     let w = rows.iter().map(|item| {
-        let mut row = 2.0 * INSET + 2.0 * ROW_PX;
+        let mut row = 2.0 * INSET + ROW_PX + ROW_PR;
         if item.glyph.is_some() { row += GLYPH + GAP; }
         row += rune::text::measure(&item.label, &[], LABEL, None).0;
         if item.checked { row += GAP + CHECK_W; }
@@ -199,10 +199,10 @@ pub fn line<S: 'static>(
     danger: Option<Color>,
     pick: impl Fn(&mut S, &mut Tx) + 'static,
 ) -> El {
-    let ink = danger.unwrap_or(t.text);
+    let ink = danger.unwrap_or(menu_text(t));
     // Inset from the panel edge (`mx`) so the highlight's rounding sits inside the surface's;
     // the row stretches to the remaining width in the menu's column.
-    let mut r = row().key(key).role("menuitem").label(line.label.to_owned()).h(ROW_H).mx(INSET).px(ROW_PX).gap(GAP).items_center()
+    let mut r = row().key(key).role("menuitem").label(line.label.to_owned()).h(ROW_H).mx(INSET).pl(ROW_PX).pr(ROW_PR).gap(GAP).items_center()
         .radius(ROW_R).fill(if lit { hover_bg(t) } else { Color::TRANSPARENT })
         .hover_fill(hover_bg(t))
         .transition(Transition::none())
@@ -281,9 +281,9 @@ impl Menu {
     pub fn instant(mut self) -> Self { self.animate = false; self }
 }
 
-/// A full-width hairline between groups, with the inset's room around it.
+/// A full-width hairline between groups, with 4 pt of room above and below.
 pub fn divider(t: &Theme) -> El {
-    el().w_full().py(INSET).child(rune::hairline(sep_color(t)).w_full())
+    el().w_full().py(4.0).child(rune::hairline(sep_color(t)).w_full())
 }
 
 /// What a key asks an open popover to do.

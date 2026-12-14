@@ -98,7 +98,7 @@ fn panels(menu: &Menu) -> Vec<&[Item]> {
 /// A panel's height: its rows and the hairlines between groups, inside the surface's inset.
 fn height(rows: &[Item]) -> f32 {
     let breaks = rows.windows(2).filter(|w| w[0].group != w[1].group).count();
-    popover::INSET * 2.0 + rows.len() as f32 * popover::ROW_H + breaks as f32 * (popover::INSET * 2.0 + 1.0)
+    popover::INSET * 2.0 + rows.len() as f32 * popover::ROW_H + breaks as f32 * popover::SEP_H
 }
 
 enum Act { Step(i64), Open(usize), Back, Choose, Close }
@@ -231,7 +231,7 @@ pub fn render(s: &State, ui: &Ui, layer: &mut Vec<El>) {
         let mut body = col().w_full();
         for (i, item) in rows.iter().enumerate() {
             if i > 0 && rows[i - 1].group != item.group { body = body.child(popover::divider(t)); }
-            let ink = if item.danger { ui.danger() } else { t.text };
+            let ink = if item.danger { ui.danger() } else { popover::menu_text(t) };
             let has_sub = !item.submenu.is_empty();
             let id = item.id.clone();
             let key = format!("menu/{p}/row/{i}");

@@ -146,7 +146,7 @@ fn items(t: &Target, place: Place, downloading: Vec<popover::Item>) -> Vec<popov
 pub fn open(s: &mut State, t: Target, place: Place, press: PointerPress, tx: &mut Tx) {
     let rows = items(&t, place, download_rows(s, &t));
     if rows.is_empty() { return; }
-    let menu = popover::Menu::new("Menu", 256.0, popover::Anchor::Point(Vec2::new(press.x, press.y)), rows).instant();
+    let menu = popover::Menu::new("Menu", 160.0, popover::Anchor::Point(Vec2::new(press.x, press.y)), rows).instant();
     crate::menu::open(s, menu, crate::menu::Action::Card(t), tx);
 }
 
