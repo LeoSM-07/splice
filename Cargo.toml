@@ -36,6 +36,12 @@ winit = { git = "https://github.com/anomalyco/rune", rev = "d81a070ccbb97d435277
 sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "d81a070ccbb97d4352779c2a7dce3fdb587ee5d2" }
 parley_engine = { git = "https://github.com/anomalyco/rune", rev = "d81a070ccbb97d4352779c2a7dce3fdb587ee5d2" }
 
+# Line tables keep backtraces useful for `cargo run` without shipping full DWARF, which is most of
+# a dev build dir and a large part of what the linker has to write.
+[profile.dev]
+debug = "line-tables-only"
+
+# The hot-reload profile cares about rebuild latency first: no debug info at all.
 [profile.rune-hot]
 inherits = "dev"
 debug = 0
