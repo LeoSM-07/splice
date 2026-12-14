@@ -1,8 +1,14 @@
-# Splice
+<p align="center">
+  <img src="macos/AppIcon-1024.png" width="144" height="144" alt="Splice app icon">
+</p>
+
+<h1 align="center">Splice</h1>
+
+<p align="center">A minimal Jellyfin client</p>
 
 Splice ships as three editions: Desktop, Mobile and Web. This repository is Splice (Desktop).
 Splice for macOS, built with [Rune](https://github.com/anomalyco/rune), a Rust-native UI framework,
-is a minimal Jellyfin browser.
+is a minimal Jellyfin client.
 
 - Server setup (`/System/Info/Public`), sign in (`/Users/AuthenticateByName`), sign out.
 - Home (Continue Watching, Next Up, Recently Added), Movies and Shows poster grids with paging.
