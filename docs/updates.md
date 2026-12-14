@@ -1,10 +1,10 @@
 # Updates for Splice (Desktop)
 
 How the app should keep itself current from GitHub Releases, what the neighbouring apps do, and
-what this branch implements. The spike is deliberately the check half of the updater: it fetches
-and authenticates a signed manifest, compares versions, and reports the answer in the ⌘K palette.
-Download, signature checks on the bundle, the in-place swap, relaunch, and rollback are specified
-here and left for the next change.
+what this branch implements. The updater fetches and authenticates a signed manifest, compares
+versions, downloads the archive, checks its size and SHA-256, verifies the unpacked bundle's code
+signature, stages it beside the install, and replaces the running `.app` from a small detached
+helper that relaunches it. Rollback/install-on-quit remain design notes below.
 
 ## Recommendation in one page
 
@@ -20,15 +20,16 @@ here and left for the next change.
   Gatekeeper (`spctl`) assessment, and its bundle id/version must match the manifest. This is
   defence in depth: a compromised GitHub account can replace assets but still cannot mint an
   update that runs.
-- **Check**: 10 s (jittered) after launch, every 6 h on stable / 1 h on beta, on focus if the last
-  check is stale, and manually from **⌘K → Check for Updates…**. Downloads happen in the
-  background; installing is a user action ("Restart to Update"), or on quit if the person opted
-  into "Install updates on quit". Nothing reboots under a playing video or a running download.
-- **Apply**: download to a private cache on the same volume, verify, stage, and replace the bundle
-  with `renamex_np(RENAME_SWAP)` when the install directory is writable (normally `~/Applications`,
-  and `/Applications` for an admin user). A read-only, translocated, or otherwise unownable copy
-  (e.g. launched from `~/Downloads`) opens the notarized DMG instead. The previous bundle is kept
-  until the new build writes a "last good launch" marker.
+- **Check**: manually from **⌘K → Check for Updates…** today; the launch/periodic/focus schedule
+  below is still design. Picking the row checks, downloads and installs in one pass, then
+  relaunches ("Restarting…"). Nothing reboots under a playing video or a running download: that
+  case stages the update and leaves a "Restart to update" row. Install-on-quit is not implemented.
+- **Apply**: download to a private cache, verify, stage a dot-named bundle beside the install when
+  that directory is writable (normally `~/Applications`, and `/Applications` for an admin user),
+  then have a detached helper move the old bundle aside, move the new one in, and `open -n` it.
+  A read-only, translocated, or otherwise unownable copy (e.g. launched from `~/Downloads` or a
+  mounted DMG) is refused with a message saying to move the app to Applications. The helper
+  removes the old bundle after the relaunch, and restores it if the swap or launch fails.
 - **Not now**: binary deltas, a Sparkle framework dependency, a self-hosted release service, and a
   universal binary. The app is arm64 today because Homebrew's libmpv and its dependency tree are
   arm64; a "universal" zip would contain an arm64-only mpv. Ship per-arch (`macos-arm64` now,
@@ -308,18 +309,21 @@ If any step fails, remove the staging directory, keep the running app, and surfa
 
 ### Relaunch, prompts, and rollback
 
-- **Prompt**: a small in-app banner/toast ("Splice 0.2.0 is ready — Restart"), the palette row
-  ("0.2.0 available"), and release notes. "Later" keeps the staged update for the next launch;
-  "Restart" swaps and relaunches. Install-on-quit is a setting, off by default.
-- **While busy**: defer the restart while the player is open or a download is writing. The update
-  stays staged; the banner says it will install on quit.
-- **Relaunch**: after the swap, spawn the new executable with a marker argument (or `open -n` the
-  new bundle), wait for it to create a "launched" marker, then exit the old process. If the new
-  process fails before the marker, the helper/next launch restores `Splice.app.previous`.
-- **Rollback**: keep the previous bundle and a `last-good.json` (version/build/commit + timestamp)
-  in Application Support. On startup, if the running build matches a failed/staged marker, offer
-  "Revert to <previous>". A launch agent or a tiny helper is the only way to recover from a build
-  that crashes before it can read the marker; that is a deliberate v2 item. At the release level,
+- **Prompt**: the palette row is the prompt and the progress display. It shows `Downloading… · n%`
+  and then either `Restarting…` (the automatic path) or `Restart to update` (the deferred path,
+  picked by the person to restart). Install-on-quit is still a setting, off by default.
+- **While busy**: defer the restart while the player is open or a download is queued/writing. The
+  verified update stays staged beside the app and the row says "Restart to update"; picking it is
+  the explicit confirmation. A normal quit leaves the staged app for the next attempt, which
+  fetches and stages again.
+- **Relaunch**: the app starts `scripts/install-update.sh` (written to its cache) with its pid and
+  exits after a short "Restarting…" frame. The helper waits for the pid to disappear, moves the
+  old `.app` aside, moves the verified bundle in, clears quarantine, `open -n`s it, then removes
+  the old copy. If `open` fails, the helper puts the old bundle back and reopens it.
+- **Rollback**: the helper restores a failed swap/launch; the current build does not yet write a
+  `last-good.json` or offer "Revert to <previous>" on startup. A launch agent or helper with a
+  marker is still the only way to recover from a build that crashes before it can run any app
+  code; that is a deliberate v2 item. At the release level,
   rollback is: yank/delete the bad release, publish a new signed `latest.json` pointing at the
   previous version with a **higher** version number (clients only move forward), or set
   `rollout.percent` to 0 and tell affected users to reinstall. Keep the previous 2–3 releases'
@@ -459,21 +463,45 @@ The last hash must equal the manifest's `sha256`, and the download's byte length
   the real pipeline should carry a `SHA256SUMS` digest as a job output and verify every file before
   signing, as Hex/OpenCode do.
 
-## The spike in this branch
+## The updater in this branch
 
 Files:
 
 - `src/update.rs` — config from env/`Info.plist`, `Version` parsing/ordering, `latest.json` schema,
   HTTPS/file fetch with caps, detached Ed25519 verification (`ring`), target selection, asset
-  validation, and the worker that folds the answer into `Updates`.
-- `src/main.rs` — `mod update`, `State::updates`, `Row::enabled`, `Pick::CheckUpdates`, the
+  validation, the download/verify/stage worker, the install-location checks, and the palette's
+  state machine (`Checking`, `Downloading`, `Ready`, `Restarting`, `Failed`).
+- `scripts/install-update.sh` — the detached helper embedded in the binary. It waits for the app's
+  pid to exit, moves the old `.app` aside, moves the verified bundle in, clears quarantine,
+  `open -n`s it, and removes the old copy; any failure restores the old bundle.
+- `src/lib.rs` — `mod update`, `State::updates`, `Row::enabled`, `Pick::CheckUpdates`, the
   "Check for Updates…" row, and a pick that keeps the palette open so its row can show
-  `Checking…`, `Up to date`, `<version> available`, or `Couldn't check`.
+  `Checking…`, a download percentage, `Restart to update`, `Restarting…`, or the failure text.
+- `src/downloads.rs` — `Downloads::working()`, so an install waits while a download is queued or
+  writing.
 - `src/view.rs` — a disabled palette row dims and does not hover/pick.
 - `Cargo.toml` — direct `base64` and `ring` (both already in the dependency graph).
 - `build.rs` — bakes `SPLICE_GIT_COMMIT` for `cargo run`; a bundled app reads `SpliceGitCommit`.
 - `scripts/bundle-macos.sh` — version/build env, update metadata, Developer ID signing path.
 - `.github/workflows/release.yml` — the skeleton above.
+
+The flow when the palette row is picked:
+
+1. Fetch and verify `latest.json` + `.sig`, compare versions, pick this Mac's target.
+2. Refuse early (with a message naming the fix) if the app is translocated or on `/Volumes`, or if
+   a write probe in the install folder fails.
+3. Stream the archive to `~/Library/Caches/Splice/Updates/<version>-<build>/update.zip`, hashing
+   as it goes, with a hard cap at the manifest's size; mismatch fails closed.
+4. `ditto -x -k` it, require exactly the expected `<Bundle>.app` at the root, then check its
+   `CFBundleIdentifier`, `CFBundleShortVersionString`/`CFBundleVersion`, executable,
+   `codesign --verify --deep --strict`, TeamIdentifier equality with the running app, and
+   `spctl` when the running app is Developer ID signed. Ad-hoc builds are compared to ad-hoc
+   builds rather than relaxed by name.
+5. Move the verified bundle to `.<Bundle>.app.update` beside the install (rename on the same
+   volume, `ditto` across volumes), clear `com.apple.quarantine`, then either restart immediately
+   or, if a video is playing or a download is writing, show "Restart to update" and wait.
+6. Write the helper to the cache, start it detached, show "Restarting…" for ~0.65 s, and exit;
+   the helper swaps and relaunches. A failed swap or launch restores the old app.
 
 Configuration:
 
@@ -493,6 +521,12 @@ cargo run
 The signature asset is fetched from `<feed>.sig`; it may be base64 (with or without padding) or
 hex. `SPLICE_UPDATE_CHANNEL` defaults to `stable`. In a release, the same values come from
 `SpliceUpdateFeed`, `SpliceUpdatePublicKey`, and `SpliceUpdateChannel` in `Info.plist`.
+`SPLICE_UPDATE_CACHE` overrides the staging/helper cache for a local smoke test.
+
+A `file://` feed accepts a `file://` archive only, so a local test can serve a signed manifest and
+a zipped build from disk. The updater refuses to swap a bundle that does not pass the checks
+above; for a local ad-hoc build the check is "valid ad-hoc signature, same (absent) team", which
+is how the swap was exercised against two scratch bundles.
 
 Checks run:
 
@@ -505,8 +539,16 @@ Tests cover semver ordering (including pre-releases), the RFC 8032 Ed25519 vecto
 selection/validation, and a fixture manifest signed with an OpenSSL-generated key (including a
 tampered-bytes rejection). `a_published_feed_verifies` is a network-gated end-to-end check: point
 `SPLICE_UPDATE_TEST_FEED` and `SPLICE_UPDATE_TEST_PUBKEY` at a real release and it fetches
-`latest.json` + `.sig` and runs the same `ring` verification the app does. The spike does not download an archive, verify a bundle, swap, relaunch,
-or persist a rollout bucket; those are the next steps.
+`latest.json` + `.sig` and runs the same `ring` verification the app does.
+
+The download/verify/swap path was smoke-tested locally without a release: two ad-hoc-signed
+scratch bundles (`0.2.0` and `0.3.0`), a `file://` feed signed with a throwaway Ed25519 key, and
+an old bundle launched in a scratch `Applications` folder. The updater downloaded the zipped
+archive, verified it, staged it beside the old bundle, the old process exited, the helper swapped
+the bundles and opened the new one, and the installed `Info.plist` read `0.3.0` with the old copy
+removed. The helper was also run by itself against scratch bundles. Rollout bucketing, install on
+quit, and automatic rollback after a bad launch (beyond the helper restoring a failed swap) are
+still design notes below.
 
 ## Risks and open questions
 

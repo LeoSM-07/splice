@@ -13,20 +13,32 @@
 //! `SpliceUpdateFeed` in `Info.plist`), plus `SPLICE_UPDATE_PUBKEY`/`SpliceUpdatePublicKey`.
 //! `SPLICE_UPDATE_CHANNEL` (default `stable`) must match the manifest's channel.
 //!
-//! This module is the check half of the updater: fetch, verify, compare, and say what is newer.
-//! Downloading, verifying the bundle's code signature, staging beside the install, swapping with
-//! `renamex_np(RENAME_SWAP)`, relaunching, and rolling back are described in `docs/updates.md`.
+//! The updater: fetch, verify, compare, download, verify the downloaded bundle, stage it beside
+//! the install, then swap and relaunch from a small detached helper (`scripts/install-update.sh`)
+//! once this process exits. Every step before the swap fails closed and leaves the running app
+//! untouched; a read-only or translocated copy is refused with a message that says where to move
+//! the app.
+//!
+//! The feed is checked by [`check`], which the palette's "Check for Updates…" row calls. When a
+//! newer release is offered it is downloaded and staged in one go. If nothing is playing and no
+//! download is writing, the app replaces itself and relaunches; otherwise the staged update waits
+//! and the palette row offers "Restart to update".
 
 use base64::Engine as _;
-use ring::signature;
+use ring::{digest, signature};
 use serde::Deserialize;
 use std::collections::BTreeMap;
-use std::io::Read;
-use std::path::PathBuf;
-use std::time::Duration;
+use std::fs;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::State;
 use rune::Tx;
+
+/// The detached swap-and-relaunch helper, written to the cache and run with `/bin/sh`.
+const HELPER: &str = include_str!("../scripts/install-update.sh");
 
 /// The app this feed serves; a manifest for anything else is refused.
 const APP_ID: &str = "app.splice.desktop";
@@ -84,13 +96,29 @@ pub enum Check {
     Checking,
     Current(String),
     Available(Update),
+    Downloading { version: String, done: u64, total: u64 },
+    /// Downloaded, verified and staged beside the install, waiting for a safe moment to restart.
+    Ready(String),
+    /// The helper is running and this process is about to exit.
+    Restarting(String),
     Failed(String),
 }
 
-/// The palette's update row and the last check, kept across commits.
+/// A verified update, moved next to the running bundle and ready to swap in.
+#[derive(Clone, Debug)]
+pub struct Staged {
+    pub version: String,
+    /// The verified `.app` in the running bundle's directory (a dot-name beside the install).
+    pub new_app: PathBuf,
+    /// The `.app` it replaces.
+    pub target: PathBuf,
+}
+
+/// The palette's update row, the last check, and a staged update kept across commits.
 #[derive(Default)]
 pub struct Updates {
     pub state: Check,
+    staged: Option<Staged>,
 }
 
 impl Updates {
@@ -101,8 +129,19 @@ impl Updates {
             Check::Checking => "Checking…".into(),
             Check::Current(v) => format!("Up to date · {v}"),
             Check::Available(u) => format!("{} available", u.version),
-            Check::Failed(_) => "Couldn't check".into(),
+            Check::Downloading { version, done, total } => {
+                if *total == 0 { return format!("Downloading {version}…"); }
+                format!("Downloading {version} · {}%", (done * 100 / total).min(100))
+            }
+            Check::Ready(v) => format!("Restart to update · {v}"),
+            Check::Restarting(_) => "Restarting…".into(),
+            Check::Failed(e) => format!("Update failed · {e}"),
         }
+    }
+
+    /// A check, download or restart is under way: the row does nothing until it lands.
+    pub fn working(&self) -> bool {
+        matches!(self.state, Check::Checking | Check::Downloading { .. } | Check::Restarting(_))
     }
 
     /// The full failure, for the row's tooltip (there is none yet) and the next UI that wants it.
@@ -161,19 +200,27 @@ pub fn running() -> Running {
     }
 }
 
+/// The running `.app`, when the executable lives in `Foo.app/Contents/MacOS/`.
+fn running_bundle() -> Option<PathBuf> {
+    let exe = fs::canonicalize(std::env::current_exe().ok()?).ok()?;
+    let macos = exe.parent()?;
+    let contents = macos.parent()?;
+    let bundle = contents.parent()?;
+    (macos.file_name()? == "MacOS" && contents.file_name()? == "Contents" && bundle.extension()? == "app")
+        .then(|| bundle.to_path_buf())
+}
+
 /// `.../Splice.app/Contents/Info.plist` for the running executable, when there is one.
 fn bundle_plist() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let contents = exe.parent()?.parent()?;
-    (contents.file_name()? == "Contents")
-        .then(|| contents.join("Info.plist"))
-        .filter(|p| p.is_file())
+    Some(running_bundle()?.join("Contents/Info.plist")).filter(|p| p.is_file())
 }
 
 /// A string from the bundle's XML `Info.plist`. The file is generated by the bundle script and
 /// holds only flat strings, so this stays a small lookup rather than a plist dependency.
-fn plist_string(key: &str) -> Option<String> {
-    let text = std::fs::read_to_string(bundle_plist()?).ok()?;
+fn plist_string(key: &str) -> Option<String> { plist_at(&bundle_plist()?, key) }
+
+fn plist_at(plist: &Path, key: &str) -> Option<String> {
+    let text = fs::read_to_string(plist).ok()?;
     let marker = format!("<key>{key}</key>");
     let at = text.find(&marker)? + marker.len();
     let rest = text[at..].trim_start();
@@ -425,26 +472,28 @@ fn decode_key(text: &str) -> Option<[u8; 32]> {
     bytes.try_into().ok()
 }
 
-// ── The palette's check ──────────────────────────────────────────────────────────────
+// ── The palette's check, download and install ───────────────────────────────────────
 
-/// Starts a check on a thread and folds its answer into the palette's row. Safe to call with
-/// nothing configured: the row is disabled, and this stays a no-op.
+/// Starts a check on a thread. A newer release is downloaded, verified and installed in the same
+/// pass; when it is ready the app relaunches unless something is playing or downloading. Picking
+/// the row again while an update is staged restarts into it. With nothing configured this is a
+/// no-op: the row is disabled.
 pub fn check(s: &mut State, tx: &mut Tx) {
     let Ok(config) = config() else { return };
-    if matches!(s.updates.state, Check::Checking) { return; }
+    // A verified update stays staged across a failed helper start: picking the row again retries
+    // the install instead of downloading the archive a second time.
+    if s.updates.staged.is_some() { restart(s, tx); return; }
+    if s.updates.working() { return; }
     let Some(handle) = s.handle.clone() else {
         // Headless scenes never open the palette; running inline keeps that path deterministic.
         s.updates.state = settled(check_feed(&config));
         return;
     };
+    s.updates.staged = None;
     s.updates.state = Check::Checking;
     tx.animated();
     let started = std::thread::Builder::new().name("update-check".into()).spawn(move || {
-        let state = settled(check_feed(&config));
-        handle.update(move |s, tx| {
-            s.updates.state = state;
-            tx.animated();
-        });
+        work(&config, handle);
     });
     if started.is_err() { s.updates.state = Check::Failed("couldn't start the check".into()); }
 }
@@ -455,6 +504,342 @@ fn settled(result: Result<Outcome, String>) -> Check {
         Ok(Outcome::Available(u)) => Check::Available(u),
         Err(e) => Check::Failed(e),
     }
+}
+
+/// The check thread: compare, download, verify, stage, then hand the answer to the UI.
+fn work(config: &Config, handle: rune::AppHandle<State>) {
+    let update = match check_feed(config) {
+        Ok(Outcome::Current(v)) => return post(&handle, Check::Current(v)),
+        Ok(Outcome::Available(u)) => u,
+        Err(e) => return post(&handle, Check::Failed(e)),
+    };
+    // Refuse a read-only/untranslocated copy before spending bandwidth on the archive.
+    let target = match install_target() {
+        Ok(t) => t,
+        Err(e) => return post(&handle, Check::Failed(e)),
+    };
+    let version = update.version.clone();
+    let total = update.target.size;
+    post(&handle, Check::Downloading { version: version.clone(), done: 0, total });
+
+    let progress_handle = handle.clone();
+    let progress_version = version.clone();
+    let mut last = Instant::now() - Duration::from_secs(1);
+    let staged = download_stage(&update, &target, |done, total| {
+        // Four updates a second at most: enough for a progress line, no more repaints than that.
+        if last.elapsed() < Duration::from_millis(250) && done < total { return; }
+        last = Instant::now();
+        let (h, v) = (progress_handle.clone(), progress_version.clone());
+        h.update(move |s, tx| {
+            if matches!(&s.updates.state, Check::Downloading { version, .. } if version == &v) {
+                s.updates.state = Check::Downloading { version: v, done, total };
+                tx.animated();
+            }
+        });
+    });
+    match staged {
+        Ok(staged) => {
+            let version = staged.version.clone();
+            handle.update(move |s, tx| {
+                s.updates.staged = Some(staged);
+                // Never restart under a playing video or a writing download: keep it staged and
+                // let the row offer "Restart to update".
+                if s.playing.is_some() || s.dl.working() {
+                    s.updates.state = Check::Ready(version);
+                    tx.animated();
+                } else {
+                    restart(s, tx);
+                }
+            });
+        }
+        Err(e) => post(&handle, Check::Failed(e)),
+    }
+}
+
+fn post(handle: &rune::AppHandle<State>, state: Check) {
+    handle.update(move |s, tx| {
+        s.updates.state = state;
+        tx.animated();
+    });
+}
+
+/// Swaps in the staged bundle and quits, so the helper can replace this `.app` and open it. The
+/// "Restarting…" row is given a moment to draw before the process exits.
+fn restart(s: &mut State, tx: &mut Tx) {
+    let Some(staged) = s.updates.staged.clone() else { return };
+    let version = staged.version.clone();
+    match spawn_helper(&staged) {
+        Ok(()) => {
+            s.updates.state = Check::Restarting(version);
+            tx.animated();
+            std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_millis(650));
+                std::process::exit(0);
+            });
+        }
+        Err(e) => {
+            s.updates.state = Check::Failed(format!("couldn't start the install ({e})"));
+            tx.animated();
+        }
+    }
+}
+
+/// Where a verified update may be installed, or why this copy cannot update itself.
+fn install_target() -> Result<PathBuf, String> {
+    let bundle = running_bundle()
+        .ok_or("updates only apply to the app bundle; this development build can't replace itself")?;
+    if bundle.to_string_lossy().contains("/AppTranslocation/") {
+        return Err("Splice is running from a temporary read-only copy; move Splice to Applications to enable updates".into());
+    }
+    if bundle.starts_with("/Volumes") {
+        return Err("Splice is running from a disk image or another volume; move it to Applications to enable updates".into());
+    }
+    let parent = bundle.parent().ok_or("the app has no install folder")?;
+    // A probe is the only honest test: ownership, ACLs and read-only volumes all matter.
+    let probe = parent.join(format!(".splice-write-test-{}", std::process::id()));
+    match fs::OpenOptions::new().write(true).create_new(true).open(&probe) {
+        Ok(file) => { drop(file); let _ = fs::remove_file(&probe); }
+        Err(e) => {
+            let hint = if parent == Path::new("/Applications") {
+                "move Splice to ~/Applications to enable updates"
+            } else {
+                "move it to ~/Applications or /Applications to enable updates"
+            };
+            return Err(format!("Splice can't replace itself in {} ({e}); {hint}", parent.display()));
+        }
+    }
+    Ok(bundle)
+}
+
+// ── Download, unpack, verify, stage ─────────────────────────────────────────────────
+
+fn cache_root() -> PathBuf {
+    if let Some(dir) = std::env::var_os("SPLICE_UPDATE_CACHE") { return PathBuf::from(dir); }
+    PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+        .join("Library/Caches/Splice/Updates")
+}
+
+/// A manifest string made safe for a path component (the version can carry an arbitrary
+/// pre-release tail; the server never chooses a filename).
+fn safe_name(text: &str) -> String {
+    let safe: String = text.chars()
+        .map(|c| if c.is_ascii_alphanumeric() || "-._".contains(c) { c } else { '_' })
+        .take(64)
+        .collect();
+    if safe.is_empty() { "update".into() } else { safe }
+}
+
+/// Downloads the archive, checks its size and SHA-256, unpacks it, verifies the bundle, and moves
+/// it beside the running app. Nothing here touches the running bundle; on any failure the
+/// attempt's cache directory is removed and the old app stays exactly as it was.
+fn download_stage(
+    update: &Update,
+    target: &Path,
+    mut progress: impl FnMut(u64, u64),
+) -> Result<Staged, String> {
+    let dir = cache_root().join(format!("{}-{}", safe_name(&update.version), safe_name(&update.build)));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).map_err(|e| format!("couldn't create the update folder ({e})"))?;
+    let zip = dir.join("update.zip");
+    let name = target.file_name().ok_or("the app has no bundle name")?;
+    let unpacked = dir.join("unpacked");
+    let bundle = unpacked.join(name);
+
+    let result = (|| {
+        download_archive(&update.target, &zip, &mut progress)?;
+        unpack(&zip, &unpacked, &bundle)?;
+        verify(&bundle, update, target)?;
+        let new_app = prepare(&bundle, target)?;
+        Ok(Staged { version: update.version.clone(), new_app, target: target.to_path_buf() })
+    })();
+    let _ = fs::remove_dir_all(&dir);
+    result
+}
+
+fn download_archive(asset: &Target, to: &Path, progress: &mut impl FnMut(u64, u64)) -> Result<(), String> {
+    let mut hasher = digest::Context::new(&digest::SHA256);
+    let mut written = 0u64;
+    let mut out = fs::File::create(to).map_err(|e| format!("couldn't create the update download ({e})"))?;
+    let mut buf = [0u8; 64 * 1024];
+
+    if let Some(path) = asset.url.strip_prefix("file://") {
+        let mut file = fs::File::open(path).map_err(|e| format!("couldn't read the update archive ({e})"))?;
+        loop {
+            let n = file.read(&mut buf).map_err(|e| format!("couldn't read the update archive ({e})"))?;
+            if n == 0 { break; }
+            written += n as u64;
+            if written > asset.size { return Err("the update archive is larger than the feed says".into()); }
+            hasher.update(&buf[..n]);
+            out.write_all(&buf[..n]).map_err(|e| format!("couldn't write the update download ({e})"))?;
+            progress(written, asset.size);
+        }
+    } else {
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(20))
+            .timeout_read(Duration::from_secs(60))
+            .build();
+        let response = agent.get(&asset.url)
+            .set("User-Agent", concat!("Splice/", env!("CARGO_PKG_VERSION")))
+            .call()
+            .map_err(|e| format!("couldn't download the update ({e})"))?;
+        let mut reader = response.into_reader().take(asset.size + 1);
+        loop {
+            let n = reader.read(&mut buf).map_err(|e| format!("couldn't download the update ({e})"))?;
+            if n == 0 { break; }
+            written += n as u64;
+            if written > asset.size { return Err("the update archive is larger than the feed says".into()); }
+            hasher.update(&buf[..n]);
+            out.write_all(&buf[..n]).map_err(|e| format!("couldn't write the update download ({e})"))?;
+            progress(written, asset.size);
+        }
+    }
+    out.flush().map_err(|e| format!("couldn't finish the update download ({e})"))?;
+    drop(out);
+    if written != asset.size {
+        return Err(format!("the update download is {written} bytes, the feed says {}", asset.size));
+    }
+    let got = hex_encode(hasher.finish().as_ref());
+    if got != asset.sha256.to_lowercase() {
+        return Err("the update archive's SHA-256 doesn't match the feed".into());
+    }
+    Ok(())
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push(DIGITS[(b >> 4) as usize] as char);
+        out.push(DIGITS[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// `ditto` preserves xattrs and code signatures, and refuses to flatten a bundle.
+fn unpack(zip: &Path, into: &Path, bundle: &Path) -> Result<(), String> {
+    fs::create_dir_all(into).map_err(|e| format!("couldn't create the staging folder ({e})"))?;
+    let status = Command::new("/usr/bin/ditto").arg("-x").arg("-k").arg(zip).arg(into).status()
+        .map_err(|e| format!("couldn't unpack the update ({e})"))?;
+    if !status.success() { return Err("the update archive couldn't be unpacked".into()); }
+    let entries: Vec<PathBuf> = fs::read_dir(into)
+        .map_err(|e| format!("couldn't read the update archive ({e})"))?
+        .flatten().map(|e| e.path()).collect();
+    if entries.len() != 1 || entries[0] != bundle || !bundle.is_dir() {
+        return Err("the update archive must contain exactly the app bundle".into());
+    }
+    Ok(())
+}
+
+/// The checks `docs/updates.md` promises: bundle identity and version, a valid code signature,
+/// the same signing team as the running app, and Gatekeeper when the running app itself passes
+/// it. Ad-hoc builds are held to their own (weaker) standard rather than relaxed by name.
+fn verify(bundle: &Path, update: &Update, running: &Path) -> Result<(), String> {
+    let plist = bundle.join("Contents/Info.plist");
+    let plist_err = || "the update has no readable Info.plist".to_owned();
+    let id = plist_at(&plist, "CFBundleIdentifier").ok_or_else(plist_err)?;
+    let running_id = plist_string("CFBundleIdentifier").unwrap_or_else(|| APP_ID.into());
+    if id != running_id {
+        return Err(format!("the update is for {id}, not {running_id}"));
+    }
+    let version = plist_at(&plist, "CFBundleShortVersionString").ok_or_else(plist_err)?;
+    if version != update.version {
+        return Err(format!("the update's version is {version}, the feed says {}", update.version));
+    }
+    if !update.build.is_empty() {
+        let build = plist_at(&plist, "CFBundleVersion").ok_or_else(plist_err)?;
+        if build != update.build {
+            return Err(format!("the update's build is {build}, the feed says {}", update.build));
+        }
+    }
+    let exe = plist_at(&plist, "CFBundleExecutable").ok_or_else(plist_err)?;
+    if !bundle.join("Contents/MacOS").join(&exe).is_file() {
+        return Err("the update has no executable".into());
+    }
+
+    let out = Command::new("/usr/bin/codesign")
+        .args(["--verify", "--deep", "--strict", "--verbose=2"]).arg(bundle)
+        .output().map_err(|e| format!("couldn't check the update's signature ({e})"))?;
+    if !out.status.success() {
+        let detail = String::from_utf8_lossy(&out.stderr);
+        let detail = detail.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("invalid signature");
+        return Err(format!("the update's code signature is not valid ({})", detail.trim()));
+    }
+
+    let running_team = team_id(running);
+    let update_team = team_id(bundle);
+    if running_team != update_team {
+        return Err(match &running_team {
+            Some(team) => format!("the update is signed by a different team than this app ({team})"),
+            None => "the update is signed with a different identity than this app".into(),
+        });
+    }
+    // An ad-hoc build has no TeamIdentifier and never passes Gatekeeper; a Developer ID build
+    // must pass it exactly as the running app does.
+    if running_team.is_some() {
+        let ok = Command::new("/usr/bin/spctl")
+            .args(["--assess", "--type", "execute", "--verbose=4"]).arg(bundle)
+            .output().map(|o| o.status.success()).unwrap_or(false);
+        if !ok { return Err("the update didn't pass Gatekeeper".into()); }
+    }
+    Ok(())
+}
+
+/// The Developer ID team that signed `app`, or `None` for an ad-hoc build.
+fn team_id(app: &Path) -> Option<String> {
+    let out = Command::new("/usr/bin/codesign")
+        .args(["-dv", "--verbose=4"]).arg(app)
+        .output().ok()?;
+    let text = String::from_utf8_lossy(&out.stderr);
+    text.lines().filter_map(|l| l.trim().strip_prefix("TeamIdentifier="))
+        .find(|v| !v.is_empty() && *v != "not set")
+        .map(str::to_owned)
+}
+
+/// Moves the verified bundle into the install's directory under a dot-name, so the helper's
+/// final two renames happen on one volume and a failed swap can be rolled back.
+fn prepare(bundle: &Path, target: &Path) -> Result<PathBuf, String> {
+    use std::os::unix::fs::MetadataExt;
+    let parent = target.parent().ok_or("the app has no install folder")?;
+    let name = target.file_name().ok_or("the app has no bundle name")?;
+    let new = parent.join(format!(".{}.update", name.to_string_lossy()));
+    let _ = fs::remove_dir_all(&new);
+
+    let same_volume = fs::metadata(bundle).ok().map(|m| m.dev()) == fs::metadata(parent).ok().map(|m| m.dev());
+    let moved = same_volume && fs::rename(bundle, &new).is_ok();
+    if !moved {
+        let status = Command::new("/usr/bin/ditto").arg(bundle).arg(&new).status()
+            .map_err(|e| format!("couldn't stage the update beside the app ({e})"))?;
+        if !status.success() {
+            let _ = fs::remove_dir_all(&new);
+            return Err("couldn't stage the update beside the app".into());
+        }
+        let _ = fs::remove_dir_all(bundle);
+    }
+    // The app wrote the archive itself, so it is not quarantined; clear any xattr copied from a
+    // development zip all the same.
+    let _ = Command::new("/usr/bin/xattr").args(["-dr", "com.apple.quarantine"]).arg(&new)
+        .stdout(Stdio::null()).stderr(Stdio::null()).status();
+    Ok(new)
+}
+
+/// Writes the helper and starts it detached; it waits for this pid, then swaps and relaunches.
+fn spawn_helper(staged: &Staged) -> Result<(), String> {
+    let dir = cache_root().join("helper");
+    fs::create_dir_all(&dir).map_err(|e| format!("couldn't create the update folder ({e})"))?;
+    let pid = std::process::id();
+    let script = dir.join(format!("install-{pid}.sh"));
+    let log = dir.join(format!("install-{pid}.log"));
+    fs::write(&script, HELPER).map_err(|e| format!("couldn't write the install helper ({e})"))?;
+    Command::new("/bin/sh")
+        .arg(&script)
+        .arg(pid.to_string())
+        .arg(&staged.target)
+        .arg(&staged.new_app)
+        .arg(&log)
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("couldn't start the install helper ({e})"))
 }
 
 #[cfg(test)]
