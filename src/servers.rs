@@ -18,7 +18,8 @@ use rune::tok::TextStyle;
 use rune::{Align, Color, El, KeyEvent, ScrollSpec, Side, Spring, TextEdit, Transition, Tx, col, el, icon, row, text, text_input};
 use rune_kit_core::{Button, ButtonVariant};
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use rune::time::Instant;
+use std::time::Duration;
 
 pub const TRIGGER: &str = "server/trigger";
 const MENU: &str = "server/menu";
@@ -125,7 +126,7 @@ pub fn refresh_reach(s: &mut State) {
             s.servers.reach.insert(url, if ok { Reach::Online } else { Reach::Offline });
             continue;
         };
-        std::thread::spawn(move || {
+        crate::task::spawn("server-reach", move || {
             let ok = api::check_server(&url).is_ok();
             h.update(move |s, tx| {
                 tx.instant();
@@ -573,9 +574,13 @@ pub fn page(s: &State, ui: &Ui) -> El {
     let mut list = col().w_full().gap(10.0);
     for (i, v) in s.profiles.servers.iter().enumerate() { list = list.child(card(s, ui, i, n, v)); }
     if n == 0 { list = list.child(text("No servers yet.").font(SMALL).color(t.text_secondary)); }
+    // Downloads are a native feature: the web build has none to keep.
+    #[cfg(not(target_arch = "wasm32"))]
+    let note = "Each server keeps its own profiles. Downloads are saved on this Mac and stay if you remove a server.";
+    #[cfg(target_arch = "wasm32")]
+    let note = "Each server keeps its own profiles.";
     body = body.child(list)
-        .child(text("Each server keeps its own profiles. Downloads are saved on this Mac and stay if you remove a server.")
-            .font(SMALL).color(t.text_secondary).wrap());
+        .child(text(note).font(SMALL).color(t.text_secondary).wrap());
 
     el().key(PAGE).w_full().h_full().window_drag().transition(page_transition())
         .on_escape(|s: &mut State, tx: &mut Tx| {

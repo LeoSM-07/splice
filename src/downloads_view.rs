@@ -190,6 +190,14 @@ pub fn confirm(s: &State, ui: &Ui, layer: &mut Vec<El>) {
 // ── The page ────────────────────────────────────────────────────────────────────────────
 
 pub fn page(s: &State, ui: &Ui) -> El {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let t = &ui.t;
+        return col().gap(12.0)
+            .child(text("Downloads").font(H1).color(t.text))
+            .child(text("Downloads aren't available on the web yet. Everything streams from your Jellyfin server while the browser is online.")
+                .font(SMALL).color(t.text_secondary).wrap());
+    }
     let t = &ui.t;
     let entries = &s.dl.entries;
     let summary = if entries.is_empty() { String::new() } else {

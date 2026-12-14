@@ -19,6 +19,7 @@ use rune::tok::TextStyle;
 use rune::{Align, Color, Drag, El, Icon, KeyEvent, Phase, Side, Spring, SpringPair, SurfaceFit, TextEdit, Transition, Tx, col, el, row, text};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -80,6 +81,7 @@ struct Legacy {
     active: Option<String>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn file() -> PathBuf { api::support_dir().join("profiles.json") }
 
 impl Profiles {
@@ -87,7 +89,7 @@ impl Profiles {
     /// removed: it held the token in a file anyone could read). Migrating writes the new shape.
     /// A file this app can't read is left untouched (nothing is ever overwritten half-understood).
     pub fn load() -> Profiles {
-        let existing = std::fs::read(file()).ok();
+        let existing = crate::store::read("profiles.json");
         let (mut p, readable) = match &existing {
             Some(b) => match serde_json::from_slice::<Value>(b) {
                 Ok(v) if v.get("servers").is_some() => match serde_json::from_value::<Profiles>(v) {
@@ -115,7 +117,7 @@ impl Profiles {
         // The pre-profiles session file held a token in a world-readable file: drop it once its
         // server is in `profiles.json`.
         if readable || (had_session && existing.is_none()) {
-            let _ = std::fs::remove_file(api::support_dir().join("session.json"));
+            crate::store::remove("session.json");
         }
         p
     }
@@ -206,7 +208,9 @@ impl Profiles {
         Some(v.name.clone())
     }
 
-    /// Written to a temp file created 0600, then renamed over the old one.
+    /// Written to a temp file created 0600, then renamed over the old one. A browser has no file
+    /// modes; `localStorage` in `store` stands in for the file.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn save(&self) {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let path = file();
@@ -219,6 +223,11 @@ impl Profiles {
         let ok = std::io::Write::write_all(&mut f, &serde_json::to_vec_pretty(self).unwrap_or_default()).is_ok();
         drop(f);
         if ok { let _ = std::fs::rename(&tmp, &path); } else { let _ = std::fs::remove_file(&tmp); }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn save(&self) {
+        crate::store::write("profiles.json", &serde_json::to_vec_pretty(self).unwrap_or_default());
     }
 }
 
@@ -358,7 +367,7 @@ pub fn switch(s: &mut State, user_id: &str, tx: Option<&mut Tx>) {
 pub fn sign_out(s: &mut State, user_id: &str, tx: Option<&mut Tx>) {
     s.account = None;
     if let Some(session) = s.profiles.session(user_id) {
-        std::thread::spawn(move || api::sign_out(&session));
+        crate::task::spawn("sign-out", move || api::sign_out(&session));
     }
     let name = s.profiles.get(user_id).map(|p| p.name.clone()).unwrap_or_default();
     let was_active = s.session.as_ref().is_some_and(|x| x.user_id == user_id) || s.profiles.active() == Some(user_id);
