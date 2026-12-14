@@ -60,3 +60,21 @@ SPLICE_EDITION=dev scripts/bundle-macos.sh      # target/bundle/Splice Dev.app
 With no `SPLICE_EDITION`, both scripts produce the normal release bundle exactly as before, and
 `.github/workflows/release.yml` never sets it: releases are unaffected and never upload a dev
 build.
+
+## Timings
+
+Measured on `santa-monica-mini` (Apple silicon, `CARGO_BUILD_JOBS=4`, rustup 1.99.1):
+
+| Stage | Time |
+| --- | --- |
+| First release build of a tree whose `target/` was seeded from the main checkout | 5m 23s |
+| Rebuild after a source change (incremental, app crate only) | 15s |
+| Bundle + dylibbundler + ad-hoc sign | 17s |
+| `ditto` archive (105 MB app → 46 MB zip) | 3s |
+| Transfer, install and launch over the mesh | a few seconds |
+
+The build uses Cargo's release profile (no LTO, exactly what a release ships for realistic
+performance) with `CARGO_INCREMENTAL=1`; Rune's dependency tree dominates the first build, and
+incremental rebuilds stay in seconds. A tree with no seeded `target/` pays the full dependency
+build once.
+
