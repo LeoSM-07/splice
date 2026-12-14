@@ -13,11 +13,11 @@ root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$root"
 
 # Public origin for the canonical and Open Graph URLs: the custom domain in cloudflare.config.ts
-# (SPLICE_WEB_SITE_URL overrides it, e.g. for a preview). og:image defaults to variant A
-# (web/og/og-a.html); B and C are copied too as og-image-b.png / og-image-c.png if you switch.
+# (SPLICE_WEB_SITE_URL overrides it, e.g. for a preview). og:image is variant B (web/og/og-b.html:
+# brand over a cropped app window); the minimal variant A ships alongside as og-image-a.png.
 site_url=${SPLICE_WEB_SITE_URL:-https://splice.leomindlin.xyz}
 og_image=og-image.png
-og_image_alt="Splice app icon and wordmark on a black background, with the line “A minimal Jellyfin client”."
+og_image_alt="Splice app icon and wordmark on a black background, above a cropped view of the app window with its Home, Movies and Shows tabs."
 
 out=dist
 serve=false
@@ -130,7 +130,7 @@ fi
 
 # Social-share cards and icons. Rendered and committed under web/og/ (re-run web/og/render.py after
 # editing its templates), so the build itself needs no browser; copied here beside index.html.
-for asset in og-image.png og-image-b.png og-image-c.png avatar.png apple-touch-icon.png \
+for asset in og-image.png og-image-a.png avatar.png apple-touch-icon.png \
              favicon.ico favicon.svg favicon-16x16.png favicon-32x32.png; do
     cp "web/og/$asset" "$out/$asset"
 done

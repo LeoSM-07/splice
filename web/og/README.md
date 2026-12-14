@@ -9,9 +9,8 @@ template at render time. Nothing here uses third-party poster art.
 
 | Output | Size | Source | Used for |
 | --- | --- | --- | --- |
-| `og-image.png` | 1200×630 | `og-a.html` | Default `og:image`: mark + wordmark centred, one tagline line. |
-| `og-image-b.png` | 1200×630 | `og-b.html` | Variant B: brand up top, cropped app window with nav pills and abstract poster cards below. |
-| `og-image-c.png` | 1200×630 | `og-c.html` | Variant C: centred lockup framed by two abstract poster cards in the side margins. |
+| `og-image.png` | 1200×630 | `og-b.html` | Default `og:image` (variant B): brand up top, cropped app window with nav pills and abstract poster cards below. |
+| `og-image-a.png` | 1200×630 | `og-a.html` | Variant A, kept as an alternate: mark + wordmark centred, one tagline line. Not referenced by the meta tags. |
 | `avatar.png` | 1024×1024 | `avatar.html` | Square profile-style image (circle-safe mark on `#080808`). |
 | `apple-touch-icon.png` | 180×180 | `apple-touch-icon.html` | Opaque `apple-touch-icon`. |
 | `favicon-16x16.png`, `favicon-32x32.png`, `favicon.ico` (16/32/48) | — | `macos/AppIcon.svg` | Transparent favicons, cropped to the slab so the mark fills the tab. |
@@ -24,7 +23,7 @@ template at render time. Nothing here uses third-party poster art.
 
 ```sh
 web/og/render.py             # everything (~7 s)
-web/og/render.py og-b avatar # just the named targets
+web/og/render.py og-a avatar # just the named targets
 web/og/render.py --list      # target names
 ```
 

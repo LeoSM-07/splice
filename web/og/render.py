@@ -24,12 +24,11 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 ICON = ROOT / "macos" / "AppIcon.svg"
 
-# name -> (template, output, width, height). Variant A is the default og:image; B and C are
-# alternates to pick from (scripts/web-build.sh ships all three).
+# name -> (template, output, width, height). Variant B (brand over the cropped app window) is the
+# default og:image; variant A (minimal lockup) is kept alongside it as og-image-a.png.
 TARGETS = {
-    "og-a": ("og-a.html", "og-image.png", 1200, 630),
-    "og-b": ("og-b.html", "og-image-b.png", 1200, 630),
-    "og-c": ("og-c.html", "og-image-c.png", 1200, 630),
+    "og-b": ("og-b.html", "og-image.png", 1200, 630),
+    "og-a": ("og-a.html", "og-image-a.png", 1200, 630),
     "avatar": ("avatar.html", "avatar.png", 1024, 1024),
     "touch": ("apple-touch-icon.html", "apple-touch-icon.png", 180, 180),
 }
