@@ -184,14 +184,32 @@ fn page_is_https() -> bool {
         .is_some_and(|p| p == "https:")
 }
 
+/// A loopback address: browsers treat `http://localhost`, `127.0.0.1` and `[::1]` as potentially
+/// trustworthy, so they are not mixed content even on an https page (the preview deploy and the
+/// local fixture rely on this).
+#[cfg(target_arch = "wasm32")]
+fn is_loopback(server: &str) -> bool {
+    let Some(rest) = server.strip_prefix("http://") else { return false };
+    let host = rest.split('/').next().unwrap_or(rest);
+    // Keep a bracketed IPv6 host whole; a host:port drops the port.
+    let host = if host.starts_with('[') {
+        host.split(']').next().map_or(host, |h| &host[..h.len() + 1])
+    } else {
+        host.rsplit_once(':').map_or(host, |(h, port)| {
+            if port.chars().all(|c| c.is_ascii_digit()) { h } else { host }
+        })
+    };
+    matches!(host, "localhost" | "127.0.0.1" | "[::1]")
+}
+
 /// Checks `/System/Info/Public`; returns (normalized URL, server name).
 pub fn check_server(url: &str) -> Result<(String, String), String> {
     let server = normalize(url);
     #[cfg(target_arch = "wasm32")]
-    if server.starts_with("http://") && page_is_https() {
+    if server.starts_with("http://") && !is_loopback(&server) && page_is_https() {
         return Err(format!(
             "This page is served over HTTPS, so the browser blocks the http:// server {server}. \
-             Use an https:// server address, or open this page over http://localhost."
+             Use an https:// server address, or a localhost address."
         ));
     }
     let v: Value = crate::http::get(&format!("{server}/System/Info/Public")).call().map_err(describe)?
