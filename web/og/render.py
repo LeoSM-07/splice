@@ -5,8 +5,11 @@
     web/og/render.py og-b avatar  # just the named targets
     web/og/render.py --list       # show target names
 
-Requires python3 and a local Chrome/Chromium (set CHROME to its binary; common macOS, Linux and
-Homebrew locations are tried). No Python packages. The templates pull their colours from
+Requires python3, a local Chrome/Chromium and ffmpeg (set CHROME / FFMPEG to override the paths;
+common macOS, Linux and Homebrew locations are tried). No Python packages. Chrome renders every
+page at a raised device scale (2x for the cards and icons, 8x for the favicons) and ffmpeg
+downsamples it to the final pixel size with a Lanczos filter, so type, the SVG mark and gradients
+are all supersampled rather than rasterised at 1x. The templates pull their colours from
 base.css, Inter from fonts/ (SIL OFL) and the mark straight from macos/AppIcon.svg, so the logo is
 never redrawn. Outputs are written beside this script and copied into dist/ by web-build.sh.
 """
@@ -33,6 +36,10 @@ TARGETS = {
     "touch": ("apple-touch-icon.html", "apple-touch-icon.png", 180, 180),
 }
 
+# Chrome's device scale factor for each render; ffmpeg downscales to the target size afterwards.
+SUPERSAMPLE = 2
+FAVICON_SUPERSAMPLE = 8
+
 CHROME_CANDIDATES = [
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
     "/Applications/Chromium.app/Contents/MacOS/Chromium",
@@ -46,6 +53,13 @@ CHROME_CANDIDATES = [
     "/usr/bin/chromium",
 ]
 
+FFMPEG_CANDIDATES = [
+    shutil.which("ffmpeg") or "",
+    "/opt/homebrew/bin/ffmpeg",
+    "/usr/local/bin/ffmpeg",
+    "/usr/bin/ffmpeg",
+]
+
 
 def find_chrome() -> str:
     override = os.environ.get("CHROME")
@@ -53,6 +67,14 @@ def find_chrome() -> str:
         if path and Path(path).is_file() and os.access(path, os.X_OK):
             return path
     sys.exit("render.py: no Chrome/Chromium found; set CHROME=/path/to/chrome")
+
+
+def find_ffmpeg() -> str:
+    override = os.environ.get("FFMPEG")
+    for path in ([override] if override else []) + FFMPEG_CANDIDATES:
+        if path and Path(path).is_file() and os.access(path, os.X_OK):
+            return path
+    sys.exit("render.py: ffmpeg not found (needed for the Lanczos downscale); set FFMPEG=/path/to/ffmpeg")
 
 
 def icon_parts() -> tuple[str, str, str]:
@@ -78,7 +100,8 @@ def base_css() -> str:
     return css
 
 
-def screenshot(chrome: str, profile: Path, url: str, out: Path, width: int, height: int, transparent: bool = False) -> None:
+def screenshot(chrome: str, profile: Path, url: str, out: Path, width: int, height: int, scale: int, transparent: bool = False) -> None:
+    """Raw supersampled capture: width*scale x height*scale pixels for a width x height viewport."""
     if out.exists():
         out.unlink()
     cmd = [
@@ -86,7 +109,7 @@ def screenshot(chrome: str, profile: Path, url: str, out: Path, width: int, heig
         "--headless=new",
         "--disable-gpu",
         "--hide-scrollbars",
-        "--force-device-scale-factor=1",
+        f"--force-device-scale-factor={scale}",
         "--no-first-run",
         "--no-default-browser-check",
         "--disable-extensions",
@@ -105,6 +128,31 @@ def screenshot(chrome: str, profile: Path, url: str, out: Path, width: int, heig
     if not out.is_file() or out.stat().st_size == 0:
         tail = "\n".join(proc.stderr.strip().splitlines()[-6:])
         sys.exit(f"render.py: Chrome produced no screenshot for {url}\n{tail}")
+    with out.open("rb") as fh:
+        head = fh.read(24)
+    if head[:8] != b"\x89PNG\r\n\x1a\n":
+        sys.exit(f"render.py: Chrome output for {url} is not a PNG")
+    raw_w, raw_h = struct.unpack(">II", head[16:24])
+    if (raw_w, raw_h) != (width * scale, height * scale):
+        sys.exit(f"render.py: Chrome drew {raw_w}x{raw_h} for {url}, expected {width * scale}x{height * scale}")
+
+
+def downscale(ffmpeg: str, src: Path, dst: Path, width: int, height: int, transparent: bool = False) -> None:
+    """Lanczos-resample a supersampled capture to its final size (RGB, or RGBA for icons)."""
+    pixel_format = "rgba" if transparent else "rgb24"
+    vf = f"scale={width}:{height}:flags=lanczos+accurate_rnd,format={pixel_format}"
+    if dst.exists():
+        dst.unlink()
+    cmd = [ffmpeg, "-y", "-loglevel", "error", "-i", str(src), "-vf", vf, "-frames:v", "1", "-update", "1", str(dst)]
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if proc.returncode != 0 or not dst.is_file() or dst.stat().st_size == 0:
+        sys.exit(f"render.py: ffmpeg could not downscale {src}\n{proc.stderr.strip()}")
+
+
+def render_png(chrome: str, ffmpeg: str, profile: Path, tmp: Path, url: str, out: Path, width: int, height: int, scale: int, transparent: bool = False) -> None:
+    raw = tmp / (out.name + ".raw.png")
+    screenshot(chrome, profile, url, raw, width, height, scale, transparent)
+    downscale(ffmpeg, raw, out, width, height, transparent)
 
 
 def write_ico(path: Path, pngs: list[tuple[int, bytes]]) -> None:
@@ -118,7 +166,7 @@ def write_ico(path: Path, pngs: list[tuple[int, bytes]]) -> None:
     path.write_bytes(header + entries + data)
 
 
-def render_favicons(chrome: str, profile: Path, tmp: Path) -> None:
+def render_favicons(chrome: str, ffmpeg: str, profile: Path, tmp: Path) -> None:
     icon_inner, _ = icon_parts()
     # The favicon crops the master to the slab's 824 px box so the mark fills a 16 px tab cleanly.
     (HERE / "favicon.svg").write_text(
@@ -134,8 +182,8 @@ def render_favicons(chrome: str, profile: Path, tmp: Path) -> None:
             + icon_inner + "\n</svg>\n",
             encoding="utf-8",
         )
-        png = tmp / f"favicon-{size}.png"
-        screenshot(chrome, profile, svg.as_uri(), png, size, size, transparent=True)
+        png = tmp / f"favicon-{size}-out.png"
+        render_png(chrome, ffmpeg, profile, tmp, svg.as_uri(), png, size, size, FAVICON_SUPERSAMPLE, transparent=True)
         blobs.append((size, png.read_bytes()))
     write_ico(HERE / "favicon.ico", blobs)
     (HERE / "favicon-16x16.png").write_bytes(blobs[0][1])
@@ -154,6 +202,7 @@ def main() -> None:
     if not wanted:
         wanted = ["all"]
     chrome = find_chrome()
+    ffmpeg = find_ffmpeg()
     icon_inner, _ = icon_parts()
     css = base_css()
 
@@ -167,11 +216,11 @@ def main() -> None:
             html = html.replace("{{BASE_CSS}}", css).replace("{{LOGO}}", icon_inner)
             page = tmp / template
             page.write_text(html, encoding="utf-8")
-            screenshot(chrome, profile, page.as_uri(), HERE / output, width, height)
-            print(f"wrote web/og/{output} ({width}x{height})")
+            render_png(chrome, ffmpeg, profile, tmp, page.as_uri(), HERE / output, width, height, SUPERSAMPLE)
+            print(f"wrote web/og/{output} ({width}x{height}, rendered at {SUPERSAMPLE}x then Lanczos-downscaled)")
         if "all" in wanted or "favicons" in wanted:
-            render_favicons(chrome, profile, tmp)
-            print("wrote web/og/favicon.svg, favicon.ico, favicon-16x16.png, favicon-32x32.png")
+            render_favicons(chrome, ffmpeg, profile, tmp)
+            print(f"wrote web/og/favicon.svg, favicon.ico, favicon-16x16.png, favicon-32x32.png (rendered at {FAVICON_SUPERSAMPLE}x, Lanczos-downscaled)")
 
 
 if __name__ == "__main__":

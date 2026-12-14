@@ -27,9 +27,12 @@ web/og/render.py og-a avatar # just the named targets
 web/og/render.py --list      # target names
 ```
 
-Needs `python3` and a local Chrome/Chromium (set `CHROME=/path/to/chrome` if it is not in a usual
-place). The committed PNGs are copied into `dist/` by `scripts/web-build.sh`, so the deploy build
-does not run this script. After editing the artwork, re-render and commit the outputs.
+Needs `python3`, a local Chrome/Chromium and `ffmpeg` (set `CHROME` / `FFMPEG` if they are not in
+usual places). Chrome renders each page at 2× device scale (8× for the favicons) and `ffmpeg`
+downsamples the capture to the final pixel size with a Lanczos filter, so type, the SVG mark and
+the gradients are supersampled instead of rasterised at 1×. The committed PNGs are copied into
+`dist/` by `scripts/web-build.sh`, so the deploy build does not run this script. After editing the
+artwork, re-render and commit the outputs.
 
 ## Copy and colour
 
