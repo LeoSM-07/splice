@@ -57,10 +57,11 @@ if [ ! -x "$IOS_APP" ]; then
 fi
 
 # Default to the simulator when no target was given.
-ARGS=("$@")
+# (macOS's bash 3.2 treats an empty "${ARGS[@]}" as unbound under `set -u`; hence the `+`.)
+ARGS=(${1+"$@"})
 case " $* " in
   *" --target "*) ;;
-  *) ARGS=(--target sim "${ARGS[@]}") ;;
+  *) ARGS=(--target sim ${1+"$@"}) ;;
 esac
 
 exec "$IOS_APP" "$ROOT" \

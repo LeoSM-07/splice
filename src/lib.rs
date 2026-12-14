@@ -16,9 +16,12 @@ mod icons;
 mod menu;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 mod mpv;
-#[cfg_attr(any(target_arch = "wasm32", target_os = "ios"), path = "playback_web.rs")]
+// macOS plays through libmpv (`playback.rs`); iOS through AVKit (`playback_ios.rs`); the web
+// build has no video yet.
+#[cfg_attr(target_arch = "wasm32", path = "playback_web.rs")]
+#[cfg_attr(target_os = "ios", path = "playback_ios.rs")]
 mod playback;
-#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+#[cfg(not(target_arch = "wasm32"))]
 mod player_api;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 mod player_icons;

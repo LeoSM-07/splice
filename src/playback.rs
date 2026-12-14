@@ -207,7 +207,7 @@ fn start(
         let pb = Playback {
             item_id, url: path, media_source_id,
             play_session_id: format!("splice-{instance}-{}", std::process::id()),
-            transcode: false, streams: Vec::new(),
+            transcode: false, streams: Vec::new(), default_audio: None, default_subtitle: None,
         };
         begin(s, instance, Ok(pb), subs);
         return;

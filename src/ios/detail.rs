@@ -90,6 +90,15 @@ fn hero(s: &State, u: &ui::Frame, d: &Detail, info: &Info) -> El {
             .child(text_block))
 }
 
+/// Presses the open page's Play/Resume button (debug start positions).
+#[cfg(debug_assertions)]
+pub fn press_play(s: &mut State) {
+    let Some(d) = s.detail.as_ref() else { return };
+    let Load::Ready(info) = &d.info else { return };
+    let (id, title, sub, resume) = play_target(d, info);
+    crate::playback::play(s, id, title, sub, resume);
+}
+
 fn play_target(d: &Detail, info: &Info) -> (String, String, String, f64) {
     if info.kind == "Series" {
         let (shown, _) = shown_episodes(d);

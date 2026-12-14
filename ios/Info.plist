@@ -33,11 +33,21 @@
          privacy prompt and needs a purpose string. -->
     <key>NSLocalNetworkUsageDescription</key>
     <string>Splice connects to the Jellyfin server on your local network.</string>
+    <!-- Video is different: AVPlayer loads through the URL loading system, which ATS does
+         govern. Jellyfin servers are often plain HTTP on a LAN address or a home hostname, so
+         media loads (and only media loads) may skip ATS. -->
     <key>NSAppTransportSecurity</key>
     <dict>
         <key>NSAllowsLocalNetworking</key>
         <true/>
+        <key>NSAllowsArbitraryLoadsForMedia</key>
+        <true/>
     </dict>
+    <!-- Playback keeps its sound in the background and in Picture in Picture. -->
+    <key>UIBackgroundModes</key>
+    <array>
+        <string>audio</string>
+    </array>
     <key>UIApplicationSceneManifest</key>
     <dict>
         <key>UIApplicationSupportsMultipleScenes</key>
