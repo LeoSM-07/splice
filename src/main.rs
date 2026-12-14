@@ -60,11 +60,20 @@ pub struct Detail {
     pub episodes: HashMap<String, Load<Vec<Episode>>>,
     /// The bottom "More Like This" row, fetched with the page.
     pub similar: Load<Vec<Item>>,
-    /// The page this item was opened from, when a card opened it (a Home row's title, or
-    /// `grid/{library}`): the card's picture and this page's poster share a shared-element id
-    /// scoped by it. `None` (search, a "Go to" row, a related card) means no card is the source,
-    /// and the poster simply enters by itself.
-    pub from: Option<String>,
+    /// The card this item was opened from, when a card opened it: its page (a Home row's title,
+    /// or `grid/{library}`) and the card's own item id. The card's picture and this page's poster
+    /// share a shared-element id made from both, so an item shown in two rows — or two episodes
+    /// of one series in one row (the page opens their series) — gives no two cards the same id.
+    /// `None` (search, a "Go to" row, a related card) means no card is the source, and the poster
+    /// simply enters by itself.
+    pub from: Option<CardSource>,
+}
+
+/// Where a detail page was opened from: the page the card sat on and the card's own item id.
+#[derive(Clone, Debug)]
+pub struct CardSource {
+    pub page: String,
+    pub card: String,
 }
 
 /// The query and answer shared by the ⌘K palette and the titlebar search: optimistic (local
@@ -892,11 +901,11 @@ fn seed(it: &Item, id: &str) -> Info {
 /// Opens a card: movies and series as themselves, an episode or season as its series.
 pub fn open_item(s: &mut State, it: &Item) { open_from(s, it, None) }
 
-/// As `open_item`, for a card on a page: `from` names that page (a Home row's title, or
-/// `grid/{library}`), so the card's picture flies into this page's poster and back (`poster`,
+/// As `open_item`, for a card on a page: `from` names that page and the exact card (their page
+/// and item id), so that one card's picture flies into this page's poster and back (`poster`,
 /// `plaque_id`). Every other way into a page (search, a "Go to" row, a related card) passes
 /// `None` and the poster enters by itself.
-pub fn open_from(s: &mut State, it: &Item, from: Option<String>) {
+pub fn open_from(s: &mut State, it: &Item, from: Option<CardSource>) {
     let (id, want_season) = match it.kind.as_str() {
         "Episode" => (it.series_id.clone().unwrap_or_else(|| it.id.clone()), it.season_id.clone()),
         "Season" => (it.series_id.clone().unwrap_or_else(|| it.id.clone()), Some(it.id.clone())),
