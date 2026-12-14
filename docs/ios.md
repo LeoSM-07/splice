@@ -51,7 +51,7 @@ Simulator and uses Rune's UIKit shell; the remaining work is listed at the end.
 | iPad | The layout is phone-first. It works on iPad (wider grids), but there is no sidebar/split view. |
 | Pull to refresh | A Refresh button in the Movies/Shows header stands in for it. |
 | Deep links / Handoff | Not wired. |
-| Packaging | A simulator `.app` is produced; device signing, TestFlight, App Store review, privacy manifest audit and a demo Jellyfin server are still to do. |
+| Packaging | A simulator `.app` is produced, and `scripts/dev-deploy.sh --ios` installs Splice Dev on the paired iPhone; TestFlight, App Store review, privacy manifest audit and a demo Jellyfin server are still to do. |
 | Tests | None for iOS beyond `cargo check` and simulator screenshots. The app's Rust unit tests still run on the host. |
 
 ## Build and run
@@ -81,15 +81,31 @@ scripts/ios.sh --install
 
 The script finds Rune's own `scripts/ios-app` bundler through the pinned dependency, builds
 `--bin splice` for `aarch64-apple-ios-sim`, adds the app icon and `ios/Info.plist`, ad-hoc signs
-the bundle, installs it and launches `dev.splice.ios`. It defaults to the simulator; pass
+the bundle, installs it and launches `app.splice.ios`. It defaults to the simulator; pass
 `--release`, `--target device`, `--sign`, `--ipa` etc. through to the Rune bundler.
+
+`SPLICE_EDITION=dev scripts/ios.sh` builds the internal **Splice Dev** flavour instead: bundle
+id `app.splice.ios.dev`, display name `Splice Dev`, the orange dev icon and `branch@commit` in
+Profile > About. Installing that build on a real iPhone is one command from a worktree, with
+signing done on the laptop that owns the Apple account:
+
+```sh
+scripts/dev-deploy.sh --ios
+```
+
+See [dev-builds.md](dev-builds.md#deploying-to-the-iphone) for the flags, the one-time setup
+(Developer Mode, trusting the developer, one keychain **Always Allow**) and what the script does
+when the phone is locked, has no profile, or is not connected.
 
 Useful environment variables:
 
 - `SPLICE_IOS_TOOLCHAIN` (default `1.99.1`) — rustup toolchain to use. The script prepends that
   toolchain's `bin` because a Homebrew `cargo` can otherwise win over rustup's shims.
-- `SPLICE_IOS_BUNDLE_ID` (default `dev.splice.ios`) — used only when the custom Info.plist is not
-  pinning it; `ios/Info.plist` currently fixes `dev.splice.ios`.
+- `SPLICE_IOS_BUNDLE_ID` (default `app.splice.ios`, or `app.splice.ios.dev` in the dev flavour)
+  — used only when the custom Info.plist is not pinning it; `ios/Info.plist` fixes
+  `app.splice.ios`, and the dev flavour generates its plist from it.
+- `SPLICE_IOS_TREE` (default the repository this script lives in) — build and bundle another
+  worktree with this checkout's packaging code; `scripts/dev-deploy.sh --ios <worktree>` uses it.
 - `CARGO_TARGET_DIR` — honored; `scripts/ios.sh` defaults it to this repository's `target/`.
 
 Manual build (what the script wraps):
@@ -119,7 +135,7 @@ The simulator in this environment is headless (no `Simulator.app` window and no 
 so debug builds accept `SPLICE_IOS_START` to open a screen at launch:
 
 ```sh
-SIMCTL_CHILD_SPLICE_IOS_START=detail-show xcrun simctl launch booted dev.splice.ios
+SIMCTL_CHILD_SPLICE_IOS_START=detail-show xcrun simctl launch booted app.splice.ios
 ```
 
 Values: `movies`, `shows`, `search`, `profile`, `account`, `servers`, `add-server`, `notice`,
@@ -301,7 +317,7 @@ Debug builds take, besides `SPLICE_IOS_START=play:<id>`:
 ```sh
 /usr/bin/python3 scripts/dev-jellyfin.py --port 18097 &
 SIMCTL_CHILD_SPLICE_DEBUG=1 SIMCTL_CHILD_SPLICE_IOS_START=play:m2 \
-  SIMCTL_CHILD_SPLICE_IOS_CLOSE_AFTER=20 xcrun simctl launch --console-pty booted dev.splice.ios
+  SIMCTL_CHILD_SPLICE_IOS_CLOSE_AFTER=20 xcrun simctl launch --console-pty booted app.splice.ios
 ```
 
 Verified on the iOS 27 simulator: direct play with resume, HLS with selected WebVTT subtitles,
@@ -341,5 +357,5 @@ was exercised through `SPLICE_IOS_CLOSE_AFTER`, which dismisses the controller t
    Dynamic Type audit, haptics on long-press, a real empty/loading skeleton for every page. Tab
    bar shrink-on-scroll needs Rune to expose a scroll-offset signal the host can drive (a
    standalone `UITabBar` has no public compact-state API).
-6. **Packaging**: device signing, TestFlight, a demo server/credentials for review, privacy
+6. **Packaging**: TestFlight, a demo server/credentials for review, privacy
    manifest audit, licence/acknowledgements, and a CI job that builds the simulator `.app`.

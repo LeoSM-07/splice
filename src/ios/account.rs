@@ -116,7 +116,12 @@ pub fn profile(s: &State, u: &ui::Frame) -> El {
     body = body.child(col().w(u.content_w()).mx(MARGIN).padding(14.0).gap(4.0).radius(12.0)
         .fill(u.t.card).border(1.0, u.t.card_border)
         .child(text(crate::APP_NAME).font(BODY_STRONG).color(u.t.text))
-        .child(text(format!("Version {}", env!("CARGO_PKG_VERSION"))).font(SMALL).color(u.t.text_secondary))
+        .child(text(if crate::edition::DEV && !crate::edition::DEV_BUILD.is_empty() {
+            // A dev build says which worktree it came from, as the Mac app's About panel does.
+            format!("Version {} · {}", env!("CARGO_PKG_VERSION"), crate::edition::DEV_BUILD)
+        } else {
+            format!("Version {}", env!("CARGO_PKG_VERSION"))
+        }).font(SMALL).color(u.t.text_secondary))
         .child(text("Browse only for now: video playback and downloads aren't available on iOS yet.")
             .font(SMALL).color(u.t.text_secondary).wrap()));
     body = body.child(el().h(28.0 + u.bottom));
