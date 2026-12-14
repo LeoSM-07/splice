@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Splice
+GenericName=Media Player
+Comment=Jellyfin client for browsing and playing your library
+Exec=splice
+Icon=app.splice.desktop
+Terminal=false
+Categories=AudioVideo;Video;Player;
+StartupWMClass=splice
+Keywords=jellyfin;video;media;player;

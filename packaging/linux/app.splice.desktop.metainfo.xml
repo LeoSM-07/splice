@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>app.splice.desktop</id>
+  <name>Splice</name>
+  <summary>Jellyfin client for browsing and playing your library</summary>
+  <description>
+    <p>
+      Splice is a focused Jellyfin client: browse your movies and shows, resume playback,
+      manage downloads for offline viewing, and play video through libmpv.
+    </p>
+  </description>
+  <launchable type="desktop-id">app.splice.desktop.desktop</launchable>
+  <provides>
+    <binary>splice</binary>
+  </provides>
+  <categories>
+    <category>AudioVideo</category>
+    <category>Video</category>
+    <category>Player</category>
+  </categories>
+  <content_rating type="oars-1.1"/>
+  <url type="homepage">https://github.com/anomalyco/splice</url>
+  <requires>
+    <internet type="optional"/>
+  </requires>
+  <releases>
+    <release version="0.5.1" date="2026-12-14"/>
+  </releases>
+</component>

@@ -1,0 +1,63 @@
+# Linux desktop check: build and test Splice against the distro libmpv on Ubuntu 24.04.
+#
+# This is separate from the macOS release pipeline in release.yml and the web deployment in
+# web.yml. It only compiles and runs the library tests; packaging lives under packaging/linux/
+# and is not published by this workflow yet.
+name: Linux
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "src/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "build.rs"
+      - "packaging/linux/**"
+      - "docs/linux.md"
+      - ".github/workflows/linux.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: linux-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Build and test (Ubuntu 24.04)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install libmpv and build tools
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libmpv-dev
+
+      - name: Rust 1.99.1
+        run: |
+          set -eu
+          rustup toolchain install 1.99.1 --profile minimal
+          rustup default 1.99.1
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: linux
+          workspaces: ". -> target"
+          cache-on-failure: true
+
+      - name: Library tests
+        run: cargo test --lib --locked
+
+      - name: Release build
+        run: cargo build --release --locked

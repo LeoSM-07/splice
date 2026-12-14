@@ -1,0 +1,48 @@
+# Flatpak manifest skeleton for Splice.
+#
+# This has not been built in CI. libmpv is not part of org.freedesktop.Platform, so it is
+# built as a module below; adjust the mpv version/options or point the module at a pinned
+# tarball and add the matching source-offer/licence notice before publishing.
+app-id: app.splice.desktop
+runtime: org.freedesktop.Platform
+runtime-version: "24.08"
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: splice
+finish-args:
+  - --share=network
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --socket=pulseaudio
+  - --device=dri
+  - --filesystem=xdg-download
+modules:
+  - name: mpv
+    buildsystem: meson
+    config-opts:
+      - -Dlibmpv=true
+      - -Dmanpage-build=disabled
+      - -Dvaapi=enabled
+      - -Dlua=disabled
+    sources:
+      - type: archive
+        url: https://github.com/mpv-player/mpv/archive/refs/tags/v0.40.0.tar.gz
+        sha256: 0000000000000000000000000000000000000000000000000000000000000000
+  - name: splice
+    buildsystem: simple
+    build-commands:
+      - export PATH=$PATH:/usr/lib/sdk/rust-stable/bin
+      - cargo build --release --offline --locked
+      - install -Dm755 target/release/splice /app/bin/splice
+      - install -Dm644 packaging/linux/app.splice.desktop.desktop /app/share/applications/app.splice.desktop.desktop
+      - install -Dm644 packaging/linux/app.splice.desktop.metainfo.xml /app/share/metainfo/app.splice.desktop.metainfo.xml
+      - install -Dm644 macos/AppIcon-1024.png /app/share/icons/hicolor/1024x1024/apps/app.splice.desktop.png
+      - install -Dm644 LICENSE /app/share/licenses/app.splice.desktop/LICENSE
+      - install -Dm644 THIRD-PARTY-NOTICES.txt /app/share/doc/app.splice.desktop/THIRD-PARTY-NOTICES.txt
+    sources:
+      - type: dir
+        path: ../..
+      # For a real Flathub submission, replace the dir source with a git/archive source plus
+      # cargo vendor sources (flatpak-cargo-generator) and pin every checksum.
