@@ -36,7 +36,11 @@ pub fn build(ui: &Ui, m: Modal<'_>) -> El {
     if let Some(subtitle) = &m.subtitle {
         title_col = title_col.child(text(subtitle.clone()).font(SUBTITLE).color(t.text_secondary).wrap());
     }
-    let head = row().w_full().px(24.0).pt(20.0).pb(14.0).gap(16.0).items_start().child(title_col).child(close);
+    // A lone title line sits centred against the close button; with a subtitle the button stays
+    // level with the title instead of drifting down towards the subtitle.
+    let head = row().w_full().px(24.0).pt(20.0).pb(14.0).gap(16.0);
+    let head = if m.subtitle.is_none() { head.items_center() } else { head.items_start() };
+    let head = head.child(title_col).child(close);
     let divider = || el().w_full().h(1.0).fill(t.separator);
     let footer_h = if m.footer.is_some() { 64.0 } else { 0.0 };
     let chrome = 80.0 + footer_h;
