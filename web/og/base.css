@@ -1,0 +1,101 @@
+/* Shared styles for the Splice social/share artwork. Injected into every template by render.py.
+   Colours are lifted from the app: src/view.rs (window #080808, panel #161616), Rune's dark
+   tokens neutralised in view.rs (text, secondary, control fills, border, accent). */
+
+@font-face { font-family: "Inter"; font-style: normal; font-weight: 400; font-display: block; src: url("{{FONT_400}}") format("truetype"); }
+@font-face { font-family: "Inter"; font-style: normal; font-weight: 500; font-display: block; src: url("{{FONT_500}}") format("truetype"); }
+@font-face { font-family: "Inter"; font-style: normal; font-weight: 600; font-display: block; src: url("{{FONT_600}}") format("truetype"); }
+
+:root {
+  --bg: #080808;          /* window / titlebar band (view.rs theme) */
+  --panel: #161616;       /* content panel and cards (view.rs theme) */
+  --hairline: #252525;    /* 1 px card border, white 5% over the panel (tok::card_border) */
+  --field: #141414;       /* search field fill (tok::control_track) */
+  --keycap: #242424;      /* ⌘F keycap (tok::control_off) */
+  --ink: #ffffff;         /* wordmark and headings */
+  --text: #f0f0f0;        /* body ink (tok::text, neutral) */
+  --muted: #a4a4a4;       /* secondary ink (tok::text_secondary, neutral) */
+  --accent: #4392f7;      /* progress bar and play glyph (tok::accent(0, dark)) */
+  --bone: #343434;        /* skeleton label bar on a poster card */
+  --bone-dim: #272727;    /* skeleton sub-label bar on a poster card */
+}
+
+* { box-sizing: border-box; }
+html, body, p, h1, h2, h3 { margin: 0; padding: 0; }
+body {
+  position: relative;
+  font-family: "Inter", sans-serif;
+  color: var(--ink);
+  background: var(--bg);
+  overflow: hidden;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: geometricPrecision;
+  font-kerning: normal;
+  font-feature-settings: "cv05" 0, "ss01" 0;
+}
+
+/* The real app mark, injected from macos/AppIcon.svg. */
+.mark { display: block; flex: none; }
+
+.wordmark {
+  font-weight: 600;
+  letter-spacing: -0.035em;
+  line-height: 1;
+  color: var(--ink);
+  white-space: nowrap;
+}
+.tagline {
+  font-weight: 500;
+  color: var(--muted);
+  line-height: 1;
+  letter-spacing: -0.005em;
+  white-space: nowrap;
+}
+
+/* Abstract poster placeholders: soft, low-chroma colour fields in the app's neutral + blue
+   palette. Nothing here depicts a real title. */
+.poster {
+  position: relative;
+  overflow: hidden;
+  flex: none;
+  background-color: #141414;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.055);
+}
+.poster .progress {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  height: 4px;
+  background: var(--accent);
+  border-radius: 0 2px 2px 0;
+}
+.p1 {
+  background:
+    radial-gradient(120% 78% at 28% 16%, rgba(112, 152, 214, 0.52) 0%, rgba(112, 152, 214, 0) 62%),
+    radial-gradient(110% 72% at 82% 92%, rgba(40, 68, 118, 0.62) 0%, rgba(40, 68, 118, 0) 66%),
+    linear-gradient(162deg, #2b3a52 0%, #131a26 58%, #0b0f16 100%);
+}
+.p2 {
+  background:
+    radial-gradient(112% 72% at 70% 12%, rgba(255, 255, 255, 0.17) 0%, rgba(255, 255, 255, 0) 60%),
+    radial-gradient(100% 70% at 18% 88%, rgba(0, 0, 0, 0.45) 0%, rgba(0, 0, 0, 0) 70%),
+    linear-gradient(165deg, #313237 0%, #1a1a1d 55%, #0e0e10 100%);
+}
+.p3 {
+  background:
+    radial-gradient(112% 80% at 26% 80%, rgba(70, 126, 156, 0.42) 0%, rgba(70, 126, 156, 0) 62%),
+    radial-gradient(90% 60% at 82% 14%, rgba(255, 255, 255, 0.09) 0%, rgba(255, 255, 255, 0) 60%),
+    linear-gradient(155deg, #1f3640 0%, #0f1b22 60%, #0a1116 100%);
+}
+.p4 {
+  background:
+    radial-gradient(120% 80% at 74% 18%, rgba(196, 186, 170, 0.17) 0%, rgba(196, 186, 170, 0) 60%),
+    radial-gradient(100% 70% at 22% 90%, rgba(0, 0, 0, 0.42) 0%, rgba(0, 0, 0, 0) 70%),
+    linear-gradient(160deg, #36322e 0%, #1c1a18 60%, #0f0e0d 100%);
+}
+.p5 {
+  background:
+    radial-gradient(118% 84% at 30% 18%, rgba(96, 130, 222, 0.46) 0%, rgba(96, 130, 222, 0) 62%),
+    radial-gradient(96% 70% at 78% 88%, rgba(34, 44, 96, 0.6) 0%, rgba(34, 44, 96, 0) 66%),
+    linear-gradient(168deg, #263056 0%, #12172b 60%, #0a0d18 100%);
+}

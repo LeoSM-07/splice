@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Splice — social card C (shelf bleed)</title>
+<style>
+{{BASE_CSS}}
+
+/* Variant C — the minimal lockup centred in the square safe zone, framed by two abstract
+   poster cards just inside the left and right edges so the wide card reads as a quiet shelf.
+   Nothing intrudes on the central 630 px square: a square crop is just the lockup on black. */
+html, body { width: 1200px; height: 630px; }
+.card {
+  position: relative;
+  width: 1200px;
+  height: 630px;
+  padding-bottom: 12px; /* lift the ink to the optical centre */
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  background:
+    radial-gradient(640px 380px at 50% 46%, rgba(255, 255, 255, 0.05) 0%, rgba(255, 255, 255, 0.018) 45%, rgba(255, 255, 255, 0) 74%),
+    var(--bg);
+}
+.lockup { position: relative; display: flex; align-items: center; gap: 16px; transform: translateX(-4px); }
+.lockup .mark { width: 124px; height: 124px; }
+.lockup .wordmark { font-size: 90px; position: relative; top: 2px; }
+.tagline { position: relative; margin-top: 20px; font-size: 27px; }
+
+.shelf-card {
+  position: absolute;
+  top: 153px;
+  width: 212px;
+  height: 318px;
+  border-radius: 16px;
+  opacity: 0.94;
+}
+.shelf-card.left { left: 48px; }
+.shelf-card.right { left: 940px; }
+.shelf-card .progress { height: 5px; border-radius: 0 2.5px 2.5px 0; }
+</style>
+</head>
+<body>
+<main class="card">
+  <div class="poster shelf-card left p1" aria-hidden="true"><span class="progress" style="width:36%"></span></div>
+  <div class="poster shelf-card right p3" aria-hidden="true"><span class="progress" style="width:57%"></span></div>
+
+  <div class="lockup">
+    <svg class="mark" viewBox="0 0 1024 1024" width="124" height="124" aria-hidden="true">{{LOGO}}</svg>
+    <span class="wordmark">Splice</span>
+  </div>
+  <p class="tagline">A minimal Jellyfin client</p>
+</main>
+</body>
+</html>

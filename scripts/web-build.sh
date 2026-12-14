@@ -12,6 +12,13 @@ set -euo pipefail
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$root"
 
+# Public origin for the canonical and Open Graph URLs: the custom domain in cloudflare.config.ts
+# (SPLICE_WEB_SITE_URL overrides it, e.g. for a preview). og:image defaults to variant A
+# (web/og/og-a.html); B and C are copied too as og-image-b.png / og-image-c.png if you switch.
+site_url=${SPLICE_WEB_SITE_URL:-https://splice.leomindlin.xyz}
+og_image=og-image.png
+og_image_alt="Splice app icon and wordmark on a black background, with the line “A minimal Jellyfin client”."
+
 out=dist
 serve=false
 dev=false
@@ -121,13 +128,43 @@ if [[ -f THIRD-PARTY-NOTICES.txt ]]; then
     cp THIRD-PARTY-NOTICES.txt "$out/THIRD-PARTY-NOTICES.txt"
 fi
 
+# Social-share cards and icons. Rendered and committed under web/og/ (re-run web/og/render.py after
+# editing its templates), so the build itself needs no browser; copied here beside index.html.
+for asset in og-image.png og-image-b.png og-image-c.png avatar.png apple-touch-icon.png \
+             favicon.ico favicon.svg favicon-16x16.png favicon-32x32.png; do
+    cp "web/og/$asset" "$out/$asset"
+done
+
 cat > "$out/index.html" <<'HTML'
 <!doctype html>
 <html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="color-scheme" content="dark">
-<title>Splice (Web)</title>
+<title>Splice — A minimal Jellyfin client</title>
+<meta name="description" content="A minimal Jellyfin client for the web. Sign in to your Jellyfin server to browse and watch your library.">
+<meta name="theme-color" content="#080808">
+<link rel="canonical" href="__SITE_URL__/">
+<link rel="icon" href="/favicon.ico" sizes="any">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="/favicon-32x32.png" type="image/png" sizes="32x32">
+<link rel="icon" href="/favicon-16x16.png" type="image/png" sizes="16x16">
+<link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Splice">
+<meta property="og:title" content="Splice — A minimal Jellyfin client">
+<meta property="og:description" content="A minimal Jellyfin client for the web. Sign in to your Jellyfin server to browse and watch your library.">
+<meta property="og:url" content="__SITE_URL__/">
+<meta property="og:image" content="__SITE_URL__/__OG_IMAGE__">
+<meta property="og:image:type" content="image/png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="__OG_IMAGE_ALT__">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Splice — A minimal Jellyfin client">
+<meta name="twitter:description" content="A minimal Jellyfin client for the web. Sign in to your Jellyfin server to browse and watch your library.">
+<meta name="twitter:image" content="__SITE_URL__/__OG_IMAGE__">
+<meta name="twitter:image:alt" content="__OG_IMAGE_ALT__">
 <style>
     html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: #080808; overscroll-behavior: none; touch-action: pinch-zoom; color-scheme: dark; }
     #status { position: fixed; inset: 0; z-index: 1000; display: flex; align-items: center; justify-content: center; box-sizing: border-box; padding: 32px 24px; background: #080808; color: #e8e8e8; font: 15px/1.5 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; overflow: auto; }
@@ -250,6 +287,11 @@ if (!hasJspi() || !hasGraphics()) {
 </script>
 </html>
 HTML
+
+# Fill the canonical/Open Graph placeholders (the heredoc is quoted so its JS stays literal).
+sed -e "s|__SITE_URL__|$site_url|g" -e "s|__OG_IMAGE__|$og_image|g" -e "s|__OG_IMAGE_ALT__|$og_image_alt|g" \
+    "$out/index.html" > "$out/index.html.tmp"
+mv "$out/index.html.tmp" "$out/index.html"
 
 echo
 echo "Built $out/"
