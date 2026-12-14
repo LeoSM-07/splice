@@ -1,0 +1,532 @@
+//! Skip intro / recap / credits and the next-episode countdown (a Labs feature).
+//!
+//! Jellyfin 10.10+ media segments (`GET /MediaSegments/{itemId}`) drive this: an `Intro` or
+//! `Recap` segment offers a Skip button, an `Outro` segment on an episode with a next episode
+//! offers the next-episode card (auto-playing after a ten-second countdown when the preference is
+//! on), and an `Outro` on a movie offers "Skip Credits". Older servers with the Intro Skipper
+//! plugin fall back to its `/Episode/{id}/IntroTimestamps` (or `/IntroSkipper/Segments`) route;
+//! a server with neither simply gets nothing.
+//!
+//! Playback modules own the fetching (a thread on desktop, `crate::task` on the web, a GCD hop
+//! on iOS) and the seeking / next-episode commands; everything else lives here in [`Skip`].
+
+use crate::api::Session;
+use rune::time::Instant;
+use serde_json::Value;
+use std::time::Duration;
+
+pub const COUNTDOWN: f64 = 10.0;
+/// How long the Skip button stays up after the segment starts before it fades back into the
+/// chrome (it returns when the pointer wakes the controls or the video pauses).
+pub const FADE: Duration = Duration::from_secs(5);
+
+/// Where the lab flag lives for now. Swap this body for
+/// `crate::labs::enabled(s, crate::labs::Lab::SkipSegments)` once `agent/labs-infra` lands.
+pub fn enabled(s: &crate::State) -> bool {
+    let _ = s;
+    env_forced()
+}
+
+fn env_forced() -> bool {
+    let Some(raw) = crate::api::env_var("SPLICE_LABS") else { return false };
+    raw.split(',').map(str::trim).any(|p| p.eq_ignore_ascii_case("all") || p.eq_ignore_ascii_case("skip-segments"))
+}
+
+/// What kind of segment the server marked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind { Intro, Recap, Outro, Preview, Commercial, Other }
+
+impl Kind {
+    fn parse(s: &str) -> Kind {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "intro" => Kind::Intro,
+            "recap" => Kind::Recap,
+            "outro" | "credits" => Kind::Outro,
+            "preview" => Kind::Preview,
+            "commercial" => Kind::Commercial,
+            _ => Kind::Other,
+        }
+    }
+
+    /// The Skip button's words.
+    pub fn label(self) -> &'static str {
+        match self {
+            Kind::Intro => "Skip Intro",
+            Kind::Recap => "Skip Recap",
+            Kind::Outro => "Skip Credits",
+            Kind::Preview => "Skip Preview",
+            Kind::Commercial => "Skip Commercial",
+            Kind::Other => "Skip",
+        }
+    }
+
+}
+
+/// One time span in seconds. `end <= 0.0` means "runs to the end of the item" (the legacy
+/// plugin only gives a credits start).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Segment {
+    pub kind: Kind,
+    pub start: f64,
+    pub end: f64,
+}
+
+impl Segment {
+    fn contains(&self, t: f64, duration: f64) -> bool {
+        let end = if self.end <= 0.0 { if duration > 0.0 { duration } else { f64::MAX } } else { self.end };
+        t >= self.start - 0.05 && t < end
+    }
+
+    fn target(&self, duration: f64, time: f64) -> f64 {
+        let end = if self.end <= 0.0 { duration.max(time) } else { self.end };
+        if duration > 0.0 { end.min(duration) } else { end }
+    }
+}
+
+/// The preference switches, copied out of the player's `Prefs`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Flags {
+    pub auto_intro: bool,
+    pub auto_recap: bool,
+    pub next_on_credits: bool,
+}
+
+/// What the playback module should do after observing the playhead or ticking the clock.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Action {
+    /// Seek to this position (seconds).
+    Seek(f64),
+    /// Start the next queued episode now.
+    Next,
+}
+
+#[derive(Clone, Debug)]
+struct Entered {
+    idx: usize,
+    since: Instant,
+    /// The fade was already reported, so the tick stops asking for redraws until the chrome
+    /// wakes the button again.
+    faded: bool,
+}
+
+#[derive(Clone, Debug)]
+struct Countdown {
+    idx: usize,
+    started: Instant,
+    secs: f64,
+}
+
+/// The countdown tick's outcome.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Tick {
+    pub changed: bool,
+    pub next: bool,
+    pub wake: Option<Duration>,
+}
+
+/// Everything the player remembers about the current item's segments.
+#[derive(Clone, Debug, Default)]
+pub struct Skip {
+    /// The current item's segments, sorted by start.
+    pub segments: Vec<Segment>,
+    /// The next queued episode's segments, fetched ahead of time: (item id, segments).
+    next: Option<(String, Vec<Segment>)>,
+    /// Segments already skipped or dismissed (indexes into `segments`).
+    done: Vec<usize>,
+    entered: Option<Entered>,
+    countdown: Option<Countdown>,
+}
+
+impl Skip {
+    /// A skip state seeded with segments already fetched (the prefetched next episode).
+    pub fn seeded(segments: Vec<Segment>) -> Self {
+        Skip { segments, ..Default::default() }
+    }
+
+    /// Installs the current item's fetched segments.
+    pub fn set_segments(&mut self, segments: Vec<Segment>) {
+        self.segments = segments;
+        self.done.clear();
+        self.entered = None;
+        self.countdown = None;
+    }
+
+    /// Remembers the next episode's segments for when it starts.
+    pub fn prefetch(&mut self, item_id: String, segments: Vec<Segment>) {
+        self.next = Some((item_id, segments));
+    }
+
+    /// Takes the prefetched segments if `item_id` is the episode they belong to.
+    pub fn take_prefetched(&mut self, item_id: &str) -> Option<Vec<Segment>> {
+        if self.next.as_ref().is_some_and(|(id, _)| id == item_id) {
+            self.next.take().map(|(_, s)| s)
+        } else {
+            None
+        }
+    }
+
+    /// Advances the state to playhead `time`. Returns a seek (auto-skip) or next-episode action
+    /// when a segment starts and the preferences say to act on it.
+    pub fn observe(&mut self, time: f64, duration: f64, flags: Flags, next_id: Option<&str>, now: Instant) -> Option<Action> {
+        // Rewinding before a segment lets it offer itself again (a rewatch, or "Skip Credits"
+        // without meaning to leave).
+        let before: Vec<usize> = self.done.iter().copied()
+            .filter(|&i| self.segments.get(i).is_some_and(|s| time < s.start - 1.0))
+            .collect();
+        if !before.is_empty() {
+            self.done.retain(|i| !before.contains(i));
+            if self.countdown.as_ref().is_some_and(|c| before.contains(&c.idx)) { self.countdown = None; }
+        }
+
+        // The countdown owns its segment once running.
+        if let Some(c) = &self.countdown {
+            if self.segments.get(c.idx).is_some_and(|s| s.contains(time, duration)) { return None; }
+            // The credits segment ended (or the user sought out of it): stop counting down.
+            self.countdown = None;
+            self.entered = None;
+        }
+
+        let active = self.segments.iter().enumerate()
+            .find(|(i, s)| !self.done.contains(i) && s.contains(time, duration))
+            .map(|(i, _)| i);
+        let Some(idx) = active else {
+            self.entered = None;
+            return None;
+        };
+        let seg = self.segments[idx].clone();
+        if self.entered.as_ref().is_none_or(|e| e.idx != idx) {
+            let auto = match seg.kind {
+                Kind::Intro => flags.auto_intro,
+                Kind::Recap => flags.auto_recap,
+                _ => false,
+            };
+            if auto {
+                self.done.push(idx);
+                self.entered = None;
+                return Some(Action::Seek(seg.target(duration, time)));
+            }
+            self.entered = Some(Entered { idx, since: now, faded: false });
+        }
+        // An episode's credits with a next episode: show the Next Episode card. Starting the
+        // countdown here (not only on entry) also catches the queue arriving a moment late.
+        if seg.kind == Kind::Outro && next_id.is_some() && flags.next_on_credits && self.countdown.is_none() {
+            self.countdown = Some(Countdown { idx, started: now, secs: COUNTDOWN });
+        }
+        None
+    }
+
+    /// The Skip button's segment index, when one is being offered.
+    pub fn prompt(&self) -> Option<usize> {
+        self.entered.as_ref().map(|e| e.idx)
+    }
+
+    /// The active segment's label for the Skip button.
+    pub fn prompt_label(&self) -> Option<&'static str> {
+        let idx = self.prompt()?;
+        Some(self.segments.get(idx)?.kind.label())
+    }
+
+    /// Whether the Skip button should be drawn: always during its first [`FADE`], then only
+    /// while the player chrome is up.
+    pub fn prompt_visible(&self, now: Instant, chrome_visible: bool) -> bool {
+        let Some(e) = &self.entered else { return false };
+        chrome_visible || now.saturating_duration_since(e.since) < FADE
+    }
+
+    /// Skips the offered segment: marks it done and returns where to seek.
+    pub fn skip_prompt(&mut self, time: f64, duration: f64) -> Option<f64> {
+        if self.countdown.is_some() { return None; }
+        let idx = self.prompt()?;
+        let at = self.segments.get(idx)?.target(duration, time);
+        if !self.done.contains(&idx) { self.done.push(idx); }
+        self.entered = None;
+        Some(at)
+    }
+
+    /// "Watch credits": dismisses the next-episode card and lets the credits play.
+    pub fn dismiss_credits(&mut self) {
+        if let Some(c) = self.countdown.take() {
+            if !self.done.contains(&c.idx) { self.done.push(c.idx); }
+        }
+        self.entered = None;
+    }
+
+    /// The next-episode countdown: (fraction elapsed 0..1, seconds remaining rounded up).
+    pub fn countdown(&self, now: Instant) -> Option<(f64, u32)> {
+        let c = self.countdown.as_ref()?;
+        let elapsed = now.saturating_duration_since(c.started).as_secs_f64();
+        let frac = (elapsed / c.secs).clamp(0.0, 1.0);
+        let left = (c.secs - elapsed).max(0.0).ceil() as u32;
+        Some((frac, left))
+    }
+
+    pub fn counting_down(&self) -> bool { self.countdown.is_some() }
+
+    /// Runs on the player's clock: advances the next-episode countdown (firing `next` when it
+    /// runs out) and notices the Skip button's fade deadline.
+    pub fn tick(&mut self, now: Instant, duration: f64, chrome_visible: bool) -> Tick {
+        let _ = duration;
+        if let Some(c) = &self.countdown {
+            let elapsed = now.saturating_duration_since(c.started).as_secs_f64();
+            if elapsed >= c.secs {
+                let idx = c.idx;
+                self.countdown = None;
+                self.entered = None;
+                if !self.done.contains(&idx) { self.done.push(idx); }
+                return Tick { changed: true, next: true, wake: None };
+            }
+            let left = (c.secs - elapsed).max(0.0);
+            // Redraw the progress bar about ten times a second; commit only while it moves.
+            return Tick { changed: true, next: false, wake: Some(Duration::from_secs_f64(left.min(0.1).max(0.016))) };
+        }
+        if let Some(e) = self.entered.as_mut() {
+            let elapsed = now.saturating_duration_since(e.since);
+            if chrome_visible || elapsed < FADE {
+                let mut changed = false;
+                if e.faded { e.faded = false; changed = true; }
+                let wake = if elapsed < FADE { Some(FADE - elapsed) } else { None };
+                return Tick { changed, next: false, wake };
+            }
+            if !e.faded {
+                e.faded = true;
+                return Tick { changed: true, next: false, wake: None };
+            }
+        }
+        Tick::default()
+    }
+}
+
+// ── Fetching ──────────────────────────────────────────────────────────────────────────
+
+/// The item's media segments, from Jellyfin 10.10+ or the Intro Skipper plugin; empty when the
+/// server has neither.
+pub fn fetch(session: &Session, item_id: &str, duration: f64) -> Vec<Segment> {
+    if let Ok(v) = crate::api::get(session, &format!("/MediaSegments/{item_id}"))
+        && let Some(segs) = parse_media_segments(&v, duration)
+    {
+        return segs;
+    }
+    // Some 10.10 builds route the same data under the item.
+    if let Ok(v) = crate::api::get(session, &format!("/Items/{item_id}/MediaSegments"))
+        && let Some(segs) = parse_media_segments(&v, duration)
+    {
+        return segs;
+    }
+    fetch_plugin(session, item_id, duration).unwrap_or_default()
+}
+
+fn sort(mut segs: Vec<Segment>) -> Vec<Segment> {
+    segs.retain(|s| s.start.is_finite() && s.start >= 0.0 && (s.end <= 0.0 || s.end > s.start + 0.05));
+    segs.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap_or(std::cmp::Ordering::Equal));
+    segs
+}
+
+/// `{ "Items": [ { "Type": "Intro", "StartTicks": …, "EndTicks": … } ] }` (or a bare array).
+pub fn parse_media_segments(v: &Value, duration: f64) -> Option<Vec<Segment>> {
+    let list = if let Some(a) = v.as_array() { a } else { v.get("Items")?.as_array()? };
+    let mut out = Vec::new();
+    for x in list {
+        let kind = x.get("Type").and_then(|t| t.as_str()).map(Kind::parse).unwrap_or(Kind::Other);
+        let start = x.get("StartTicks").and_then(|t| t.as_f64()).map(|t| t / 10_000_000.0);
+        let end = x.get("EndTicks").and_then(|t| t.as_f64()).map(|t| t / 10_000_000.0);
+        let Some(start) = start else { continue };
+        let end = end.unwrap_or(0.0);
+        let end = if end <= 0.0 || duration <= 0.0 { end } else { end.min(duration) };
+        out.push(Segment { kind, start, end });
+    }
+    Some(sort(out))
+}
+
+/// The Intro Skipper plugin's own routes, for servers that predate media segments (or a plugin
+/// that didn't register itself as a segment provider).
+fn fetch_plugin(session: &Session, item_id: &str, duration: f64) -> Option<Vec<Segment>> {
+    if let Ok(v) = crate::api::get(session, &format!("/IntroSkipper/Segments?itemId={item_id}"))
+        && let Some(segs) = parse_flexible_segments(&v, duration)
+    {
+        return Some(segs);
+    }
+    let v = crate::api::get(session, &format!("/Episode/{item_id}/IntroTimestamps")).ok()?;
+    if v.get("Valid").and_then(|x| x.as_bool()) == Some(false) { return Some(Vec::new()); }
+    let mut out = Vec::new();
+    // The legacy plugin speaks seconds; newer builds switched to ticks. A value past a million
+    // can only be ticks.
+    let secs = |k: &str| -> Option<f64> {
+        let n = v.get(k)?.as_f64()?;
+        if n <= 0.0 { return None; }
+        Some(if n > 1_000_000.0 { n / 10_000_000.0 } else { n })
+    };
+    let pair = |a: &str, b: &str, kind: Kind, out: &mut Vec<Segment>| {
+        if let (Some(s), Some(e)) = (secs(a), secs(b)) && e > s {
+            out.push(Segment { kind, start: s, end: e });
+        }
+    };
+    pair("RecapStart", "RecapEnd", Kind::Recap, &mut out);
+    pair("IntroStart", "IntroEnd", Kind::Intro, &mut out);
+    if let Some(s) = secs("CreditsStart") {
+        let e = secs("CreditsEnd").unwrap_or(0.0);
+        if e == 0.0 || e > s { out.push(Segment { kind: Kind::Outro, start: s, end: e }); }
+    }
+    Some(sort(out))
+}
+
+/// A best-effort parse for the newer plugin's `/IntroSkipper/Segments` shape: a list (or
+/// `Items`/`Segments` list) of objects carrying a type and seconds or ticks.
+fn parse_flexible_segments(v: &Value, duration: f64) -> Option<Vec<Segment>> {
+    let list = if let Some(a) = v.as_array() {
+        a
+    } else {
+        v.get("Items").or_else(|| v.get("Segments")).and_then(|x| x.as_array())?
+    };
+    let num = |x: &Value, keys: &[&str], ticks: bool| -> Option<f64> {
+        for k in keys {
+            if let Some(n) = x.get(*k).and_then(|n| n.as_f64()) {
+                return Some(if ticks || n > 1_000_000.0 { n / 10_000_000.0 } else { n });
+            }
+        }
+        None
+    };
+    let mut out = Vec::new();
+    for x in list {
+        let kind_s = ["Type", "type", "SegmentType", "segmentType"].iter()
+            .find_map(|k| x.get(*k).and_then(|t| t.as_str()))?;
+        let start = num(x, &["StartTicks", "Start", "start", "StartSeconds", "startSeconds"], false)?;
+        let end = num(x, &["EndTicks", "End", "end", "EndSeconds", "endSeconds"], false).unwrap_or(0.0);
+        let end = if end <= 0.0 || duration <= 0.0 { end } else { end.min(duration) };
+        out.push(Segment { kind: Kind::parse(kind_s), start, end });
+    }
+    if out.is_empty() { None } else { Some(sort(out)) }
+}
+
+/// The prefs as stored in `player.json`, for the iOS player (which has no prefs cache of its
+/// own). The desktop and web read their own `Prefs` through `playback::prefs`.
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+pub fn saved_flags() -> Flags {
+    #[derive(serde::Deserialize)]
+    #[serde(default)]
+    struct Saved {
+        auto_skip_intro: bool,
+        auto_skip_recap: bool,
+        play_next_on_credits: bool,
+    }
+    impl Default for Saved {
+        fn default() -> Self { Saved { auto_skip_intro: false, auto_skip_recap: false, play_next_on_credits: true } }
+    }
+    let saved = crate::store::read("player.json")
+        .and_then(|b| serde_json::from_slice::<Saved>(&b).ok())
+        .unwrap_or_default();
+    Flags { auto_intro: saved.auto_skip_intro, auto_recap: saved.auto_skip_recap, next_on_credits: saved.play_next_on_credits }
+}
+
+// ── Overlay (shared desktop + web player chrome) ──────────────────────────────────────
+
+#[cfg(not(target_os = "ios"))]
+pub mod overlay {
+    use super::Skip;
+    use crate::player_api::QueueEp;
+    use crate::view::Ui;
+    use rune::time::Instant;
+    use rune::tok::TextStyle;
+    use rune::{Color, Cursor, El, Spring, SpringPair, SurfaceFit, Transition, col, el, row, text};
+
+    const LABEL: TextStyle = TextStyle::new(13.0, 600.0);
+    const STRONG: TextStyle = TextStyle::new(15.0, 650.0);
+    const TINY: TextStyle = TextStyle::new(11.5, 600.0);
+    const SMALL: TextStyle = TextStyle::new(12.5, 500.0);
+
+    fn white(a: f32) -> Color { Color::srgb(0xffffff).alpha(a) }
+    fn black(a: f32) -> Color { Color::srgb(0x000000).alpha(a) }
+
+    fn fade() -> Transition {
+        Transition::opacity().springs(SpringPair::new(Spring::new(0.18, 0.0), Spring::new(0.16, 0.0)))
+    }
+
+    /// The Skip button and/or Next Episode card, pinned to the video's bottom-right corner above
+    /// the control bar. `None` when there is nothing to offer (or the lab is off).
+    pub fn build(s: &crate::State, skip: &Skip, next: Option<&QueueEp>, chrome_visible: bool, ui: &Ui) -> Option<El> {
+        let now = Instant::now();
+        if skip.counting_down() {
+            let next = next?;
+            return Some(next_card(s, skip, next, now, ui));
+        }
+        if !skip.prompt_visible(now, chrome_visible) { return None; }
+        let label = skip.prompt_label()?;
+        Some(skip_button(label))
+    }
+
+    fn skip_button(label: &'static str) -> El {
+        // Auto-hide after FADE: the mount is dropped and this transition fades it out.
+        row().key("player/skip").role("button").label(label).help(label).help_above()
+            .focusable(true).pin(None, None, Some(24.0), Some(118.0))
+            .h(44.0).px(18.0).gap(10.0).items_center().radius(8.0).cursor(Cursor::Pointer)
+            .fill(white(0.95)).hover_fill(white(1.0)).press_fill(white(0.82))
+            .shadow(12.0, 30.0, black(0.45))
+            .transition(fade())
+            .on_press(|s: &mut crate::State, tx: &mut rune::Tx| {
+                tx.instant();
+                crate::playback::skip_prompt(s);
+            })
+            .child(text(label).font(STRONG).color(black(1.0)).a11y_hidden())
+            .child(el().h(22.0).px(7.0).center().radius(5.0).fill(black(0.1))
+                .child(text("Return").font(TINY).color(black(0.72)).a11y_hidden()))
+    }
+
+    fn next_card(s: &crate::State, skip: &Skip, next: &QueueEp, now: Instant, ui: &Ui) -> El {
+        let (frac, left) = skip.countdown(now).unwrap_or((0.0, 0));
+        let ep = match (next.season, next.number) {
+            (Some(a), Some(b)) => format!("S{a}:E{b}"),
+            (None, Some(b)) => format!("E{b}"),
+            _ => String::new(),
+        };
+        let mut thumb = el().w(128.0).h(72.0).radius(6.0).clip_rounded(6.0).fill(white(0.08));
+        if let Some(img) = s.still_url(next.still.as_ref()).and_then(|u| s.images.get(&u)).filter(|i| i.is_ready()) {
+            thumb = thumb.child(el().w_full().h_full().pixels_fit(img.pixels(), SurfaceFit::Fill));
+        }
+        let meta = if ep.is_empty() { "Next Episode".to_string() } else { format!("Next Episode · {ep}") };
+        let accent = ui.accent();
+        let card = col().key("player/next-card").role("status")
+            .label(format!("Next episode: {}. Playing in {left} seconds", next.title))
+            .pin(None, None, Some(24.0), Some(118.0)).w(372.0)
+            .radius(12.0).clip_rounded(12.0).fill(Color::srgb(0x161616).alpha(0.95))
+            .border(1.0, white(0.14)).shadow(16.0, 40.0, black(0.5))
+            .transition(fade())
+            .child(row().w_full().padding(12.0).gap(12.0).items_center().cursor(Cursor::Pointer)
+                .on_press(|s: &mut crate::State, tx: &mut rune::Tx| {
+                    tx.instant();
+                    crate::playback::play_next(s);
+                })
+                .child(thumb)
+                .child(col().gap(3.0).grow(1.0).min_w(0.0)
+                    .child(text(meta).font(TINY).color(white(0.62)).truncate())
+                    .child(text(next.title.as_str()).font(STRONG).color(white(1.0)).wrap().max_lines(2))
+                    .child(text(format!("Playing in {left}s")).font(SMALL).color(white(0.78)))))
+            .child(el().w_full().h(3.0).fill(white(0.16))
+                .child(el().h_full().w_frac(frac as f32).fill(accent)))
+            .child(row().w_full().padding(10.0).gap(8.0).items_center()
+                .child(pill("player/next-play", "Play now", true, ui.accent())
+                    .on_press(|s: &mut crate::State, tx: &mut rune::Tx| {
+                        tx.instant();
+                        crate::playback::play_next(s);
+                    }))
+                .child(el().grow(1.0))
+                .child(ghost("player/next-credits", "Watch credits")
+                    .on_press(|s: &mut crate::State, tx: &mut rune::Tx| {
+                        tx.instant();
+                        crate::playback::dismiss_credits(s);
+                    })));
+        card
+    }
+
+    fn pill(key: &str, label: &str, primary: bool, accent: Color) -> El {
+        let (fill, ink) = if primary { (accent, Color::srgb(0xffffff)) } else { (white(0.14), white(1.0)) };
+        row().key(key).role("button").label(label).help(label).focusable(true).h(32.0).px(14.0)
+            .center().radius(7.0).cursor(Cursor::Pointer).fill(fill).hover_fill(white(0.22)).press_fill(white(0.3))
+            .child(text(label).font(LABEL).color(ink).a11y_hidden())
+    }
+
+    fn ghost(key: &str, label: &str) -> El {
+        row().key(key).role("button").label(label).help(label).focusable(true).h(32.0).px(12.0)
+            .center().radius(7.0).cursor(Cursor::Pointer).hover_fill(white(0.12)).press_fill(white(0.2))
+            .child(text(label).font(LABEL).color(white(0.88)).a11y_hidden())
+    }
+
+}

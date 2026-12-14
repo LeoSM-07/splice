@@ -31,6 +31,7 @@ mod player_view;
 mod popover;
 mod profiles;
 mod servers;
+mod skip_segments;
 mod store;
 mod task;
 mod toast;
