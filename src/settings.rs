@@ -12,6 +12,7 @@
 
 use crate::icons;
 use crate::labs;
+use crate::popover;
 use crate::profiles::{self, Profile};
 use crate::servers;
 use crate::switch;
@@ -211,6 +212,7 @@ pub fn reopen(s: &mut State, section: Section) {
 /// app has no page to go back to, so it lands on the switcher or the sign-in screen instead.
 pub fn close(s: &mut State) {
     s.menu = None;
+    s.settings.notices = false;
     let back = s.settings.back;
     s.screen = if s.session.is_some() || back != Screen::Main { back }
         else if s.profiles.list().is_empty() { Screen::Login } else { Screen::Profiles };
@@ -314,16 +316,19 @@ fn content(s: &State, ui: &Ui, section: Section) -> El {
 
 fn content_shell(ui: &Ui, title: &str, subtitle: &str, action: Option<El>, body: El) -> El {
     let t = &ui.t;
-    let head = row().w_full().gap(16.0).items_center().px(36.0).pt(30.0).pb(20.0)
+    // One centred column for the header, the divider, the cards and the footnote. The action
+    // sits on the column's trailing edge, so it lines up with the cards below.
+    let head = row().w_full().max_w(CONTENT_W).gap(16.0).items_center().pt(30.0).pb(20.0)
         .child(col().gap(4.0).grow(1.0).shrink().min_w(0.0)
             .child(text(title.to_owned()).font(H1).color(t.text))
             .child(text(subtitle.to_owned()).font(SMALL).color(t.text_secondary).wrap()))
         .children(action);
     col().w_full().h_full()
-        .child(head)
-        .child(el().w_full().h(1.0).fill(t.separator))
+        .child(col().w_full().items_center().child(head))
+        .child(col().w_full().items_center().child(el().w_full().max_w(CONTENT_W).h(1.0).fill(t.separator)))
         .child(col().w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default())
-            .child(body.w_full().padding(36.0).pt(28.0)))
+            .child(col().w_full().items_center()
+                .child(body.w_full().max_w(CONTENT_W).pt(28.0).pb(36.0))))
 }
 
 fn no_results(s: &State, ui: &Ui) -> El {
@@ -364,15 +369,15 @@ fn about(s: &State, ui: &Ui) -> El {
     c = c.child(text(about_version()).font(BODY).color(t.text))
         .child(text("Released under the MIT License").font(BODY).color(t.text_secondary))
         .child(text("A minimal Jellyfin client").font(BODY).color(t.text_secondary))
-        .child(text("Written by Léo Mindlin").font(BODY).color(t.text_secondary))
         .child(link_line(ui, "Built with Rune", RUNE_URL))
         .child(link_line(ui, "splice.leomindlin.xyz", WEBSITE_URL));
-    let notices_open = s.settings.notices;
-    c = c.child(text(if notices_open { "Hide third-party notices" } else { "Third-party notices" })
+    c = c.child(text("Third-party notices").key("settings/about/notices")
         .role("link").label("Third-party notices").help("Show third-party notices").focusable(true)
         .font(BODY).color(t.text_secondary).cursor(rune::Cursor::Pointer).hover_brightness(1.25)
-        .on_press(|s: &mut State, _: &mut Tx| s.settings.notices = !s.settings.notices));
-    if notices_open { c = c.child(notices(ui)); }
+        .on_press(|s: &mut State, tx: &mut Tx| {
+            s.settings.notices = true;
+            tx.focus_when_shown("settings/notices", false);
+        }));
     c.child(text("© 2026 Léo Mindlin").font(BODY).color(t.text_secondary))
 }
 
@@ -394,16 +399,57 @@ fn link_line(ui: &Ui, label: &'static str, url: &'static str) -> El {
         .on_press(move |_: &mut State, tx: &mut Tx| { let _ = tx.open_url(url); })
 }
 
-fn notices(ui: &Ui) -> El {
+fn close_notices(s: &mut State, tx: &mut Tx) {
+    s.settings.notices = false;
+    tx.focus_when_shown("settings/about/notices", false);
+}
+
+/// The third-party notices dialog, drawn into the window's overlay layer. It uses the shared
+/// popover surface (flat #242424, ring and soft elevation) and a dimmed backdrop.
+pub fn dialog(s: &State, ui: &Ui, layer: &mut Vec<El>) {
+    if !s.settings.notices { return; }
     let t = &ui.t;
-    let mut body = col().w_full().max_w(400.0).items_start().gap(14.0)
-        .child(text("Jellyfin is a trademark of its respective owners. Splice is an independent client, not affiliated with or endorsed by the Jellyfin project.")
-            .font(BODY).color(t.text_secondary).wrap());
-    if crate::DOWNLOADS {
-        body = body.child(text("The desktop app bundles mpv/libmpv and the FFmpeg libraries it links; both are distributed under the GNU LGPL/GPL as their licences require.")
-            .font(BODY).color(t.text_secondary).wrap());
+    let w = 920.0f32.min((ui.w - 48.0).max(320.0));
+    let max_h = (ui.h * 0.7).max(240.0);
+    let close = el().key("settings/notices/close").role("button").label("Close").help("Close (Esc)").focusable(true)
+        .size(28.0, 28.0).center().radius(7.0).hover_fill(t.control_off).cursor(rune::Cursor::Pointer)
+        .on_press(close_notices)
+        .child(text("×").font(TextStyle::new(20.0, 400.0)).color(t.text_secondary));
+    let head = row().w_full().px(24.0).pt(20.0).pb(14.0).gap(16.0).items_start()
+        .child(col().gap(4.0).grow(1.0).shrink().min_w(0.0)
+            .child(text("Third-party notices").font(TextStyle::new(15.0, 500.0)).color(t.text))
+            .child(text("Splice includes the following open source software.").font(TextStyle::new(12.0, 400.0)).color(t.text_secondary)))
+        .child(close);
+    let mut body = col().w_full().px(24.0).pt(16.0).pb(20.0).gap(24.0);
+    for section in crate::notices::sections() {
+        let mut group = col().w_full().gap(12.0)
+            .child(text(section.title).font(TextStyle::new(13.0, 500.0)).color(t.text));
+        for entry in section.entries {
+            let mut name = text(entry.name).font(TextStyle::new(13.0, 400.0)).color(t.text);
+            if let Some(url) = entry.url {
+                name = name.role("link").label(entry.name).help(url).focusable(true)
+                    .cursor(rune::Cursor::Pointer).hover_brightness(1.25)
+                    .on_press(move |_: &mut State, tx: &mut Tx| { let _ = tx.open_url(url); });
+            }
+            group = group.child(col().w_full().gap(3.0)
+                .child(row().w_full().gap(12.0).items_baseline()
+                    .child(name.grow(1.0).shrink().min_w(0.0))
+                    .child(text(entry.license).font(TextStyle::new(12.0, 400.0)).color(t.text_secondary).shrink()))
+                .child(text(entry.detail).font(TextStyle::new(12.0, 400.0)).color(t.text_secondary).wrap()));
+        }
+        body = body.child(group);
     }
-    body
+    let body = body.max_h((max_h - 130.0).max(160.0)).scroll(ScrollSpec::default());
+    let surface = popover::surface::<State>(&ui.k, t, "settings/notices", "Third-party notices", w)
+        .max_h(max_h).focusable(true).on_escape(close_notices)
+        .child(head)
+        .child(el().w_full().h(1.0).fill(t.separator))
+        .child(body);
+    layer.push(el().key("settings/notices/backdrop").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .fill(Color::srgb(0).alpha(0.45))
+        .on_press(|s: &mut State, tx: &mut Tx| close_notices(s, tx))
+        .on_escape(close_notices)
+        .child(row().w_full().h_full().center().child(surface)));
 }
 
 // ── Labs ────────────────────────────────────────────────────────────────────────────
@@ -438,15 +484,15 @@ fn lab_row(s: &State, ui: &Ui, lab: labs::Lab) -> El {
 // ── Accounts ────────────────────────────────────────────────────────────────────────
 
 fn accounts_section(s: &State, ui: &Ui) -> El {
-    let mut cards = col().w_full().gap(14.0);
+    let mut cards = col().key("settings/accounts/cards").w_full().gap(14.0).motion(rune::Spring::new(0.22, 0.0));
     for (i, server) in s.profiles.servers.iter().enumerate() { cards = cards.child(account_card(s, ui, i, server)); }
     if s.profiles.servers.is_empty() {
         cards = cards.child(text("No servers yet.").font(SMALL).color(ui.t.text_secondary));
     }
-    let mut c = col().w_full().max_w(CONTENT_W).gap(18.0);
+    let mut c = col().key("settings/accounts/body").w_full().gap(18.0).motion(rune::Spring::new(0.22, 0.0));
     if s.servers.add_open { c = c.child(servers::add_form(s, ui)); }
     c.child(cards)
-        .child(text("Each server keeps its own accounts.").font(SMALL).color(ui.t.text_secondary))
+        .child(text("Each server keeps its own accounts.").key("settings/accounts/note").font(SMALL).color(ui.t.text_secondary))
 }
 
 fn account_card(s: &State, ui: &Ui, i: usize, server: &profiles::Server) -> El {
