@@ -44,8 +44,11 @@ pub fn build(ui: &Ui, m: Modal<'_>) -> El {
     let divider = || el().w_full().h(1.0).fill(t.separator);
     let footer_h = if m.footer.is_some() { 64.0 } else { 0.0 };
     let chrome = 80.0 + footer_h;
+    // The body's selectable texts share one selection group, so a drag can run across a
+    // changelog's bullets or a notice's licence and detail lines. Headers and buttons stay
+    // outside it.
     let body = col().w_full().max_h((max_h - chrome).max(120.0)).scroll(ScrollSpec::default())
-        .child(m.body.w_full().px(24.0).pt(20.0).pb(28.0));
+        .child(m.body.selection_group(true).w_full().px(24.0).pt(20.0).pb(28.0));
     let mut surface = popover::surface::<State>(&ui.k, t, m.key, &m.title, w)
         .role("dialog").max_h(max_h).focusable(true).modal_tx(true, m.on_close).on_escape(m.on_close)
         .child(head).child(divider()).child(body);

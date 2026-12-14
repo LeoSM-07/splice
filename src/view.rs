@@ -1302,8 +1302,10 @@ fn hero(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
 }
 
 /// Four lines tall whatever is known: grey lines until the text arrives, then the text,
-/// clamped. A press opens the rest (the only time the page below it moves). Offline an unsaved
-/// overview isn't waited for: the block is left out.
+/// clamped and selectable (drag, double-click, ⌘C). "Show more"/"Show less" below the paragraph
+/// opens the rest (the only time the page below it moves); the paragraph itself is not a click
+/// target, so selecting a word never toggles it. Offline an unsaved overview isn't waited for:
+/// the block is left out.
 fn overview(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
     let t = &ui.t;
     if s.offline && info.overview.is_empty() { return el(); }
@@ -1315,16 +1317,20 @@ fn overview(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
         for w in [0.95f32, 0.9, 0.97, 0.6] { lines = lines.child(bar(ui, 700.0 * w, 10.0)); }
         swap("overview/wait".into(), lines)
     } else {
-        let mut txt = text(info.overview.as_str()).font(BODY.lh(OVERVIEW_LH)).color(t.text).wrap().w_full();
+        let mut txt = text(info.overview.as_str()).font(BODY.lh(OVERVIEW_LH)).color(t.text).wrap().w_full()
+            .selectable(true).selection_color(t.text.alpha(0.22));
         if !d.overview_open { txt = txt.max_lines(OVERVIEW_LINES); }
         swap(format!("overview/{}", info.overview.len()), txt)
     };
-    // Long enough to be clamped: offer the rest.
-    let long = !d.partial && info.overview.len() > 380;
-    let mut c = boxed.child(content);
-    if long {
-        c = c.role("button").label(if d.overview_open { "Show less" } else { "Show more" }).cursor(rune::Cursor::Pointer)
-            .on_press(|s: &mut State| crate::toggle_overview(s));
+    let mut c = col().w_full().max_w(820.0 + 64.0).gap(6.0).child(boxed.child(content));
+    // Long enough to be clamped: offer the rest as its own button, so the selectable paragraph
+    // keeps the I-beam and a click on it never presses anything.
+    if !d.partial && info.overview.len() > 380 {
+        let label = if d.overview_open { "Show less" } else { "Show more" };
+        c = c.child(row().px(32.0).child(text(label).key("detail/overview/more")
+            .role("button").label(label).focusable(true).cursor(rune::Cursor::Pointer)
+            .font(SMALL).color(t.text_secondary).hover_brightness(1.25)
+            .on_press(|s: &mut State| crate::toggle_overview(s))));
     }
     c
 }

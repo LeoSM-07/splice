@@ -423,8 +423,10 @@ pub fn dialog(s: &State, ui: &Ui, layer: &mut Vec<El>) {
             group = group.child(col().w_full().gap(3.0)
                 .child(row().w_full().gap(12.0).items_baseline()
                     .child(name.grow(1.0).shrink().min_w(0.0))
-                    .child(text(entry.license).font(TextStyle::new(12.0, 400.0)).color(t.text_secondary).shrink()))
-                .child(text(entry.detail).font(TextStyle::new(12.0, 400.0)).color(t.text_secondary).wrap()));
+                    .child(text(entry.license).font(TextStyle::new(12.0, 400.0)).color(t.text_secondary).shrink()
+                        .selectable(true).selection_color(t.text.alpha(0.22))))
+                .child(text(entry.detail).font(TextStyle::new(12.0, 400.0)).color(t.text_secondary).wrap()
+                    .selectable(true).selection_color(t.text.alpha(0.22))));
         }
         body = body.child(group);
     }

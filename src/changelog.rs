@@ -150,7 +150,8 @@ pub fn dialog(s: &State, ui: &Ui, layer: &mut Vec<El>) {
     let mut content = col().w_full();
     // A dev build says which branch and commit it is, right above the notes.
     if crate::edition::DEV {
-        content = content.child(text(crate::edition::build_line()).font(DATE).color(t.text_secondary).mb(16.0));
+        content = content.child(text(crate::edition::build_line()).font(DATE).color(t.text_secondary)
+            .selectable(true).selection_color(t.text.alpha(0.22)).mb(16.0));
     }
     for (i, section) in open.sections.iter().enumerate() {
         if i > 0 { content = content.child(el().w_full().h(1.0).fill(t.separator).mt(18.0).mb(18.0)); }
@@ -163,7 +164,8 @@ pub fn dialog(s: &State, ui: &Ui, layer: &mut Vec<El>) {
         for item in &section.items {
             content = content.child(row().w_full().gap(9.0).items_start().mb(6.0)
                 .child(text("•").font(BULLET).color(t.text_secondary))
-                .child(text(item.as_str()).font(BULLET).color(t.text).wrap().grow(1.0).shrink().min_w(0.0)));
+                .child(text(item.as_str()).font(BULLET).color(t.text).wrap().grow(1.0).shrink().min_w(0.0)
+                    .selectable(true).selection_color(t.text.alpha(0.22))));
         }
     }
     let action = Button::new("Continue").variant(ButtonVariant::Submit)
