@@ -616,6 +616,7 @@ pub fn send(s: &Session, method: &str, path: &str, body: Option<Value>) -> Resul
 }
 
 /// The `Authorization` header for `s`, for requests made outside this module (downloads).
+#[cfg(not(target_arch = "wasm32"))]
 pub fn auth_header(s: &Session) -> String { auth(&s.device_id, s.token.as_deref()) }
 
 /// True when `e` (from `describe`) means the server couldn't be reached at all.
@@ -641,6 +642,7 @@ pub fn describe_error(e: ureq::Error) -> String {
 
 /// What downloading an item needs: its media source, the file's extension and size, and the
 /// external text subtitles worth saving beside it (embedded ones come with the file).
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Debug)]
 pub struct Source {
     pub media_source_id: String,
@@ -650,6 +652,7 @@ pub struct Source {
     pub subs: Vec<(i64, String, String)>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn source(s: &Session, item: &str) -> Result<Source, String> {
     let v: Value = crate::http::post(&format!("{}/Items/{item}/PlaybackInfo?userId={}", s.server, s.user_id))
         .set("Authorization", &auth(&s.device_id, s.token.as_deref()))
@@ -671,10 +674,12 @@ pub fn source(s: &Session, item: &str) -> Result<Source, String> {
 }
 
 /// The original file, as is (`static=true`): what downloads fetch, with HTTP ranges.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn file_url(s: &Session, item: &str, ms: &str) -> String {
     format!("{}/Videos/{item}/stream?static=true&mediaSourceId={ms}&DeviceId={}", s.server, s.device_id)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn subtitle_url(s: &Session, item: &str, ms: &str, index: i64, ext: &str) -> String {
     format!("{}/Videos/{item}/{ms}/Subtitles/{index}/Stream.{ext}", s.server)
 }

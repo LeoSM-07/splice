@@ -196,6 +196,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     crate::menu::render(s, &ui, &mut layer);
     // The server picker on "Who's watching?" (the Servers page itself is a screen, not a layer).
     layer.extend(crate::servers::menu(s, &ui));
+    #[cfg(not(target_arch = "wasm32"))]
     crate::downloads_view::confirm(s, &ui, &mut layer);
     crate::card_menu::confirm(s, &ui.k, &mut layer);
     for e in layer { root = root.child(e); }
@@ -331,10 +332,25 @@ fn setup(s: &State, ui: &Ui) -> El {
 
 // ── Main ─────────────────────────────────────────────────────────────────────────────
 
+/// The titlebar's offline badge, with its Refresh. Offline mode belongs to downloads, so the
+/// web build never has one.
+#[cfg(not(target_arch = "wasm32"))]
+fn offline_badge(s: &State, ui: &Ui) -> Option<El> { Some(crate::downloads_view::offline_badge(s, ui)) }
+#[cfg(target_arch = "wasm32")]
+fn offline_badge(_s: &State, _ui: &Ui) -> Option<El> { None }
+
+#[cfg(not(target_arch = "wasm32"))]
+fn episode_download(s: &State, ui: &Ui, info: &Info, season: Option<String>, ep: &Episode) -> Option<El> {
+    Some(crate::downloads_view::episode_button(s, ui, info, season, ep))
+}
+#[cfg(target_arch = "wasm32")]
+fn episode_download(_s: &State, _ui: &Ui, _info: &Info, _season: Option<String>, _ep: &Episode) -> Option<El> { None }
+
 fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
     let t = &ui.t;
-    // Offline the app is just Downloads: one segment, no dead Home / Movies / Shows tabs.
-    let tabs = if s.offline {
+    // Offline the app is just Downloads: one segment, no dead Home / Movies / Shows tabs. (The
+    // web build has no downloads, so it never goes offline.)
+    let tabs = if crate::DOWNLOADS && s.offline {
         SegmentedControl::new(&["Downloads"], Some(0))
             .icons(&[Some(&icons::DOWNLOAD)])
             .label("Page")
@@ -343,13 +359,22 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
             .on_pick(|s: &mut State, _: usize, _: &mut Tx| crate::open_tab(s, Tab::Downloads))
             .build(&ui.k)
     } else {
-        let tab_index = match s.tab { Tab::Home => 0, Tab::Movies => 1, Tab::Shows => 2, Tab::Downloads => 3 };
-        SegmentedControl::new(&["Home", "Movies", "Shows", "Downloads"], Some(tab_index))
-            .icons(&[Some(&icons::HOME), Some(&icons::FILM), Some(&icons::TV), Some(&icons::DOWNLOAD)])
+        // The web build has no Downloads page: the nav and the ⌘1… shortcuts are its three pages.
+        let mut names: Vec<&str> = vec!["Home", "Movies", "Shows"];
+        let mut glyphs: Vec<Option<&Icon>> = vec![Some(&icons::HOME), Some(&icons::FILM), Some(&icons::TV)];
+        let mut pages: Vec<Tab> = vec![Tab::Home, Tab::Movies, Tab::Shows];
+        if crate::DOWNLOADS {
+            names.push("Downloads");
+            glyphs.push(Some(&icons::DOWNLOAD));
+            pages.push(Tab::Downloads);
+        }
+        let tab_index = pages.iter().position(|tab| *tab == s.tab).unwrap_or(0);
+        SegmentedControl::new(&names, Some(tab_index))
+            .icons(&glyphs)
             .label("Pages")
             .as_tabs()
             .fit()
-            .on_pick(|s: &mut State, i: usize, _: &mut Tx| crate::open_tab(s, [Tab::Home, Tab::Movies, Tab::Shows, Tab::Downloads][i]))
+            .on_pick(move |s: &mut State, i: usize, _: &mut Tx| if let Some(tab) = pages.get(i) { crate::open_tab(s, *tab) })
             .build(&ui.k)
     };
 
@@ -385,7 +410,7 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
                     .transition(Transition::opacity().springs(springs()))
                     .child(swap(format!("titlebar/context/{context}"), text(context.as_str()).font(SMALL).color(t.text_secondary).truncate())))))
             .child(el().key("titlebar/spacer").grow(1.0))
-            .child(crate::downloads_view::offline_badge(s, ui))
+            .children(offline_badge(s, ui))
             .child(nav_search(s, ui))
             .child(account))
         .child(row().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().child(el().key("titlebar/tabs").child(tabs)));
@@ -397,6 +422,7 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
         // edges); only the top and bottom inset stays on the page.
         Tab::Home => page_scroll(ui, col().key("scroll/home").w_full().h_full().scroll(ScrollSpec::default())
             .child(home(s, ui).w_full().py(PAD))),
+        #[cfg(not(target_arch = "wasm32"))]
         Tab::Downloads => page_scroll(ui, col().key("scroll/downloads").w_full().h_full().scroll(ScrollSpec::default())
             .child(crate::downloads_view::page(s, ui).w_full().padding(PAD))),
         _ => library(s, ui),
@@ -490,7 +516,7 @@ fn nav_search_popover(s: &State, ui: &Ui) -> El {
             .border_sides([0.0, 0.0, 1.0, 0.0], t.separator)
             .child(icon(&icons::SEARCH, 14.0).color(t.text_secondary).a11y_hidden())
             .child(text_input(&n.search.query, BODY).key(crate::NAV_POPOVER_INPUT).label("Search")
-                .placeholder(if s.offline { "Search your downloads…" } else { "Search movies and shows…" }, t.text_secondary).color(t.text)
+                .placeholder(if crate::DOWNLOADS && s.offline { "Search your downloads…" } else { "Search movies and shows…" }, t.text_secondary).color(t.text)
                 .single_line().grow(1.0).h(28.0).align_y(rune::Align::Center)
                 .select_all_on_focus(true)
                 .on_edit(|s: &mut State| &mut s.nav_search.search.query)
@@ -528,7 +554,7 @@ fn search_note(ui: &Ui, q: &crate::Search, has_items: bool, term: &str, prefix: 
     let searching = term.chars().count() >= crate::MIN_QUERY;
     match (&q.hits, q.waiting) {
         _ if has_items => None,
-        _ if offline && searching =>
+        _ if offline && crate::DOWNLOADS && searching =>
             Some(swap(format!("{prefix}/offline/none"), text("Nothing downloaded matches").font(SMALL).color(t.text_secondary).px(10.0).py(10.0))),
         (None, true) => Some(swap(format!("{prefix}/skeleton"), (0..3).fold(col().w_full(), |c, i| c.child(
             row().key(format!("{prefix}/skeleton/{i}")).h(PALETTE_ROW_H).px(10.0).gap(11.0).items_center()
@@ -609,7 +635,7 @@ fn palette(s: &State, ui: &Ui) -> El {
     let results = crate::palette_results(s);
     let term = p.search.term();
     let field = text_input(&p.search.query, BODY).key("palette/input").label("Search")
-        .placeholder(if s.offline { "Search your downloads or profiles, or jump to a page…" } else { "Search movies, shows and profiles, or jump to a page…" }, t.text_secondary).color(t.text)
+        .placeholder(if crate::DOWNLOADS && s.offline { "Search your downloads or profiles, or jump to a page…" } else { "Search movies, shows and profiles, or jump to a page…" }, t.text_secondary).color(t.text)
         .single_line().grow(1.0).h(44.0).align_y(rune::Align::Center)
         .on_edit(|s: &mut State| &mut s.palette.as_mut().unwrap().search.query)
         // Typing lands at once in Rune unless asked; the rows it adds and drops should move.
@@ -1155,8 +1181,9 @@ fn season_track_height(k: &Kit) -> f32 { season_segmented_metrics(k).height + 2.
 fn seasons(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
     let t = &ui.t;
     // Offline, the seasons and episodes below come from the downloads. A show with nothing
-    // downloaded says so plainly instead of showing an empty picker and page.
-    if s.offline {
+    // downloaded says so plainly instead of showing an empty picker and page. (Not on the web:
+    // there are no downloads, so the app never goes offline.)
+    if crate::DOWNLOADS && s.offline {
         let empty = match &d.seasons { None => true, Some(Load::Ready(list)) => list.is_empty(), _ => false };
         if empty {
             return col().w_full().px(32.0).pt(28.0).gap(6.0)
@@ -1209,7 +1236,7 @@ fn seasons(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
         (None, None) => swap("eps/wait".into(), (0..3).fold(col().w_full().gap(18.0), |c, i| c.child(episode_placeholder(ui, i)))),
     };
     // Downloading seasons needs the server; offline the downloaded ones are already here.
-    // The web build has no downloads yet, so the control isn't offered.
+    // The web build has no downloads at all, so the control isn't offered there either.
     #[cfg(not(target_arch = "wasm32"))]
     let season_button = if s.offline { el() } else {
         match (&d.info, d.season.as_ref().and_then(|id| d.episodes.get(id))) {
@@ -1221,8 +1248,11 @@ fn seasons(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
     let season_button = el();
     // Offline the list is only what's downloaded, so the header says so: the titlebar's badge
     // without its Refresh (that stays in the titlebar and on the Downloads page).
+    #[cfg(not(target_arch = "wasm32"))]
     let offline = s.offline.then(|| crate::downloads_view::offline_badge_only(ui).key("detail/offline")
         .label("Offline: only downloaded episodes").help("Only downloaded episodes are listed offline"));
+    #[cfg(target_arch = "wasm32")]
+    let offline: Option<El> = None;
     col().w_full().px(32.0).pt(28.0).gap(18.0)
         .child(row().w_full().min_h(32.0).items_center().gap(12.0)
             .child(text("Episodes").font(H2).color(t.text).grow(1.0))
@@ -1278,5 +1308,5 @@ fn episode(s: &State, ui: &Ui, e: &Episode, info: &Info, season_id: Option<Strin
             .child(text(title).font(STRONG).color(t.text).truncate())
             .child(text(meta).font(SMALL).color(t.text_secondary))
             .child(text(e.overview.as_str()).font(SMALL.lh(18.0)).color(t.text_secondary).wrap().max_lines(3)))
-        .child(crate::downloads_view::episode_button(s, ui, info, season_id, e))
+        .children(episode_download(s, ui, info, season_id, e))
 }

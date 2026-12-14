@@ -2,7 +2,8 @@
 
 A first browser build of Splice: the Desktop edition's Rune UI (same views, theme, menus, springs
 and keyboard handling) compiled to `wasm32-unknown-unknown`, talking to Jellyfin over `fetch`.
-Video playback and downloads are deliberately not part of this pass.
+Video playback is deliberately not part of this pass, and downloads are a desktop feature that
+the web build doesn't ship at all (see below).
 
 This is the compile-and-run spike described in [`web-port.md`](web-port.md) §8, not a shippable
 client yet. The critical-path questions (bundle size, JSPI fetch, images via the browser) are
@@ -34,12 +35,14 @@ answered; the player and the hosting/CORS story are not.
   in the web build yet.” The native player (`mpv/`, `playback.rs`, `player_view.rs`,
   `player_api.rs`, `player_icons.rs`) is compiled out of the wasm; the code is untouched for
   macOS.
-- **Downloads.** The Downloads page shows an empty state saying downloads aren't available on
-  the web yet; the movie and season download controls are hidden (an episode's download button
-  stays as a notice). `downloads_web.rs` keeps the data types the browse UI refers to and makes
-  every operation a no-op.
-- **Offline mode.** Suppressed: `set_offline` is a no-op, so the app never enters the
-  Downloads-only offline shell. Errors surface as the normal retry states.
+- **Downloads.** Not in the web build at all: no Downloads page or nav segment, no download
+  button on movies, seasons, episodes or card menus, no Downloads command or ⌘4, and no offline
+  badges. `downloads.rs` (files, threads, `ureq`, `Range` resume) and `downloads_view.rs` are
+  compiled out on wasm; `DOWNLOADS` in `lib.rs` is the one flag shared UI asks before offering
+  any of it.
+- **Offline mode.** Not reachable, and not a shell: offline mode exists to browse downloads and
+  report what was watched offline, so the web build never enters it. A dropped connection
+  surfaces as the normal retry states.
 - **Update checks.** Disabled: `update_web.rs` reports “Not available on the web” and the palette
   row stays dimmed. The desktop release feed (`src/update.rs`, `SpliceUpdate*` in `Info.plist`
   and the release workflow) is compiled out; a page is updated by reloading it.
@@ -100,11 +103,11 @@ accessibility mirror — useful for Playwright and the browser tooling used to v
 - **Build.** `[lib] crate-type = ["cdylib", "rlib"]`; `build.rs` skips the libmpv link for wasm;
   `ureq`, `ring` and `base64` are non-wasm dependencies; `wasm-bindgen`, `js-sys`, `web-sys` and
   `wasm-bindgen-futures` are wasm-only.
-- **Portability.** `mpv`, `player_api`, `player_icons`, `player_view` are `not(wasm32)`.
-  `playback` and `downloads` switch to `playback_web.rs` / `downloads_web.rs` on wasm; `update`
-  switches to `update_web.rs`. `std::thread::spawn` in app code goes through `task::spawn`
-  (`rune::task::spawn` on the web). `std::time::Instant` is `rune::time::Instant` in the app's
-  clocks.
+- **Portability.** `mpv`, `player_api`, `player_icons`, `player_view` are `not(wasm32)`, and so
+  are `downloads` and `downloads_view`. `playback` switches to `playback_web.rs` on wasm;
+  `update` switches to `update_web.rs`. `std::thread::spawn` in app code goes through
+  `task::spawn` (`rune::task::spawn` on the web). `std::time::Instant` is `rune::time::Instant`
+  in the app's clocks.
 - **HTTP.** `http.rs` wraps `ureq` natively; `http_web.rs` is the same three entry points over
   `fetch`, awaited on the current JSPI fiber with `rune::task::wait`. `api.rs` is therefore still
   blocking `Result<_, String>` and unchanged at its call sites. A 4xx/5xx maps to the same
@@ -128,8 +131,8 @@ The investigation's recommendation still holds: browser decode → GPU texture �
    pause, quality restart and fullscreen on Chrome and Safari.
 4. Subtitles: fetch sidecar WebVTT and draw `active_text_cue` in Rust, or burn in via the
    transcode for bitmap subs. Audio switching restarts the transcode with `AudioStreamIndex`.
-5. Downloads/offline (OPFS + Range shim) remains a separate project; the API cache and session
-   already survive reloads.
+5. Downloads/offline (OPFS + Range shim) remains a separate project if it is ever wanted on the
+   web; the API cache and session already survive reloads.
 
 Hosting is part of that story: HTTPS, CORS, and Chrome's Local Network Access permission decide
 whether a hosted page can reach a typical LAN Jellyfin at all.
@@ -150,12 +153,15 @@ It was left on for the MVP so the compile surface matched the native app.
 - `cargo build --target wasm32-unknown-unknown` (dev, lib + bin, plain command) — builds.
 - `cargo build --target wasm32-unknown-unknown --lib --release` — builds.
 - `scripts/web-build.sh` — produces `dist/` with `index.html`, `app.js`, `app_bg.wasm` and fonts.
+- No downloads on the web: `downloads` and `downloads_view` are `not(wasm32)`, the `State`
+  downloads field and its offline hooks are gated out, and a grep of the wasm-reachable UI finds
+  no download control, Downloads page/nav segment, palette command, shortcut or offline badge.
 - Chrome (via the browser tool), against `scripts/dev-jellyfin.py`: the Rune canvas and
   accessibility mirror boot in the forced-dark palette; server screen, server discovery, sign-in,
   profiles, Home (full-bleed rows), Movies and Shows grids, movie and series detail (hero,
   overview, seasons, episodes, cast, More Like This), palette search and ⌘K (a typo, “sevrance”,
   finds Severance), account menu, “Who's watching?”, the server picker and the Servers page,
-  the player notice toast, and the Downloads empty state all render and respond; a reload
+  and the player notice toast all render and respond; a reload
   restores the profile and Home from `localStorage`.
 - Against a real Jellyfin 10.11 server: `/System/Info/Public` discovery works cross-origin and
   a bad password maps to “Wrong username or password.” (the fetch client preserves `ureq`'s

@@ -358,7 +358,7 @@ pub fn add_begin(s: &mut State) {
 }
 
 /// Forgets the server, after the row's confirmation. Removing the one in use moves to the first
-/// remaining one; files already downloaded stay on disk.
+/// remaining one; files already downloaded stay on disk (the web build has none).
 pub fn remove(s: &mut State, url: &str) {
     s.servers.confirm_remove = None;
     if s.servers.renaming.as_deref() == Some(url) { s.servers.renaming = None; }
@@ -490,11 +490,16 @@ fn card(s: &State, ui: &Ui, i: usize, n: usize, v: &profiles::Server) -> El {
                 tx.focus_when_shown(BACK, false);
             }).build(&ui.k).key(format!("servers/confirm/{i}/remove"));
         if n <= 1 { remove = remove.disabled(true).help("The last server can't be removed"); }
+        let removal_note = if crate::DOWNLOADS {
+            "Its profiles are forgotten here; downloaded files stay on this Mac."
+        } else {
+            "Its profiles are forgotten here."
+        };
         return row().key(format!("servers/confirm/{url}")).w_full().gap(12.0).items_center().padding(16.0)
             .radius(12.0).fill(t.control_off).border(1.0, t.card_border)
             .child(col().grow(1.0).shrink().min_w(0.0).gap(3.0)
                 .child(text(format!("Remove “{}”?", v.name)).font(BODY).color(t.text).truncate())
-                .child(text("Its profiles are forgotten here; downloaded files stay on this Mac.").font(SMALL).color(t.text_secondary).wrap()))
+                .child(text(removal_note).font(SMALL).color(t.text_secondary).wrap()))
             .child(Button::new("Cancel").variant(ButtonVariant::Ghost)
                 .on_press(move |s: &mut State, tx: &mut Tx| {
                     s.servers.confirm_remove = None;
@@ -575,10 +580,11 @@ pub fn page(s: &State, ui: &Ui) -> El {
     for (i, v) in s.profiles.servers.iter().enumerate() { list = list.child(card(s, ui, i, n, v)); }
     if n == 0 { list = list.child(text("No servers yet.").font(SMALL).color(t.text_secondary)); }
     // Downloads are a native feature: the web build has none to keep.
-    #[cfg(not(target_arch = "wasm32"))]
-    let note = "Each server keeps its own profiles. Downloads are saved on this Mac and stay if you remove a server.";
-    #[cfg(target_arch = "wasm32")]
-    let note = "Each server keeps its own profiles.";
+    let note = if crate::DOWNLOADS {
+        "Each server keeps its own profiles. Downloads are saved on this Mac and stay if you remove a server."
+    } else {
+        "Each server keeps its own profiles."
+    };
     body = body.child(list)
         .child(text(note).font(SMALL).color(t.text_secondary).wrap());
 

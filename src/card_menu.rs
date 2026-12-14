@@ -9,6 +9,7 @@
 //! answers refetch in the background.
 
 use crate::api::{self, Episode, Info, Item};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::downloads::{self as dl, Status};
 use crate::icons;
 use crate::popover;
@@ -44,6 +45,7 @@ pub struct Target {
     /// The card, for the "Go to" items.
     item: Option<Item>,
     /// An episode row's series and season, which its download needs.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     series: Option<(Info, Option<String>, Episode)>,
 }
 
@@ -72,9 +74,27 @@ impl Target {
 
 fn playable(kind: &str) -> bool { matches!(kind, "Movie" | "Episode" | "Video" | "MusicVideo") }
 
+/// "Download", or what this Mac's copy is doing (Pause / Resume / Retry / Delete download).
+#[cfg(not(target_arch = "wasm32"))]
+fn download_rows(s: &State, t: &Target) -> Vec<popover::Item> {
+    if !playable(&t.kind) { return vec![]; }
+    let trash = || popover::Item::new("delete-download", "Delete download").glyph(&icons::TRASH).danger();
+    match s.dl.get(&t.id).map(|e| e.status) {
+        None => vec![popover::Item::new("download", "Download").glyph(&icons::DOWNLOAD)],
+        Some(Status::Queued | Status::Downloading) => vec![popover::Item::new("pause-download", "Pause download").glyph(&icons::PAUSE), trash()],
+        Some(Status::Paused) => vec![popover::Item::new("resume-download", "Resume download").glyph(&icons::REFRESH), trash()],
+        Some(Status::Failed) => vec![popover::Item::new("resume-download", "Retry download").glyph(&icons::REFRESH), trash()],
+        Some(Status::Done) => vec![trash()],
+    }
+}
+
+/// The web build has no downloads, so no card offers one.
+#[cfg(target_arch = "wasm32")]
+fn download_rows(_s: &State, _t: &Target) -> Vec<popover::Item> { Vec::new() }
+
 /// The menu's rows, in the same order (and groups) as the old native menu had. `group` separates
 /// a row from the one before with a hairline in the shared menu renderer.
-fn items(t: &Target, place: Place, download: Option<Status>) -> Vec<popover::Item> {
+fn items(t: &Target, place: Place, downloading: Vec<popover::Item>) -> Vec<popover::Item> {
     let resume = if t.played { 0.0 } else { t.position };
     let play = if !playable(&t.kind) { vec![] } else if resume > 0.0 {
         vec![
@@ -109,16 +129,7 @@ fn items(t: &Target, place: Place, download: Option<Status>) -> Vec<popover::Ite
         marks.push(popover::Item::new("remove-resume", "Remove from Continue Watching").glyph(&MINUS));
     }
 
-    // This Mac's copy, as it stands.
-    let trash = || popover::Item::new("delete-download", "Delete download").glyph(&icons::TRASH).danger();
-    let downloading = if !playable(&t.kind) { vec![] } else { match download {
-        None => vec![popover::Item::new("download", "Download").glyph(&icons::DOWNLOAD)],
-        Some(Status::Queued | Status::Downloading) => vec![popover::Item::new("pause-download", "Pause download").glyph(&icons::PAUSE), trash()],
-        Some(Status::Paused) => vec![popover::Item::new("resume-download", "Resume download").glyph(&icons::REFRESH), trash()],
-        Some(Status::Failed) => vec![popover::Item::new("resume-download", "Retry download").glyph(&icons::REFRESH), trash()],
-        Some(Status::Done) => vec![trash()],
-    } };
-
+    // This Mac's copy, as it stands (none of it in the web build).
     let del = if t.can_delete { vec![popover::Item::new("delete", "Delete from server…").glyph(&icons::TRASH).danger()] } else { vec![] };
 
     let mut out = Vec::new();
@@ -133,8 +144,7 @@ fn items(t: &Target, place: Place, download: Option<Status>) -> Vec<popover::Ite
 
 /// Opens the menu at the pointer (an `on_secondary_press` handler calls this).
 pub fn open(s: &mut State, t: Target, place: Place, press: PointerPress, tx: &mut Tx) {
-    let download = s.dl.get(&t.id).map(|e| e.status);
-    let rows = items(&t, place, download);
+    let rows = items(&t, place, download_rows(s, &t));
     if rows.is_empty() { return; }
     let menu = popover::Menu::new("Menu", 256.0, popover::Anchor::Point(Vec2::new(press.x, press.y)), rows).instant();
     crate::menu::open(s, menu, crate::menu::Action::Card(t), tx);
@@ -180,9 +190,13 @@ pub fn pick(s: &mut State, t: &Target, id: &str, tx: &mut Tx) {
             drop_from_resume(s, &t.id);
             write(s, "POST", format!("/UserItems/{}/UserData", t.id), Some(json!({ "PlaybackPositionTicks": 0 })));
         }
+        #[cfg(not(target_arch = "wasm32"))]
         "download" => download(s, t),
+        #[cfg(not(target_arch = "wasm32"))]
         "pause-download" => dl::pause(s, &t.id),
+        #[cfg(not(target_arch = "wasm32"))]
         "resume-download" => dl::resume(s, &t.id),
+        #[cfg(not(target_arch = "wasm32"))]
         "delete-download" => dl::ask_delete(s, vec![t.id.clone()], t.name()),
         "delete" => s.confirm_delete = Some(t.clone()),
         _ => {}
@@ -191,6 +205,7 @@ pub fn pick(s: &mut State, t: &Target, id: &str, tx: &mut Tx) {
 
 /// Queues the download. A card knows too little for the downloads list (the episode's still
 /// and number, the series' page), so its details are fetched first; an episode row has them.
+#[cfg(not(target_arch = "wasm32"))]
 fn download(s: &mut State, t: &Target) {
     if let Some((info, season, e)) = &t.series { return dl::add(s, vec![dl::episode(info, season.clone(), e)]); }
     let Some(session) = s.session.clone() else { return };
