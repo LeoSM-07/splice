@@ -156,7 +156,7 @@ fn toast(t: &Toast, ui: &Ui) -> El {
     let mut pill = row().key(format!("toast/pill/{}/{}", t.kind.label(), t.id))
         .role("status").label(t.kind.label())
         .h(38.0).px(15.0).gap(9.0).items_center().radius(19.0)
-        .fill(crate::popover::menu_bg(theme))
+        .fill(crate::popover::menu_bg(theme)).border(1.0, crate::popover::menu_border(theme))
         // Visual only: every press goes through to the page under it.
         .inert()
         .child(icon(t.kind.glyph(), 15.0).color(t.kind.glyph_color(ui)).a11y_hidden())

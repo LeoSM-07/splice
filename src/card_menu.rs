@@ -138,10 +138,9 @@ fn items(t: &Target, place: Place, downloading: Vec<popover::Item>) -> Vec<popov
     let mut marks = vec![
         if t.played { popover::Item::new("unwatched", "Mark as unwatched").glyph(&EYE_OFF) }
         else { popover::Item::new("watched", "Mark as watched").glyph(&CIRCLE_CHECK) },
-        // The star is always the rating gold, filled to add and hollow to remove; the label stays
-        // in the menu's normal text ink (favouriting is not destructive).
-        if t.favorite { popover::Item::new("unfavorite", "Remove from favorites").glyph(&icons::STAR).tint(crate::view::gold()) }
-        else { popover::Item::new("favorite", "Add to favorites").glyph(&icons::STAR_FILLED).tint(crate::view::gold()) },
+        // Filled star to add, hollow star to remove; both in the menu's normal icon ink.
+        if t.favorite { popover::Item::new("unfavorite", "Remove from favorites").glyph(&icons::STAR) }
+        else { popover::Item::new("favorite", "Add to favorites").glyph(&icons::STAR_FILLED) },
     ];
     // A card in Continue Watching, or a playable item's detail page, can reset the item's
     // progress (a series has no position of its own). The detail page says what the action does

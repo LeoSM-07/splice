@@ -25,9 +25,9 @@ pub const TRIGGER: &str = "server/trigger";
 const MENU: &str = "server/menu";
 const SCRIM: &str = "server/scrim";
 /// A picker row's height: one line, or a line and its subtitle.
-const ROW_H: f32 = 36.0;
-const ROW_H_SUB: f32 = 48.0;
-const LABEL: TextStyle = TextStyle::new(13.5, 450.0);
+const ROW_H: f32 = 32.0;
+const ROW_H_SUB: f32 = 44.0;
+const LABEL: TextStyle = TextStyle::new(13.0, 440.0).lh(16.0).tracking(-0.04);
 
 /// Whether a server answered the last time it was checked. Kept in memory only: it is about the
 /// network now, not something to trust from last launch.
@@ -306,7 +306,7 @@ fn server_row(ui: &Ui, key: String, i: usize, name: &str, sub: Option<&str>, rea
         ink = ink.child(text(sub.to_owned()).font(TextStyle::new(11.5, 400.0)).color(ui.danger()).truncate());
     }
     let mut r = row().key(key).role("menuitem").label(format!("Server {name}")).h(if sub.is_some() { ROW_H_SUB } else { ROW_H })
-        .mx(popover::INSET).px(popover::ROW_PX).gap(10.0).items_start().radius(popover::ROW_R)
+        .mx(popover::INSET).px(popover::ROW_PX).gap(9.0).items_start().radius(popover::ROW_R)
         .fill(if lit { popover::hover_bg(t) } else { Color::TRANSPARENT })
         .hover_fill(popover::hover_bg(t))
         .transition(Transition::none()).cursor(rune::Cursor::Pointer)
@@ -324,7 +324,7 @@ fn server_row(ui: &Ui, key: String, i: usize, name: &str, sub: Option<&str>, rea
         .on_press(move |s: &mut State, tx: &mut Tx| pick(s, i, tx))
         .child(dot_slot(ui, reach))
         .child(ink);
-    if current { r = r.child(el().h(18.0).center().child(icon(&icons::CHECK, 15.0).color(t.text_secondary).a11y_hidden())); }
+    if current { r = r.child(el().h(18.0).center().child(icon(&icons::CHECK, 14.0).color(t.text_secondary).a11y_hidden())); }
     r
 }
 
