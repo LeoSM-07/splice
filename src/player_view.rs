@@ -413,9 +413,16 @@ fn bottom_bar(s: &State, p: &Playing) -> El {
         .child(round("player/skip-forward", ic::skip(false, fwd), &format!("Forward {fwd} seconds"), 24.0)
             .on_press(move |s: &mut State| pb::seek_by(s, fwd as f64)))
         .child(next);
-    if dur > 0.0 && p.snap.loaded {
-        let left_secs = (dur - pos).max(0.0) / p.snap.speed.max(0.1);
-        left = left.child(text(format!("Ends at {}", pb::ends_at(left_secs))).font(SMALL).color(white(0.8)).ml(10.0));
+    let ends_secs = (dur > 0.0 && p.snap.loaded).then(|| (dur - pos).max(0.0) / p.snap.speed.max(0.1));
+    let sleep_secs = crate::labs::enabled(s, crate::labs::Lab::SleepTimer).then(|| pb::sleep_remaining(p)).flatten();
+    if ends_secs.is_some() || sleep_secs.is_some() {
+        let mut line = String::new();
+        if let Some(secs) = ends_secs { line.push_str(&format!("Ends at {}", pb::ends_at(secs))); }
+        if let Some(secs) = sleep_secs {
+            if !line.is_empty() { line.push_str(" · "); }
+            line.push_str(&format!("Sleep at {}", pb::ends_at(secs)));
+        }
+        left = left.child(text(line).font(SMALL).color(white(0.8)).ml(10.0));
     }
     if p.snap.hdr {
         left = left.child(el().ml(10.0).px(6.0).py(2.0).radius(4.0).fill(white(0.14))
@@ -725,6 +732,13 @@ fn settings_menu(s: &mut State, tx: &mut Tx) {
         popover::Item::new("sub:quality", format!("Quality: {quality_name}")).submenu(qualities),
         popover::Item::new("sub:speed", format!("Speed: {}×", trim(p.snap.speed))).submenu(speed),
     ];
+    if crate::labs::enabled(s, crate::labs::Lab::SleepTimer) {
+        let current = p.sleep.choice;
+        let options = crate::sleep_timer::Choice::ALL.into_iter()
+            .map(|c| item(format!("sleep:{}", c.id()), c.label().into(), c == current))
+            .collect();
+        rows.push(popover::Item::new("sub:sleep", format!("Sleep Timer: {}", current.label())).submenu(options));
+    }
     if !audio.is_empty() { rows.push(popover::Item::new("sub:audio", "Audio").submenu(audio)); }
     if !subtitles.is_empty() { rows.push(popover::Item::new("sub:subs", "Subtitles").submenu(subtitles)); }
     rows.push(popover::Item::new("sub:other", "Other").group(1).submenu(other));
@@ -748,6 +762,7 @@ pub fn settings_pick(s: &mut State, id: &str) {
         "subpos" => if let Ok(n) = v.parse() { pb::set_prefs(s, |p| p.sub_pos = n) },
         "dialogue" => pb::toggle_audio_mode(s, crate::audio_modes::Mode::Dialogue),
         "night" => pb::toggle_audio_mode(s, crate::audio_modes::Mode::Night),
+        "sleep" => if let Some(c) = crate::sleep_timer::Choice::from_id(v) { pb::set_sleep(s, c) },
         _ => {}
     }
 }

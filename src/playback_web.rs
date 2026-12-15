@@ -97,6 +97,8 @@ pub struct Playing {
     pub skip: seg::Skip,
     /// Remembered per-series/per-movie audio, subtitle and speed choices (Labs).
     pub prefs: crate::series_prefs::Session,
+    /// Sleep timer (Labs): countdown, fade and restored volume for this player session.
+    pub sleep: crate::sleep_timer::Timer,
 }
 
 impl Playing {
@@ -378,7 +380,7 @@ static INSTANCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 
 /// Plays `item_id` from `resume` seconds.
 pub fn play(s: &mut State, item_id: String, title: String, subtitle: String, resume: f64) {
-    start(s, item_id, title, subtitle, resume, None, None, None, None);
+    start(s, item_id, title, subtitle, resume, None, None, None, None, crate::sleep_timer::Timer::default());
 }
 
 /// [`play`], carrying the selected audio/subtitle indices and the media source across a restart
@@ -394,8 +396,10 @@ fn start(
     sub: Option<i64>,
     source: Option<String>,
     seed: Option<Vec<seg::Segment>>,
+    mut sleep: crate::sleep_timer::Timer,
 ) {
     if s.playing.is_some() { stop(s, None); }
+    sleep.carry();
     let Some(session) = s.session.clone() else { return };
     let gp = prefs();
     let cap = quality(gp.quality);
@@ -414,7 +418,7 @@ fn start(
         speed_notice: None, sub_notice: None, mode_notice: None,
         transcode_state: TranscodeState::default(), info: PlaybackInfoState::default(), audio_applied: (false, false),
         last_scrub_seek: Instant::now(), sheets: Vec::new(),        started: false, last_report: Instant::now(), last_paused: false,
-        transcode: false, quality: cap.bits, audio, sub, hls: caps.hls, skip, prefs,
+        transcode: false, quality: cap.bits, audio, sub, hls: caps.hls, skip, prefs, sleep,
     });
     crate::now_playing::sync(s);
     if lab && !seeded { load_segments(s, instance, item_id.clone()); }
@@ -751,11 +755,11 @@ pub fn jump(s: &mut State, id: &str) {
         if p.item_id == id { return; }
         let Some(ep) = p.queue.iter().find(|e| e.id == id).cloned() else { return };
         let seed = if lab { p.skip.take_prefetched(&ep.id) } else { None };
-        Some((ep, p.queue.clone(), p.queue_open, p.full_screen, p.title.clone(), seed))
+        Some((ep, p.queue.clone(), p.queue_open, p.full_screen, p.title.clone(), seed, p.sleep))
     };
-    let Some((ep, queue, open, full, title, seed)) = found else { return };
+    let Some((ep, queue, open, full, title, seed, sleep)) = found else { return };
     let resume = if ep.played { 0.0 } else { ep.resume };
-    start(s, ep.id.clone(), title, ep.title.clone(), resume, None, None, None, seed);
+    start(s, ep.id.clone(), title, ep.title.clone(), resume, None, None, None, seed, sleep);
     if let Some(n) = s.playing.as_mut() {
         n.queue = queue;
         n.queue_open = open;
@@ -892,6 +896,7 @@ pub fn toggle_pause(s: &mut State) {
     with(s, |p| {
         p.snap.paused = !p.snap.paused;
         p.cmd(if p.snap.paused { "pause" } else { "play" }, "");
+        if !p.snap.paused { p.sleep.resume(Instant::now()); }
     });
     crate::now_playing::sync(s);
 }
@@ -935,6 +940,49 @@ pub fn set_volume(s: &mut State, v: f64) {
         p.snap.volume = v;
         p.cmd("volume", &format!("{v:.0}"));
         if v > 0.0 { p.snap.muted = false; }
+    })
+}
+
+/// Sets the video's volume without touching the saved preference: used by the sleep timer's
+/// fade and by the restore when it pauses.
+fn set_player_volume(p: &mut Playing, v: f64) {
+    let v = v.clamp(0.0, 100.0);
+    p.snap.volume = v;
+    p.cmd("volume", &format!("{v:.1}"));
+}
+
+/// Picks a sleep-timer duration (or Off) from the player's settings menu, starting or cancelling
+/// the countdown. The choice is per playback session and not persisted.
+pub fn set_sleep(s: &mut State, choice: crate::sleep_timer::Choice) {
+    if !crate::labs::enabled(s, crate::labs::Lab::SleepTimer) { return; }
+    let now = Instant::now();
+    let Some(p) = s.playing.as_mut() else { return };
+    p.active = now;
+    if let Some(v) = p.sleep.cancel() { set_player_volume(p, v); }
+    if choice != crate::sleep_timer::Choice::Off { p.sleep.select(choice, now); }
+}
+
+/// Turns the sleep timer off (the Labs switch was turned off) and restores a fade's volume.
+pub fn clear_sleep(s: &mut State) {
+    let Some(p) = s.playing.as_mut() else { return };
+    if let Some(v) = p.sleep.cancel() { set_player_volume(p, v); }
+}
+
+/// Seconds until the sleep timer pauses playback, if it is armed and counting. For End of
+/// episode this is the time left in the current item at its current speed.
+pub fn sleep_remaining(p: &Playing) -> Option<f64> {
+    p.sleep.remaining_secs(Instant::now(), end_of_episode_remaining(p))
+}
+
+fn end_of_episode_remaining(p: &Playing) -> Option<f64> {
+    (p.snap.loaded && p.snap.duration > 0.0)
+        .then(|| ((p.snap.duration - p.snap.time).max(0.0)) / p.snap.speed.max(0.1))
+}
+
+fn sleep_end_of_episode_active(s: &State) -> bool {
+    s.playing.as_ref().is_some_and(|p| {
+        crate::labs::enabled(s, crate::labs::Lab::SleepTimer)
+            && p.sleep.choice == crate::sleep_timer::Choice::EndOfEpisode && p.sleep.active()
     })
 }
 
@@ -1085,7 +1133,8 @@ fn restart_with_notice(s: &mut State, audio: Option<i64>, sub: Option<i64>, noti
     let sub_notice = notice.or_else(|| p.sub_notice.clone());
     let mode_notice = p.mode_notice.clone();
     let choices = p.prefs.clone();
-    start(s, item_id, title, subtitle, at, audio, sub, source, None);
+    let sleep = p.sleep;
+    start(s, item_id, title, subtitle, at, audio, sub, source, None, sleep);
     if let Some(n) = s.playing.as_mut() {
         n.queue = queue;
         n.queue_open = open;
@@ -1171,6 +1220,8 @@ pub fn poke(s: &mut State) {
 const SPEED_WAKE: WakeKey = WakeKey::new(0x7370_6c69_6365_7370);
 const SUB_WAKE: WakeKey = WakeKey::new(0x7375_6274_6974_6c65);
 const MODE_WAKE: WakeKey = WakeKey::new(0x6175_6469_6f6d_6f64);
+/// The sleep timer's fade step, fade start and pause deadline.
+const SLEEP_WAKE: WakeKey = WakeKey::new(0x736c_6565_7074_696d);
 const INFO_WAKE: WakeKey = WakeKey::new(0x696e_666f_6f766c79);
 const TRANSCODE_WAKE: WakeKey = WakeKey::new(0x7472_616e_7363_6f64);
 
@@ -1181,6 +1232,7 @@ const TRANSCODE_WAKE: WakeKey = WakeKey::new(0x7472_616e_7363_6f64);
 pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
     crate::now_playing::tick(s, tx);
     let lab = crate::labs::enabled(s, crate::labs::Lab::AudioModes);
+    let sleep_lab = crate::labs::enabled(s, crate::labs::Lab::SleepTimer);
     let info_on = s.playback_info;
     let mut changed = false;
     let now = Instant::now();
@@ -1209,11 +1261,14 @@ pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
     let mut what: Option<(&'static str, Option<&'static str>)> = None;
     let mut stop_now = false;
     let mut play_next_on_end = false;
-    if let Some(p) = s.playing.as_mut()
-        && let Some(player) = &p.player
+    let snapshot = s.playing.as_mut().and_then(|p| {
+        let (snap, ended, error) = p.player.as_ref()?.snapshot();
+        Some((p.snap.tracks.clone(), snap, ended, error))
+    });
+    if let Some((tracks, mut snap, ended, error)) = snapshot
+        && let Some(p) = s.playing.as_mut()
     {
-        let (mut snap, ended, error) = player.snapshot();
-        snap.tracks = p.snap.tracks.clone();
+        snap.tracks = tracks;
         if let Some(e) = error && p.error.as_deref() != Some(e.as_str()) {
             p.error = Some(e);
         }
@@ -1222,11 +1277,21 @@ pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
             changed = true;
         }
         if ended {
-            stop_now = true;
-            play_next_on_end = s.session.as_ref().is_none_or(|sess| sess.auto_play) && {
-                let index = p.queue.iter().position(|e| e.id == p.item_id);
-                index.is_some_and(|i| i + 1 < p.queue.len())
-            };
+            // Labs: End of episode parks paused on the last frame instead of rolling on; a timer
+            // that already fired also blocks autoplay.
+            if p.sleep.choice == crate::sleep_timer::Choice::EndOfEpisode && !p.sleep.fired() {
+                if let Some(v) = p.sleep.mark_fired() { set_player_volume(p, v); }
+                p.snap.paused = true;
+                changed = true;
+            } else if p.sleep.fired() {
+                p.snap.paused = true;
+            } else {
+                stop_now = true;
+                play_next_on_end = s.session.as_ref().is_none_or(|sess| sess.auto_play) && {
+                    let index = p.queue.iter().position(|e| e.id == p.item_id);
+                    index.is_some_and(|i| i + 1 < p.queue.len())
+                };
+            }
         } else if !p.started && p.snap.loaded {
             p.started = true;
             what = Some(("Playing", None));
@@ -1256,6 +1321,25 @@ pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
         return true;
     }
     if let Some((path, event)) = what { report(s, path, event); }
+    let mut sleep_wake = None;
+    if sleep_lab && let Some(p) = s.playing.as_mut() {
+        let end_remaining = end_of_episode_remaining(p);
+        let cur_volume = p.snap.volume;
+        let step = p.sleep.tick(now, cur_volume, end_remaining);
+        if let Some(v) = step.set_volume {
+            if (cur_volume - v).abs() > 0.005 { changed = true; }
+            set_player_volume(p, v);
+        }
+        if step.fire {
+            if !p.snap.paused {
+                p.snap.paused = true;
+                p.cmd("pause", "");
+            }
+            changed = true;
+        }
+        sleep_wake = step.wake;
+    }
+    if let Some(wake) = sleep_wake { tx.wake_after_key(SLEEP_WAKE, wake); }
     // Labs: skip segments (observe the playhead, run the skip fade and the next countdown).
     if seg::enabled(s) {
         skip_observe(s);
@@ -1267,7 +1351,7 @@ pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
         };
         if let Some(wake) = outcome.wake { tx.wake_after_key(SKIP_WAKE, wake); }
         if outcome.changed { changed = true; }
-        if outcome.next {
+        if outcome.next && !sleep_end_of_episode_active(s) {
             play_next(s);
             crate::now_playing::sync(s);
             return true;
@@ -1302,8 +1386,8 @@ fn skip_observe(s: &mut State) {
     };
     match action {
         Some(seg::Action::Seek(at)) => seek_to(s, at),
-        Some(seg::Action::Next) => play_next(s),
-        None => {}
+        Some(seg::Action::Next) if !sleep_end_of_episode_active(s) => play_next(s),
+        _ => {}
     }
 }
 

@@ -44,6 +44,8 @@ mod series_prefs;
 mod servers;
 mod settings;
 mod skip_segments;
+#[cfg(not(target_os = "ios"))]
+mod sleep_timer;
 mod store;
 mod switch;
 mod task;
