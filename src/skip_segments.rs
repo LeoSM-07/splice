@@ -158,6 +158,12 @@ pub struct Flags {
     pub auto_intro: bool,
     pub auto_recap: bool,
     pub next_on_credits: bool,
+    /// Labs: the Up Next card (video shrinks into a corner, card appears at credits).
+    pub up_next: bool,
+    /// Jellyfin's `EnableNextEpisodeAutoPlay` (autoplay on the server/account).
+    pub auto_play: bool,
+    /// The sleep timer will pause before the next episode could start: no countdown.
+    pub countdown_blocked: bool,
 }
 
 /// What the playback module should do after observing the playhead or ticking the clock.
@@ -185,6 +191,14 @@ struct Countdown {
     secs: f64,
 }
 
+/// The Labs Up Next card's trigger: the credits segment (or the last-30-seconds fallback on
+/// servers without one). The countdown itself lives in `Skip::countdown`.
+#[derive(Clone, Debug)]
+struct UpNext {
+    trigger: Option<usize>,
+    start: f64,
+}
+
 /// The countdown tick's outcome.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Tick {
@@ -204,6 +218,10 @@ pub struct Skip {
     done: Vec<usize>,
     entered: Option<Entered>,
     countdown: Option<Countdown>,
+    up_next: Option<UpNext>,
+    /// The user pressed "Keep watching" (or clicked the shrunken video): no Up Next card or
+    /// autoplay for the rest of this episode.
+    kept_watching: bool,
 }
 
 impl Skip {
@@ -218,6 +236,8 @@ impl Skip {
         self.done.clear();
         self.entered = None;
         self.countdown = None;
+        self.up_next = None;
+        self.kept_watching = false;
     }
 
     /// Remembers the next episode's segments for when it starts.
@@ -237,6 +257,9 @@ impl Skip {
     /// Advances the state to playhead `time`. Returns a seek (auto-skip) or next-episode action
     /// when a segment starts and the preferences say to act on it.
     pub fn observe(&mut self, time: f64, duration: f64, flags: Flags, next_id: Option<&str>, now: Instant) -> Option<Action> {
+        if flags.up_next {
+            return self.observe_up_next(time, duration, flags, next_id, now);
+        }
         // Rewinding before a segment lets it offer itself again (a rewatch, or "Skip Credits"
         // without meaning to leave).
         let before: Vec<usize> = self.done.iter().copied()
@@ -284,6 +307,104 @@ impl Skip {
         None
     }
 
+    /// The Labs Up Next path: Skip Intro / Recap / Credits still work as before, while an episode
+    /// with a next episode at its credits (or the last 30 seconds when there is no credits
+    /// marker) swaps the old Next Episode card for the Up Next card state.
+    fn observe_up_next(&mut self, time: f64, duration: f64, flags: Flags, next_id: Option<&str>, now: Instant) -> Option<Action> {
+        let before: Vec<usize> = self.done.iter().copied()
+            .filter(|&i| self.segments.get(i).is_some_and(|s| time < s.start - 1.0))
+            .collect();
+        if !before.is_empty() {
+            self.done.retain(|i| !before.contains(i));
+            if self.countdown.as_ref().is_some_and(|c| before.contains(&c.idx)) { self.countdown = None; }
+        }
+        if let Some(u) = &self.up_next
+            && time < u.start - 1.0
+        {
+            self.up_next = None;
+            self.countdown = None;
+        }
+        let can_countdown = flags.next_on_credits && flags.auto_play && !flags.countdown_blocked;
+        if !can_countdown && self.up_next.is_some() && self.countdown.is_some() {
+            self.countdown = None;
+        }
+        // The countdown owns the credits once running: the Skip Credits button stays out of
+        // its way until the timer fires or the person seeks back out of the segment.
+        if self.countdown.is_some() {
+            return None;
+        }
+
+        // Intro / recap prompts and Outro-without-next "Skip Credits" behave exactly as in the
+        // non-card path. An Outro with a next episode is offered through the card instead.
+        let active = self.segments.iter().enumerate()
+            .find(|(i, s)| !self.done.contains(i) && s.contains(time, duration))
+            .map(|(i, _)| i);
+        if let Some(idx) = active {
+            let seg = self.segments[idx].clone();
+            let credits_with_next = seg.kind == Kind::Outro && next_id.is_some();
+            if credits_with_next {
+                self.entered = None;
+            } else if self.entered.as_ref().is_none_or(|e| e.idx != idx) {
+                let auto = match seg.kind {
+                    Kind::Intro => flags.auto_intro,
+                    Kind::Recap => flags.auto_recap,
+                    _ => false,
+                };
+                if auto {
+                    self.done.push(idx);
+                    self.entered = None;
+                    return Some(Action::Seek(seg.target(duration, time)));
+                }
+                self.entered = Some(Entered { idx, since: now, faded: false });
+            }
+        } else {
+            self.entered = None;
+        }
+
+        if next_id.is_none() || self.kept_watching {
+            self.up_next = None;
+            self.countdown = None;
+            return None;
+        }
+
+        let has_outro = self.segments.iter().any(|s| s.kind == Kind::Outro);
+        let trigger = if has_outro {
+            self.segments.iter().enumerate()
+                .filter(|(i, s)| s.kind == Kind::Outro && !self.done.contains(i) && time >= s.start - 0.05)
+                .max_by(|a, b| a.1.start.partial_cmp(&b.1.start).unwrap_or(std::cmp::Ordering::Equal))
+                .map(|(i, s)| (Some(i), s.start))
+        } else if duration > 0.0 {
+            let start = (duration - 30.0).max(0.0);
+            (time >= start - 0.05).then_some((None, start))
+        } else {
+            None
+        };
+        let Some((idx, start)) = trigger else {
+            // Seek back before a fallback trigger hides the card again.
+            if self.up_next.as_ref().is_some_and(|u| u.trigger.is_none()) && duration > 0.0
+                && time < (duration - 30.0).max(0.0) - 1.0
+            {
+                self.up_next = None;
+                self.countdown = None;
+            }
+            return None;
+        };
+        if let Some(u) = self.up_next.as_mut() {
+            u.trigger = idx;
+            u.start = start;
+        } else {
+            self.up_next = Some(UpNext { trigger: idx, start });
+        }
+        if can_countdown {
+            if self.countdown.is_none() {
+                self.countdown = Some(Countdown { idx: idx.unwrap_or(usize::MAX), started: now, secs: COUNTDOWN });
+            }
+        } else {
+            self.countdown = None;
+        }
+        None
+    }
+
     /// The Skip button's segment index, when one is being offered.
     pub fn prompt(&self) -> Option<usize> {
         self.entered.as_ref().map(|e| e.idx)
@@ -312,12 +433,34 @@ impl Skip {
         Some(at)
     }
 
-    /// "Watch credits": dismisses the next-episode card and lets the credits play.
+    /// "Watch credits" / "Keep watching": dismisses the next-episode card and lets the credits
+    /// play. On the Labs Up Next card this also turns off autoplay for this episode.
     pub fn dismiss_credits(&mut self) {
         if let Some(c) = self.countdown.take() {
-            if !self.done.contains(&c.idx) { self.done.push(c.idx); }
+            if c.idx < self.segments.len() && !self.done.contains(&c.idx) { self.done.push(c.idx); }
+        }
+        if self.up_next.take().is_some() {
+            self.kept_watching = true;
         }
         self.entered = None;
+    }
+
+    /// Whether the Labs Up Next card is showing.
+    pub fn up_next_active(&self) -> bool {
+        self.up_next.is_some() && !self.kept_watching
+    }
+
+    /// Whether the person chose "Keep watching" during this episode's credits.
+    pub fn kept_watching(&self) -> bool {
+        self.kept_watching
+    }
+
+    /// Cancels a running next-episode countdown without dismissing the card (the sleep timer
+    /// will stop playback before the next episode could start).
+    pub fn suppress_countdown(&mut self) {
+        if self.up_next.is_some() {
+            self.countdown = None;
+        }
     }
 
     /// The next-episode countdown: (fraction elapsed 0..1, seconds remaining rounded up).
@@ -341,7 +484,7 @@ impl Skip {
                 let idx = c.idx;
                 self.countdown = None;
                 self.entered = None;
-                if !self.done.contains(&idx) { self.done.push(idx); }
+                if idx < self.segments.len() && !self.done.contains(&idx) { self.done.push(idx); }
                 return Tick { changed: true, next: true, wake: None };
             }
             let left = (c.secs - elapsed).max(0.0);
@@ -493,7 +636,14 @@ pub fn saved_flags() -> Flags {
     let saved = crate::store::read("player.json")
         .and_then(|b| serde_json::from_slice::<Saved>(&b).ok())
         .unwrap_or_default();
-    Flags { auto_intro: saved.auto_skip_intro, auto_recap: saved.auto_skip_recap, next_on_credits: saved.play_next_on_credits }
+    Flags {
+        auto_intro: saved.auto_skip_intro,
+        auto_recap: saved.auto_skip_recap,
+        next_on_credits: saved.play_next_on_credits,
+        up_next: false,
+        auto_play: true,
+        countdown_blocked: false,
+    }
 }
 
 // ── Overlay (shared desktop + web player chrome) ──────────────────────────────────────
@@ -548,6 +698,88 @@ pub mod overlay {
             .child(text(label).font(STRONG).color(black(1.0)).a11y_hidden())
             .child(el().h(22.0).px(7.0).center().radius(5.0).fill(black(0.1))
                 .child(text("Return").font(TINY).color(black(0.72)).a11y_hidden()))
+    }
+
+    /// The Labs Up Next card: next episode thumbnail, "S2:E4 · Title", a countdown line and bar
+    /// when autoplay is on, and Play now / Keep watching buttons. Focus lands on Play now when
+    /// the card mounts; Escape and clicking the shrunken video are Keep watching too.
+    pub fn up_next_card(s: &crate::State, skip: &Skip, next: &QueueEp, width: f32, ui: &Ui) -> El {
+        let now = Instant::now();
+        let countdown = skip.countdown(now);
+        let ep = match (next.season, next.number) {
+            (Some(a), Some(b)) => format!("S{a}:E{b}"),
+            (None, Some(b)) => format!("E{b}"),
+            _ => String::new(),
+        };
+        let title_line = if ep.is_empty() { next.title.clone() } else { format!("{ep} · {}", next.title) };
+        let label = match countdown {
+            Some((_, left)) => format!("Up next: {title_line}. Next episode in {left} seconds."),
+            None => format!("Up next: {title_line}."),
+        };
+        let thumb = el().w(128.0).h(72.0).radius(8.0).clip_rounded(8.0).fill(white(0.08)).center().a11y_hidden();
+        // The queue preloads the next episode's still at 120 pt on desktop and 240 pt on the web;
+        // try both so the card finds an image whichever edition fetched it.
+        let still = [s.still_url_w(next.still.as_ref(), 120.0), s.still_url(next.still.as_ref())]
+            .into_iter().flatten()
+            .find_map(|u| s.images.get(&u))
+            .filter(|i| i.is_ready());
+        let thumb = match still {
+            Some(img) => thumb.child(el().w_full().h_full().pixels_fit(img.pixels(), SurfaceFit::Fill)),
+            None => thumb.child(icon(&ic::PLAY, 20.0).color(white(0.35)).a11y_hidden()),
+        };
+        let accent = ui.accent();
+        let card_in = if ui.reduced {
+            fade()
+        } else {
+            Transition::opacity().combined(Transition::scale(0.96))
+                .springs(SpringPair::new(Spring::new(0.2, 0.0), Spring::new(0.16, 0.0)))
+        };
+        let mut card = col().key("player/upnext").role("group").label(label)
+            .pin(Some(24.0), None, None, Some(118.0)).w(width)
+            .radius(14.0).clip_rounded(14.0).fill(Color::srgb(0x141414).alpha(0.96))
+            .border(1.0, white(0.16)).shadow(20.0, 48.0, black(0.55))
+            .transition(card_in)
+            .on_mount(|_: &mut crate::State, tx: &mut rune::Tx| {
+                tx.focus_when_shown("player/upnext/play", false);
+            })
+            .child(row().w_full().padding(14.0).gap(14.0).items_center()
+                .child(thumb)
+                .child(col().gap(4.0).grow(1.0).min_w(0.0)
+                    .child(text("Up next").font(TINY).color(white(0.62)).a11y_hidden())
+                    .child(text(title_line).font(STRONG).color(white(1.0)).wrap().max_lines(2).a11y_hidden())));
+        if let Some((frac, left)) = countdown {
+            card = card.child(col().w_full().gap(8.0).px(14.0)
+                .child(text(format!("Next episode in {left}s")).font(SMALL).color(white(0.78)).a11y_hidden())
+                .child(el().w_full().h(3.0).radius(1.5).fill(white(0.16))
+                    .child(el().h_full().w_frac(frac as f32).radius(1.5).fill(accent))));
+        }
+        card.child(row().w_full().px(14.0).py(12.0).gap(8.0).items_center()
+            .child(up_next_button("player/upnext/play", "Play now", "Play the next episode now", true, accent,
+                |s: &mut crate::State, tx: &mut rune::Tx| {
+                    tx.instant();
+                    crate::playback::play_next(s);
+                    tx.focus_when_shown("player/play", false);
+                }))
+            .child(el().grow(1.0))
+            .child(up_next_button("player/upnext/keep", "Keep watching", "Dismiss and keep watching this episode", false, accent,
+                |s: &mut crate::State, tx: &mut rune::Tx| {
+                    tx.animated();
+                    crate::playback::keep_watching(s);
+                    tx.focus_when_shown("player/play", false);
+                })))
+    }
+
+    fn up_next_button(
+        key: &str, label: &str, help: &str, primary: bool, accent: Color,
+        press: impl Fn(&mut crate::State, &mut rune::Tx) + 'static,
+    ) -> El {
+        let (fill, ink) = if primary { (accent, Color::srgb(0xffffff)) } else { (white(0.14), white(1.0)) };
+        row().key(key).role("button").label(label).help(help).focusable(true).h(34.0).px(16.0)
+            .center().radius(8.0).cursor(Cursor::Pointer).fill(fill)
+            .hover_fill(if primary { accent.alpha(0.85) } else { white(0.22) })
+            .press_fill(if primary { accent.alpha(0.75) } else { white(0.3) })
+            .on_press(press)
+            .child(text(label).font(LABEL).color(ink).a11y_hidden())
     }
 
     fn next_card(s: &crate::State, skip: &Skip, next: &QueueEp, now: Instant, ui: &Ui) -> El {

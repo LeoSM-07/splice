@@ -14,26 +14,29 @@ use crate::State;
 const KEY: &str = "labs";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Lab { SmartDownloads }
+pub enum Lab { UpNext, SmartDownloads }
 
 impl Lab {
-    pub const ALL: [Lab; 1] = [Lab::SmartDownloads];
+    pub const ALL: [Lab; 2] = [Lab::UpNext, Lab::SmartDownloads];
 
     /// Stable persisted key.
     pub fn id(self) -> &'static str {
         match self {
+            Lab::UpNext => "up-next",
             Lab::SmartDownloads => "smart-downloads",
         }
     }
 
     pub fn title(self) -> &'static str {
         match self {
+            Lab::UpNext => "Up Next card",
             Lab::SmartDownloads => "Smart downloads",
         }
     }
 
     pub fn description(self) -> &'static str {
         match self {
+            Lab::UpNext => "When an episode reaches its credits, shrink the video into a corner and show an Up next card for the next episode.",
             Lab::SmartDownloads => "Keep the next few episodes of shows you're watching downloaded and remove watched ones. Includes a travel mode that fills a size you choose.",
         }
     }
@@ -42,14 +45,16 @@ impl Lab {
     #[allow(dead_code)]
     pub fn hint(self) -> Option<&'static str> {
         match self {
-            Lab::SmartDownloads => None,
+            Lab::UpNext | Lab::SmartDownloads => None,
         }
     }
 
     /// False where a lab can't work (platform); hidden in UI.
     pub fn available(self) -> bool {
         let native_desktop = !cfg!(any(target_arch = "wasm32", target_os = "ios"));
+        let has_web = cfg!(target_arch = "wasm32");
         match self {
+            Lab::UpNext => native_desktop || has_web,
             Lab::SmartDownloads => native_desktop,
         }
     }

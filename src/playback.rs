@@ -930,6 +930,7 @@ pub fn drag_seek(s: &mut State, x: f32, w: f32, up: bool, cancelled: bool) {
 }
 
 fn on_event(s: &mut State, instance: u64, ev: Event, tx: &mut Tx) {
+    let up_next_on = crate::labs::enabled(s, crate::labs::Lab::UpNext);
     let Some(p) = s.playing.as_mut().filter(|p| p.instance == instance) else { return };
     match ev {
         Event::Changed(snap) => {
@@ -978,8 +979,10 @@ fn on_event(s: &mut State, instance: u64, ev: Event, tx: &mut Tx) {
                 return;
             }
             // A series episode followed by another in the queue rolls on by itself, even when
-            // the server has no credits markers (the segment countdown's fallback).
-            let next = s.session.as_ref().is_none_or(|sess| sess.auto_play) && p.next().is_some();
+            // the server has no credits markers (the segment countdown's fallback). Keep
+            // watching on the Up Next card opts out of autoplay for this episode.
+            let kept_watching = up_next_on && p.skip.kept_watching();
+            let next = !kept_watching && s.session.as_ref().is_none_or(|sess| sess.auto_play) && p.next().is_some();
             if next {
                 play_next(s);
             } else {
@@ -1164,6 +1167,8 @@ pub fn set_sleep(s: &mut State, choice: crate::sleep_timer::Choice) {
     p.active = now;
     if let Some(v) = p.sleep.cancel() { set_player_volume(p, v); }
     if choice != crate::sleep_timer::Choice::Off { p.sleep.select(choice, now); }
+    // The sleep timer's interplay with the Up Next countdown may have changed.
+    skip_observe(s);
 }
 
 /// Turns the sleep timer off (the Sleep timer setting was switched off) and restores a fade's volume.
@@ -1525,6 +1530,8 @@ pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
     crate::now_playing::tick(s, tx);
     let sleep_on = prefs().sleep_timer;
     let lab = seg::enabled(s);
+    let up_next_on = crate::labs::enabled(s, crate::labs::Lab::UpNext);
+    let up_next_blocked = up_next_on && up_next_countdown_blocked(s);
     let now = Instant::now();
     let info_on = s.playback_info;
     let mut changed = false;
@@ -1565,6 +1572,7 @@ pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
             }));
         }
         if lab {
+            if up_next_blocked { p.skip.suppress_countdown(); }
             let (duration, chrome) = (p.snap.duration, p.controls_visible());
             let t = p.skip.tick(now, duration, chrome);
             changed |= t.changed;
@@ -1602,7 +1610,7 @@ pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
         toggle_pause(s);
         changed = true;
     }
-    if next && !sleep_end_of_episode_active(s) {
+    if next && !sleep_end_of_episode_active(s) && !(up_next_on && up_next_countdown_blocked(s)) {
         play_next(s);
         changed = true;
     }
@@ -1626,20 +1634,44 @@ pub fn toggle_full_screen(s: &mut State, tx: &mut Tx) {
 
 // ── Labs: skip segments ──────────────────────────────────────────────────────────────
 
-fn skip_flags() -> seg::Flags {
+fn skip_flags(s: &State) -> seg::Flags {
     let p = prefs();
-    seg::Flags { auto_intro: p.auto_skip_intro, auto_recap: p.auto_skip_recap, next_on_credits: p.play_next_on_credits }
+    seg::Flags {
+        auto_intro: p.auto_skip_intro,
+        auto_recap: p.auto_skip_recap,
+        next_on_credits: p.play_next_on_credits,
+        up_next: crate::labs::enabled(s, crate::labs::Lab::UpNext),
+        auto_play: s.session.as_ref().is_none_or(|sess| sess.auto_play),
+        countdown_blocked: up_next_countdown_blocked(s),
+    }
+}
+
+/// The Labs Up Next countdown is suppressed when the sleep timer is "End of episode" or will
+/// fire before the next episode could start (the countdown is ten seconds).
+fn up_next_countdown_blocked(s: &State) -> bool {
+    if !prefs().sleep_timer { return false; }
+    let Some(p) = s.playing.as_ref() else { return false };
+    if !p.sleep.active() { return false; }
+    match p.sleep.choice {
+        crate::sleep_timer::Choice::EndOfEpisode => true,
+        _ => sleep_remaining(p).is_some_and(|rem| rem <= seg::COUNTDOWN),
+    }
+}
+
+fn up_next_active(s: &State) -> bool {
+    crate::labs::enabled(s, crate::labs::Lab::UpNext) && s.playing.as_ref().is_some_and(|p| p.skip.up_next_active())
 }
 
 /// Feeds the playhead to the segment state; seeks over an auto-skipped intro/recap, or starts
 /// the next episode when the credits countdown runs out.
 fn skip_observe(s: &mut State) {
     if !seg::enabled(s) { return; }
+    let flags = skip_flags(s);
     let action = {
         let Some(p) = s.playing.as_mut() else { return };
         let next = p.next().map(|e| e.id.clone());
         let (time, duration) = (p.snap.time, p.snap.duration);
-        p.skip.observe(time, duration, skip_flags(), next.as_deref(), Instant::now())
+        p.skip.observe(time, duration, flags, next.as_deref(), Instant::now())
     };
     match action {
         Some(seg::Action::Seek(at)) => seek_to(s, at),
@@ -1660,6 +1692,12 @@ pub fn skip_prompt(s: &mut State) {
 
 /// "Watch credits" on the Next Episode card: let the episode play out.
 pub fn dismiss_credits(s: &mut State) {
+    if let Some(p) = s.playing.as_mut() { p.skip.dismiss_credits(); }
+}
+
+/// "Keep watching" on the Labs Up Next card (or Escape / a click on the shrunken video):
+/// dismiss the card and restore the video, with no autoplay for this episode.
+pub fn keep_watching(s: &mut State) {
     if let Some(p) = s.playing.as_mut() { p.skip.dismiss_credits(); }
 }
 
@@ -1708,6 +1746,12 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Down => set_volume_user(s, volume - 5.0),
         Key::Escape if s.playing.as_ref().is_some_and(|p| p.queue_open) => toggle_queue(s, tx),
         Key::Escape if s.playing.as_ref().is_some_and(|p| p.chapters_open) => toggle_chapters(s, tx),
+        Key::Escape if up_next_active(s) => {
+            tx.animated();
+            keep_watching(s);
+            tx.focus_when_shown("player/play", false);
+            return true;
+        }
         Key::Escape => {
             if s.playing.as_ref().is_some_and(|p| p.full_screen) { toggle_full_screen(s, tx); } else { stop(s, Some(tx)); }
         }
