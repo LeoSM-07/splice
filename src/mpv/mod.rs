@@ -13,10 +13,11 @@ pub(crate) mod thumb;
 
 use ffi::*;
 use rune::NativeSurface;
+use rune::native_surface::{ColorGamut, ColorInfo, Matrix, Transfer};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_void};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
@@ -43,6 +44,9 @@ pub struct Player {
     render: Option<JoinHandle<()>>,
     events: Option<JoinHandle<()>>,
     wake_render: Arc<(Mutex<bool>, Condvar)>,
+    /// Published by the render thread: whether frames are currently presented to a true
+    /// HDR/EDR target (16-bit float PQ/BT.2020) rather than the 8-bit SDR surface.
+    output_hdr: Arc<AtomicBool>,
     pub surface: NativeSurface,
 }
 
@@ -64,6 +68,28 @@ fn cstr(s: &str) -> CString { CString::new(s).unwrap_or_default() }
 
 fn error(code: i32) -> String {
     unsafe { CStr::from_ptr(mpv_error_string(code)) }.to_string_lossy().into_owned()
+}
+
+// The window's display EDR headroom, kept fresh by the UI thread from Rune's `EdrHeadroom`
+// (view reads and `App::on_edr_headroom`), and sampled by the mpv render thread per frame.
+// `1.0f32` is `0x3f80_0000`.
+static DISPLAY_EDR_CURRENT: AtomicU32 = AtomicU32::new(0x3f80_0000);
+static DISPLAY_EDR_POTENTIAL: AtomicU32 = AtomicU32::new(0x3f80_0000);
+
+/// Records the hosting display's EDR headroom for the video renderer: `current` drives Rune's
+/// SurfaceRenderer tone mapping (in the Rune patch) and `potential` decides whether this display
+/// is HDR-capable enough to hand real PQ/BT.2020 frames to it (SDR-only displays stay on the
+/// tone-mapped 8-bit path).
+pub fn set_display_headroom(headroom: rune::EdrHeadroom) {
+    let h = headroom.sanitized();
+    DISPLAY_EDR_CURRENT.store(h.current.to_bits(), Ordering::Relaxed);
+    DISPLAY_EDR_POTENTIAL.store(h.potential.to_bits(), Ordering::Relaxed);
+}
+
+fn display_hdr_capable() -> bool {
+    let current = f32::from_bits(DISPLAY_EDR_CURRENT.load(Ordering::Relaxed));
+    let potential = f32::from_bits(DISPLAY_EDR_POTENTIAL.load(Ordering::Relaxed));
+    current > 1.01 || potential > 1.01
 }
 
 impl Player {
@@ -106,17 +132,19 @@ impl Player {
         let rc = unsafe { mpv_initialize(raw) };
         if rc < 0 { unsafe { mpv_terminate_destroy(raw) }; return Err(format!("mpv: {}", error(rc))); }
 
-        for name in ["time-pos", "duration", "pause", "volume", "mute", "speed", "track-list", "paused-for-cache", "seeking", "demuxer-cache-state", "video-params/hdr"] {
+        for name in ["time-pos", "duration", "pause", "volume", "mute", "speed", "track-list", "paused-for-cache", "seeking", "demuxer-cache-state", "video-params", "video-out-params"] {
             unsafe { mpv_observe_property(raw, 0, cstr(name).as_ptr(), MPV_FORMAT_NONE) };
         }
 
         let quit = Arc::new(AtomicBool::new(false));
         let wake_render = Arc::new((Mutex::new(false), Condvar::new()));
+        let output_hdr = Arc::new(AtomicBool::new(false));
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
         let render = {
-            let (mpv, quit, wake, surface) = (mpv.clone(), quit.clone(), wake_render.clone(), surface.clone());
+            let (mpv, quit, wake, surface, output_hdr) =
+                (mpv.clone(), quit.clone(), wake_render.clone(), surface.clone(), output_hdr.clone());
             std::thread::Builder::new().name("mpv-render".into())
-                .spawn(move || render_thread(mpv, quit, wake, surface, ready_tx)).map_err(|e| e.to_string())?
+                .spawn(move || render_thread(mpv, quit, wake, surface, output_hdr, ready_tx)).map_err(|e| e.to_string())?
         };
         if let Err(e) = ready_rx.recv().unwrap_or_else(|_| Err("mpv render thread exited".into())) {
             quit.store(true, Ordering::SeqCst);
@@ -129,7 +157,7 @@ impl Player {
             std::thread::Builder::new().name("mpv-events".into())
                 .spawn(move || event_thread(mpv, quit, on_event)).map_err(|e| e.to_string())?
         };
-        let player = Player { mpv, quit, render: Some(render), events: Some(events), wake_render, surface };
+        let player = Player { mpv, quit, render: Some(render), events: Some(events), wake_render, output_hdr, surface };
         player.command(&["loadfile", &opts.url, "replace"]);
         Ok(player)
     }
@@ -146,6 +174,10 @@ impl Player {
     }
 
     pub fn get(&self, name: &str) -> Option<String> { get(&self.mpv, name) }
+
+    /// Whether the renderer is currently presenting to a true HDR/EDR target (16-bit float
+    /// PQ/BT.2020 surface) rather than the 8-bit SDR surface mpv tone-maps into.
+    pub fn output_hdr(&self) -> bool { self.output_hdr.load(Ordering::Relaxed) }
 }
 
 impl Drop for Player {
@@ -204,6 +236,34 @@ fn buffered_ahead(mpv: &Handle, time: f64) -> f64 {
     end.map_or(0.0, |end| (end - time).max(0.0))
 }
 
+/// What mpv's decoded `video-params` say about the source's dynamic range.
+#[derive(Clone, Copy, Debug, Default)]
+struct SourceHdr {
+    hdr: bool,
+    hlg: bool,
+    peak_nits: Option<f32>,
+}
+
+fn source_hdr(mpv: &Handle) -> SourceHdr {
+    let Some(vp) = get(mpv, "video-params").and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()) else {
+        return SourceHdr::default();
+    };
+    let gamma = vp["gamma"].as_str().unwrap_or("").to_ascii_lowercase();
+    let primaries = vp["primaries"].as_str().unwrap_or("").to_ascii_lowercase();
+    let hlg = matches!(gamma.as_str(), "hlg" | "arib-std-b67" | "bt.2100-hlg");
+    let pq = matches!(gamma.as_str(), "pq" | "smpte2084" | "bt.2100-pq");
+    let num = |key: &str| {
+        let v = &vp[key];
+        v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok())).filter(|n| n.is_finite())
+    };
+    let peak_nits = num("max-cll").filter(|v| *v > 0.0)
+        .or_else(|| num("max-luma").filter(|v| *v > 0.0))
+        .or_else(|| num("sig-peak").filter(|v| *v > 1.0).map(|v| v * 203.0))
+        .map(|v| v as f32);
+    let hdr = pq || hlg || primaries.starts_with("bt.2020") || peak_nits.is_some_and(|v| v > 203.0);
+    SourceHdr { hdr, hlg, peak_nits }
+}
+
 fn snapshot(mpv: &Handle) -> Snapshot {
     let num = |k: &str| get(mpv, k).and_then(|v| v.parse::<f64>().ok());
     let flag = |k: &str| get(mpv, k).is_some_and(|v| v == "yes");
@@ -219,7 +279,7 @@ fn snapshot(mpv: &Handle) -> Snapshot {
         buffered: buffered_ahead(mpv, time),
         tracks: get(mpv, "track-list").and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default(),
         loaded: num("duration").is_some(),
-        hdr: flag("video-params/hdr"),
+        hdr: source_hdr(mpv).hdr,
     }
 }
 
@@ -268,24 +328,25 @@ unsafe extern "C" fn on_update(ctx: *mut c_void) {
 
 struct Target { tex: u32, fbo: u32 }
 
-struct Pool { pool: CVPixelBufferPoolRef, w: i32, h: i32, targets: HashMap<u32, Target> }
+struct Pool { pool: CVPixelBufferPoolRef, w: i32, h: i32, hdr: bool, targets: HashMap<u32, Target> }
 
 impl Pool {
-    unsafe fn new(w: i32, h: i32) -> Option<Pool> {
+    unsafe fn new(w: i32, h: i32, hdr: bool) -> Option<Pool> {
         unsafe {
             let num = |v: i32| CFNumberCreate(std::ptr::null(), kCFNumberSInt32Type, (&v as *const i32).cast());
             let empty = CFDictionaryCreate(std::ptr::null(), std::ptr::null(), std::ptr::null(), 0,
                 &kCFTypeDictionaryKeyCallBacks as *const c_void, &kCFTypeDictionaryValueCallBacks as *const c_void);
             let keys = [kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferWidthKey, kCVPixelBufferHeightKey,
                 kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferOpenGLCompatibilityKey, kCVPixelBufferMetalCompatibilityKey];
-            let vals = [num(kCVPixelFormatType_32BGRA as i32), num(w), num(h), empty, kCFBooleanTrue, kCFBooleanTrue];
+            let pixel_format = if hdr { kCVPixelFormatType_64RGBAHalf } else { kCVPixelFormatType_32BGRA };
+            let vals = [num(pixel_format as i32), num(w), num(h), empty, kCFBooleanTrue, kCFBooleanTrue];
             let attrs = CFDictionaryCreate(std::ptr::null(), keys.as_ptr(), vals.as_ptr(), keys.len() as isize,
                 &kCFTypeDictionaryKeyCallBacks as *const c_void, &kCFTypeDictionaryValueCallBacks as *const c_void);
             for v in &vals[..4] { CFRelease(*v); }
             let mut pool = std::ptr::null_mut();
             let rc = CVPixelBufferPoolCreate(std::ptr::null(), std::ptr::null(), attrs, &mut pool);
             CFRelease(attrs);
-            (rc == 0 && !pool.is_null()).then(|| Pool { pool, w, h, targets: HashMap::new() })
+            (rc == 0 && !pool.is_null()).then(|| Pool { pool, w, h, hdr, targets: HashMap::new() })
         }
     }
 
@@ -298,13 +359,49 @@ impl Pool {
     }
 }
 
+/// Output target currently configured on mpv: SDR tone-mapped into 8-bit, or HDR passthrough PQ
+/// BT.2020 into 16-bit float. Changing it updates mpv's target options and the IOSurface pool.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutputTarget { Sdr, HdrPq, HdrHlg }
+
+fn apply_output_target(mpv: &Handle, target: OutputTarget) {
+    let set = |k: &str, v: &str| unsafe {
+        mpv_set_property_string(mpv.0, cstr(k).as_ptr(), cstr(v).as_ptr());
+    };
+    match target {
+        OutputTarget::Sdr => {
+            // SDR surface or SDR-only display: tone-map HDR sources into 8-bit sRGB.
+            set("target-trc", "auto");
+            set("target-prim", "auto");
+            set("target-peak", "auto");
+            set("target-colorspace-hint", "no");
+            set("tone-mapping", "mobius");
+            set("tone-mapping-param", "0.4");
+            set("hdr-compute-peak", "yes");
+        }
+        OutputTarget::HdrPq | OutputTarget::HdrHlg => {
+            // EDR output: emit PQ BT.2020 RGB untouched by mpv (target peak above any source
+            // peak) and let Rune's SurfaceRenderer decode PQ, apply BT.2020 -> extended linear
+            // sRGB, and BT.2390 tone-map to the display's current EDR headroom.
+            set("target-trc", "pq");
+            set("target-prim", "bt.2020");
+            set("target-peak", if target == OutputTarget::HdrHlg { "1000" } else { "10000" });
+            set("target-colorspace-hint", "no");
+            set("tone-mapping", "clip");
+            set("hdr-compute-peak", "no");
+        }
+    }
+}
+
 fn render_thread(
     mpv: Arc<Handle>,
     quit: Arc<AtomicBool>,
     wake: Arc<(Mutex<bool>, Condvar)>,
     surface: NativeSurface,
+    output_hdr: Arc<AtomicBool>,
     ready: std::sync::mpsc::Sender<Result<(), String>>,
 ) {
+    output_hdr.store(false, Ordering::Relaxed);
     unsafe {
         let attrs = [kCGLPFAOpenGLProfile, kCGLOGLPVersion_3_2_Core, kCGLPFAAccelerated, kCGLPFAAllowOfflineRenderers, 0];
         let (mut pix, mut n, mut cgl) = (std::ptr::null_mut(), 0, std::ptr::null_mut());
@@ -338,6 +435,7 @@ fn render_thread(
         let _ = ready.send(Ok(()));
 
         let mut pool: Option<Pool> = None;
+        let mut target_mode: Option<OutputTarget> = None;
         let mut frame_id: u64 = 0;
         loop {
             {
@@ -361,11 +459,29 @@ fn render_thread(
             if w > 3840 { h = h * 3840 / w; w = 3840; }
             w &= !1;
             h &= !1;
-            if pool.as_ref().is_none_or(|p| p.w != w || p.h != h) {
-                if let Some(mut p) = pool.take() { p.drop_gl(); }
-                pool = Pool::new(w, h);
+            // HDR sources on an EDR-capable display render into a 16-bit float PQ/BT.2020
+            // surface; SDR sources (and SDR-only displays) keep the original 8-bit path.
+            let src = source_hdr(&mpv);
+            let hdr_out = src.hdr && display_hdr_capable();
+            let mode = if hdr_out {
+                if src.hlg { OutputTarget::HdrHlg } else { OutputTarget::HdrPq }
+            } else {
+                OutputTarget::Sdr
+            };
+            if target_mode != Some(mode) {
+                apply_output_target(&mpv, mode);
+                target_mode = Some(mode);
             }
-            let Some(p) = pool.as_mut() else { continue };
+            if pool.as_ref().is_none_or(|p| p.w != w || p.h != h || p.hdr != hdr_out) {
+                if let Some(mut p) = pool.take() { p.drop_gl(); }
+                pool = Pool::new(w, h, hdr_out);
+            }
+            let Some(p) = pool.as_mut() else {
+                output_hdr.store(false, Ordering::Relaxed);
+                continue;
+            };
+            let hdr_mode = p.hdr;
+            output_hdr.store(hdr_out && hdr_mode, Ordering::Relaxed);
             let mut pb = std::ptr::null_mut();
             if CVPixelBufferPoolCreatePixelBuffer(std::ptr::null(), p.pool, &mut pb) != 0 || pb.is_null() { continue; }
             let ios = CVPixelBufferGetIOSurface(pb);
@@ -378,7 +494,12 @@ fn render_thread(
                 let (mut tex, mut fbo) = (0, 0);
                 glGenTextures(1, &mut tex);
                 glBindTexture(GL_TEXTURE_RECTANGLE, tex);
-                CGLTexImageIOSurface2D(cgl, GL_TEXTURE_RECTANGLE, GL_RGBA8, w, h, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, ios, 0);
+                if hdr_mode {
+                    let err = CGLTexImageIOSurface2D(cgl, GL_TEXTURE_RECTANGLE, GL_RGBA16F, w, h, GL_RGBA, GL_HALF_FLOAT, ios, 0);
+                    if err != 0 { eprintln!("splice: HDR IOSurface texture upload failed: {err}"); }
+                } else {
+                    CGLTexImageIOSurface2D(cgl, GL_TEXTURE_RECTANGLE, GL_RGBA8, w, h, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, ios, 0);
+                }
                 glBindTexture(GL_TEXTURE_RECTANGLE, 0);
                 glGenFramebuffers(1, &mut fbo);
                 glBindFramebuffer(GL_FRAMEBUFFER, fbo);
@@ -386,7 +507,8 @@ fn render_thread(
                 glBindFramebuffer(GL_FRAMEBUFFER, 0);
                 Target { tex, fbo }
             });
-            let mut fbo = mpv_opengl_fbo { fbo: target.fbo as i32, w, h, internal_format: GL_RGBA8 as i32 };
+            let internal_format = if hdr_mode { GL_RGBA16F } else { GL_RGBA8 };
+            let mut fbo = mpv_opengl_fbo { fbo: target.fbo as i32, w, h, internal_format: internal_format as i32 };
             // Drawing into an FBO, mpv's rows already land top-down as Rune reads the IOSurface.
             let mut flip: i32 = 0;
             let mut rp = [
@@ -398,7 +520,20 @@ fn render_thread(
             // Rune reads the surface without a fence, so the writes must be done first.
             glFinish();
             frame_id += 1;
-            if let Ok(buf) = rune::native_surface::macos::PixelBuffer::from_raw(pb) {
+            if let Ok(mut buf) = rune::native_surface::macos::PixelBuffer::from_raw(pb) {
+                if hdr_mode {
+                    // mpv rendered PQ-encoded BT.2020 RGB (target-trc=pq, target-prim=bt.2020):
+                    // tag it so Rune's video shader decodes PQ and converts BT.2020 -> linear
+                    // extended sRGB in its Rgba16Float EDR target.
+                    buf = buf.with_color(ColorInfo {
+                        matrix: Matrix::Bt2020,
+                        transfer: Transfer::Pq,
+                        gamut: ColorGamut::Bt2020,
+                    });
+                    if let Some(nits) = src.peak_nits {
+                        buf = buf.with_hdr_peak_nits(nits);
+                    }
+                }
                 let _ = surface.push(buf, frame_id);
             }
             CVPixelBufferRelease(pb);

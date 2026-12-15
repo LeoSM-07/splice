@@ -167,6 +167,8 @@ pub(crate) fn heart_red() -> Color { Color::srgb(0xE5484D) }
 pub(crate) fn online_green() -> Color { Color::srgb(0x6AD586) }
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+    crate::mpv::set_display_headroom(cx.edr_headroom());
     crate::images::begin_view();
     // `APPEARANCE` forces dark for now (see `main::forced_dark`); everything below still has
     // both palettes, so returning `None` here restores system matching.

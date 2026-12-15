@@ -143,6 +143,8 @@ pub const kCGLOGLPVersion_3_2_Core: c_int = 0x3200;
 pub const GL_TEXTURE_RECTANGLE: u32 = 0x84F5;
 pub const GL_RGBA: u32 = 0x1908;
 pub const GL_RGBA8: u32 = 0x8058;
+pub const GL_RGBA16F: u32 = 0x881A;
+pub const GL_HALF_FLOAT: u32 = 0x140B;
 pub const GL_BGRA: u32 = 0x80E1;
 pub const GL_UNSIGNED_INT_8_8_8_8_REV: u32 = 0x8367;
 pub const GL_FRAMEBUFFER: u32 = 0x8D40;
@@ -189,6 +191,8 @@ pub type IOSurfaceRef = *mut c_void;
 
 pub const kCFNumberSInt32Type: c_int = 3;
 pub const kCVPixelFormatType_32BGRA: u32 = 0x4247_5241;
+/// CoreVideo `'RGhA'`: 16-bit half-float RGBA, 8 bytes per pixel (`kCVPixelFormatType_64RGBAHalf`).
+pub const kCVPixelFormatType_64RGBAHalf: u32 = 0x5247_6841;
 
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
