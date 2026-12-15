@@ -162,11 +162,13 @@ pub struct Settings {
     pub query: TextEdit,
     /// The third-party notices under About.
     pub notices: bool,
+    /// Whether the server appears to have no library with trickplay extraction on.
+    pub trickplay_hint: Option<bool>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { section: Section::About, back: Screen::Main, query: TextEdit::new(""), notices: false }
+        Settings { section: Section::About, back: Screen::Main, query: TextEdit::new(""), notices: false, trickplay_hint: None }
     }
 }
 
@@ -195,6 +197,7 @@ pub fn open_at(s: &mut State, section: Section) {
     s.screen = Screen::Settings;
     match section {
         Section::Accounts => servers::refresh_reach(s),
+        Section::Labs if labs::enabled(s, labs::Lab::Trickplay) => crate::trickplay::refresh_server_hint(s),
         _ => {}
     }
     if section == Section::Accounts { profiles::want_all_avatars(s); }
@@ -224,6 +227,7 @@ fn select(s: &mut State, section: Section, tx: &mut Tx) {
     s.settings.notices = false;
     if section == Section::Accounts { servers::refresh_reach(s); }
     if section == Section::Accounts { profiles::want_all_avatars(s); }
+    if section == Section::Labs && labs::enabled(s, labs::Lab::Trickplay) { crate::trickplay::refresh_server_hint(s); }
     // A section is a different pane, not a variation of the last one: swap it in this frame,
     // with no layout spring and no shared node to morph through. The sidebar's selected fill
     // lands at once too.
@@ -611,10 +615,15 @@ fn labs_section(s: &State, ui: &Ui) -> El {
 fn lab_row(s: &State, ui: &Ui, lab: labs::Lab) -> El {
     let t = &ui.t;
     let on = labs::enabled(s, lab);
+    let mut text_col = col().gap(4.0).grow(1.0).shrink().min_w(0.0)
+        .child(text(lab.title()).font(LAB_TITLE).color(t.text).wrap())
+        .child(text(lab.description()).font(SMALL).color(t.text_secondary).wrap());
+    if lab == labs::Lab::Trickplay && on && s.settings.trickplay_hint == Some(true) {
+        text_col = text_col.child(text(crate::trickplay::NO_TRICKPLAY_HINT).font(SMALL)
+            .color(t.text_secondary.alpha(0.8)).wrap());
+    }
     row().key(format!("labs/{}", lab.id())).w_full().px(16.0).py(20.0).gap(14.0).items_center()
-        .child(col().gap(4.0).grow(1.0).shrink().min_w(0.0)
-            .child(text(lab.title()).font(LAB_TITLE).color(t.text).wrap())
-            .child(text(lab.description()).font(SMALL).color(t.text_secondary).wrap()))
+        .child(text_col)
         .child(switch::switch(ui, format!("labs/toggle/{}", lab.id()), on, lab.title(),
             move |s: &mut State, on: bool| labs::set(s, lab, on)))
 }

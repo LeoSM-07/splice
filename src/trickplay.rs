@@ -109,6 +109,42 @@ pub fn parse_chapters(v: &Value) -> Vec<Chapter> {
     }).collect()
 }
 
+/// Shown when the server has no trickplay data for an item (or no library has extraction on),
+/// so the person knows to turn it on in Jellyfin rather than blame the lab.
+pub const NO_TRICKPLAY_HINT: &str = "Jellyfin isn't generating trickplay images. In Dashboard → Libraries, enable \u{201c}Trickplay image extraction\u{201d}, then run \u{201c}Generate Trickplay Images\u{201d} in Dashboard → Scheduled Tasks.";
+
+/// Whether at least one library has trickplay extraction on, from `/Library/VirtualFolders`.
+/// `None` when the user can't read library options (non-admin, offline) or no libraries exist.
+pub fn parse_library_trickplay(v: &Value) -> Option<bool> {
+    let folders = v.as_array()?;
+    if folders.is_empty() { return None; }
+    Some(folders.iter().any(|f| f["LibraryOptions"]["EnableTrickplayImageExtraction"].as_bool().unwrap_or(false)))
+}
+
+/// Asks the server (when the signed-in user is an admin) whether any library extracts
+/// trickplay, and updates the Settings hint: `Some(true)` means none do.
+pub fn refresh_server_hint(s: &mut crate::State) {
+    s.settings.trickplay_hint = None;
+    let Some(session) = s.session.clone() else { return };
+    let Some(h) = s.handle.clone() else {
+        if let Ok(v) = crate::api::get(&session, "/Library/VirtualFolders") {
+            s.settings.trickplay_hint = parse_library_trickplay(&v).map(|on| !on);
+        }
+        return;
+    };
+    let generation = s.generation;
+    crate::task::spawn("trickplay-check", move || {
+        let missing = crate::api::get(&session, "/Library/VirtualFolders").ok()
+            .and_then(|v| parse_library_trickplay(&v)).map(|on| !on);
+        let _ = h.update(move |s, tx| {
+            if s.generation == generation {
+                tx.instant();
+                s.settings.trickplay_hint = missing;
+            }
+        });
+    });
+}
+
 pub fn trickplay_url(s: &Session, item: &str, t: &Trickplay, sheet: u32) -> String {
     format!("{}/Videos/{item}/Trickplay/{}/{sheet}.jpg?MediaSourceId={}&api_key={}",
         s.server, t.width, t.source, s.token.as_deref().unwrap_or_default())

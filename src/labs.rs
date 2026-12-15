@@ -142,7 +142,12 @@ pub fn enabled(s: &State, lab: Lab) -> bool {
 
 /// Turns a lab on or off and persists the change.
 pub fn set(s: &mut State, lab: Lab, on: bool) {
-    s.labs.set(lab, on && lab.available());
+    let on = on && lab.available();
+    s.labs.set(lab, on);
+    if lab == Lab::Trickplay {
+        if on { crate::trickplay::refresh_server_hint(s); }
+        else { s.settings.trickplay_hint = None; }
+    }
 }
 
 #[cfg(test)]
