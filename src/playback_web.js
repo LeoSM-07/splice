@@ -351,6 +351,71 @@ export function videoSnapshot(id) {
     };
 }
 
+// Cheap live stats for the developer playback info overlay, sampled at most ~1/s while visible.
+// Returns what the browser exposes: decoded frame size, measured fps, dropped frames, buffered
+// seconds ahead, and a bitrate estimate from hls.js or Safari's decoded-byte counter.
+export function videoInfo(id) {
+    const p = players.get(id);
+    if (!p) return null;
+    const v = p.video;
+    const now = performance.now();
+    const prev = p.infoPrev;
+    let dropped = 0;
+    let total = 0;
+    try {
+        if (typeof v.getVideoPlaybackQuality === 'function') {
+            const q = v.getVideoPlaybackQuality();
+            dropped = q.droppedVideoFrames || 0;
+            total = q.totalVideoFrames || 0;
+        }
+    } catch (e) {}
+    let fps = p.infoFps || null;
+    if (prev && now > prev.t) {
+        const seconds = (now - prev.t) / 1000;
+        if (seconds > 0.05 && total > prev.total) {
+            fps = (total - prev.total) / seconds;
+            p.infoFps = fps;
+        }
+    }
+    let bitrate = null;
+    if (p.hls) {
+        try {
+            const h = p.hls;
+            const level = h.currentLevel >= 0 ? h.currentLevel : h.nextLoadLevel;
+            const lvl = level >= 0 && h.levels ? h.levels[level] : null;
+            if (lvl && lvl.bitrate > 0) bitrate = lvl.bitrate;
+            else if (Number.isFinite(h.bandwidthEstimate) && h.bandwidthEstimate > 0) bitrate = h.bandwidthEstimate;
+        } catch (e) {}
+    } else if (Number.isFinite(v.webkitVideoDecodedByteCount) && prev && now > prev.t) {
+        const seconds = (now - prev.t) / 1000;
+        const delta = v.webkitVideoDecodedByteCount - prev.bytes;
+        if (seconds > 0.05 && delta > 0) bitrate = (delta * 8) / seconds;
+    }
+    let buffered = 0;
+    try {
+        for (let i = 0; i < v.buffered.length; i++) {
+            const start = v.buffered.start(i);
+            const end = v.buffered.end(i);
+            if (start <= v.currentTime + 0.5 && end >= v.currentTime) {
+                buffered = Math.max(buffered, end - v.currentTime);
+            }
+        }
+    } catch (e) {}
+    p.infoPrev = {
+        t: now,
+        total,
+        bytes: Number.isFinite(v.webkitVideoDecodedByteCount) ? v.webkitVideoDecodedByteCount : 0,
+    };
+    return {
+        width: v.videoWidth || 0,
+        height: v.videoHeight || 0,
+        fps,
+        bitrate,
+        dropped,
+        buffered,
+    };
+}
+
 export function videoCommand(id, name, value) {
     const p = players.get(id);
     if (!p) return 'The player went away.';
