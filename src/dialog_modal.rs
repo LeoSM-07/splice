@@ -20,7 +20,7 @@ pub struct Modal<'a> {
     pub on_close: fn(&mut State, &mut Tx),
 }
 
-const TITLE: TextStyle = TextStyle::new(15.0, 500.0);
+const TITLE: TextStyle = TextStyle::new(15.0, 600.0);
 const SUBTITLE: TextStyle = TextStyle::new(12.0, 400.0);
 
 pub fn build(ui: &Ui, m: Modal<'_>) -> El {

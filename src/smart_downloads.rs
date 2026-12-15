@@ -17,7 +17,7 @@ use crate::api::{self, Episode, Info, Item};
 use crate::downloads::{self as dl, Entry, Status};
 use crate::labs::{self, Lab};
 use crate::popover;
-use crate::view::{BODY, SMALL, STRONG, Ui};
+use crate::view::{BODY, BUTTON, SMALL, Ui};
 use crate::State;
 use rune::tok::TextStyle;
 use rune::{Align, Color, Cursor, El, ScrollSpec, Side, Tx, col, el, icon, row, text};
@@ -701,7 +701,7 @@ fn build_plan(session: &api::Session, budget_gb: u32, quality: Quality, have: &H
 
 // ── UI: Downloads page smart popover, menus and travel dialog ─────────────────────────
 
-const PILL: TextStyle = TextStyle::new(10.5, 600.0);
+const PILL: TextStyle = TextStyle::new(10.5, 400.0);
 const HINT: TextStyle = TextStyle::new(12.0, 400.0);
 const ROW_TEXT: TextStyle = TextStyle::new(13.0, 400.0);
 /// The trigger button's key, and the first control the popover focuses when it opens.
@@ -776,7 +776,7 @@ fn keep_control(ui: &Ui, current: u32) -> El {
             .fill(if selected { popover::menu_text(t) } else { Color::TRANSPARENT })
             .hover_fill(if selected { popover::menu_text(t).alpha(0.9) } else { popover::hover_bg(t) })
             .on_press(move |s: &mut State, tx: &mut Tx| { set_keep(s, n); tx.animated(); })
-            .child(text(n.to_string()).font(TextStyle::new(12.8, if selected { 600.0 } else { 400.0 }))
+            .child(text(n.to_string()).font(TextStyle::new(12.8, 400.0))
                 .color(if selected { popover::menu_bg(t) } else { t.text_secondary }));
         seg = seg.child(b);
     }
@@ -892,7 +892,7 @@ pub fn detail_button(s: &State, ui: &Ui, info: &Info) -> El {
         .fill(if on { t.control_track } else { t.control_off })
         .hover_fill(if on { t.hover } else { t.control_track }).cursor(Cursor::Pointer)
         .child(icon(if on { &crate::icons::CHECK } else { &crate::icons::DOWNLOAD }, 13.0).color(if on { ui.accent() } else { t.text_secondary }).a11y_hidden())
-        .child(text(label).font(STRONG).color(if on { t.text } else { t.text_secondary }))
+        .child(text(label).font(BUTTON).color(if on { t.text } else { t.text_secondary }))
         .on_press(move |s: &mut State| toggle_show(s, &id, &title))
 }
 
@@ -903,7 +903,7 @@ fn choice_pill(ui: &Ui, key: String, label: &str, selected: bool, press: impl Fn
         .fill(if selected { t.text } else { t.control_off })
         .hover_fill(if selected { t.text.alpha(0.9) } else { t.hover })
         .cursor(Cursor::Pointer)
-        .child(text(label.to_owned()).font(TextStyle::new(13.0, if selected { 600.0 } else { 450.0 }))
+        .child(text(label.to_owned()).font(TextStyle::new(13.0, 400.0))
             .color(if selected { t.bg } else { t.text }))
         .on_press(move |s: &mut State, _: &mut Tx| press(s))
 }
@@ -921,7 +921,7 @@ pub fn dialog(s: &State, ui: &Ui, layer: &mut Vec<El>) {
             let mut body = col().w_full().gap(14.0);
             body = body.child(text("Builds a download plan for being offline. It picks Continue Watching first, then next episodes of shows in progress, favourites and recent additions, in that order, and queues what fits in the size budget you choose. Titles already downloaded are skipped.")
                 .font(SMALL).color(t.text_secondary).wrap());
-            body = body.child(text("Size budget").font(TextStyle::new(12.5, 600.0)).color(t.text));
+            body = body.child(text("Size budget").font(TextStyle::new(12.5, 400.0)).color(t.text));
             let mut budgets = row().w_full().gap(8.0);
             for gb in BUDGETS {
                 budgets = budgets.child(choice_pill(ui, format!("travel/budget/{gb}"), &format!("{gb} GB"), travel.budget_gb == gb, move |s| {
@@ -929,7 +929,7 @@ pub fn dialog(s: &State, ui: &Ui, layer: &mut Vec<El>) {
                 }));
             }
             body = body.child(budgets);
-            body = body.child(text("Quality").font(TextStyle::new(12.5, 600.0)).color(t.text));
+            body = body.child(text("Quality").font(TextStyle::new(12.5, 400.0)).color(t.text));
             let mut qualities = row().w_full().gap(8.0);
             for q in Quality::ALL {
                 qualities = qualities.child(choice_pill(ui, format!("travel/quality/{}", q.label()), q.label(), travel.quality == q, move |s| {
@@ -974,13 +974,13 @@ pub fn dialog(s: &State, ui: &Ui, layer: &mut Vec<El>) {
             };
             let mut body = col().w_full().gap(12.0);
             body = body.child(text(plan.summary())
-                .font(TextStyle::new(20.0, 650.0)).color(t.text));
+                .font(TextStyle::new(20.0, 600.0)).color(t.text));
             body = body.child(text(format!("{} budget · {} of {} candidates fit{}", format!("{} GB", plan.budget_gb),
                 plan.items.len(), plan.candidates, if plan.truncated { " · budget reached" } else { "" }))
                 .font(SMALL).color(t.text_secondary).wrap());
             for (group, count, bytes) in plan.groups() {
                 body = body.child(row().w_full().gap(8.0).items_center()
-                    .child(text(group).font(TextStyle::new(12.5, 550.0)).color(t.text).grow(1.0))
+                    .child(text(group).font(TextStyle::new(12.5, 600.0)).color(t.text).grow(1.0))
                     .child(text(format!("{count} · {}", dl::size(bytes))).font(HINT).color(t.text_secondary)));
             }
             if plan.quality.height().is_some() {

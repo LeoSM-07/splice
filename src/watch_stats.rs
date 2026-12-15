@@ -29,9 +29,9 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
 const ROW: TextStyle = TextStyle::new(13.0, 400.0);
-const ROW_STRONG: TextStyle = TextStyle::new(13.0, 500.0);
+const ACTION: TextStyle = TextStyle::new(13.0, 500.0);
 const GROUP: TextStyle = TextStyle::new(11.0, 600.0);
-const BIG: TextStyle = TextStyle::new(24.0, 650.0).tracking(-0.02);
+const BIG: TextStyle = TextStyle::new(24.0, 600.0).tracking(-0.02);
 const TINY: TextStyle = TextStyle::new(10.5, 400.0);
 fn accent() -> Color { Color::srgb(0x4392f7) }
 
@@ -1150,7 +1150,7 @@ fn range_bar(s: &State, ui: &Ui) -> El {
                     set_range(s, r);
                     tx.animated();
                 })
-                .child(text(r.label()).font(if on { TextStyle::new(13.0, 550.0) } else { TextStyle::new(13.0, 450.0) })
+                .child(text(r.label()).font(ROW)
                     .color(if on { t.text } else { t.text_secondary }))
         );
     }
@@ -1203,7 +1203,7 @@ fn chart_card(ui: &Ui, range: Range, buckets: &[Bucket]) -> El {
         );
     }
     let head = row().key("stats/chart/head").w_full().px(18.0).pt(14.0).pb(10.0).gap(10.0).items_center()
-        .child(text(title).font(ROW_STRONG).color(t.text).grow(1.0).shrink().min_w(0.0))
+        .child(text(title).font(ROW).color(t.text).grow(1.0).shrink().min_w(0.0))
         .children((max > 0.0).then(|| text(format!("Peak {}", format_hours(max))).font(SMALL).color(t.text_secondary)));
     let body = col().key("stats/chart/body").w_full().px(18.0).pt(6.0).pb(14.0).gap(6.0)
         .child(bars)
@@ -1228,7 +1228,7 @@ fn shows_card(s: &State, ui: &Ui, st: &Stats) -> El {
             row().key(format!("stats/show/{i}")).w_full().px(18.0).py(10.0).gap(12.0).items_center()
                 .child(poster_el(s, ui, format!("stats/show-poster/{i}"), &show.poster, &show.poster_hash, &show.title, 34.0))
                 .child(col().gap(2.0).grow(1.0).shrink().min_w(0.0)
-                    .child(text(show.title.clone()).font(ROW_STRONG).color(t.text).truncate())
+                    .child(text(show.title.clone()).font(ROW).color(t.text).truncate())
                     .child(text(format!("{} {} · {}", show.episodes, if show.episodes == 1 { "episode" } else { "episodes" }, format_hours(show.seconds)))
                         .font(SMALL).color(t.text_secondary).truncate()))
         }).collect()
@@ -1263,7 +1263,7 @@ fn binge_card(s: &State, ui: &Ui, st: &Stats) -> El {
         Some(b) => row().key("stats/binge").w_full().px(18.0).py(12.0).gap(12.0).items_center()
             .child(poster_el(s, ui, "stats/binge-poster".into(), &b.poster, &b.poster_hash, &b.title, 38.0))
             .child(col().gap(3.0).grow(1.0).shrink().min_w(0.0)
-                .child(text(b.title.clone()).font(ROW_STRONG).color(t.text).truncate())
+                .child(text(b.title.clone()).font(ROW).color(t.text).truncate())
                 .child(text(format!("{} {} on {}", b.count, if b.count == 1 { "episode" } else { "episodes" }, b.day_label))
                     .font(SMALL).color(t.text_secondary).wrap())),
         None => row().key("stats/binge").w_full().px(18.0).py(14.0)
@@ -1281,12 +1281,12 @@ fn error_card(s: &State, ui: &Ui, error: &str) -> El {
     let t = &ui.t;
     let _ = s;
     let retry = text("Retry").key("stats/retry").role("button").label("Retry").focusable(true)
-        .font(ROW_STRONG).color(accent()).cursor(Cursor::Pointer).hover_brightness(1.2)
+        .font(ACTION).color(accent()).cursor(Cursor::Pointer).hover_brightness(1.2)
         .on_press(|s: &mut State, tx: &mut Tx| { refresh(s); tx.animated(); });
     card(ui, vec![
         row().key("stats/error").w_full().px(18.0).py(16.0).gap(14.0).items_center()
             .child(col().gap(3.0).grow(1.0).shrink().min_w(0.0)
-                .child(text("Couldn't load watch history").font(ROW_STRONG).color(t.text))
+                .child(text("Couldn't load watch history").font(ROW).color(t.text))
                 .child(text(error.to_owned()).font(SMALL).color(t.text_secondary).wrap()))
             .child(retry),
     ])
@@ -1324,7 +1324,7 @@ pub fn page(s: &State, ui: &Ui) -> El {
             let note = st.source.note(raw, st.local_count, s.session.as_ref());
             let clear = text("Clear watch history").key("stats/clear").role("button")
                 .label("Clear watch history").help("Remove sessions Splice recorded on this device")
-                .focusable(true).font(ROW_STRONG).color(ui.danger()).cursor(Cursor::Pointer)
+                .focusable(true).font(ACTION).color(ui.danger()).cursor(Cursor::Pointer)
                 .hover_brightness(1.25)
                 .on_press(|s: &mut State, tx: &mut Tx| { clear_history(s); tx.animated(); });
             let mut foot = row().key("stats/footer/actions").w_full().gap(12.0).items_center().child(clear);

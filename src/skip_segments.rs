@@ -827,10 +827,11 @@ pub mod overlay {
     use rune::tok::TextStyle;
     use rune::{Color, Cursor, El, Spring, SpringPair, SurfaceFit, Transition, col, el, icon, row, text};
 
-    const LABEL: TextStyle = TextStyle::new(13.0, 600.0);
-    const STRONG: TextStyle = TextStyle::new(15.0, 650.0);
-    const TINY: TextStyle = TextStyle::new(11.5, 600.0);
-    const SMALL: TextStyle = TextStyle::new(12.5, 500.0);
+    const LABEL: TextStyle = TextStyle::new(13.0, 500.0);
+    const TEXT: TextStyle = TextStyle::new(15.0, 400.0);
+    const SKIP: TextStyle = TextStyle::new(15.0, 500.0);
+    const TINY: TextStyle = TextStyle::new(11.5, 400.0);
+    const SMALL: TextStyle = TextStyle::new(12.5, 400.0);
 
     fn white(a: f32) -> Color { Color::srgb(0xffffff).alpha(a) }
     fn black(a: f32) -> Color { Color::srgb(0x000000).alpha(a) }
@@ -867,7 +868,7 @@ pub mod overlay {
                 tx.instant();
                 crate::playback::skip_prompt(s);
             })
-            .child(text(label).font(STRONG).color(black(1.0)).a11y_hidden())
+            .child(text(label).font(SKIP).color(black(1.0)).a11y_hidden())
             .child(el().h(22.0).px(7.0).center().radius(5.0).fill(black(0.1))
                 .child(text("Return").font(TINY).color(black(0.72)).a11y_hidden()))
     }
@@ -919,7 +920,7 @@ pub mod overlay {
                 .child(thumb)
                 .child(col().gap(4.0).grow(1.0).min_w(0.0)
                     .child(text("Up next").font(TINY).color(white(0.62)).a11y_hidden())
-                    .child(text(title_line).font(STRONG).color(white(1.0)).wrap().max_lines(2).a11y_hidden())));
+                    .child(text(title_line).font(TEXT).color(white(1.0)).wrap().max_lines(2).a11y_hidden())));
         if let Some((frac, left)) = countdown {
             card = card.child(col().w_full().gap(8.0).px(14.0)
                 .child(text(format!("Next episode in {left}s")).font(SMALL).color(white(0.78)).a11y_hidden())
@@ -965,7 +966,7 @@ pub mod overlay {
             .h(44.0).px(18.0).gap(12.0).items_center().radius(8.0)
             .fill(white(0.95)).shadow(12.0, 30.0, black(0.45))
             .transition(fade())
-            .child(text(label).font(STRONG).color(black(1.0)).a11y_hidden())
+            .child(text(label).font(TEXT).color(black(1.0)).a11y_hidden())
             .child(row().key("player/recap-cancel").role("button")
                 .label(format!("Cancel, don't auto-skip {noun}s for this show"))
                 .help(format!("Keep {noun}s for this show; show the Skip button instead"))
@@ -1010,7 +1011,7 @@ pub mod overlay {
                 .child(thumb)
                 .child(col().gap(3.0).grow(1.0).min_w(0.0)
                     .child(text(meta).font(TINY).color(white(0.62)).truncate())
-                    .child(text(next.title.as_str()).font(STRONG).color(white(1.0)).wrap().max_lines(2))
+                    .child(text(next.title.as_str()).font(TEXT).color(white(1.0)).wrap().max_lines(2))
                     .child(text(format!("Playing in {left}s")).font(SMALL).color(white(0.78)))))
             .child(el().w_full().h(3.0).fill(white(0.16))
                 .child(el().h_full().w_frac(frac as f32).fill(accent)))

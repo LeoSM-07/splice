@@ -28,10 +28,9 @@ const SIDEBAR: f32 = 246.0;
 /// The comfortable reading width of a section's content.
 const CONTENT_W: f32 = 680.0;
 
-const NAV: TextStyle = TextStyle::new(13.0, 450.0);
-const NAV_ON: TextStyle = TextStyle::new(13.0, 550.0);
+const NAV: TextStyle = TextStyle::new(13.0, 400.0);
 const GROUP: TextStyle = TextStyle::new(11.0, 600.0);
-const HEAD_TITLE: TextStyle = TextStyle::new(22.0, 650.0).tracking(-0.015);
+const HEAD_TITLE: TextStyle = TextStyle::new(22.0, 700.0).tracking(-0.015);
 const CONTROL: TextStyle = TextStyle::new(13.0, 400.0);
 const ACTION: TextStyle = TextStyle::new(13.0, 500.0);
 /// Setting row title and description, on the standard 13-point body size.
@@ -474,7 +473,7 @@ fn nav_row(ui: &Ui, section: Section, selected: bool) -> El {
         .hover_fill(t.control_off).cursor(rune::Cursor::Pointer)
         .on_press(move |s: &mut State, tx: &mut Tx| select(s, section, tx))
         .child(icon(section.icon(), 15.0).color(ink).a11y_hidden())
-        .child(text(section.label()).font(if selected { NAV_ON } else { NAV }).color(ink).grow(1.0).shrink().min_w(0.0).truncate())
+        .child(text(section.label()).font(NAV).color(ink).grow(1.0).shrink().min_w(0.0).truncate())
 }
 
 fn content(s: &State, ui: &Ui, section: Section) -> El {
@@ -1205,7 +1204,7 @@ pub fn dialog(s: &State, ui: &Ui, layer: &mut Vec<El>) {
     let heading = TextStyle::new(14.0, 600.0).lh(20.0);
     let subheading = TextStyle::new(12.5, 600.0).lh(17.5);
     let prose = TextStyle::new(12.5, 400.0).lh(19.0);
-    let entry_title = TextStyle::new(12.5, 500.0).lh(18.0);
+    let entry_title = TextStyle::new(12.5, 400.0).lh(18.0);
     let entry_meta = TextStyle::new(11.5, 400.0).lh(17.0);
     let list = TextStyle::new(12.5, 400.0).lh(19.0);
     let licence = TextStyle::new(11.0, 400.0).lh(16.5).mono();

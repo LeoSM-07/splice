@@ -13,13 +13,14 @@ use crate::popover;
 use rune::{Align, Color, Cursor, Cycle, DotCycle, DotCycleDot, Drag, El, GrowthSpec, HasPopup, Icon, Phase, ScrollSpec, Side, Spring, SpringPair, SurfaceFit, Transition, Tx, col, el, icon, row, text};
 use std::rc::Rc;
 
-const LABEL: TextStyle = TextStyle::new(13.0, 600.0);
-const SMALL: TextStyle = TextStyle::new(12.5, 500.0);
-const TINY: TextStyle = TextStyle::new(11.5, 600.0);
-const TITLE: TextStyle = TextStyle::new(16.0, 650.0);
-const TIME: TextStyle = TextStyle::new(12.5, 600.0);
-const INFO: TextStyle = TextStyle::new(10.5, 500.0);
-const INFO_KEY: TextStyle = TextStyle::new(10.5, 600.0);
+const LABEL: TextStyle = TextStyle::new(13.0, 400.0);
+const CONTROL: TextStyle = TextStyle::new(13.0, 500.0);
+const SMALL: TextStyle = TextStyle::new(12.5, 400.0);
+const TINY: TextStyle = TextStyle::new(11.5, 400.0);
+const TITLE: TextStyle = TextStyle::new(16.0, 600.0);
+const TIME: TextStyle = TextStyle::new(12.5, 400.0);
+const INFO: TextStyle = TextStyle::new(10.5, 400.0);
+const INFO_KEY: TextStyle = TextStyle::new(10.5, 400.0);
 
 /// The queue panel's width.
 const QUEUE_W: f32 = 360.0;
@@ -61,7 +62,7 @@ fn tool(key: &str, glyph: Option<&'static Icon>, label: &str, words: Option<&str
         .items_center().radius(7.0).cursor(Cursor::Pointer)
         .hover_fill(white(0.14)).press_fill(white(0.22));
     if let Some(g) = glyph { r = r.child(icon(g, 16.0).color(white(1.0)).a11y_hidden()); }
-    if let Some(w) = words { r = r.child(text(w).font(LABEL).color(white(1.0)).a11y_hidden()); }
+    if let Some(w) = words { r = r.child(text(w).font(CONTROL).color(white(1.0)).a11y_hidden()); }
     r
 }
 
