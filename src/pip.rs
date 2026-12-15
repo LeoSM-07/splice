@@ -15,9 +15,6 @@ use crate::labs::{self, Lab};
 use crate::State;
 use rune::Tx;
 
-#[cfg(target_os = "macos")]
-use std::cell::RefCell;
-
 /// Whether the Picture in Picture lab is enabled on this install.
 pub fn enabled(s: &State) -> bool { labs::enabled(s, Lab::PictureInPicture) }
 
@@ -31,6 +28,9 @@ pub(crate) struct Info {
     pub speed: f64,
     pub loaded: bool,
     pub buffering: bool,
+    /// Video display dimensions, used to size the PiP host layer.
+    pub width: u32,
+    pub height: u32,
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -43,46 +43,8 @@ fn info(s: &State) -> Option<Info> {
         speed: if p.snap.speed.is_finite() && p.snap.speed > 0.0 { p.snap.speed } else { 1.0 },
         loaded: p.snap.loaded && p.player.is_some(),
         buffering: p.snap.buffering,
-    })
-}
-
-// The tiny 1×1 native-view host that keeps the AVSampleBufferDisplayLayer in the window
-// hierarchy (macOS only). Created lazily on the UI thread and kept alive for the app's life.
-#[cfg(target_os = "macos")]
-thread_local! {
-    static HOST: RefCell<Option<rune::NativeView>> = const { RefCell::new(None) };
-}
-
-#[cfg(target_os = "macos")]
-fn host_slot() -> rune::NativeView {
-    HOST.with(|h| {
-        let mut h = h.borrow_mut();
-        h.get_or_insert_with(rune::NativeView::new).clone()
-    })
-}
-
-/// The invisible host element. Mounted in the view root while the lab is on and something is
-/// playing, so it stays in the window hierarchy even while the player screen is hidden in PiP.
-#[cfg(target_os = "macos")]
-pub fn host_el() -> rune::El {
-    let slot = host_slot();
-    rune::el().key("pip/host").size(1.0, 1.0).pin(Some(0.0), None, None, Some(0.0))
-        .inert().native_view(&slot)
-}
-
-/// The host container's `NSView` pointer, when Rune has attached it to the window.
-#[cfg(target_os = "macos")]
-pub(crate) fn host_view_ptr() -> Option<*mut std::ffi::c_void> {
-    use rune::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    HOST.with(|h| {
-        let b = h.borrow();
-        let slot = b.as_ref()?;
-        if !slot.in_window() { return None; }
-        let handle = slot.window_handle().ok()?;
-        match handle.as_raw() {
-            RawWindowHandle::AppKit(ak) => Some(ak.ns_view.as_ptr()),
-            _ => None,
-        }
+        width: 0,
+        height: 0,
     })
 }
 
@@ -137,6 +99,12 @@ pub fn toggle(s: &mut State, tx: &mut Tx) {
             }
             if let Some(d) = m.get("duration").and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite() && *v > 0.0) {
                 i.duration = d;
+            }
+            if let Some(w) = m.get("dwidth").and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite() && *v > 0.0) {
+                i.width = w as u32;
+            }
+            if let Some(h) = m.get("dheight").and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite() && *v > 0.0) {
+                i.height = h as u32;
             }
         }
         match crate::pip_macos::start(i) {
