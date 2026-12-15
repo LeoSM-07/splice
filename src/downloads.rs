@@ -188,6 +188,9 @@ fn now() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EP
 
 fn root() -> PathBuf { api::support_dir().join("downloads") }
 
+/// The downloads folder shown in Settings (and opened by "Open in Finder").
+pub fn folder() -> PathBuf { root() }
+
 /// Shows the downloads folder in Finder, creating it first so there's always something to show.
 pub fn reveal_in_finder() {
     let dir = root();
