@@ -814,7 +814,7 @@ fn skip_hint_widget(ui: &Ui, hint: &'static str, warning: Color) -> El {
     let start = hint.rfind(label).unwrap_or(hint.len());
     let span = Span::new(start, start + label.len()).color(ui.accent()).underline(ui.accent());
     rich(hint, vec![span]).font(SMALL).color(warning).wrap()
-        .focus_within_ring(1.5, 2.0, ui.accent())
+        .focus_visible_within_ring(1.5, 2.0, ui.accent())
         .link(Link::new(start..start + label.len(), url).href(url))
         .on_link(|_: &mut State, url: &str, tx: &mut Tx| { let _ = tx.open_url(url); })
 }
