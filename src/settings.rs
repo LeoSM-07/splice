@@ -18,7 +18,8 @@ use crate::switch;
 use crate::view::{BODY, SMALL, Ui};
 use crate::{Screen, State};
 use rune::tok::TextStyle;
-use rune::{Align, Color, El, HasPopup, Icon, Link, ScrollSpec, Side, Span, Spring, SurfaceFit, TextEdit, Tx, col, el, icon, rich, row, text, text_input};
+use rune::{Align, Color, El, GrowthSpec, HasPopup, Icon, Link, ScrollSpec, Side, Span, Spring, SurfaceFit, TextEdit, Transition, Tx, col, el, icon, rich, row, text, text_input};
+use serde::{Deserialize, Serialize};
 
 /// The screen's key and its search field.
 pub const PAGE: &str = "screen/settings";
@@ -211,7 +212,9 @@ pub struct Settings {
     /// Subtitle search prerequisite warning (provider missing or no permission), when the lab is on.
     pub subtitle_hint: Option<crate::subtitle_search::ServerSetup>,
     /// Cached feature detection per server (and account), keyed by [`hint_key`].
+    /// Persisted to `server-hints.json` so the next launch can render warnings immediately.
     pub hints: std::collections::HashMap<String, CachedHints>,
+    hints_loaded: bool,
     /// The cache was cleared this visit, for the row's feedback line.
     pub cache_cleared: bool,
     /// Whether the Saved shows disclosure in Subtitles & Audio is open.
@@ -222,23 +225,161 @@ pub struct Settings {
     pub saved_names_loading: bool,
 }
 
-/// Cached server detection for one server/account. A `None` result means detection was impossible
-/// (non-admin, offline): the UI shows nothing rather than nagging.
-#[derive(Clone, Copy, Default)]
-pub struct CachedHints {
-    pub trickplay_checked: bool,
-    pub trickplay_missing: Option<bool>,
-    pub skip_checked: bool,
-    pub skip_missing: Option<bool>,
-    pub reporting_checked: bool,
-    pub reporting_missing: Option<bool>,
-    pub subtitle_checked: bool,
-    pub subtitle_setup: Option<crate::subtitle_search::ServerSetup>,
+/// One persisted detection result: `value` carries the last answer (`None` means detection was
+/// impossible — non-admin, offline — so the UI shows nothing rather than nagging), and `at` is
+/// the Unix second it was last revalidated (0 = never checked).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct Hint<T> {
+    #[serde(default)]
+    pub value: Option<T>,
+    #[serde(default)]
+    pub at: i64,
 }
+
+impl<T> Default for Hint<T> {
+    fn default() -> Self { Hint { value: None, at: 0 } }
+}
+
+/// Cached server detection for one server/account, persisted in the app's store.
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+pub struct CachedHints {
+    #[serde(default)]
+    pub trickplay: Hint<bool>,
+    #[serde(default)]
+    pub skip: Hint<bool>,
+    #[serde(default)]
+    pub reporting: Hint<bool>,
+    #[serde(default)]
+    pub subtitle: Hint<crate::subtitle_search::ServerSetup>,
+}
+
+const HINTS_FILE: &str = "server-hints.json";
 
 /// The cache key for a session: per server and signed-in user (admin rights differ by user).
 pub(crate) fn hint_key(session: &crate::api::Session) -> String {
     format!("{}|{}", session.server, session.user_id)
+}
+
+fn ensure_hints_loaded(s: &mut State) {
+    if s.settings.hints_loaded { return; }
+    s.settings.hints_loaded = true;
+    if let Some(bytes) = crate::store::read(HINTS_FILE)
+        && let Ok(map) = serde_json::from_slice(&bytes)
+    {
+        s.settings.hints = map;
+    }
+}
+
+fn persist_hints(s: &State) {
+    if let Ok(bytes) = serde_json::to_vec(&s.settings.hints) {
+        crate::store::write(HINTS_FILE, &bytes);
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn hint_now() -> i64 { (js_sys::Date::now() / 1000.0) as i64 }
+#[cfg(not(target_arch = "wasm32"))]
+fn hint_now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+fn commit_hint<T: Copy + PartialEq>(
+    s: &mut State,
+    key: &str,
+    write: fn(&mut CachedHints, Hint<T>),
+    apply: fn(&mut State, Option<T>, Option<T>) -> bool,
+    previous: Hint<T>,
+    result: Option<T>,
+) -> bool {
+    let value = result.or(previous.value);
+    let hint = Hint { value, at: hint_now() };
+    ensure_hints_loaded(s);
+    write(s.settings.hints.entry(key.to_string()).or_default(), hint);
+    persist_hints(s);
+    apply(s, previous.value, value)
+}
+
+/// Renders the persisted detection for `session` immediately (no warning on a first-ever visit),
+/// then revalidates it in the background and updates the cache and UI only when the answer
+/// changed. Shared by every server-detection warning.
+pub(crate) fn refresh_cached_hint<T, D>(
+    s: &mut State,
+    task: &'static str,
+    session: crate::api::Session,
+    read: fn(&CachedHints) -> Hint<T>,
+    write: fn(&mut CachedHints, Hint<T>),
+    apply: fn(&mut State, Option<T>, Option<T>) -> bool,
+    detect: D,
+) where
+    T: Copy + PartialEq + Send + 'static,
+    D: FnOnce(&crate::api::Session) -> Option<T> + Send + 'static,
+{
+    ensure_hints_loaded(s);
+    let key = hint_key(&session);
+    let cached = s.settings.hints.get(&key).map(read).unwrap_or_default();
+    let _ = apply(s, cached.value, cached.value);
+    let previous = cached;
+    if let Some(h) = s.handle.clone().filter(|_| !s.sync) {
+        let generation = s.generation;
+        let work_key = key.clone();
+        crate::task::spawn(task, move || {
+            let result = detect(&session);
+            let _ = h.update(move |s, tx| {
+                if s.generation == generation
+                    && commit_hint(s, &work_key, write, apply, previous, result)
+                {
+                    tx.animated();
+                }
+            });
+        });
+    } else {
+        let result = detect(&session);
+        let _ = commit_hint(s, &key, write, apply, previous, result);
+    }
+}
+
+/// The boolean server-detection warnings that share the same cache-then-revalidate path.
+#[derive(Clone, Copy)]
+pub(crate) enum BoolHint { Trickplay, Skip, Reporting }
+
+fn apply_hint_field(field: &mut Option<bool>, old: Option<bool>, new: Option<bool>) -> bool {
+    let changed = *field != new;
+    *field = new;
+    let _ = old;
+    changed
+}
+
+fn apply_trickplay(s: &mut State, old: Option<bool>, new: Option<bool>) -> bool {
+    apply_hint_field(&mut s.settings.trickplay_hint, old, new)
+}
+fn apply_skip(s: &mut State, old: Option<bool>, new: Option<bool>) -> bool {
+    apply_hint_field(&mut s.settings.skip_hint, old, new)
+}
+fn apply_reporting(s: &mut State, old: Option<bool>, new: Option<bool>) -> bool {
+    let changed = apply_hint_field(&mut s.settings.reporting_hint, old, new);
+    if old != new { crate::watch_stats::on_reporting_changed(s, old, new); }
+    changed
+}
+
+/// Cache-then-revalidate for one shared boolean server hint (missing == Some(true)).
+pub(crate) fn refresh_bool_hint<D>(
+    s: &mut State,
+    slot: BoolHint,
+    task: &'static str,
+    session: crate::api::Session,
+    detect: D,
+) where
+    D: FnOnce(&crate::api::Session) -> Option<bool> + Send + 'static,
+{
+    match slot {
+        BoolHint::Trickplay => refresh_cached_hint(s, task, session,
+            |c| c.trickplay, |c, h| c.trickplay = h, apply_trickplay, detect),
+        BoolHint::Skip => refresh_cached_hint(s, task, session,
+            |c| c.skip, |c, h| c.skip = h, apply_skip, detect),
+        BoolHint::Reporting => refresh_cached_hint(s, task, session,
+            |c| c.reporting, |c, h| c.reporting = h, apply_reporting, detect),
+    }
 }
 
 impl Default for Settings {
@@ -247,6 +388,7 @@ impl Default for Settings {
             section: Section::About, back: Screen::Main, query: TextEdit::new(""), notices: false,
             trickplay_hint: None, skip_hint: None, reporting_hint: None, subtitle_hint: None,
             hints: std::collections::HashMap::new(),
+            hints_loaded: false,
             cache_cleared: false, saved_open: false, confirm_forget_all: false,
             saved_names_loading: false,
         }
@@ -570,7 +712,10 @@ fn group_title(ui: &Ui, title: &str) -> El {
 }
 
 fn card_with(ui: &Ui, rows: Vec<El>, footer: Option<El>) -> El {
+    // A growth stack lets rows that arrive or leave (setup warnings, saved shows) expand or
+    // collapse their own height while the rows below slide smoothly from where they were.
     let mut card = col().w_full().radius(12.0).clip_rounded(12.0)
+        .growth(GrowthSpec::default())
         .fill(card_fill(ui)).border(1.0, card_border(ui));
     for (i, child) in rows.into_iter().chain(footer.into_iter()).enumerate() {
         if i > 0 {
@@ -686,9 +831,12 @@ fn select_control(
         .child(icon(&icons::CHEVRON_DOWN, 12.0).color(t.text_secondary).a11y_hidden())
 }
 
-/// A setup hint under its setting's copy (same inset, no divider above it).
+/// A setup hint under its setting's copy (same inset, no divider above it). Its host setting
+/// row is a growth-stack row, so the warning's short fade plays while the row expands/collapses
+/// and the rows below slide from where they were.
 fn warning_block(_ui: &Ui, key: &'static str, content: El) -> El {
     row().key(key).w_full().px(CARD_PX).pt(4.0).items_center()
+        .transition(Transition::opacity().springs(crate::view::springs()))
         .child(col().w_full().grow(1.0).shrink().min_w(0.0).child(content))
 }
 

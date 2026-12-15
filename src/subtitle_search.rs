@@ -93,11 +93,12 @@ pub fn language_for(raw: &str) -> Language {
 }
 
 /// What `/Users/Me` and `/Plugins` say about subtitle search on this server.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ServerSetup {
     Ready,
     NoProvider,
     NoPermission,
+    #[default]
     Unknown,
 }
 
@@ -237,48 +238,27 @@ pub fn detect_server(session: &Session) -> ServerSetup {
     }
 }
 
-/// Asks the server about subtitle search prerequisites for the Labs warning. Cached per server
-/// and account; only called while the lab is on.
+fn apply_subtitle_hint(s: &mut State, _old: Option<ServerSetup>, new: Option<ServerSetup>) -> bool {
+    let ui = if labs::enabled(s, Lab::SubtitleSearch) { new.filter(|x| x.warns()) } else { None };
+    let changed = s.settings.subtitle_hint != ui;
+    s.settings.subtitle_hint = ui;
+    changed
+}
+
+/// Asks the server about subtitle search prerequisites for the Labs warning. Renders the
+/// persisted answer immediately, then revalidates in the background each time the page opens;
+/// only called while the lab is on.
 pub fn refresh_server_hint(s: &mut State) {
     if !labs::enabled(s, Lab::SubtitleSearch) {
         s.settings.subtitle_hint = None;
         return;
     }
-    s.settings.subtitle_hint = None;
-    let Some(session) = s.session.clone() else { return };
-    let key = crate::settings::hint_key(&session);
-    if let Some(c) = s.settings.hints.get(&key) && c.subtitle_checked {
-        s.settings.subtitle_hint = c.subtitle_setup.filter(|x| x.warns());
-        return;
-    }
-    let handle = s.handle.clone();
-    let sync = s.sync;
-    if handle.is_none() || sync {
-        let setup = detect_server(&session);
-        let entry = s.settings.hints.entry(key).or_default();
-        entry.subtitle_checked = true;
-        entry.subtitle_setup = Some(setup);
-        s.settings.subtitle_hint = setup.warns().then_some(setup);
-        return;
-    }
-    let generation = s.generation;
-    crate::task::spawn("subtitle-search-check", move || {
-        let setup = detect_server(&session);
-        let Some(h) = handle else { return };
-        let _ = h.update(move |s, tx| {
-            if s.generation == generation {
-                let entry = s.settings.hints.entry(key).or_default();
-                entry.subtitle_checked = true;
-                entry.subtitle_setup = Some(setup);
-                tx.instant();
-                s.settings.subtitle_hint = if labs::enabled(s, Lab::SubtitleSearch) && setup.warns() {
-                    Some(setup)
-                } else {
-                    None
-                };
-            }
-        });
-    });
+    let Some(session) = s.session.clone() else { s.settings.subtitle_hint = None; return; };
+    crate::settings::refresh_cached_hint(s, "subtitle-search-check", session,
+        |c| c.subtitle,
+        |c, h| c.subtitle = h,
+        apply_subtitle_hint,
+        |session| Some(detect_server(session)));
 }
 
 fn preferred_language(session: &Session) -> Option<String> {
