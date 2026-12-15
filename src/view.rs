@@ -714,6 +714,7 @@ fn result_rows(
             crate::Pick::SignOut => el().size(26.0, 26.0).center().child(icon(&icons::SIGN_OUT, 15.0).color(t.text_secondary)),
             crate::Pick::Developer => el().size(26.0, 26.0).center().child(icon(&icons::WRENCH, 15.0).color(t.text_secondary)),
             crate::Pick::ClearCache => el().size(26.0, 26.0).center().child(icon(&icons::TRASH, 15.0).color(t.text_secondary)),
+            crate::Pick::PlaybackInfo => el().size(26.0, 26.0).center().child(icon(&icons::INFO, 15.0).color(t.text_secondary)),
             _ => el().size(26.0, 26.0).center().child(icon(&icons::REFRESH, 15.0).color(t.text_secondary)),
         };
         let mut row_el = row().role("option").label(r.label.as_str()).checked(i == sel)

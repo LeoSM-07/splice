@@ -15,6 +15,10 @@ pub const SUB_NOTICE: Duration = Duration::from_millis(1200);
 pub const MODE_NOTICE: Duration = Duration::from_millis(1400);
 /// How often the open transcode card refreshes its live session data.
 pub const TRANSCODE_POLL: Duration = Duration::from_secs(1);
+/// How often the playback info overlay refreshes its decoder stats (only while visible).
+pub const PLAYBACK_INFO_POLL: Duration = Duration::from_millis(800);
+/// How often the playback info overlay refreshes the live session while transcoding.
+pub const PLAYBACK_INFO_SESSION_POLL: Duration = Duration::from_secs(5);
 
 /// A transient top-left pill ("1.25×", "Subtitles: English", "Subtitles off", "No subtitles")
 /// and when it was raised.
@@ -55,6 +59,11 @@ pub struct TranscodeState {
     pub in_flight: bool,
     /// Bumped when the card opens or closes, so an answer for a previous open is dropped.
     pub generation: u32,
+    /// The playback info overlay is visible and playing a non-direct stream: keep the live
+    /// session fresh for reasons/bitrate, at most once every few seconds.
+    pub info_wanted: bool,
+    /// When the overlay last requested a live session poll.
+    pub info_polled: Option<Instant>,
 }
 
 impl TranscodeState {
@@ -92,6 +101,61 @@ impl TranscodeState {
     /// Whether the open card is due for a live session poll.
     pub fn poll_due(&self, now: Instant) -> bool {
         self.open && !self.in_flight && self.polled.is_none_or(|t| now >= t + TRANSCODE_POLL)
+    }
+
+    /// Whether the visible playback info overlay is due for its occasional session poll.
+    pub fn info_poll_due(&self, now: Instant) -> bool {
+        self.info_wanted && !self.open && !self.in_flight
+            && self.info_polled.is_none_or(|t| now >= t + PLAYBACK_INFO_SESSION_POLL)
+    }
+}
+
+/// Decoder-side statistics for the playback info overlay. The desktop fills these from cheap
+/// mpv properties, the web from the browser's `<video>`/hls.js stats; both only while visible.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PlaybackStats {
+    pub container: String,
+    pub video_codec: String,
+    pub video_profile: String,
+    pub width: u32,
+    pub height: u32,
+    pub fps: f64,
+    pub vf_fps: Option<f64>,
+    pub bit_depth: Option<u32>,
+    pub hdr: bool,
+    pub hdr_kind: String,
+    pub video_bitrate: Option<f64>,
+    pub audio_codec: String,
+    pub audio_channels: Option<u32>,
+    pub audio_layout: String,
+    pub hwdec: String,
+    pub renderer: String,
+    pub frame_drops: u64,
+    pub decoder_drops: u64,
+    pub delayed_frames: u64,
+    pub cache_secs: f64,
+    pub current_bitrate: Option<f64>,
+}
+
+/// The playback info overlay's cached sample and its poll clock.
+#[derive(Clone, Debug, Default)]
+pub struct PlaybackInfoState {
+    pub stats: PlaybackStats,
+    pub polled: Option<Instant>,
+}
+
+impl PlaybackInfoState {
+    pub fn due(&self, now: Instant) -> bool {
+        self.polled.is_none_or(|t| now >= t + PLAYBACK_INFO_POLL)
+    }
+
+    /// Stores a fresh sample and returns whether it changed.
+    pub fn mark(&mut self, now: Instant, stats: PlaybackStats) -> bool {
+        self.polled = Some(now);
+        if self.stats == stats { false } else {
+            self.stats = stats;
+            true
+        }
     }
 }
 

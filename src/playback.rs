@@ -5,7 +5,7 @@ use crate::api::{self, Playback};
 use crate::audio_modes::{self, Mode, Modes};
 use crate::mpv::{self, Event, Snapshot};
 use crate::player_api::{self as papi, Meta, QueueEp};
-use crate::player_state::{self as pstate, Notice, TranscodeState};
+use crate::player_state::{self as pstate, Notice, PlaybackInfoState, PlaybackStats, TranscodeState};
 use crate::skip_segments as seg;
 use crate::State;
 use rune::time::Instant;
@@ -50,6 +50,8 @@ pub struct Playing {
     pub mode_notice: Option<Notice<&'static str>>,
     /// The transcode badge's hover card state and latest live session info.
     pub transcode_state: TranscodeState,
+    /// The developer Tools playback info overlay's latest decoder sample.
+    pub info: PlaybackInfoState,
     /// The mpv `af` chain last applied (Labs audio modes), so it is only reset when it changes.
     audio_af: String,
     last_scrub_seek: Instant,
@@ -111,6 +113,17 @@ impl Playing {
         let q = quality(self.quality);
         let cap = (q.bits != 0).then_some(q.short);
         self.transcode_state.details(pb, cap)
+    }
+
+    /// Transcode reasons from `PlaybackInfo` plus the live session, for the info overlay.
+    pub fn transcode_reasons(&self) -> Vec<String> {
+        let mut out = self.pb.as_ref().map(|pb| pb.transcode_info.reasons.clone()).unwrap_or_default();
+        if let Some(live) = &self.transcode_state.live {
+            for r in &live.reasons {
+                if !out.contains(r) { out.push(r.clone()); }
+            }
+        }
+        out
     }
 }
 
@@ -321,7 +334,7 @@ fn start(
         error: None, scrub: None, vol_scrub: None, active: Instant::now(), full_screen: false,
         meta: None, favorite: false, queue: Vec::new(), queue_open: false, chapters_open: false, hover: None, drag: None,
         speed_notice: None, sub_notice: None, mode_notice: None,
-        transcode_state: TranscodeState::default(), audio_af: String::new(),
+        transcode_state: TranscodeState::default(), info: PlaybackInfoState::default(), audio_af: String::new(),
         last_scrub_seek: Instant::now(), sheets: Vec::new(),        started: false, last_report: Instant::now(), last_paused: false, local: local.is_some(),
         transcode: false, quality: cap.bits, subs_applied: false, skip, prefs,
     });
@@ -1108,7 +1121,8 @@ fn poll_transcode(s: &mut State) -> bool {
     let sync = s.sync;
     let handle = s.handle.clone();
     let Some(p) = s.playing.as_mut() else { return false };
-    if !p.transcode_state.open || p.transcode_state.in_flight { return false; }
+    let (open, info) = (p.transcode_state.open, p.transcode_state.info_wanted);
+    if (!open && !info) || p.transcode_state.in_flight { return false; }
     let Some(pb) = &p.pb else { return false };
     if pb.play_method == api::PlayMethod::DirectPlay { return false; }
     let (item_id, play_session, instance, generation) = (
@@ -1116,7 +1130,9 @@ fn poll_transcode(s: &mut State) -> bool {
     );
     if !sync && handle.is_none() { return false; }
     p.transcode_state.in_flight = true;
-    p.transcode_state.polled = Some(Instant::now());
+    let now = Instant::now();
+    if open { p.transcode_state.polled = Some(now); }
+    if info { p.transcode_state.info_polled = Some(now); }
     if sync {
         let r = api::live_transcode(&session, &item_id, &play_session);
         apply_live_transcode(s, instance, generation, r)
@@ -1133,8 +1149,8 @@ fn poll_transcode(s: &mut State) -> bool {
 
 fn apply_live_transcode(s: &mut State, instance: u64, generation: u32, r: Result<Option<api::LiveTranscode>, String>) -> bool {
     let Some(p) = s.playing.as_mut().filter(|p| p.instance == instance) else { return false };
-    if !p.transcode_state.open || p.transcode_state.generation != generation { return false; }
     p.transcode_state.in_flight = false;
+    if (!p.transcode_state.open && !p.transcode_state.info_wanted) || p.transcode_state.generation != generation { return false; }
     match r {
         Ok(Some(live)) => {
             let changed = p.transcode_state.live.as_ref() != Some(&live);
@@ -1158,8 +1174,115 @@ const SPEED_WAKE: WakeKey = WakeKey::new(0x7370_6c69_6365_7370);
 const SUB_WAKE: WakeKey = WakeKey::new(0x7375_6274_6974_6c65);
 const MODE_WAKE: WakeKey = WakeKey::new(0x6175_6469_6f6d_6f64);
 const TRANSCODE_WAKE: WakeKey = WakeKey::new(0x7472_616e_7363_6f64);
+const INFO_WAKE: WakeKey = WakeKey::new(0x696e_666f_6f766c79);
 /// The skip prompt's fade deadline and the next-episode countdown's redraw wake.
 const SKIP_WAKE: WakeKey = WakeKey::new(0x736b_6970_7365_6773);
+
+fn split_codec(raw: &str) -> (String, String) {
+    let s = raw.trim();
+    if let Some(open) = s.find(" (") {
+        (s[..open].trim().to_string(), s[open + 2..].trim_end_matches(')').trim().to_string())
+    } else {
+        (s.to_string(), String::new())
+    }
+}
+
+fn bit_depth(format: &str) -> Option<u32> {
+    let f = format.to_ascii_lowercase();
+    if f.is_empty() { return None; }
+    if f.contains("16le") || f.contains("16be") || f.contains("p016") { return Some(16); }
+    if f.contains("12le") || f.contains("12be") || f.contains("p012") { return Some(12); }
+    if f.contains("10le") || f.contains("10be") || f.contains("p010") { return Some(10); }
+    (f.contains("yuv") || f.contains("nv") || f.contains("rgb") || f.contains("bgr") || f.contains("gray")).then_some(8)
+}
+
+fn container_label(raw: &str) -> String {
+    let s = raw.trim();
+    if s.is_empty() { return String::new(); }
+    let l = s.to_ascii_lowercase();
+    if l.contains("matroska") { "MKV".into() }
+    else if l.contains("webm") { "WebM".into() }
+    else if l.contains("mpeg-ts") || l.contains("mpegts") || l.contains("mpeg ts") || l == "ts" { "MPEG-TS".into() }
+    else if l.contains("mp4") || l.contains("mov") { "MP4".into() }
+    else if l.contains("avi") { "AVI".into() }
+    else { s.to_string() }
+}
+
+/// Samples the cheap mpv properties the playback info overlay shows. Only called while visible,
+/// at most once per `PLAYBACK_INFO_POLL`.
+fn sample_playback_info(p: &Playing) -> PlaybackStats {
+    let Some(m) = p.player.as_ref() else { return PlaybackStats::default() };
+    let num = |k: &str| m.get(k).and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite());
+    let opt_num = |k: &str| num(k).filter(|v| *v > 0.0);
+    let count = |k: &str| m.get(k).and_then(|v| v.parse::<i64>().ok()).unwrap_or(0).max(0) as u64;
+    let vp: serde_json::Value = m.get("video-params")
+        .and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(serde_json::Value::Null);
+    let ap: serde_json::Value = m.get("audio-params")
+        .and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(serde_json::Value::Null);
+    let parsed_codec = m.get("video-codec").unwrap_or_default();
+    let (video_codec, mut video_profile) = split_codec(&parsed_codec);
+    if (video_profile.is_empty() || video_profile.to_ascii_lowercase().contains("coding"))
+        && p.play_method() != api::PlayMethod::Transcode
+        && let Some(profile) = p.pb.as_ref().and_then(|pb| pb.streams.iter()
+            .find(|s| s.kind.eq_ignore_ascii_case("video")).and_then(|s| s.profile.clone()))
+    {
+        video_profile = profile;
+    }
+    if video_profile.to_ascii_lowercase().contains("coding") { video_profile.clear(); }
+    let width = vp["w"].as_u64().or_else(|| vp["dw"].as_u64()).unwrap_or(0) as u32;
+    let height = vp["h"].as_u64().or_else(|| vp["dh"].as_u64()).unwrap_or(0) as u32;
+    let pix = vp["hw-pixelformat"].as_str().filter(|s| !s.is_empty())
+        .or_else(|| vp["pixelformat"].as_str()).unwrap_or("");
+    let hdr = vp["hdr"].as_bool().unwrap_or(p.snap.hdr) || p.snap.hdr;
+    let gamma = vp["gamma"].as_str().unwrap_or("");
+    let hdr_kind = if hdr || gamma == "pq" || gamma == "hlg" {
+        match gamma { "pq" => "HDR10", "hlg" => "HLG", _ => "HDR" }.to_string()
+    } else { "SDR".into() };
+    let audio_track = p.snap.tracks.iter().find(|t| t.kind == "audio" && t.selected);
+    let audio_codec = m.get("audio-codec-name").filter(|s| !s.is_empty())
+        .or_else(|| audio_track.and_then(|t| t.codec.clone())).unwrap_or_default();
+    let audio_channels = ap["channel-count"].as_u64()
+        .or_else(|| ap["channel-count"].as_str().and_then(|v| v.parse().ok()))
+        .map(|v| v as u32)
+        .or_else(|| audio_track.and_then(|t| t.channels).map(|c| c as u32));
+    let audio_layout = ap["channel-layout"].as_str().unwrap_or_default().to_string();
+    let hwdec = m.get("hwdec-current").filter(|s| !s.is_empty()).unwrap_or_else(|| "no".into());
+    let hw = hwdec != "no" && !hwdec.is_empty();
+    let video_bitrate = opt_num("video-bitrate");
+    let audio_bitrate = opt_num("audio-bitrate");
+    let current_bitrate = (video_bitrate.is_some() || audio_bitrate.is_some())
+        .then(|| video_bitrate.unwrap_or(0.0) + audio_bitrate.unwrap_or(0.0))
+        .filter(|v| *v > 0.0);
+    let container_raw = m.get("file-format").filter(|s| !s.trim().is_empty())
+        .or_else(|| p.pb.as_ref().map(|pb| pb.transcode_info.source_container.clone()).filter(|s| !s.is_empty()))
+        .unwrap_or_default();
+    let fps = num("container-fps").filter(|v| *v > 0.0)
+        .or_else(|| opt_num("estimated-vf-fps")).unwrap_or(0.0);
+    let cache_secs = num("demuxer-cache-duration").filter(|v| *v >= 0.0).unwrap_or(p.snap.buffered);
+    PlaybackStats {
+        container: container_label(&container_raw),
+        video_codec,
+        video_profile,
+        width,
+        height,
+        fps,
+        vf_fps: opt_num("estimated-vf-fps"),
+        bit_depth: bit_depth(pix),
+        hdr,
+        hdr_kind,
+        video_bitrate,
+        audio_codec,
+        audio_channels,
+        audio_layout,
+        hwdec,
+        renderer: if hw { "Metal zero-copy".into() } else { "Metal (SW)".into() },
+        frame_drops: count("frame-drop-count"),
+        decoder_drops: count("decoder-frame-drop-count"),
+        delayed_frames: count("vo-delayed-frame-count"),
+        cache_secs,
+        current_bitrate,
+    }
+}
 
 /// Runs on every `poll`: keeps the audio filters in step with the Labs flag (clearing `af` when
 /// the lab is switched off), retires the speed, subtitles and audio-mode pills once their time
@@ -1171,9 +1294,12 @@ pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
     let audio_lab = crate::labs::enabled(s, crate::labs::Lab::AudioModes);
     let lab = seg::enabled(s);
     let now = Instant::now();
+    let info_on = s.playback_info;
     let mut changed = false;
     let mut next = false;
     let mut skip_wake = None;
+    let mut info_wake = None;
+    let mut info_due = false;
     let mut poll_now = false;
     if let Some(p) = s.playing.as_mut() {
         apply_audio_modes(p, &prefs(), audio_lab);
@@ -1184,11 +1310,18 @@ pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
         if sub_retired { changed = true; } else if let Some(d) = sub_left { tx.wake_after_key(SUB_WAKE, d); }
         let (mode_left, mode_retired) = pstate::tick_notice(&mut p.mode_notice, pstate::MODE_NOTICE, now);
         if mode_retired { changed = true; } else if let Some(d) = mode_left { tx.wake_after_key(MODE_WAKE, d); }
-        poll_now = p.transcode_state.poll_due(now);
+        p.transcode_state.info_wanted = info_on && p.play_method() != api::PlayMethod::DirectPlay;
+        poll_now = p.transcode_state.poll_due(now) || p.transcode_state.info_poll_due(now);
         if p.transcode_state.open && !p.transcode_state.in_flight && !poll_now
             && let Some(due) = p.transcode_state.polled.map(|t| t + pstate::TRANSCODE_POLL)
         {
             tx.wake_after_key(TRANSCODE_WAKE, due.saturating_duration_since(now));
+        }
+        if info_on {
+            if p.info.due(now) { info_due = true; }
+            info_wake = Some(p.info.polled.map_or(Duration::ZERO, |t| {
+                (t + pstate::PLAYBACK_INFO_POLL).saturating_duration_since(now)
+            }));
         }
         if lab {
             let (duration, chrome) = (p.snap.duration, p.controls_visible());
@@ -1196,6 +1329,13 @@ pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
             changed |= t.changed;
             next = t.next;
             skip_wake = t.wake;
+        }
+    }
+    if let Some(wake) = info_wake { tx.wake_after_key(INFO_WAKE, wake); }
+    if info_due {
+        if let Some(p) = s.playing.as_mut() {
+            let stats = sample_playback_info(p);
+            if p.info.mark(now, stats) { changed = true; }
         }
     }
     if let Some(wake) = skip_wake { tx.wake_after_key(SKIP_WAKE, wake); }
@@ -1207,7 +1347,12 @@ pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
     if poll_now {
         changed |= poll_transcode(s);
         if changed { tx.animated(); }
-        tx.wake_after_key(TRANSCODE_WAKE, pstate::TRANSCODE_POLL);
+        let interval = if s.playing.as_ref().is_some_and(|p| p.transcode_state.open) {
+            pstate::TRANSCODE_POLL
+        } else {
+            pstate::PLAYBACK_INFO_SESSION_POLL
+        };
+        tx.wake_after_key(TRANSCODE_WAKE, interval);
     }
     changed
 }
