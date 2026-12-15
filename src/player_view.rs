@@ -18,6 +18,8 @@ const SMALL: TextStyle = TextStyle::new(12.5, 500.0);
 const TINY: TextStyle = TextStyle::new(11.5, 600.0);
 const TITLE: TextStyle = TextStyle::new(16.0, 650.0);
 const TIME: TextStyle = TextStyle::new(12.5, 600.0);
+const INFO: TextStyle = TextStyle::new(10.5, 500.0);
+const INFO_KEY: TextStyle = TextStyle::new(10.5, 600.0);
 
 /// The queue panel's width.
 const QUEUE_W: f32 = 360.0;
@@ -119,6 +121,10 @@ pub fn player(s: &State, p: &Playing, lead: f32, ui: &Ui) -> El {
     if let Some(msg) = p.prefs.pill() {
         stage = stage.child(pref_pill(msg, pill_top));
     }
+    // Developer Tools: the live playback info overlay (corner panel, pointer-transparent).
+    if s.playback_info && (p.player.is_some() || p.snap.loaded) {
+        stage = stage.child(playback_info_overlay(p));
+    }
     // The transcode badge's info card: mounted while the badge is hovered, polled only then.
     if visible && p.transcode_state.open && let Some(details) = p.transcode_details() {
         stage = stage.child(transcode_popover(&details, ui));
@@ -172,6 +178,190 @@ fn mode_pill(label: &str, top: f32) -> El {
 /// 1.25×"): shown once per playback when the series choices lab applies saved choices.
 fn pref_pill(msg: &str, top: f32) -> El {
     notice_pill("player/choices", msg, msg, top)
+}
+
+fn codec_name(raw: &str) -> String {
+    let l = raw.trim().to_ascii_lowercase();
+    if l.is_empty() { return String::new(); }
+    if l.contains("e-ac-3") || l.contains("eac3") { "E-AC-3".into() }
+    else if l.contains("h.264") || l.contains("h264") || l.contains("avc") { "H.264".into() }
+    else if l.contains("h.265") || l.contains("h265") || l.contains("hevc") { "HEVC".into() }
+    else if l.contains("av1") { "AV1".into() }
+    else if l.contains("vp9") { "VP9".into() }
+    else if l.contains("vp8") { "VP8".into() }
+    else if l.contains("mpeg-2") || l.contains("mpeg2") { "MPEG-2".into() }
+    else if l.contains("mpeg-4") || l.contains("mpeg4") { "MPEG-4".into() }
+    else if l.contains("vc-1") || l.contains("vc1") { "VC-1".into() }
+    else if l.contains("truehd") { "TrueHD".into() }
+    else if l.contains("ac-3") || l == "ac3" { "AC-3".into() }
+    else if l.contains("aac") { "AAC".into() }
+    else if l.contains("dts") { "DTS".into() }
+    else if l.contains("flac") { "FLAC".into() }
+    else if l.contains("alac") { "ALAC".into() }
+    else if l.contains("opus") { "Opus".into() }
+    else if l.contains("vorbis") { "Vorbis".into() }
+    else if l.contains("mp3") { "MP3".into() }
+    else { raw.trim().to_ascii_uppercase() }
+}
+
+fn channels_name(n: Option<u32>, layout: &str) -> String {
+    if !layout.is_empty() { return layout.to_string(); }
+    match n {
+        Some(1) => "mono".into(),
+        Some(2) => "stereo".into(),
+        Some(3) => "2.1".into(),
+        Some(6) => "5.1".into(),
+        Some(7) => "6.1".into(),
+        Some(8) => "7.1".into(),
+        Some(n) => format!("{n}ch"),
+        None => String::new(),
+    }
+}
+
+fn info_container(raw: &str) -> String {
+    let s = raw.split(',').next().unwrap_or("").trim();
+    let l = s.to_ascii_lowercase();
+    if l.is_empty() { "—".into() }
+    else if l.contains("matroska") || l == "mkv" { "MKV".into() }
+    else if l.contains("webm") { "WebM".into() }
+    else if l.contains("mpeg-ts") || l.contains("mpegts") || l.contains("mpeg ts") || l == "ts" { "MPEG-TS".into() }
+    else if l.contains("mp4") || l.contains("mov") || l == "m4v" { "MP4".into() }
+    else if l.contains("avi") { "AVI".into() }
+    else { s.to_ascii_uppercase() }
+}
+
+fn info_bitrate(bps: f64) -> String {
+    if bps >= 1_000_000.0 { format!("{:.2} Mbps", bps / 1_000_000.0) }
+    else if bps >= 1_000.0 { format!("{:.0} kbps", bps / 1_000.0) }
+    else { format!("{:.0} bps", bps) }
+}
+
+fn info_fps(fps: f64) -> String {
+    if fps <= 0.0 { return String::new(); }
+    if (fps - fps.round()).abs() < 0.01 { format!("{:.0} fps", fps) }
+    else { format!("{:.2} fps", fps) }
+}
+
+fn join_info(parts: &[String]) -> String {
+    let joined = parts.iter().filter(|p| !p.is_empty()).cloned().collect::<Vec<_>>().join(" · ");
+    if joined.is_empty() { "—".into() } else { joined }
+}
+
+/// A track's title when it reads like a name, not a URL mpv used for an external subtitle.
+fn track_title(t: &crate::player_state::Track) -> Option<String> {
+    let title = t.title.as_deref()?.trim();
+    let lower = title.to_ascii_lowercase();
+    (!title.is_empty() && !title.contains("://") && !title.contains('?') && !lower.starts_with("stream."))
+        .then(|| title.to_string())
+}
+
+fn subtitle_label(t: &crate::player_state::Track) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(title) = track_title(t) { parts.push(title); }
+    if let Some(lang) = t.lang.as_deref().filter(|l| !l.is_empty()) { parts.push(lang.to_uppercase()); }
+    if let Some(codec) = t.codec.as_deref().filter(|c| !c.is_empty()) { parts.push(codec.to_uppercase()); }
+    if t.external { parts.push("external".into()); }
+    if parts.is_empty() { format!("Track {}", t.id) } else { parts.join(" · ") }
+}
+
+/// "VideoCodecNotSupported" → "Video codec not supported", keeping acronyms like HDR uppercase.
+fn reason_label(raw: &str) -> String {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut words: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for (i, &c) in chars.iter().enumerate() {
+        let start_word = i > 0 && c.is_uppercase() && (
+            chars[i - 1].is_lowercase()
+                || (chars[i - 1].is_uppercase() && chars.get(i + 1).is_some_and(|n| n.is_lowercase()))
+        );
+        if start_word && !cur.is_empty() {
+            words.push(std::mem::take(&mut cur));
+        }
+        cur.push(c);
+    }
+    if !cur.is_empty() { words.push(cur); }
+    let mut out = String::new();
+    for (i, w) in words.iter().enumerate() {
+        if i > 0 { out.push(' '); }
+        let acronym = w.chars().count() > 1 && w.chars().all(|c| c.is_uppercase());
+        let text = if i == 0 {
+            let mut cs = w.chars();
+            match cs.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), cs.as_str()),
+                None => String::new(),
+            }
+        } else if acronym { w.clone() }
+        else { w.to_ascii_lowercase() };
+        out.push_str(&text);
+    }
+    out
+}
+
+fn info_line(label: &'static str, value: String) -> El {
+    row().gap(8.0).items_start()
+        .child(text(label).font(INFO_KEY).color(white(0.55)).min_w(68.0))
+        .child(text(value).font(INFO).color(white(0.92)).wrap().max_w(208.0))
+}
+
+/// The developer playback info overlay: a small translucent panel in the video's top-right
+/// corner, pointer-transparent so it never blocks the player controls or clicks.
+fn playback_info_overlay(p: &Playing) -> El {
+    let st = &p.info.stats;
+    let method = match p.play_method() {
+        crate::api::PlayMethod::DirectPlay => "Direct Play",
+        crate::api::PlayMethod::DirectStream => "Direct Stream",
+        crate::api::PlayMethod::Transcode => "Transcode",
+    };
+    let reasons = p.transcode_reasons();
+    let mut mode = method.to_string();
+    if !reasons.is_empty() {
+        mode = format!("{mode} · {}", reasons.iter().map(|r| reason_label(r)).collect::<Vec<_>>().join(", "));
+    }
+    let codec = codec_name(&st.video_codec);
+    let video_title = join_info(&[
+        if st.video_profile.is_empty() { codec } else if codec.is_empty() { st.video_profile.clone() } else { format!("{codec} {}", st.video_profile) },
+        if st.width > 0 && st.height > 0 { format!("{}×{}", st.width, st.height) } else { String::new() },
+        info_fps(st.fps),
+        st.bit_depth.map(|d| format!("{d}-bit")).unwrap_or_default(),
+        if st.hdr {
+            if st.hdr_kind.is_empty() || st.hdr_kind == "SDR" { "HDR".into() } else { st.hdr_kind.clone() }
+        } else { "SDR".into() },
+    ]);
+    let audio_track = p.snap.tracks.iter().find(|t| t.kind == "audio" && t.selected);
+    let lang = audio_track.and_then(|t| t.lang.clone().filter(|l| !l.is_empty()).or_else(|| track_title(t))).unwrap_or_default();
+    let audio = join_info(&[
+        codec_name(&st.audio_codec),
+        channels_name(st.audio_channels, &st.audio_layout),
+        if lang.is_empty() { String::new() } else { lang.to_uppercase() },
+    ]);
+    let sub_track = p.snap.tracks.iter().find(|t| t.kind == "sub" && t.selected);
+    let has_subs = p.snap.tracks.iter().any(|t| t.kind == "sub");
+    let subtitle = match sub_track {
+        Some(t) => subtitle_label(t),
+        None if has_subs => "Off".into(),
+        None => "None".into(),
+    };
+    let hwdec = if st.hwdec.is_empty() { "—".to_string() } else { st.hwdec.clone() };
+    let decode = if st.renderer.is_empty() { hwdec } else { format!("{hwdec} · {}", st.renderer) };
+    let frames = format!("{} dropped · {} dec · {} delayed", st.frame_drops, st.decoder_drops, st.delayed_frames);
+    let buffer = format!("{:.1} s cache · {:.1} s buffered", st.cache_secs, p.snap.buffered);
+    let current_bps = st.current_bitrate.or_else(|| p.transcode_state.live.as_ref().and_then(|l| l.bitrate).map(|b| b as f64));
+    let video_bps = st.video_bitrate.map(info_bitrate).unwrap_or_else(|| "—".into());
+    let current = current_bps.map(info_bitrate).unwrap_or_else(|| "—".into());
+    col().key("player/info").pin(None, Some(16.0), Some(16.0), None).w(312.0)
+        .gap(3.0).px(10.0).py(8.0).radius(8.0)
+        .fill(black(0.62)).border(1.0, white(0.12)).inert()
+        .child(text("Playback info").font(TextStyle::new(10.0, 600.0)).color(white(0.55)))
+        .child(info_line("Playback", mode))
+        .child(info_line("Container", info_container(&st.container)))
+        .child(info_line("Video", video_title))
+        .child(info_line("Video rate", video_bps))
+        .child(info_line("Audio", audio))
+        .child(info_line("Subtitle", subtitle))
+        .child(info_line("Decode", decode))
+        .child(info_line("Frames", frames))
+        .child(info_line("Buffer", buffer))
+        .child(info_line("Bitrate", current))
 }
 
 /// The transcode badge's hover card: the menu rows' exact type (regular weight throughout; the

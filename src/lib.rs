@@ -330,6 +330,8 @@ pub struct State {
     /// no flight to hand back and closes plainly instead of flying in from off screen.
     pub(crate) plaque_onscreen: bool,
     pub playing: Option<playback::Playing>,
+    /// Developer Tools: show the live playback info overlay over the player (this session).
+    pub playback_info: bool,
     pub palette: Option<Palette>,
     /// The titlebar search: its query stays when the popover closes.
     pub nav_search: NavSearch,
@@ -435,6 +437,7 @@ impl State {
             plaque: None,
             plaque_onscreen: false,
             playing: None,
+            playback_info: false,
             palette: None,
             nav_search: NavSearch::default(),
             index: Vec::new(),
@@ -1513,7 +1516,7 @@ fn poll(s: &mut State, _: f64, tx: &mut rune::Tx) -> bool {
     true
 }
 
-pub enum Pick { Tab(Tab), Item(Item), Refresh, ClearCache, Developer, SignOut, Profile(String), CheckUpdates, WhatsNew, Settings }
+pub enum Pick { Tab(Tab), Item(Item), Refresh, ClearCache, PlaybackInfo, Developer, SignOut, Profile(String), CheckUpdates, WhatsNew, Settings }
 
 /// One row of the palette.
 pub struct Row { pub key: String, pub group: &'static str, pub label: String, pub info: String, pub image: Option<(String, String)>, pub hash: Option<String>, pub pick: Pick, pub enabled: bool, pub score: i32 }
@@ -2025,7 +2028,7 @@ pub(crate) fn default_selection(rows: &[Row]) -> usize {
 pub fn palette_results(s: &State) -> Vec<Row> {
     let Some(p) = &s.palette else { return vec![] };
     let q = p.search.term().to_lowercase();
-    if p.page == PalettePage::Developer { return developer_rows(&q); }
+    if p.page == PalettePage::Developer { return developer_rows(&q, s.playback_info); }
     let mut out: Vec<Row> = Vec::new();
     // Offline, only Downloads is a page (Refresh checks the server, Sign Out still works).
     let mut commands: Vec<(&'static str, Pick)> = Vec::new();
@@ -2060,7 +2063,8 @@ pub fn palette_results(s: &State) -> Vec<Row> {
     // The Developer Tools page's actions stay reachable from the root by name, with a subtitle
     // naming where they live. They are not part of the empty root list.
     if !q.is_empty() {
-        for (label, pick) in [("Refresh", Pick::Refresh), ("Clear Cache", Pick::ClearCache)] {
+        let info_label = playback_info_label(s.playback_info);
+        for (label, pick) in [("Refresh", Pick::Refresh), ("Clear Cache", Pick::ClearCache), (info_label, Pick::PlaybackInfo)] {
             if let Some(score) = fuzzy_score(label, &q) { ranked.push((score, label, pick)); }
         }
     }
@@ -2074,8 +2078,8 @@ pub fn palette_results(s: &State) -> Vec<Row> {
             Pick::CheckUpdates => "No update feed".to_owned(),
             Pick::WhatsNew => "Release notes".to_owned(),
             Pick::Settings => "Accounts".to_owned(),
-            Pick::Developer => "Refresh, clear cache".to_owned(),
-            Pick::Refresh | Pick::ClearCache => "Developer Tools".to_owned(),
+            Pick::Developer => "Refresh, clear cache, playback info".to_owned(),
+            Pick::Refresh | Pick::ClearCache | Pick::PlaybackInfo => "Developer Tools".to_owned(),
             _ => "Command".to_owned(),
         };
         // The update row still says what it would do, dimmed, when no feed is configured.
@@ -2109,12 +2113,18 @@ pub fn palette_results(s: &State) -> Vec<Row> {
     out
 }
 
-/// The Developer Tools page's rows: Refresh and Clear Cache, filtered by the query while the
-/// palette sits on that page.
-fn developer_rows(q: &str) -> Vec<Row> {
+/// The playback info toggle's row label, reflecting the current state.
+fn playback_info_label(on: bool) -> &'static str {
+    if on { "Hide playback info" } else { "Show playback info" }
+}
+
+/// The Developer Tools page's rows: Refresh, Clear Cache and the playback info toggle, filtered
+/// by the query while the palette sits on that page.
+fn developer_rows(q: &str, info_on: bool) -> Vec<Row> {
     let rows = [
         ("Refresh", "Refetch this page", "dev/refresh", Pick::Refresh),
         ("Clear Cache", "Image and API caches", "dev/clear-cache", Pick::ClearCache),
+        (playback_info_label(info_on), "Player stats overlay", "dev/playback-info", Pick::PlaybackInfo),
     ];
     rows.into_iter()
         .filter_map(|(label, info, key, pick)| {
@@ -2176,6 +2186,7 @@ fn choose(s: &mut State, pick: Pick, tx: &mut rune::Tx) {
         Pick::Item(it) => open_item(s, &it, Some(tx)),
         Pick::Refresh => refresh(s),
         Pick::ClearCache => clear_caches(s),
+        Pick::PlaybackInfo => toggle_playback_info(s),
         Pick::SignOut => sign_out(s),
         // The same path the account menu takes, so the palette closes over a normal switch.
         Pick::Profile(id) => profiles::switch(s, &id, Some(tx)),
@@ -2184,6 +2195,20 @@ fn choose(s: &mut State, pick: Pick, tx: &mut rune::Tx) {
         Pick::Developer | Pick::CheckUpdates => {}
     }
     let _ = tx;
+}
+
+/// Flips the playback info overlay for this session. Turning it on refreshes the sample and the
+/// live session as soon as the player ticks; turning it off stops all info polling.
+fn toggle_playback_info(s: &mut State) {
+    s.playback_info = !s.playback_info;
+    if let Some(p) = s.playing.as_mut() {
+        if s.playback_info {
+            p.info.polled = None;
+            p.transcode_state.info_polled = None;
+        } else {
+            p.transcode_state.info_wanted = false;
+        }
+    }
 }
 
 pub fn palette_pick(s: &mut State, index: usize, tx: &mut rune::Tx) {
@@ -2479,6 +2504,8 @@ fn run_desktop() {
             ("play", |s| {
                 scene_session(s);
                 s.sync = false;
+                // SPLICE_TEST_INFO turns on the Developer Tools playback info overlay.
+                if api::env_os("SPLICE_TEST_INFO").is_some() { s.playback_info = true; }
                 // SPLICE_TEST_ITEM / SPLICE_TEST_START pick the item and start point.
                 let first = match &s.home { Some(Load::Ready(rows)) => rows.iter().find_map(|r| r.1.first().cloned()), _ => None };
                 let id = api::env_var("SPLICE_TEST_ITEM").or(first.map(|i| i.id));

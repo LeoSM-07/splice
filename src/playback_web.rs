@@ -9,7 +9,7 @@
 use crate::api::{self, Playback};
 use crate::audio_modes::{self, Mode};
 use crate::player_api::{self as papi, Meta, QueueEp};
-use crate::player_state::{self as pstate, Notice, Snapshot, Track, TranscodeState};
+use crate::player_state::{self as pstate, Notice, PlaybackInfoState, PlaybackStats, Snapshot, Track, TranscodeState};
 use crate::skip_segments as seg;
 use crate::State;
 use rune::time::Instant;
@@ -28,6 +28,8 @@ extern "C" {
     fn video_load(id: &str, url: &str, hls: bool, start: f64);
     #[wasm_bindgen::prelude::wasm_bindgen(js_name = videoSnapshot)]
     fn video_snapshot(id: &str) -> JsValue;
+    #[wasm_bindgen::prelude::wasm_bindgen(js_name = videoInfo)]
+    fn video_info(id: &str) -> JsValue;
     #[wasm_bindgen::prelude::wasm_bindgen(js_name = videoCommand)]
     fn video_command(id: &str, name: &str, value: &str) -> String;
     #[wasm_bindgen::prelude::wasm_bindgen(js_name = videoDispose)]
@@ -72,6 +74,8 @@ pub struct Playing {
     pub sub_notice: Option<Notice<String>>,
     pub mode_notice: Option<Notice<&'static str>>,
     pub transcode_state: TranscodeState,
+    /// The Developer Tools playback info overlay's latest browser/decoder sample.
+    pub info: PlaybackInfoState,
     /// The Labs audio modes last sent to the browser's Web Audio graph.
     audio_applied: (bool, bool),
     last_scrub_seek: Instant,
@@ -133,6 +137,16 @@ impl Playing {
         let cap = (q.bits != 0).then_some(q.short);
         self.transcode_state.details(pb, cap)
     }
+
+    pub fn transcode_reasons(&self) -> Vec<String> {
+        let mut out = self.pb.as_ref().map(|pb| pb.transcode_info.reasons.clone()).unwrap_or_default();
+        if let Some(live) = &self.transcode_state.live {
+            for r in &live.reasons {
+                if !out.contains(r) { out.push(r.clone()); }
+            }
+        }
+        out
+    }
 }
 
 /// The JS side's handle on one detached `<video>`, its frame pump, and the Rune surface the
@@ -180,6 +194,94 @@ impl WebPlayer {
         let error = video_command(&self.id, name, value);
         (!error.is_empty()).then_some(error)
     }
+
+    fn sample_info(&self) -> PlaybackStats {
+        let value = video_info(&self.id);
+        let field = |name: &str| js_sys::Reflect::get(&value, &JsValue::from_str(name)).ok();
+        let number = |name: &str| field(name).and_then(|v| v.as_f64());
+        let opt = |name: &str| number(name).filter(|v| v.is_finite() && *v > 0.0);
+        let dropped = number("dropped").unwrap_or(0.0).max(0.0) as u64;
+        let fps = opt("fps").unwrap_or(0.0);
+        let bitrate = opt("bitrate");
+        PlaybackStats {
+            width: number("width").unwrap_or(0.0).max(0.0) as u32,
+            height: number("height").unwrap_or(0.0).max(0.0) as u32,
+            fps,
+            vf_fps: opt("fps"),
+            video_bitrate: bitrate,
+            current_bitrate: bitrate,
+            frame_drops: dropped,
+            cache_secs: number("buffered").unwrap_or(0.0).max(0.0),
+            hwdec: "browser".into(),
+            renderer: "canvas (copy)".into(),
+            hdr: false,
+            hdr_kind: "SDR".into(),
+            ..Default::default()
+        }
+    }
+}
+
+/// Merges the browser's live `<video>`/hls.js sample with what Jellyfin's `PlaybackInfo` and
+/// live session told us about the source and (for a transcode) the output.
+fn sample_web_info(p: &Playing, player: &WebPlayer) -> PlaybackStats {
+    let mut st = player.sample_info();
+    let Some(pb) = &p.pb else { return st };
+    let method = p.play_method();
+    let live = p.transcode_state.live.as_ref();
+    let info = &pb.transcode_info;
+    let video = pb.streams.iter().find(|s| s.kind.eq_ignore_ascii_case("video"));
+    let audio = pb.streams.iter().find(|s| s.kind.eq_ignore_ascii_case("audio"));
+    let video_direct = if method == api::PlayMethod::Transcode {
+        live.and_then(|l| l.video_direct).or(info.video_direct)
+    } else { Some(true) };
+    let audio_direct = if method == api::PlayMethod::Transcode {
+        live.and_then(|l| l.audio_direct).or(info.audio_direct)
+    } else { Some(true) };
+    let video_changed = method == api::PlayMethod::Transcode && video_direct != Some(true);
+    let audio_changed = method == api::PlayMethod::Transcode && audio_direct != Some(true);
+    if video_changed {
+        st.video_codec = live.and_then(|l| l.video_codec.clone())
+            .or_else(|| info.output_video_codec.clone()).unwrap_or_else(|| "h264".into());
+        if st.width == 0 { st.width = live.and_then(|l| l.width).or(info.output_width).unwrap_or(0); }
+        if st.height == 0 { st.height = live.and_then(|l| l.height).or(info.output_height).unwrap_or(0); }
+        st.bit_depth = Some(8);
+        st.hdr = false;
+        st.hdr_kind = "SDR".into();
+    } else {
+        st.video_codec = video.and_then(|s| s.codec.clone()).unwrap_or_default();
+        st.video_profile = video.and_then(|s| s.profile.clone()).unwrap_or_default();
+        if st.width == 0 { st.width = video.and_then(|s| s.width).unwrap_or(0); }
+        if st.height == 0 { st.height = video.and_then(|s| s.height).unwrap_or(0); }
+        let profile = st.video_profile.clone();
+        st.bit_depth = if profile.contains("12") { Some(12) }
+            else if profile.contains("10") { Some(10) } else { Some(8) };
+        let range = video.and_then(|s| s.video_range.clone()).unwrap_or_default();
+        let range_upper = range.to_ascii_uppercase();
+        if !range.is_empty() && range_upper != "SDR" {
+            st.hdr = true;
+            st.hdr_kind = if range_upper.contains("DOVI") || range_upper.contains("DOLBY") { "Dolby Vision".into() }
+                else if range_upper.contains("HLG") { "HLG".into() }
+                else if range_upper.contains("HDR") { if range_upper.contains("10") { "HDR10".into() } else { "HDR".into() } }
+                else { range };
+        }
+    }
+    if audio_changed {
+        st.audio_codec = live.and_then(|l| l.audio_codec.clone())
+            .or_else(|| info.output_audio_codec.clone()).unwrap_or_else(|| "aac".into());
+        st.audio_channels = live.and_then(|l| l.audio_channels).or(info.output_audio_channels).or(Some(2));
+    } else {
+        st.audio_codec = audio.and_then(|s| s.codec.clone()).unwrap_or_default();
+        st.audio_channels = audio.and_then(|s| s.channels);
+    }
+    st.container = if method == api::PlayMethod::DirectPlay {
+        info.source_container.clone()
+    } else {
+        info.output_container.clone().unwrap_or_else(|| info.source_container.clone())
+    };
+    if let Some(live) = live {
+        if let Some(bps) = live.bitrate { st.current_bitrate = Some(bps as f64); }
+    }
+    st
 }
 
 impl Drop for WebPlayer {
@@ -314,7 +416,7 @@ fn start(
         error: None, scrub: None, vol_scrub: None, active: Instant::now(), full_screen: false,
         meta: None, favorite: false, queue: Vec::new(), queue_open: false, chapters_open: false, hover: None, drag: None,
         speed_notice: None, sub_notice: None, mode_notice: None,
-        transcode_state: TranscodeState::default(), audio_applied: (false, false),
+        transcode_state: TranscodeState::default(), info: PlaybackInfoState::default(), audio_applied: (false, false),
         last_scrub_seek: Instant::now(), sheets: Vec::new(),        started: false, last_report: Instant::now(), last_paused: false,
         transcode: false, quality: cap.bits, audio, sub, hls: caps.hls, skip, prefs, sleep,
     });
@@ -1080,20 +1182,23 @@ pub fn hover_transcode(s: &mut State, inside: bool, tx: &mut Tx) {
 fn poll_transcode(s: &mut State) {
     let (Some(session), Some(handle)) = (s.session.clone(), s.handle.clone()) else { return };
     let Some(p) = s.playing.as_mut() else { return };
-    if !p.transcode_state.open || p.transcode_state.in_flight { return; }
+    let (open, info) = (p.transcode_state.open, p.transcode_state.info_wanted);
+    if (!open && !info) || p.transcode_state.in_flight { return; }
     let Some(pb) = &p.pb else { return };
     if pb.play_method == api::PlayMethod::DirectPlay { return; }
     let (item_id, play_session, instance, generation) = (
         pb.item_id.clone(), pb.play_session_id.clone(), p.instance, p.transcode_state.generation,
     );
     p.transcode_state.in_flight = true;
-    p.transcode_state.polled = Some(Instant::now());
+    let now = Instant::now();
+    if open { p.transcode_state.polled = Some(now); }
+    if info { p.transcode_state.info_polled = Some(now); }
     crate::task::spawn("player-transcode", move || {
         let r = api::live_transcode(&session, &item_id, &play_session);
         handle.update(move |s, tx| {
             let Some(p) = s.playing.as_mut().filter(|p| p.instance == instance) else { return };
-            if !p.transcode_state.open || p.transcode_state.generation != generation { return; }
             p.transcode_state.in_flight = false;
+            if (!p.transcode_state.open && !p.transcode_state.info_wanted) || p.transcode_state.generation != generation { return; }
             match r {
                 Ok(Some(live)) => {
                     if p.transcode_state.live.as_ref() != Some(&live) {
@@ -1117,15 +1222,18 @@ const SUB_WAKE: WakeKey = WakeKey::new(0x7375_6274_6974_6c65);
 const MODE_WAKE: WakeKey = WakeKey::new(0x6175_6469_6f6d_6f64);
 /// The sleep timer's fade step, fade start and pause deadline.
 const SLEEP_WAKE: WakeKey = WakeKey::new(0x736c_6565_7074_696d);
+const INFO_WAKE: WakeKey = WakeKey::new(0x696e_666f_6f766c79);
+const TRANSCODE_WAKE: WakeKey = WakeKey::new(0x7472_616e_7363_6f64);
 
 /// Runs on every `poll` and on the player's own ticker: keeps the Web Audio graph in step with
 /// the Labs flag, reads the `<video>` snapshot into `snap`, sends the Playing / Progress reports
 /// the desktop player sends, retires the pills, and polls the live transcode session only while
-/// its card is open.
+/// its card is open or the playback info overlay is visible.
 pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
     crate::now_playing::tick(s, tx);
     let lab = crate::labs::enabled(s, crate::labs::Lab::AudioModes);
     let sleep_lab = crate::labs::enabled(s, crate::labs::Lab::SleepTimer);
+    let info_on = s.playback_info;
     let mut changed = false;
     let now = Instant::now();
     if let Some(p) = s.playing.as_mut() {
@@ -1137,9 +1245,19 @@ pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
         if sub_retired { changed = true; } else if let Some(d) = sub_left { tx.wake_after_key(SUB_WAKE, d); }
         let (mode_left, mode_retired) = pstate::tick_notice(&mut p.mode_notice, pstate::MODE_NOTICE, now);
         if mode_retired { changed = true; } else if let Some(d) = mode_left { tx.wake_after_key(MODE_WAKE, d); }
+        p.transcode_state.info_wanted = info_on && p.play_method() != api::PlayMethod::DirectPlay;
+        if info_on { tx.wake_after_key(INFO_WAKE, pstate::PLAYBACK_INFO_POLL); }
     }
-    let poll_now = s.playing.as_ref().is_some_and(|p| p.transcode_state.poll_due(now));
-    if poll_now { poll_transcode(s); }
+    let poll_now = s.playing.as_ref().is_some_and(|p| p.transcode_state.poll_due(now) || p.transcode_state.info_poll_due(now));
+    if poll_now {
+        poll_transcode(s);
+        let interval = if s.playing.as_ref().is_some_and(|p| p.transcode_state.open) {
+            pstate::TRANSCODE_POLL
+        } else {
+            pstate::PLAYBACK_INFO_SESSION_POLL
+        };
+        tx.wake_after_key(TRANSCODE_WAKE, interval);
+    }
     let mut what: Option<(&'static str, Option<&'static str>)> = None;
     let mut stop_now = false;
     let mut play_next_on_end = false;
@@ -1181,6 +1299,14 @@ pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
             what = Some(("Playing/Progress", Some(if p.snap.paused { "pause" } else { "unpause" })));
         } else if p.started && p.last_report.elapsed() >= Duration::from_secs(10) {
             what = Some(("Playing/Progress", Some("timeupdate")));
+        }
+    }
+    if info_on && s.playing.as_ref().is_some_and(|p| p.info.due(now)) {
+        let sampled = s.playing.as_ref().and_then(|p| p.player.as_ref().map(|player| sample_web_info(p, player)));
+        if let Some(stats) = sampled {
+            if let Some(p) = s.playing.as_mut() {
+                if p.info.mark(now, stats) { changed = true; }
+            }
         }
     }
     if stop_now {
