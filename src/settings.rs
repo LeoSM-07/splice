@@ -247,7 +247,12 @@ pub fn open(s: &mut State, tx: Option<&mut Tx>) {
 /// two-line title enter exactly as a detail page's do.
 pub fn open_on(s: &mut State, section: Section, tx: Option<&mut Tx>) {
     open_at(s, section);
-    if let Some(tx) = tx { tx.animated(); }
+    if let Some(tx) = tx {
+        tx.animated();
+        // A menu pick or shortcut hands the keyboard to the new screen: its search field takes
+        // focus, announced with the settings title, and Tab then walks the sidebar and controls.
+        tx.focus_when_shown(SEARCH, false);
+    }
 }
 
 /// Opens Settings on `section` (the palette's "Settings…", server menus, and scene entries).

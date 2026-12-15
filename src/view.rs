@@ -489,6 +489,7 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
         Some(crate::view::titlebar_back(ui, |s: &mut State, tx: &mut Tx| {
             crate::settings::close(s);
             tx.animated();
+            tx.focus_when_shown("titlebar/account", true);
         }))
     } else if s.detail.is_some() {
         Some(crate::view::titlebar_back(ui, |s: &mut State, _: &mut Tx| crate::close_detail(s)))
@@ -1152,8 +1153,16 @@ fn detail(s: &State, ui: &Ui, d: &Detail) -> El {
             c.child(recommendations(s, ui, d)).child(cast(s, ui, info))
         }
     };
-    let detail = el().key(format!("detail/{}", d.id)).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(ui.t.card)
+    let detail_label = match &d.info { Load::Ready(i) => i.title.clone(), _ => "Details".to_string() };
+    let mut detail = el().key(format!("detail/{}", d.id)).role("region").label(detail_label)
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(ui.t.card)
+        // Focusable only for programmatic focus (Tab skips it), so opening a card announces the
+        // page; closing returns focus to the card it was opened from.
+        .focusable(true).tab_index(-1).no_focus_ring()
         .transition(sheet_transition());
+    if let Some(from) = &d.from {
+        detail = detail.focus_return(format!("poster/{}", from.card));
+    }
     // Settings and the player are drawn over the detail page, which stays mounted underneath so
     // it returns intact. Only the visible page may claim Escape; otherwise it would close the
     // show behind Settings or the player instead of that surface.

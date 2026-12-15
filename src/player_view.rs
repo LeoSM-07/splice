@@ -156,10 +156,35 @@ pub fn player(s: &State, p: &Playing, lead: f32, ui: &Ui) -> El {
     // The queue: always mounted while there is one, so opening and closing spring its width
     // (the video and the control bar give way beside it).
     let mut root = row().key("player").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(black(1.0))
-        .motion(Spring::new(0.3, 0.0)).child(stage);
+        .motion(if ui.reduced { Spring::NONE } else { Spring::new(0.3, 0.0) }).child(stage)
+        // Focus starts on the main transport control (or the error's Back button) when the
+        // player opens, stays visible while focus is inside, and returns to the trigger on close.
+        .on_mount(|s: &mut State, tx: &mut Tx| {
+            let key = if s.playing.as_ref().is_some_and(|p| p.error.is_some()) { "player/error-back" } else { "player/play" };
+            tx.focus_when_shown(key, true);
+        })
+        .on_focus_within_change(|s: &mut State, focused: bool, _: &mut Tx| {
+            if let Some(p) = s.playing.as_mut() { p.keyboard_focus = focused; }
+        })
+        .focus_return(player_return_key(s, p));
     if !p.queue.is_empty() { root = root.child(queue_panel(p, ui.accent())); }
     if crate::trickplay::has_chapters(s) { root = root.child(crate::trickplay::chapters_panel(s, p, ui.accent())); }
     root
+}
+
+/// Where focus goes when the player closes: the episode row that played it, the detail page's
+/// Play button, the Downloads row's Play button, or the card on the current page.
+fn player_return_key(s: &State, p: &Playing) -> String {
+    if s.detail.is_some() {
+        let in_episodes = s.detail.as_ref().is_some_and(|d| d.episodes.values().any(|list| {
+            matches!(list, crate::Load::Ready(eps) if eps.iter().any(|e| e.id == p.item_id))
+        }));
+        if in_episodes { format!("episode/{}", p.item_id) } else { "play".to_string() }
+    } else if crate::DOWNLOADS && s.tab == crate::Tab::Downloads {
+        format!("downloads/{}/play", p.item_id)
+    } else {
+        format!("poster/{}", p.item_id)
+    }
 }
 
 fn top_bar(p: &Playing, lead: f32) -> El {
@@ -468,9 +493,17 @@ fn bottom_bar(s: &State, p: &Playing) -> El {
     let vol = if p.snap.muted { 0.0 } else { p.vol_scrub.unwrap_or(p.snap.volume) };
     let vol_icon = if vol <= 0.0 { &ic::VOLUME_OFF } else if vol < 50.0 { &ic::VOLUME_LOW } else { &ic::VOLUME_HIGH };
     let volume = el().key("player/volume").w(84.0).h(22.0).items_center().cursor(Cursor::Pointer)
-        .role("slider").label("Volume")
+        .role("slider").label("Volume").focusable(true)
+        .a11y_value(if p.snap.muted { "Muted".to_string() } else { format!("{vol:.0}%") })
+        .range_value(vol, 0.0, 100.0).range_step(5.0)
         .child(el().w_full().h(4.0).radius(2.0).fill(white(0.25))
             .child(el().h_full().w_frac((vol / 100.0).clamp(0.0, 1.0) as f32).radius(2.0).fill(white(0.9))))
+        .on_step(|s: &mut State, delta: i32, _: &mut Tx| {
+            let cur = s.playing.as_ref().map(|p| p.snap.volume).unwrap_or(0.0);
+            pb::set_volume_user(s, cur + f64::from(delta) * 5.0);
+        })
+        .on_step_limit(|s: &mut State, end: bool, _: &mut Tx| { pb::set_volume_user(s, if end { 100.0 } else { 0.0 }); })
+        .on_set_value(|s: &mut State, v: f64, _: &mut Tx| pb::set_volume_user(s, v))
         .on_drag(|s: &mut State, d: &mut Drag, tx: &mut Tx| scrub_volume(s, d, tx));
     let mut right = row().gap(2.0).items_center()
         .child(if p.favorite { round_ink("player/favorite", &ic::HEART_FILLED, "Remove from Favorites", 22.0, crate::view::heart_red()) }
@@ -522,9 +555,26 @@ fn seek_bar(s: &State, p: &Playing) -> El {
         track = track.child(el().absolute_frac(frac, 0.0).w_frac(buffered).h_full().fill(white(0.42)).inert());
     }
     track = track.child(el().h_full().w_frac(frac).radius(thick / 2.0).fill(white(0.95)));
+    let pos = p.position();
     let mut bar = el().key("player/seek").grow(1.0).min_w(0.0).h(22.0).items_center().cursor(Cursor::Pointer)
-        .role("slider").label("Seek")
+        .role("slider").label("Seek").focusable(true)
+        .a11y_value(format!("{} of {}", clock(pos), clock(dur)))
+        .range_value(pos, 0.0, dur.max(0.0)).range_step(5.0)
         .child(track)
+        .on_step(|s: &mut State, delta: i32, _: &mut Tx| {
+            let dur = s.playing.as_ref().map(|p| p.snap.duration).unwrap_or(0.0);
+            if dur <= 0.0 { return; }
+            let pos = s.playing.as_ref().map(|p| p.position()).unwrap_or(0.0);
+            pb::seek_to(s, (pos + f64::from(delta) * 5.0).clamp(0.0, dur));
+        })
+        .on_step_limit(|s: &mut State, end: bool, _: &mut Tx| {
+            let dur = s.playing.as_ref().map(|p| p.snap.duration).unwrap_or(0.0);
+            if dur > 0.0 { pb::seek_to(s, if end { dur } else { 0.0 }); }
+        })
+        .on_set_value(|s: &mut State, v: f64, _: &mut Tx| {
+            let dur = s.playing.as_ref().map(|p| p.snap.duration).unwrap_or(0.0);
+            if dur > 0.0 { pb::seek_to(s, v.clamp(0.0, dur)); }
+        })
         .on_pointer_move_local(|s: &mut State, ev: rune::PointerEvent, tx: &mut Tx| {
             tx.instant();
             pb::hover_seek(s, Some((ev.x, ev.w)));

@@ -1105,11 +1105,11 @@ pub fn open_item(s: &mut State, it: &Item, tx: Option<&mut rune::Tx>) { open_fro
 /// page opened inside that tail lands it first (`tx.settle` ends every running screen path in
 /// this commit, and `landing` also skips matching) and opens without a handover. Otherwise the
 /// old poster would be left flying — and, once landed, sitting — over the page just opened.
-pub fn open_from(s: &mut State, it: &Item, from: Option<CardSource>, tx: Option<&mut rune::Tx>) {
+pub fn open_from(s: &mut State, it: &Item, from: Option<CardSource>, mut tx: Option<&mut rune::Tx>) {
     let busy = plaque_busy(s);
     let from = from.filter(|_| !busy);
     s.plaque = from.as_ref().map(|_| Instant::now());
-    if busy && let Some(tx) = tx { tx.settle(); }
+    if busy && let Some(tx) = tx.as_deref_mut() { tx.settle(); }
     // A page opens at the top, where its poster is on screen; the view's intersection observer
     // corrects this if the window is small enough that it isn't.
     s.plaque_onscreen = true;
@@ -1139,6 +1139,9 @@ pub fn open_from(s: &mut State, it: &Item, from: Option<CardSource>, tx: Option<
     s.detail = Some(Detail { id: id.clone(), info: Load::Ready(info), partial, seasons: None, season: None, prev_season: None, overview_open: false, season_dir: 1.0, season_scroll_animate: false, season_scroll_w: None, want_season, episodes: HashMap::new(), similar: Load::Loading, from });
     if series { load_seasons(s, false); }
     load_similar(s, false);
+    // Keyboard focus moves with the page: the detail sheet itself takes focus (announcing its
+    // title), and Tab then reaches its actions and episodes in order.
+    if let Some(tx) = tx { tx.focus_when_shown(format!("detail/{id}"), true); }
     let fetch = id.clone();
     s.revalidate(key, false, move |ss| api::info(ss, &fetch), move |s, r| {
         if let Ok(i) = &r { s.infos.insert(id.clone(), i.clone()); want_hero(s, i); }
@@ -2293,6 +2296,12 @@ fn on_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
         _ => {}
     }
     if tx.text_focused() { return false; }
+    // Tab in the player wakes the auto-hidden controls before focus navigation runs, so the
+    // keyboard can always reach them while playing.
+    if s.playing.is_some() && matches!(ev.key, rune::Key::Tab) {
+        playback::poke(s);
+        tx.animated();
+    }
     match screen_back(s.playing.is_some(), s.screen, s.detail.is_some(), s.menu.is_some(),
         s.palette.is_some(), s.nav_search.open, &ev.key)
     {
@@ -2302,6 +2311,7 @@ fn on_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
         Some(ScreenBack::Settings) => {
             settings::close(s);
             tx.animated();
+            tx.focus_when_shown("titlebar/account", true);
             return true;
         }
         // Escape leaves a detail page, as the titlebar's Back does (Settings owns it above, and

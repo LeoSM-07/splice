@@ -29,6 +29,8 @@ pub struct Playing {
     pub vol_scrub: Option<f64>,
     /// Last pointer move or key: the controls hide 3 s after it while playing.
     pub active: Instant,
+    /// Keyboard focus is inside the player; keep the controls up while it is.
+    pub keyboard_focus: bool,
     /// A single click waiting out the double-click window before it pauses (None if cancelled).
     pending_click: Option<Instant>,
     pub full_screen: bool,
@@ -84,7 +86,8 @@ impl Playing {
     pub fn local(&self) -> bool { self.local }
 
     pub fn controls_visible(&self) -> bool {
-        self.snap.paused || self.player.is_none() || self.error.is_some() || self.scrub.is_some()
+        self.keyboard_focus
+            || self.snap.paused || self.player.is_none() || self.error.is_some() || self.scrub.is_some()
             || self.queue_open || self.chapters_open || self.hover.is_some() || self.active.elapsed() < Duration::from_secs(3)
     }
 
@@ -379,7 +382,7 @@ fn start(
     s.playing = Some(Playing {
         instance, item_id: item_id.clone(), title, subtitle, resume, surface, player: None, pb: None,
         snap: Snapshot { paused: false, speed: 1.0, volume: gp.volume, muted: gp.muted, ..Default::default() },
-        error: None, scrub: None, vol_scrub: None, active: Instant::now(), pending_click: None, full_screen: false,
+        error: None, scrub: None, vol_scrub: None, active: Instant::now(), keyboard_focus: false, pending_click: None, full_screen: false,
         meta: None, favorite: false, queue: Vec::new(), queue_open: false, chapters_open: false, hover: None, drag: None,
         speed_notice: None, sub_notice: None, mode_notice: None,
         transcode_state: TranscodeState::default(), info: PlaybackInfoState::default(), audio_af: String::new(),
@@ -871,12 +874,15 @@ pub fn play_next(s: &mut State) {
 
 pub fn toggle_queue(s: &mut State, tx: &mut Tx) {
     with(s, |p| { p.queue_open = !p.queue_open; if p.queue_open { p.chapters_open = false; } });
+    let open = s.playing.as_ref().is_some_and(|p| p.queue_open);
     // Opening lands on the current episode, with the earlier ones above the viewport.
     if let Some(p) = s.playing.as_ref().filter(|p| p.queue_open)
         && let Some(i) = p.queue_index()
     {
         tx.scroll_key_to(format!("player/queue/{}", p.queue[i].id), 0.0);
     }
+    if open { tx.focus_when_shown("player/queue-close", false); }
+    else { tx.focus_when_shown("player/queue", false); }
 }
 
 /// Flips the favourite flag at once and on the server; a failure puts it back.
@@ -1120,8 +1126,10 @@ pub fn seek_to(s: &mut State, secs: f64) {
 }
 
 pub fn toggle_chapters(s: &mut State, tx: &mut Tx) {
-    let _ = tx;
     with(s, |p| { p.chapters_open = !p.chapters_open; if p.chapters_open { p.queue_open = false; } });
+    let open = s.playing.as_ref().is_some_and(|p| p.chapters_open);
+    if open { tx.focus_when_shown("player/chapters-close", false); }
+    else { tx.focus_when_shown("player/chapters", false); }
     crate::trickplay::want_chapters(s);
 }
 
