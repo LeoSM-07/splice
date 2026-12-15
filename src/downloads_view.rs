@@ -11,7 +11,8 @@ use crate::icons;
 use crate::labs::{self, Lab};
 use crate::popover;
 use crate::smart_downloads;
-use crate::view::{BODY, H2, PAGE_TITLE, SMALL, STRONG, Ui, button_icon, picture, status};use crate::State;
+use crate::view::{BODY, BUTTON, H2, PAGE_TITLE, SMALL, Ui, button_icon, picture, status};
+use crate::State;
 use rune::{Align, Cursor, El, HasPopup, Icon, Side, Tx, col, el, icon, row, text};
 use rune_kit_core::{Button, ButtonVariant, Dialog, ProgressCircle};
 
@@ -100,7 +101,7 @@ pub fn movie_button(s: &State, ui: &Ui, info: &Info, enabled: bool) -> El {
     let (entry, name) = (e.clone(), info.title.clone());
     let b = el().key(key).role("button").label(format!("Download: {label}")).help(state_text(s, e))
         .focusable(enabled).w(MOVIE_BUTTON_W).h(40.0).px(18.0).center().radius(8.0).fill(ui.t.control_off)
-        .child(row().gap(8.0).items_center().child(lead).child(text(label).font(STRONG).color(ui.t.text)));
+        .child(row().gap(8.0).items_center().child(lead).child(text(label).font(BUTTON).color(ui.t.text)));
     if enabled {
         b.hover_fill(ui.t.control_track).cursor(Cursor::Pointer)
             .on_press(move |s: &mut State, tx: &mut Tx| menu(s, tx, key, &entry, name.clone()))

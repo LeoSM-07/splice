@@ -185,7 +185,7 @@ pub fn dialog(s: &State, ui: &Ui, layer: &mut Vec<El>) {
     }));
 }
 
-const HEADING: TextStyle = TextStyle::new(14.0, 500.0);
+const HEADING: TextStyle = TextStyle::new(14.0, 600.0);
 const DATE: TextStyle = TextStyle::new(12.0, 400.0);
 const BULLET: TextStyle = TextStyle::new(13.0, 400.0);
 

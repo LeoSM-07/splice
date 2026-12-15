@@ -234,10 +234,10 @@ mod ui {
     use rune::tok::TextStyle;
     use rune::{Color, Cursor, GrowthSpec, Icon, ScrollSpec, SurfaceFit, el, icon, row, text};
 
-    const TINY: TextStyle = TextStyle::new(11.5, 600.0);
-    const TIME: TextStyle = TextStyle::new(12.5, 600.0);
-    const LABEL: TextStyle = TextStyle::new(13.0, 600.0);
-    const TITLE: TextStyle = TextStyle::new(16.0, 650.0);
+    const TINY: TextStyle = TextStyle::new(11.5, 400.0);
+    const TIME: TextStyle = TextStyle::new(12.5, 400.0);
+    const LABEL: TextStyle = TextStyle::new(13.0, 400.0);
+    const TITLE: TextStyle = TextStyle::new(16.0, 600.0);
 
     /// The chapters drawer's width.
     pub const CHAPTERS_W: f32 = 360.0;

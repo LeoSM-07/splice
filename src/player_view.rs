@@ -10,16 +10,17 @@ use crate::view::Ui;
 use crate::playback::{self as pb, Playing, SKIPS, SPEEDS, clock};
 use rune::tok::TextStyle;
 use crate::popover;
-use rune::{Align, Color, Cursor, Cycle, DotCycle, DotCycleDot, Drag, El, GrowthSpec, HasPopup, Icon, Phase, ScrollSpec, Side, Spring, SpringPair, SurfaceFit, Transition, Tx, col, el, icon, row, text};
+use rune::{Align, Color, Cursor, Cycle, DotCycle, DotCycleDot, Drag, El, GrowthSpec, HasPopup, Icon, Key, KeyEvent, Mods, Phase, ScrollSpec, Side, Spring, SpringPair, SurfaceFit, Transition, Tx, col, el, icon, row, text};
 use std::rc::Rc;
 
-const LABEL: TextStyle = TextStyle::new(13.0, 600.0);
-const SMALL: TextStyle = TextStyle::new(12.5, 500.0);
-const TINY: TextStyle = TextStyle::new(11.5, 600.0);
-const TITLE: TextStyle = TextStyle::new(16.0, 650.0);
-const TIME: TextStyle = TextStyle::new(12.5, 600.0);
-const INFO: TextStyle = TextStyle::new(10.5, 500.0);
-const INFO_KEY: TextStyle = TextStyle::new(10.5, 600.0);
+const LABEL: TextStyle = TextStyle::new(13.0, 400.0);
+const CONTROL: TextStyle = TextStyle::new(13.0, 500.0);
+const SMALL: TextStyle = TextStyle::new(12.5, 400.0);
+const TINY: TextStyle = TextStyle::new(11.5, 400.0);
+const TITLE: TextStyle = TextStyle::new(16.0, 600.0);
+const TIME: TextStyle = TextStyle::new(12.5, 400.0);
+const INFO: TextStyle = TextStyle::new(10.5, 400.0);
+const INFO_KEY: TextStyle = TextStyle::new(10.5, 400.0);
 
 /// The queue panel's width.
 const QUEUE_W: f32 = 360.0;
@@ -61,7 +62,7 @@ fn tool(key: &str, glyph: Option<&'static Icon>, label: &str, words: Option<&str
         .items_center().radius(7.0).cursor(Cursor::Pointer)
         .hover_fill(white(0.14)).press_fill(white(0.22));
     if let Some(g) = glyph { r = r.child(icon(g, 16.0).color(white(1.0)).a11y_hidden()); }
-    if let Some(w) = words { r = r.child(text(w).font(LABEL).color(white(1.0)).a11y_hidden()); }
+    if let Some(w) = words { r = r.child(text(w).font(CONTROL).color(white(1.0)).a11y_hidden()); }
     r
 }
 
@@ -108,42 +109,13 @@ pub fn player(s: &State, p: &Playing, lead: f32, ui: &Ui) -> El {
     let visible = p.controls_visible() || s.menu.is_some();
     let upnext_on = crate::labs::enabled(s, crate::labs::Lab::UpNext);
     let upnext = upnext_on && p.skip.up_next_active() && p.next().is_some();
-    // When the Up Next card is up, the video shrinks into the bottom-right corner and the card
-    // sits beside it in the remaining space. The layout spring on the player root animates the
-    // keyed video box between the full-size and corner frames.
-    let (video_w, video_h, card_w) = if upnext {
-        let stage_w = (ui.w - if p.queue_open { QUEUE_W } else { 0.0 }).max(0.0);
-        let avail = (stage_w - 48.0).max(0.0);
-        let vw = (avail * 0.40).clamp(200.0, 360.0).min((avail - 200.0).max(160.0));
-        let cw = (avail - vw).clamp(220.0, 420.0);
-        (vw, (vw * 9.0 / 16.0).round(), cw)
-    } else {
-        (0.0, 0.0, 0.0)
-    };
-    let mut video = el().key("player/video-box").w_full().h_full();
-    if upnext {
-        video = video.pin(None, None, Some(24.0), Some(118.0)).w(video_w).h(video_h)
-            .radius(10.0).clip_rounded(10.0).fill(black(1.0))
-            .border(1.0, white(0.22)).shadow(18.0, 36.0, black(0.55));
-    }
+    let video = el().key("player/video-box").w_full().h_full();
     // The video is named for assistive technology, but has no hover tooltip: the pointer rests
     // on the picture while the controls auto-hide, and a tooltip there would be noise. Rune's
     // `help` is a visible tooltip; `label`/`description` are the accessible name and description.
-    let video_label = if upnext { "Keep watching the episode" } else { "Play or pause the video" };
-    let mut surface = el().key("player/video").role("button").label(video_label);
-    if upnext {
-        surface = surface.description("Return the video to full size and keep watching");
-    }
-    let surface = surface.w_full().h_full().native_surface(&p.surface, SurfaceFit::Fit);
-    let surface = if upnext {
-        surface.on_press(|s: &mut State, tx: &mut Tx| {
-            tx.animated();
-            pb::keep_watching(s);
-            tx.focus_when_shown("player/play", false);
-        })
-    } else {
-        surface.on_press(click_video)
-    };
+    let surface = el().key("player/video").role("button").label("Play or pause the video")
+        .w_full().h_full().native_surface(&p.surface, SurfaceFit::Fit)
+        .on_press(click_video);
     let mut stage = el().key("player/stage").h_full().grow(1.0).min_w(0.0)
         .on_pointer_move(|s: &mut State, _| pb::poke(s))
         .child(video.child(surface));
@@ -165,7 +137,7 @@ pub fn player(s: &State, p: &Playing, lead: f32, ui: &Ui) -> El {
     if crate::skip_segments::enabled(s) {
         if upnext {
             if let Some(next) = p.next() {
-                stage = stage.child(crate::skip_segments::overlay::up_next_card(s, &p.skip, next, card_w, ui));
+                stage = stage.child(crate::skip_segments::overlay::up_next_card(s, &p.skip, next, ui));
             }
         } else if let Some(card) = crate::skip_segments::overlay::build(s, &p.skip, p.next(), visible, ui) {
             stage = stage.child(card);
@@ -209,10 +181,25 @@ pub fn player(s: &State, p: &Playing, lead: f32, ui: &Ui) -> El {
         .on_focus_within_change(|s: &mut State, focused: bool, _: &mut Tx| {
             if let Some(p) = s.playing.as_mut() { p.keyboard_focus = focused; }
         })
+        // Return belongs to the skip prompt/Up Next card until keyboard navigation has moved
+        // focus to another control; the programmatic play/pause focus must not capture it.
+        .on_key(|s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
+            if ev.key != Key::Enter || ev.mods != Mods::default() || !return_owns_player(tx) { return false; }
+            if crate::skip_segments::enabled(s) && pb::activate_prompt(s) { tx.instant(); }
+            true
+        })
         .focus_return(player_return_key(s, p));
     if !p.queue.is_empty() { root = root.child(queue_panel(p, ui.accent())); }
     if crate::trickplay::has_chapters(s) { root = root.child(crate::trickplay::chapters_panel(s, p, ui.accent())); }
     root
+}
+
+/// Whether plain Return/Enter belongs to the player's own prompt (Skip / Cancel / Play now)
+/// instead of the focused control. Only keyboard-driven focus (`:focus-visible` modality) on a
+/// control other than the programmatically focused play/pause button keeps Return for that
+/// control; pointer-modality focus and the initial play/pause focus let it through to the player.
+pub(crate) fn return_owns_player(tx: &Tx) -> bool {
+    !(tx.focus_visible() && tx.focused().is_some_and(|key| key != "player/play"))
 }
 
 /// Where focus goes when the player closes: the episode row that played it, the detail page's

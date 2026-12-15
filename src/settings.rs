@@ -28,10 +28,9 @@ const SIDEBAR: f32 = 246.0;
 /// The comfortable reading width of a section's content.
 const CONTENT_W: f32 = 680.0;
 
-const NAV: TextStyle = TextStyle::new(13.0, 450.0);
-const NAV_ON: TextStyle = TextStyle::new(13.0, 550.0);
+const NAV: TextStyle = TextStyle::new(13.0, 400.0);
 const GROUP: TextStyle = TextStyle::new(11.0, 600.0);
-const HEAD_TITLE: TextStyle = TextStyle::new(22.0, 650.0).tracking(-0.015);
+const HEAD_TITLE: TextStyle = TextStyle::new(22.0, 700.0).tracking(-0.015);
 const CONTROL: TextStyle = TextStyle::new(13.0, 400.0);
 const ACTION: TextStyle = TextStyle::new(13.0, 500.0);
 /// Setting row title and description, on the standard 13-point body size.
@@ -474,7 +473,7 @@ fn nav_row(ui: &Ui, section: Section, selected: bool) -> El {
         .hover_fill(t.control_off).cursor(rune::Cursor::Pointer)
         .on_press(move |s: &mut State, tx: &mut Tx| select(s, section, tx))
         .child(icon(section.icon(), 15.0).color(ink).a11y_hidden())
-        .child(text(section.label()).font(if selected { NAV_ON } else { NAV }).color(ink).grow(1.0).shrink().min_w(0.0).truncate())
+        .child(text(section.label()).font(NAV).color(ink).grow(1.0).shrink().min_w(0.0).truncate())
 }
 
 fn content(s: &State, ui: &Ui, section: Section) -> El {
@@ -540,8 +539,14 @@ fn divider_color(ui: &Ui) -> Color {
     if is_dark(ui) { Color::srgb(0x2e2e2e) } else { ui.t.separator }
 }
 
+/// Inside a #242424 card the #2e2e2e header rule is only ~10 levels lighter than its surface;
+/// lift it by the same 24 levels the header rule has over #161616 so both read with one weight.
+fn card_divider_color(ui: &Ui) -> Color {
+    if is_dark(ui) { Color::srgb(0x3c3c3c) } else { ui.t.separator }
+}
+
 fn card_divider(ui: &Ui) -> El {
-    el().w_full().h(1.0).fill(divider_color(ui)).mx(CARD_PX)
+    el().w_full().h(1.0).fill(card_divider_color(ui)).mx(CARD_PX)
 }
 
 fn sidebar_selected(ui: &Ui) -> Color {
@@ -589,7 +594,7 @@ fn grouped(ui: &Ui, title: &str, rows: Vec<El>, footer: Option<El>) -> El {
         .child(card_with(ui, rows, footer))
 }
 
-fn setting_row(ui: &Ui, key: impl Into<String>, title: &str, detail: &str, control: Option<El>) -> El {
+fn setting_row_padded(ui: &Ui, key: impl Into<String>, title: &str, detail: &str, control: Option<El>, pb: f32) -> El {
     let t = &ui.t;
     let key: String = key.into();
     let mut copy = col().gap(4.0).grow(1.0).shrink().min_w(0.0)
@@ -597,9 +602,13 @@ fn setting_row(ui: &Ui, key: impl Into<String>, title: &str, detail: &str, contr
     if !detail.is_empty() {
         copy = copy.child(text(detail.to_owned()).font(ROW_TEXT).color(t.text_secondary).wrap());
     }
-    let mut r = row().key(key).w_full().px(CARD_PX).py(15.0).gap(16.0).items_center().child(copy);
+    let mut r = row().key(key).w_full().px(CARD_PX).pt(15.0).pb(pb).gap(16.0).items_center().child(copy);
     if let Some(control) = control { r = r.child(control); }
     r
+}
+
+fn setting_row(ui: &Ui, key: impl Into<String>, title: &str, detail: &str, control: Option<El>) -> El {
+    setting_row_padded(ui, key, title, detail, control, 15.0)
 }
 
 fn toggle_row(
@@ -610,6 +619,21 @@ fn toggle_row(
     let mut control = switch::switch(ui, toggle_key, on, title, toggle);
     if !detail.is_empty() { control = control.description(detail.to_owned()); }
     setting_row(ui, key, title, detail, Some(control))
+}
+
+/// A toggle setting with an optional server-setup hint kept inside the same card item, directly
+/// below its description with a small gap and no divider. The outer key stays on the item across
+/// hint appear/disappear so the card dividers and rows below slide instead of cross-fading.
+fn toggle_row_with_hint(
+    ui: &Ui, key: impl Into<String>, toggle_key: impl Into<String>,
+    title: &str, detail: &str, on: bool,
+    toggle: impl Fn(&mut State, bool) + 'static, hint: Option<El>,
+) -> El {
+    let key: String = key.into();
+    let mut control = switch::switch(ui, toggle_key, on, title, toggle);
+    if !detail.is_empty() { control = control.description(detail.to_owned()); }
+    let row = setting_row_padded(ui, format!("{key}/row"), title, detail, Some(control), 0.0);
+    col().key(key).w_full().pb(15.0).child(row).children(hint)
 }
 
 fn action_link(
@@ -662,8 +686,9 @@ fn select_control(
         .child(icon(&icons::CHEVRON_DOWN, 12.0).color(t.text_secondary).a11y_hidden())
 }
 
-fn warning_row(_ui: &Ui, key: &'static str, content: El) -> El {
-    row().key(key).w_full().px(CARD_PX).py(14.0).items_center()
+/// A setup hint under its setting's copy (same inset, no divider above it).
+fn warning_block(_ui: &Ui, key: &'static str, content: El) -> El {
+    row().key(key).w_full().px(CARD_PX).pt(4.0).items_center()
         .child(col().w_full().grow(1.0).shrink().min_w(0.0).child(content))
 }
 
@@ -776,6 +801,10 @@ fn playback_section(s: &State, ui: &Ui) -> El {
             prefs.sleep_timer, |s, on| crate::playback::set_prefs(s, |p| p.sleep_timer = on)),
     ], None);
 
+    let skip_warning = (prefs.skip_active() && s.settings.skip_hint == Some(true)).then(|| {
+        let warning = ui.k.c.warning.fg;
+        warning_block(ui, "settings/playback/hint/skip", skip_hint_widget(ui, crate::skip_segments::NO_SEGMENTS_HINT, warning))
+    });
     let skip_rows = vec![
         toggle_row(ui, "settings/playback/auto-skip-intro", "settings/playback/toggle/auto-skip-intro",
             "Auto-skip intros", "Jump past the intro as soon as it starts.", prefs.auto_skip_intro,
@@ -789,20 +818,21 @@ fn playback_section(s: &State, ui: &Ui) -> El {
                 crate::playback::set_prefs(s, |p| p.auto_skip_recap = on);
                 after_skip_toggle(s);
             }),
-        toggle_row(ui, "settings/playback/play-next-on-credits", "settings/playback/toggle/play-next-on-credits",
+        toggle_row_with_hint(ui, "settings/playback/play-next-on-credits", "settings/playback/toggle/play-next-on-credits",
             "Play next episode after credits", "Start the next episode when the credits roll, after a short countdown.",
             prefs.play_next_on_credits,
             |s, on| {
                 crate::playback::set_prefs(s, |p| p.play_next_on_credits = on);
                 after_skip_toggle(s);
-            }),
+            }, skip_warning),
     ];
-    let skip_warning = (prefs.skip_active() && s.settings.skip_hint == Some(true)).then(|| {
-        let warning = ui.k.c.warning.fg;
-        warning_row(ui, "settings/playback/hint/skip", skip_hint_widget(ui, crate::skip_segments::NO_SEGMENTS_HINT, warning))
-    });
-    let skip_group = grouped(ui, "Skip segments", skip_rows, skip_warning);
+    let skip_group = grouped(ui, "Skip segments", skip_rows, None);
 
+    let trick_warning = (crate::trickplay::previews_enabled(s) && s.settings.trickplay_hint == Some(true)).then(|| {
+        let warning = ui.k.c.warning.fg;
+        warning_block(ui, "settings/playback/hint/trickplay",
+            text(crate::trickplay::NO_TRICKPLAY_HINT).font(SMALL).color(warning).wrap())
+    });
     let trick_rows = vec![
         toggle_row(ui, "settings/playback/scrub-previews", "settings/playback/toggle/scrub-previews",
             "Show scrub thumbnails", "Show trickplay previews while scrubbing; needs previews generated on the server.",
@@ -811,20 +841,15 @@ fn playback_section(s: &State, ui: &Ui) -> El {
                 crate::playback::set_prefs(s, |p| p.scrub_previews = Some(on));
                 after_trickplay_toggle(s);
             }),
-        toggle_row(ui, "settings/playback/chapter-marks", "settings/playback/toggle/chapter-marks",
+        toggle_row_with_hint(ui, "settings/playback/chapter-marks", "settings/playback/toggle/chapter-marks",
             "Show chapter marks", "Mark chapters on the timeline and let you jump between them.",
             prefs.show_chapter_marks(),
             |s, on| {
                 crate::playback::set_prefs(s, |p| p.chapter_marks = Some(on));
                 after_trickplay_toggle(s);
-            }),
+            }, trick_warning),
     ];
-    let trick_warning = (crate::trickplay::previews_enabled(s) && s.settings.trickplay_hint == Some(true)).then(|| {
-        let warning = ui.k.c.warning.fg;
-        warning_row(ui, "settings/playback/hint/trickplay",
-            text(crate::trickplay::NO_TRICKPLAY_HINT).font(SMALL).color(warning).wrap())
-    });
-    let trick_group = grouped(ui, "Scrub previews & chapters", trick_rows, trick_warning);
+    let trick_group = grouped(ui, "Scrub previews & chapters", trick_rows, None);
 
     col().w_full().gap(20.0)
         .child(controls)
@@ -1103,7 +1128,21 @@ fn labs_section(s: &State, ui: &Ui) -> El {
     let mut rows: Vec<El> = Vec::new();
     for lab in available {
         let on = labs::enabled(s, lab);
-        rows.push(toggle_row(ui, format!("labs/{}", lab.id()), format!("labs/toggle/{}", lab.id()),
+        let hint = match lab {
+            labs::Lab::SkipRecaps if on && s.settings.skip_hint == Some(true) => {
+                let warning = ui.k.c.warning.fg;
+                Some(warning_block(ui, "labs/hint/skip-recaps",
+                    skip_hint_widget(ui, crate::skip_segments::NO_RECAPS_HINT, warning)))
+            }
+            labs::Lab::SubtitleSearch if on => {
+                s.settings.subtitle_hint.filter(|h| h.warns())
+                    .map(|h| warning_block(ui, "settings/labs/hint/subtitle-search", subtitle_hint_widget(ui, h)))
+            }
+            labs::Lab::WatchStats if on && s.settings.reporting_hint == Some(true) => Some(warning_block(
+                ui, "labs/hint/watch-stats", crate::watch_stats::labs_hint_widget(ui))),
+            _ => None,
+        };
+        rows.push(toggle_row_with_hint(ui, format!("labs/{}", lab.id()), format!("labs/toggle/{}", lab.id()),
             lab.title(), lab.description(), on,
             move |s: &mut State, on: bool| {
                 labs::set(s, lab, on);
@@ -1120,20 +1159,7 @@ fn labs_section(s: &State, ui: &Ui) -> El {
                     if on { crate::watch_stats::refresh_server_hint(s); }
                     else { s.settings.reporting_hint = None; }
                 }
-            }));
-        if lab == labs::Lab::SkipRecaps && on && s.settings.skip_hint == Some(true) {
-            let warning = ui.k.c.warning.fg;
-            rows.push(warning_row(ui, "labs/hint/skip-recaps",
-                skip_hint_widget(ui, crate::skip_segments::NO_RECAPS_HINT, warning)));
-        }
-        if lab == labs::Lab::SubtitleSearch && on
-            && let Some(hint) = s.settings.subtitle_hint.filter(|h| h.warns())
-        {
-            rows.push(warning_row(ui, "settings/labs/hint/subtitle-search", subtitle_hint_widget(ui, hint)));
-        }
-        if lab == labs::Lab::WatchStats && on && s.settings.reporting_hint == Some(true) {
-            rows.push(warning_row(ui, "labs/hint/watch-stats", crate::watch_stats::labs_hint_widget(ui)));
-        }
+            }, hint));
     }
     grouped(ui, "Experimental", rows, None)
 }
@@ -1205,7 +1231,7 @@ pub fn dialog(s: &State, ui: &Ui, layer: &mut Vec<El>) {
     let heading = TextStyle::new(14.0, 600.0).lh(20.0);
     let subheading = TextStyle::new(12.5, 600.0).lh(17.5);
     let prose = TextStyle::new(12.5, 400.0).lh(19.0);
-    let entry_title = TextStyle::new(12.5, 500.0).lh(18.0);
+    let entry_title = TextStyle::new(12.5, 400.0).lh(18.0);
     let entry_meta = TextStyle::new(11.5, 400.0).lh(17.0);
     let list = TextStyle::new(12.5, 400.0).lh(19.0);
     let licence = TextStyle::new(11.0, 400.0).lh(16.5).mono();
