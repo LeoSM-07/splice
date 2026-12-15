@@ -227,6 +227,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     // The library filter bar's popover (scrim + anchored panel), built on the shared popover
     // surface like the menus below it.
     layer.extend(crate::filters::overlay(s, &ui));
+    // The Downloads page's Smart Downloads settings popover.
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+    crate::smart_downloads::overlay(s, &ui, &mut layer);
     // Every context menu (cards, downloads, the player's) is one in-app popover, not a native
     // one: its scrim and surface sit above the page, below any confirmation it asks for.
     crate::menu::render(s, &ui, &mut layer);

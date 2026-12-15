@@ -2605,6 +2605,36 @@ fn run_desktop() {
                 }
                 s.tab = Tab::Downloads;
             }),
+            // The Downloads page with the Smart Downloads settings popover open.
+            #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+            ("smart-downloads-popover", |s| {
+                scene_session(s);
+                s.sync = true;
+                if let Some(session) = s.session.clone() {
+                    crate::smart_downloads::set_show(s, "s1", "Severance", true);
+                    if let Ok(info) = api::info(&session, "m1") {
+                        downloads::add(s, vec![downloads::movie(&info)]);
+                    }
+                }
+                for e in &mut s.dl.entries {
+                    if e.status != downloads::Status::Done {
+                        e.status = downloads::Status::Done;
+                        let mb = if e.smart { 734_003_200 } else { 1_468_006_400 };
+                        e.total = mb;
+                        e.done = mb;
+                    }
+                }
+                s.tab = Tab::Downloads;
+                s.smart.panel_open = true;
+            }),
+            // The "Download for a trip…" options sheet, before planning.
+            #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+            ("travel-config", |s| {
+                scene_session(s);
+                s.sync = true;
+                open_tab(s, Tab::Downloads);
+                crate::smart_downloads::open_travel(s);
+            }),
             // The travel-mode plan dialog, computed against the test server.
             #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
             ("travel-plan", |s| {
