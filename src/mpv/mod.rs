@@ -53,6 +53,10 @@ pub struct Options {
     pub silent: bool,
     /// External subtitle files to load beside the video (saved with a download).
     pub sub_files: Vec<String>,
+    /// Initial volume (0–100), set before mpv starts audio.
+    pub volume: f64,
+    /// Initial muted state, set before mpv starts audio.
+    pub muted: bool,
 }
 
 fn cstr(s: &str) -> CString { CString::new(s).unwrap_or_default() }
@@ -89,6 +93,8 @@ impl Player {
         set("tone-mapping", "mobius");
         set("tone-mapping-param", "0.4");
         set("tone-mapping-desaturate", "0.5");
+        set("volume", &format!("{:.0}", opts.volume));
+        set("mute", if opts.muted { "yes" } else { "no" });
         if opts.silent {
             set("ao", "null");
             set("mute", "yes");
