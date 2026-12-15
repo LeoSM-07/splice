@@ -51,6 +51,7 @@ impl Server {
         Some(Session {
             server: self.url.clone(), server_name: self.name.clone(), device_id: p.device_id.clone(),
             token: Some(p.token.clone()), user_id: p.user_id.clone(), user_name: p.name.clone(),
+            auto_play: true,
         })
     }
 

@@ -434,6 +434,11 @@ ORIGINAL_MOVIE_EXTRAS = {
     "m11": ("A24", 1080, False, "R", 7.8, "R"),
     "m12": ("A24", 1080, False, "PG-13", 7.4, "PG-13"),
     "m13": ("A24", 1080, False, "PG-13", 7.0, "PG-13"),
+    "m14": ("Paramount Pictures", 1080, False, "G", 7.8, "G"),
+    "m15": ("Warner Bros.", 1080, False, "R", 6.1, "R"),
+    "m16": ("20th Century Fox", 1080, False, "PG-13", 4.3, "PG-13"),
+    "m17": ("MUBI", 1080, False, "PG", 7.0, "PG"),
+    "m18": ("Warner Bros.", 1080, False, "PG-13", 6.2, "PG-13"),
 }
 for _i, _m in enumerate(MOVIES):
     studio_name, height, hdr, content_rating, score, _ = ORIGINAL_MOVIE_EXTRAS[_m["Id"]]
@@ -507,6 +512,7 @@ for _fav in ("m1", "m4", "m9"):
 ORIGINAL_SERIES_EXTRAS = {
     "s1": ("Apple TV+", "TV-MA", 8.7), "s2": ("FX", "TV-MA", 8.5), "s3": ("Disney+", "TV-14", 8.2),
     "s4": ("Netflix", "TV-MA", 8.7), "s5": ("HBO", "TV-MA", 7.8), "s6": ("Showtime", "TV-MA", 8.8),
+    "s7": ("Comedy Central", "TV-14", 8.7),
 }
 for _s in SERIES:
     _network, _rating, _score = ORIGINAL_SERIES_EXTRAS[_s["Id"]]

@@ -822,7 +822,14 @@ fn on_event(s: &mut State, instance: u64, ev: Event, tx: &mut Tx) {
         }
         Event::Ended { eof: true, .. } => {
             if p.snap.duration > 0.0 { p.snap.time = p.snap.duration; }
-            stop(s, Some(tx));
+            // A series episode followed by another in the queue rolls on by itself, even when
+            // the server has no credits markers (the segment countdown's fallback).
+            let next = s.session.as_ref().is_none_or(|sess| sess.auto_play) && p.next().is_some();
+            if next {
+                play_next(s);
+            } else {
+                stop(s, Some(tx));
+            }
         }
         Event::Ended { eof: false, error } => {
             p.error = Some(error.unwrap_or_else(|| "Playback stopped.".into()));

@@ -32,7 +32,12 @@ pub struct Session {
     pub token: Option<String>,
     pub user_id: String,
     pub user_name: String,
+    /// The Jellyfin user's `EnableNextEpisodeAutoPlay` (true when the server doesn't say).
+    #[serde(default = "default_true")]
+    pub auto_play: bool,
 }
+
+fn default_true() -> bool { true }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Item {
@@ -246,6 +251,7 @@ pub fn sign_in(server: &str, server_name: &str, user: &str, pw: &str) -> Result<
         token: v["AccessToken"].as_str().map(Into::into),
         user_id: v["User"]["Id"].as_str().unwrap_or_default().into(),
         user_name: v["User"]["Name"].as_str().unwrap_or(user).into(),
+        auto_play: v["User"]["Configuration"]["EnableNextEpisodeAutoPlay"].as_bool().unwrap_or(true),
     })
 }
 

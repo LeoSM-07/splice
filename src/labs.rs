@@ -52,6 +52,16 @@ impl Lab {
         }
     }
 
+    /// A short setup note shown once the lab is on, when the feature depends on the server.
+    pub fn hint(self) -> Option<&'static str> {
+        match self {
+            Lab::SkipSegments => Some(
+                "Skip markers come from your Jellyfin server. If no Skip button appears, install the Intro Skipper plugin in Dashboard › Plugins › Catalog (or enable a media segment provider, such as Chapter Segments Provider, for the library), then run the Media Segment Scan task.",
+            ),
+            _ => None,
+        }
+    }
+
     /// False where a lab can't work (platform); hidden in UI.
     pub fn available(self) -> bool {
         let native_desktop = !cfg!(any(target_arch = "wasm32", target_os = "ios"));
