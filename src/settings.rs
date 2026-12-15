@@ -652,8 +652,7 @@ fn profile_section(s: &State, ui: &Ui) -> El {
         .child(col().gap(4.0).grow(1.0).shrink().min_w(0.0)
             .child(text(session.user_name.as_str()).font(BODY).color(t.text).wrap())
             .child(text(format!("Signed in to {} · {}", session.server_name, session.server))
-                .font(BODY).color(t.text_secondary).wrap()))
-        .child(servers::current_badge(ui));
+                .font(BODY).color(t.text_secondary).wrap()));
 
     let name = session.user_name.clone();
     let server_name = session.server_name.clone();
