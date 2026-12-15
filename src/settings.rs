@@ -1,14 +1,13 @@
 //! The Settings screen.
 //!
 //! Settings fills the window under the main titlebar: a quiet sidebar with a search field and
-//! grouped section rows on the left, and the picked section on the right. The main shell keeps
-//! the titlebar, so its Back control and two-line title enter and leave exactly as a detail
-//! page's do; only the Settings pane itself is replaced.
+//! grouped categories on the left, and the picked page on the right. Each page has a header
+//! (title, one-line subtitle and edge-to-edge divider) over grouped cards: a small section
+//! heading outside the card, then rows with the setting's name and description on the left and
+//! its control on the right.
 //!
-//! About is the page this was built for: the icon, the running version, the licence and credits,
-//! with third-party notices one click away. Accounts is the one server-management page: a card
-//! per server with its accounts inside, the server "…" menu and Add server. The remaining rows
-//! are honest placeholders.
+//! The desktop and web pages are Profile, Accounts & Servers, Playback, Subtitles & Audio,
+//! Downloads (desktop), Storage & Cache, Updates (desktop release builds), Labs and About.
 
 use crate::icons;
 use crate::labs;
@@ -16,10 +15,10 @@ use crate::popover;
 use crate::profiles::{self, Profile};
 use crate::servers;
 use crate::switch;
-use crate::view::{BODY, PAGE_TITLE, SMALL, STRONG, Ui};
+use crate::view::{BODY, SMALL, Ui};
 use crate::{Screen, State};
 use rune::tok::TextStyle;
-use rune::{Color, El, Icon, Link, ScrollSpec, Span, SurfaceFit, TextEdit, Tx, col, el, icon, rich, row, text, text_input};
+use rune::{Align, Color, El, Icon, Link, ScrollSpec, Side, Span, SurfaceFit, TextEdit, Tx, col, el, icon, rich, row, text, text_input};
 
 /// The screen's key and its search field.
 pub const PAGE: &str = "screen/settings";
@@ -32,7 +31,12 @@ const CONTENT_W: f32 = 680.0;
 const NAV: TextStyle = TextStyle::new(13.0, 450.0);
 const NAV_ON: TextStyle = TextStyle::new(13.0, 550.0);
 const GROUP: TextStyle = TextStyle::new(11.0, 600.0);
-const LAB_TITLE: TextStyle = TextStyle::new(14.0, 500.0);
+const HEAD_TITLE: TextStyle = TextStyle::new(22.0, 650.0).tracking(-0.015);
+const CONTROL: TextStyle = TextStyle::new(13.0, 400.0);
+const ACTION: TextStyle = TextStyle::new(13.0, 500.0);
+
+/// The card's inset: rows and their dividers share this horizontal padding.
+const CARD_PX: f32 = 18.0;
 
 const RUNE_URL: &str = "https://github.com/anomalyco/rune";
 const WEBSITE_URL: &str = "https://splice.leomindlin.xyz";
@@ -40,101 +44,121 @@ const WEBSITE_URL: &str = "https://splice.leomindlin.xyz";
 // ── Sections ────────────────────────────────────────────────────────────────────────
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Section { Labs, About, Accounts, Preferences, Appearance, Playback, Downloads, Shortcuts }
+pub enum Section {
+    Profile, Accounts, Playback, SubtitlesAudio, Downloads, Storage, Updates, Labs, About,
+}
 
 impl Section {
     fn key(self) -> &'static str {
         match self {
+            Section::Profile => "profile",
+            Section::Accounts => "accounts",
+            Section::Playback => "playback",
+            Section::SubtitlesAudio => "subtitles-audio",
+            Section::Downloads => "downloads",
+            Section::Storage => "storage",
+            Section::Updates => "updates",
             Section::Labs => "labs",
             Section::About => "about",
-            Section::Accounts => "accounts",
-            Section::Preferences => "preferences",
-            Section::Appearance => "appearance",
-            Section::Playback => "playback",
-            Section::Downloads => "downloads",
-            Section::Shortcuts => "shortcuts",
         }
     }
 
     pub(crate) fn label(self) -> &'static str {
         match self {
+            Section::Profile => "Profile",
+            Section::Accounts => "Accounts & Servers",
+            Section::Playback => "Playback",
+            Section::SubtitlesAudio => "Subtitles & Audio",
+            Section::Downloads => "Downloads",
+            Section::Storage => "Storage & Cache",
+            Section::Updates => "Updates",
             Section::Labs => "Labs",
             Section::About => "About",
-            Section::Accounts => "Accounts",
-            Section::Preferences => "Preferences",
-            Section::Appearance => "Appearance",
-            Section::Playback => "Playback",
-            Section::Downloads => "Downloads",
-            Section::Shortcuts => "Shortcuts",
         }
     }
 
     fn subtitle(self) -> &'static str {
         match self {
-            Section::Labs => "Try experimental features",
-            Section::About => "Version, credits and third-party notices.",
+            Section::Profile => "The account you're signed in with.",
             Section::Accounts => "Servers and the people signed in on them.",
-            Section::Preferences => "How Splice behaves.",
-            Section::Appearance => "Colours, type and motion.",
-            Section::Playback => "Player defaults, audio and subtitles.",
-            Section::Downloads => "Storage and offline playback.",
-            Section::Shortcuts => "Keys and gestures.",
+            Section::Playback => "Player defaults, quality and skipping. Changes apply on this device.",
+            Section::SubtitlesAudio => "Subtitles, audio processing and per-show choices. Changes apply on this device.",
+            Section::Downloads => "Download storage and where files are kept.",
+            Section::Storage => "Cached images and server data on this device.",
+            Section::Updates => "Version, release notes and updates.",
+            Section::Labs => "Try experimental features.",
+            Section::About => "",
         }
     }
 
     fn group(self) -> &'static str {
         match self {
-            Section::Labs => "Help",
-            Section::About => "App",
-            Section::Accounts => "Connections",
-            Section::Preferences | Section::Appearance | Section::Playback | Section::Downloads => "Preferences",
-            Section::Shortcuts => "Help",
+            Section::Profile | Section::Accounts => "Account",
+            Section::Playback | Section::SubtitlesAudio | Section::Downloads => "Playback",
+            Section::Storage | Section::Updates | Section::Labs | Section::About => "App",
         }
     }
 
     fn icon(self) -> &'static Icon {
         match self {
+            Section::Profile => &icons::USER,
+            Section::Accounts => &profiles::PEOPLE,
+            Section::Playback => &icons::PLAY_OUTLINE,
+            Section::SubtitlesAudio => &icons::CAPTIONS,
+            Section::Downloads => &icons::DOWNLOAD,
+            Section::Storage => &icons::STORAGE,
+            Section::Updates => &icons::REFRESH,
             Section::Labs => &icons::FLASK,
             Section::About => &icons::INFO,
-            Section::Accounts => &profiles::PEOPLE,
-            Section::Preferences => &icons::SLIDERS,
-            Section::Appearance => &icons::SUN,
-            Section::Playback => &icons::PLAY,
-            Section::Downloads => &icons::DOWNLOAD,
-            Section::Shortcuts => &icons::KEYBOARD,
         }
     }
 
-    /// The extra words a search should find this row by.
+    /// The extra words a search should find this page by, including the settings that moved out
+    /// of Labs into it.
     fn keywords(self) -> &'static str {
         match self {
-            Section::Labs => "experimental labs features flags",
-            Section::About => "version build commit credits licence license updates what's new trademark",
+            Section::Profile => "profile account avatar name user sign out current",
             Section::Accounts => "servers profiles users jellyfin connection address url rename remove add switch sign out account",
-            Section::Preferences => "general settings",
-            Section::Appearance => "theme colour color dark light font type motion",
-            Section::Playback => "player video audio subtitles speed",
-            Section::Downloads => "offline storage files cache",
-            Section::Shortcuts => "keyboard keys commands",
+            Section::Playback => "player video quality streaming bitrate skip back forward segments intros recaps credits auto-skip next episode trickplay scrub previews thumbnails chapters chapter marks",
+            Section::SubtitlesAudio => "subtitles captions audio size position dialogue boost night mode audio modes per-show choices remember choices series show forget",
+            Section::Downloads => "offline storage files folder finder location downloads",
+            Section::Storage => "storage cache clear image api cached data",
+            Section::Updates => "version build commit updates check release what's new",
+            Section::Labs => "experimental labs features flags smart downloads travel sleep timer",
+            Section::About => "version build commit credits licence license updates what's new trademark",
         }
     }
 }
 
-/// The sections this build offers, in sidebar order. Downloads are the desktop app's.
+/// Updates are a desktop release feature: hidden on web/iOS and in Splice Dev builds.
+fn updates_shown() -> bool {
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+    {
+        !crate::edition::DEV
+    }
+    #[cfg(any(target_arch = "wasm32", target_os = "ios"))]
+    {
+        false
+    }
+}
+
+fn labs_shown() -> bool {
+    labs::Lab::ALL.iter().any(|lab| lab.available())
+}
+
+/// The pages this build offers, in sidebar order. Desktop-only and empty pages stay out of the
+/// sidebar; their content is still gated in code where it exists.
 fn all() -> Vec<Section> {
-    let mut out = vec![
-        Section::Accounts,
-        Section::Preferences, Section::Appearance, Section::Playback,
-    ];
+    let mut out = vec![Section::Profile, Section::Accounts, Section::Playback, Section::SubtitlesAudio];
     if crate::DOWNLOADS { out.push(Section::Downloads); }
-    out.push(Section::Shortcuts);
-    // Labs sits near the bottom, directly above the app's own group.
-    out.push(Section::Labs);
+    out.push(Section::Storage);
+    if updates_shown() { out.push(Section::Updates); }
+    if labs_shown() { out.push(Section::Labs); }
     out.push(Section::About);
     out
 }
 
-/// The rows the search field leaves visible. An empty query keeps everything.
+/// The pages the search field leaves visible. An empty query keeps everything.
 fn visible(s: &State) -> Vec<Section> {
     let q = s.settings.query.text.trim();
     all().into_iter()
@@ -147,7 +171,13 @@ fn visible(s: &State) -> Vec<Section> {
 pub fn query_changed(s: &mut State) -> bool {
     let visible = visible(s);
     if visible.is_empty() || visible.contains(&s.settings.section) { return false; }
-    s.settings.section = visible[0];
+    let next = visible[0];
+    s.settings.section = next;
+    s.settings.notices = false;
+    s.settings.cache_cleared = false;
+    if next == Section::Accounts { servers::refresh_reach(s); profiles::want_all_avatars(s); }
+    if next == Section::Profile { profiles::want_avatars(s); }
+    if next == Section::Playback { refresh_playback_hints(s); }
     true
 }
 
@@ -168,6 +198,8 @@ pub struct Settings {
     pub skip_hint: Option<bool>,
     /// Cached feature detection per server (and account), keyed by [`hint_key`].
     pub hints: std::collections::HashMap<String, CachedHints>,
+    /// The cache was cleared this visit, for the row's feedback line.
+    pub cache_cleared: bool,
 }
 
 /// Cached server detection for one server/account. A `None` result means detection was impossible
@@ -190,6 +222,7 @@ impl Default for Settings {
         Settings {
             section: Section::About, back: Screen::Main, query: TextEdit::new(""), notices: false,
             trickplay_hint: None, skip_hint: None, hints: std::collections::HashMap::new(),
+            cache_cleared: false,
         }
     }
 }
@@ -207,22 +240,24 @@ pub fn open_on(s: &mut State, section: Section, tx: Option<&mut Tx>) {
     if let Some(tx) = tx { tx.animated(); }
 }
 
-/// Opens Settings on `section` (the palette's "Settings…", and the scene entry points).
+/// Opens Settings on `section` (the palette's "Settings…", server menus, and scene entries).
 pub fn open_at(s: &mut State, section: Section) {
     if s.screen != Screen::Settings { s.settings.back = s.screen; }
     s.settings.section = section;
     s.settings.query = TextEdit::new("");
     s.settings.notices = false;
+    s.settings.cache_cleared = false;
     s.palette = None;
     s.nav_search.open = false;
     s.account = None;
     s.screen = Screen::Settings;
     match section {
         Section::Accounts => servers::refresh_reach(s),
-        Section::Labs => refresh_lab_hints(s),
+        Section::Playback => refresh_playback_hints(s),
         _ => {}
     }
     if section == Section::Accounts { profiles::want_all_avatars(s); }
+    if section == Section::Profile { profiles::want_avatars(s); }
 }
 
 /// Returns to Settings after an excursion (the add-server/add-account sign-in) without changing
@@ -243,20 +278,19 @@ pub fn close(s: &mut State) {
         else if s.profiles.list().is_empty() { Screen::Login } else { Screen::Profiles };
 }
 
-/// Asks the server about each enabled lab's prerequisite (using cached answers when present).
-fn refresh_lab_hints(s: &mut State) {
-    for lab in [labs::Lab::Trickplay, labs::Lab::SkipSegments] {
-        match lab {
-            labs::Lab::Trickplay => {
-                if labs::enabled(s, lab) { crate::trickplay::refresh_server_hint(s); }
-                else { s.settings.trickplay_hint = None; }
-            }
-            labs::Lab::SkipSegments => {
-                if labs::enabled(s, lab) { crate::skip_segments::refresh_server_hint(s); }
-                else { s.settings.skip_hint = None; }
-            }
-            _ => {}
-        }
+/// Asks the server about each enabled Playback prerequisite (using cached answers when present).
+fn refresh_playback_hints(s: &mut State) {
+    #[cfg(not(target_os = "ios"))]
+    {
+        let p = crate::playback::prefs();
+        if p.skip_active() { crate::skip_segments::refresh_server_hint(s); }
+        else { s.settings.skip_hint = None; }
+        if p.show_scrub_previews() { crate::trickplay::refresh_server_hint(s); }
+        else { s.settings.trickplay_hint = None; }
+    }
+    #[cfg(target_os = "ios")]
+    {
+        let _ = s;
     }
 }
 
@@ -264,9 +298,10 @@ fn select(s: &mut State, section: Section, tx: &mut Tx) {
     if s.settings.section == section { return; }
     s.settings.section = section;
     s.settings.notices = false;
-    if section == Section::Accounts { servers::refresh_reach(s); }
-    if section == Section::Accounts { profiles::want_all_avatars(s); }
-    if section == Section::Labs { refresh_lab_hints(s); }
+    s.settings.cache_cleared = false;
+    if section == Section::Accounts { servers::refresh_reach(s); profiles::want_all_avatars(s); }
+    if section == Section::Profile { profiles::want_avatars(s); }
+    if section == Section::Playback { refresh_playback_hints(s); }
     // A section is a different pane, not a variation of the last one: swap it in this frame,
     // with no layout spring and no shared node to morph through. The sidebar's selected fill
     // lands at once too.
@@ -301,7 +336,7 @@ pub fn page(s: &State, ui: &Ui) -> El {
 fn search_field(s: &State, ui: &Ui) -> El {
     let t = &ui.t;
     row().key("settings/search-field").w_full().h(32.0).pl(9.0).pr(9.0).gap(6.0).items_center().radius(7.0)
-        .fill(t.control_track).border(1.0, t.card_border).hover_fill(t.control_off)
+        .fill(sidebar_field_fill(ui)).border(1.0, t.card_border).hover_fill(t.control_off)
         .child(icon(&icons::SEARCH, 13.0).color(t.text_secondary).a11y_hidden())
         .child(text_input(&s.settings.query, SMALL).key(SEARCH).label("Search settings")
             .placeholder("Search settings", t.text_secondary).color(t.text)
@@ -335,7 +370,7 @@ fn nav_row(ui: &Ui, section: Section, selected: bool) -> El {
     row().key(format!("settings/nav/{}", section.key()))
         .role("button").label(section.label()).checked(selected).focusable(true)
         .h(30.0).px(9.0).gap(9.0).items_center().radius(6.0)
-        .fill(if selected { t.control_track } else { Color::TRANSPARENT })
+        .fill(if selected { sidebar_selected(ui) } else { Color::TRANSPARENT })
         .hover_fill(t.control_off).cursor(rune::Cursor::Pointer)
         .on_press(move |s: &mut State, tx: &mut Tx| select(s, section, tx))
         .child(icon(section.icon(), 15.0).color(ink).a11y_hidden())
@@ -350,10 +385,15 @@ fn content(s: &State, ui: &Ui, section: Section) -> El {
         _ => None,
     };
     let body = match section {
-        Section::Labs => labs_section(s, ui),
+        Section::Profile => profile_section(s, ui),
         Section::Accounts => accounts_section(s, ui),
         Section::Playback => playback_section(s, ui),
-        _ => coming_soon(section, ui),
+        Section::SubtitlesAudio => subtitles_section(s, ui),
+        Section::Downloads => downloads_content(s, ui),
+        Section::Storage => storage_section(s, ui),
+        Section::Updates => updates_content(s, ui),
+        Section::Labs => labs_section(s, ui),
+        Section::About => unreachable!(),
     };
     content_shell(ui, section.label(), section.subtitle(), action, body)
 }
@@ -364,14 +404,14 @@ fn content_shell(ui: &Ui, title: &str, subtitle: &str, action: Option<El>, body:
     // divider edge to edge); only the content below it sits in the centred column.
     let head = row().w_full().gap(16.0).items_center().px(28.0).pt(26.0).pb(18.0)
         .child(col().gap(3.0).grow(1.0).shrink().min_w(0.0)
-            .child(text(title.to_owned()).font(PAGE_TITLE).color(t.text))
+            .child(text(title.to_owned()).font(HEAD_TITLE).color(t.text))
             .child(text(subtitle.to_owned()).font(SMALL).color(t.text_secondary).wrap()))
         .children(action);
     col().w_full().h_full()
         .child(head)
         .child(el().w_full().h(1.0).fill(t.separator))
         .child(col().w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default())
-            .child(col().w_full().items_center()
+            .child(col().w_full().items_center().px(28.0)
                 .child(col().w_full().max_w(CONTENT_W).pt(28.0).pb(36.0).child(body.w_full()))))
 }
 
@@ -384,12 +424,522 @@ fn no_results(s: &State, ui: &Ui) -> El {
     content_shell(ui, "Settings", "Search results", None, note)
 }
 
-fn coming_soon(section: Section, ui: &Ui) -> El {
+// ── Shared card and control pieces ──────────────────────────────────────────────────
+
+fn is_dark(ui: &Ui) -> bool { ui.dark }
+
+fn card_fill(ui: &Ui) -> Color { popover::menu_bg(&ui.t) }
+
+fn card_border(ui: &Ui) -> Color {
+    if is_dark(ui) { Color::srgb(0x2b2b2b) } else { ui.t.card_border }
+}
+
+fn divider_color(ui: &Ui) -> Color {
+    if is_dark(ui) { Color::srgb(0x2e2e2e) } else { ui.t.separator }
+}
+
+fn card_divider(ui: &Ui) -> El {
+    el().w_full().h(1.0).fill(divider_color(ui)).mx(CARD_PX)
+}
+
+fn sidebar_selected(ui: &Ui) -> Color {
+    if is_dark(ui) { Color::srgb(0x3a3a3a) } else { ui.t.control_track }
+}
+
+fn sidebar_field_fill(ui: &Ui) -> Color {
+    if is_dark(ui) { Color::srgb(0x1c1c1c) } else { ui.t.control_track }
+}
+
+fn select_fill(ui: &Ui) -> Color {
+    if is_dark(ui) { Color::srgb(0x1c1c1c) } else { ui.t.control_track }
+}
+
+fn select_border(ui: &Ui) -> Color {
+    if is_dark(ui) { Color::srgb(0x2b2b2b) } else { ui.t.card_border }
+}
+
+fn group_title(ui: &Ui, title: &str) -> El {
+    text(title.to_owned()).font(GROUP).color(ui.t.text_secondary).px(2.0)
+}
+
+fn card_with(ui: &Ui, rows: Vec<El>, footer: Option<El>) -> El {
+    let mut card = col().w_full().radius(12.0).clip_rounded(12.0)
+        .fill(card_fill(ui)).border(1.0, card_border(ui));
+    let mut first = true;
+    for child in rows.into_iter().chain(footer.into_iter()) {
+        if !first { card = card.child(card_divider(ui)); }
+        first = false;
+        card = card.child(child);
+    }
+    card
+}
+
+fn grouped(ui: &Ui, title: &str, rows: Vec<El>, footer: Option<El>) -> El {
+    col().w_full().gap(8.0)
+        .child(group_title(ui, title))
+        .child(card_with(ui, rows, footer))
+}
+
+fn setting_row(ui: &Ui, key: impl Into<String>, title: &str, detail: &str, control: Option<El>) -> El {
     let t = &ui.t;
-    col().w_full().max_w(CONTENT_W).gap(10.0)
-        .child(text(format!("{} is coming soon.", section.label())).font(STRONG).color(t.text))
-        .child(text("This pane isn't built yet. Everything Splice can change today lives in About and Accounts.")
-            .font(BODY).color(t.text_secondary).wrap())
+    let key: String = key.into();
+    let mut copy = col().gap(4.0).grow(1.0).shrink().min_w(0.0)
+        .child(text(title.to_owned()).font(BODY).color(t.text).wrap());
+    if !detail.is_empty() {
+        copy = copy.child(text(detail.to_owned()).font(BODY).color(t.text_secondary).wrap());
+    }
+    let mut r = row().key(key).w_full().px(CARD_PX).py(16.0).gap(16.0).items_center().child(copy);
+    if let Some(control) = control { r = r.child(control); }
+    r
+}
+
+fn toggle_row(
+    ui: &Ui, key: impl Into<String>, toggle_key: impl Into<String>,
+    title: &str, detail: &str, on: bool,
+    toggle: impl Fn(&mut State, bool) + 'static,
+) -> El {
+    let control = switch::switch(ui, toggle_key, on, title, toggle);
+    setting_row(ui, key, title, detail, Some(control))
+}
+
+fn action_link(
+    _ui: &Ui, key: impl Into<String>, label: &str, color: Color,
+    press: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
+    let key = key.into();
+    text(label.to_owned()).key(key).role("button").label(label.to_owned()).focusable(true)
+        .font(ACTION).color(color).cursor(rune::Cursor::Pointer).hover_brightness(1.25)
+        .on_press(press)
+}
+
+fn select_control(
+    ui: &Ui, key: impl Into<String>, title: &'static str, current: String,
+    items: Vec<popover::Item>,
+) -> El {
+    let t = &ui.t;
+    let key = key.into();
+    let anchor_key = key.clone();
+    row().key(key).role("button").label(format!("{title}: {current}")).focusable(true)
+        .h(32.0).min_w(190.0).max_w(230.0).pl(11.0).pr(10.0).gap(10.0).items_center().radius(8.0)
+        .fill(select_fill(ui)).border(1.0, select_border(ui)).hover_fill(t.control_off)
+        .cursor(rune::Cursor::Pointer)
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            let menu = popover::Menu::new(title, 210.0,
+                popover::Anchor::Element { key: anchor_key.clone(), side: Side::Bottom, align: Align::End },
+                items.clone());
+            crate::menu::open(s, menu, crate::menu::Action::SettingsPick, tx);
+        })
+        .child(text(current).font(CONTROL).color(t.text).grow(1.0).shrink().min_w(0.0).truncate())
+        .child(icon(&icons::CHEVRON_DOWN, 12.0).color(t.text_secondary).a11y_hidden())
+}
+
+fn warning_row(_ui: &Ui, key: &'static str, content: El) -> El {
+    row().key(key).w_full().px(CARD_PX).py(14.0).items_center()
+        .child(col().w_full().grow(1.0).shrink().min_w(0.0).child(content))
+}
+
+/// Picked from a Settings select menu (quality, skip lengths, subtitle size/position).
+pub fn pick_menu(s: &mut State, id: &str, tx: &mut Tx) {
+    #[cfg(target_os = "ios")]
+    {
+        let _ = (s, id, tx);
+        return;
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+    let Some((kind, value)) = id.split_once(':') else { return };
+    match kind {
+        "quality" => if let Ok(n) = value.parse::<u32>() {
+            crate::playback::set_prefs(s, |p| p.quality = n);
+        },
+        "skipback" => if let Ok(n) = value.parse::<u32>() {
+            crate::playback::set_prefs(s, |p| p.skip_back = n);
+        },
+        "skipforward" => if let Ok(n) = value.parse::<u32>() {
+            crate::playback::set_prefs(s, |p| p.skip_forward = n);
+        },
+        "subsize" => if let Ok(x) = value.parse::<f64>() {
+            crate::playback::set_prefs(s, |p| p.sub_scale = x);
+        },
+        "subpos" => if let Ok(n) = value.parse::<u32>() {
+            crate::playback::set_prefs(s, |p| p.sub_pos = n);
+        },
+        _ => return,
+    }
+    tx.animated();
+    }
+}
+
+// ── Profile ─────────────────────────────────────────────────────────────────────────
+
+fn profile_section(s: &State, ui: &Ui) -> El {
+    let t = &ui.t;
+    let Some(session) = &s.session else {
+        return col().w_full().gap(10.0)
+            .child(text("No account is signed in.").font(BODY).color(t.text))
+            .child(text("Sign in to a server to see your profile here.").font(BODY).color(t.text_secondary).wrap());
+    };
+    let server = s.profiles.current();
+    let profile = server.and_then(|v| v.get(&session.user_id));
+    let mut identity = row().key("settings/profile/identity").w_full().px(CARD_PX).py(16.0).gap(16.0).items_center();
+    if let (Some(profile), Some(server)) = (profile, server) {
+        identity = identity.child(profiles::avatar_for(s, ui, profile, &server.url, 44.0));
+    }
+    identity = identity
+        .child(col().gap(4.0).grow(1.0).shrink().min_w(0.0)
+            .child(text(session.user_name.as_str()).font(BODY).color(t.text).wrap())
+            .child(text(format!("Signed in to {} · {}", session.server_name, session.server))
+                .font(BODY).color(t.text_secondary).wrap()))
+        .child(servers::current_badge(ui));
+
+    let name = session.user_name.clone();
+    let server_name = session.server_name.clone();
+    let user_id = session.user_id.clone();
+    let sign_out = action_link(ui, "settings/profile/sign-out-action", "Sign out", ui.danger(),
+        move |s: &mut State, tx: &mut Tx| {
+            crate::profiles::sign_out(s, &user_id, Some(tx));
+        });
+    let session_group = grouped(ui, "Session", vec![
+        setting_row(ui, "settings/profile/sign-out", "Sign out this account",
+            &format!("Sign out {name} on {server_name}. You'll need to sign in again to use it."),
+            Some(sign_out)),
+    ], None);
+    col().w_full().gap(20.0)
+        .child(grouped(ui, "Profile", vec![identity], None))
+        .child(session_group)
+}
+
+// ── Playback ────────────────────────────────────────────────────────────────────────
+
+#[cfg(not(target_os = "ios"))]
+fn quality_items(prefs: crate::playback::Prefs) -> Vec<popover::Item> {
+    crate::playback::QUALITIES.iter().map(|q| {
+        popover::Item::new(format!("quality:{}", q.bits), q.name.to_string()).checked(prefs.quality == q.bits)
+    }).collect()
+}
+
+#[cfg(not(target_os = "ios"))]
+fn skip_items(prefix: &str, selected: u32) -> Vec<popover::Item> {
+    crate::playback::SKIPS.iter().map(|n| {
+        popover::Item::new(format!("{prefix}:{n}"), format!("{n} seconds")).checked(selected == *n)
+    }).collect()
+}
+
+#[cfg(not(target_os = "ios"))]
+fn playback_section(s: &State, ui: &Ui) -> El {
+    let prefs = crate::playback::prefs();
+    let quality = crate::playback::quality(prefs.quality);
+    let quality_select = select_control(ui, "settings/playback/select/quality", "Streaming quality",
+        quality.name.to_string(), quality_items(prefs));
+    let back_select = select_control(ui, "settings/playback/select/skip-back", "Skip back",
+        format!("{} seconds", prefs.skip_back), skip_items("skipback", prefs.skip_back));
+    let fwd_select = select_control(ui, "settings/playback/select/skip-forward", "Skip forward",
+        format!("{} seconds", prefs.skip_forward), skip_items("skipforward", prefs.skip_forward));
+
+    let controls = grouped(ui, "Quality & controls", vec![
+        setting_row(ui, "settings/playback/quality", "Streaming quality",
+            "Upper limit for streams from the server. Auto plays the original, uncapped.", Some(quality_select)),
+        setting_row(ui, "settings/playback/skip-back", "Skip back",
+            "How far the left arrow key and skip button jump back.", Some(back_select)),
+        setting_row(ui, "settings/playback/skip-forward", "Skip forward",
+            "How far the right arrow key and skip button jump ahead.", Some(fwd_select)),
+    ], None);
+
+    let skip_rows = vec![
+        toggle_row(ui, "settings/playback/auto-skip-intro", "settings/playback/toggle/auto-skip-intro",
+            "Auto-skip intros", "Jump past the intro as soon as it starts.", prefs.auto_skip_intro,
+            |s, on| {
+                crate::playback::set_prefs(s, |p| p.auto_skip_intro = on);
+                after_skip_toggle(s);
+            }),
+        toggle_row(ui, "settings/playback/auto-skip-recap", "settings/playback/toggle/auto-skip-recap",
+            "Auto-skip recaps", "Jump past the “previously on” recap as soon as it starts.", prefs.auto_skip_recap,
+            |s, on| {
+                crate::playback::set_prefs(s, |p| p.auto_skip_recap = on);
+                after_skip_toggle(s);
+            }),
+        toggle_row(ui, "settings/playback/play-next-on-credits", "settings/playback/toggle/play-next-on-credits",
+            "Play next episode after credits", "Start the next episode when the credits roll, after a short countdown.",
+            prefs.play_next_on_credits,
+            |s, on| {
+                crate::playback::set_prefs(s, |p| p.play_next_on_credits = on);
+                after_skip_toggle(s);
+            }),
+    ];
+    let skip_warning = (prefs.skip_active() && s.settings.skip_hint == Some(true)).then(|| {
+        let warning = ui.k.c.warning.fg;
+        warning_row(ui, "settings/playback/hint/skip", skip_hint_widget(ui, crate::skip_segments::NO_SEGMENTS_HINT, warning))
+    });
+    let skip_group = grouped(ui, "Skip segments", skip_rows, skip_warning);
+
+    let trick_rows = vec![
+        toggle_row(ui, "settings/playback/scrub-previews", "settings/playback/toggle/scrub-previews",
+            "Show scrub thumbnails", "Show trickplay previews while scrubbing; needs previews generated on the server.",
+            prefs.show_scrub_previews(),
+            |s, on| {
+                crate::playback::set_prefs(s, |p| p.scrub_previews = Some(on));
+                after_trickplay_toggle(s);
+            }),
+        toggle_row(ui, "settings/playback/chapter-marks", "settings/playback/toggle/chapter-marks",
+            "Show chapter marks", "Mark chapters on the timeline and let you jump between them.",
+            prefs.show_chapter_marks(),
+            |s, on| {
+                crate::playback::set_prefs(s, |p| p.chapter_marks = Some(on));
+                after_trickplay_toggle(s);
+            }),
+    ];
+    let trick_warning = (crate::trickplay::previews_enabled(s) && s.settings.trickplay_hint == Some(true)).then(|| {
+        let warning = ui.k.c.warning.fg;
+        warning_row(ui, "settings/playback/hint/trickplay",
+            text(crate::trickplay::NO_TRICKPLAY_HINT).font(SMALL).color(warning).wrap())
+    });
+    let trick_group = grouped(ui, "Scrub previews & chapters", trick_rows, trick_warning);
+
+    col().w_full().gap(20.0)
+        .child(controls)
+        .child(skip_group)
+        .child(trick_group)
+}
+
+#[cfg(target_os = "ios")]
+fn playback_section(_s: &State, ui: &Ui) -> El {
+    unavailable_page(ui)
+}
+
+#[cfg(not(target_os = "ios"))]
+fn after_skip_toggle(s: &mut State) {
+    let prefs = crate::playback::prefs();
+    if prefs.skip_active() { crate::skip_segments::refresh_server_hint(s); }
+    else { s.settings.skip_hint = None; }
+}
+
+#[cfg(not(target_os = "ios"))]
+fn after_trickplay_toggle(s: &mut State) {
+    let prefs = crate::playback::prefs();
+    if prefs.show_scrub_previews() { crate::trickplay::refresh_server_hint(s); }
+    else {
+        s.settings.trickplay_hint = None;
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+        crate::local_trickplay::cancel();
+    }
+}
+
+/// The Skip segments warning with its trailing install-guide link in the accent colour.
+fn skip_hint_widget(ui: &Ui, hint: &'static str, warning: Color) -> El {
+    let label = crate::skip_segments::INSTALL_LABEL;
+    let url = crate::skip_segments::INSTALL_URL;
+    let start = hint.rfind(label).unwrap_or(hint.len());
+    let span = Span::new(start, start + label.len()).color(ui.accent()).underline(ui.accent());
+    rich(hint, vec![span]).font(SMALL).color(warning).wrap()
+        .link(Link::new(start..start + label.len(), url).href(url))
+        .on_link(|_: &mut State, url: &str, tx: &mut Tx| { let _ = tx.open_url(url); })
+}
+
+// ── Subtitles & Audio ──────────────────────────────────────────────────────────────
+
+#[cfg(not(target_os = "ios"))]
+fn subtitles_section(s: &State, ui: &Ui) -> El {
+    let prefs = crate::playback::prefs();
+    let mut groups: Vec<El> = Vec::new();
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let sizes = [(0.75, "Small"), (1.0, "Normal"), (1.25, "Large"), (1.5, "Extra Large")];
+        let size_item = |(v, name): (f64, &str)| {
+            let checked = (v - prefs.sub_scale).abs() < 0.01;
+            popover::Item::new(format!("subsize:{v}"), name.to_string()).checked(checked)
+        };
+        let current_size = sizes.iter().copied().find(|(v, _)| (*v - prefs.sub_scale).abs() < 0.01).map(|(_, n)| n).unwrap_or("Normal");
+        let size_select = select_control(ui, "settings/subtitles/select/size", "Subtitle size",
+            current_size.to_string(), sizes.into_iter().map(size_item).collect());
+        let places = [(100u32, "Bottom"), (92, "Raised"), (84, "Higher")];
+        let place_item = |(v, name): (u32, &str)| {
+            popover::Item::new(format!("subpos:{v}"), name.to_string()).checked(prefs.sub_pos == v)
+        };
+        let current_place = places.iter().copied().find(|(v, _)| *v == prefs.sub_pos).map(|(_, n)| n).unwrap_or("Bottom");
+        let place_select = select_control(ui, "settings/subtitles/select/position", "Subtitle position",
+            current_place.to_string(), places.into_iter().map(place_item).collect());
+        let subtitle_rows = vec![
+            setting_row(ui, "settings/subtitles/size", "Subtitle size",
+                "Size of subtitles drawn by the player on this device.", Some(size_select)),
+            setting_row(ui, "settings/subtitles/position", "Subtitle position",
+                "Where subtitles sit on the video.", Some(place_select)),
+        ];
+        groups.push(grouped(ui, "Subtitle appearance", subtitle_rows, None));
+    }
+    let audio_rows = vec![
+        toggle_row(ui, "settings/subtitles/dialogue-boost", "settings/subtitles/toggle/dialogue-boost",
+            "Dialogue boost", "Lift speech and centre-channel dialogue over the rest of the mix.",
+            prefs.dialogue_boost, |s, on| crate::playback::set_prefs(s, |p| p.dialogue_boost = on)),
+        toggle_row(ui, "settings/subtitles/night-mode", "settings/subtitles/toggle/night-mode",
+            "Night mode", "Compress loud moments and even out the volume for quiet listening.",
+            prefs.night_mode, |s, on| crate::playback::set_prefs(s, |p| p.night_mode = on)),
+    ];
+    groups.push(grouped(ui, "Audio modes", audio_rows, None));
+
+    let mut choice_rows = vec![
+        toggle_row(ui, "settings/subtitles/remember-choices", "settings/subtitles/toggle/remember-choices",
+            "Remember choices per show",
+            "Keep your audio language, subtitles and speed for every episode of a show.",
+            prefs.remember_choices(), |s, on| crate::playback::set_prefs(s, |p| p.remember_choices = Some(on))),
+    ];
+    let remembered = s.session.as_ref().map(crate::series_prefs::list).unwrap_or_default();
+    if remembered.is_empty() {
+        choice_rows.push(setting_row(ui, "settings/subtitles/remembered-empty", "Remembered shows",
+            "No shows or movies remembered yet. Pick an audio track, subtitle or speed while watching to save them for next time.", None));
+    } else {
+        for r in remembered {
+            let key = r.key.clone();
+            let session = s.session.clone();
+            let forget = action_link(ui, format!("settings/subtitles/forget/{key}"), "Forget", ui.danger(),
+                move |_s: &mut State, tx: &mut Tx| {
+                    if let Some(session) = &session { crate::series_prefs::forget(session, &key); }
+                    tx.animated();
+                });
+            choice_rows.push(setting_row(ui, format!("settings/subtitles/remembered/{}", r.key),
+                &r.title, &r.summary, Some(forget)));
+        }
+    }
+    groups.push(grouped(ui, "Per-show choices", choice_rows, None));
+
+    col().w_full().gap(20.0).children(groups)
+}
+
+#[cfg(target_os = "ios")]
+fn subtitles_section(_s: &State, ui: &Ui) -> El {
+    unavailable_page(ui)
+}
+
+// ── Downloads ───────────────────────────────────────────────────────────────────────
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+fn downloads_section(s: &State, ui: &Ui) -> El {
+    let t = &ui.t;
+    let folder = crate::downloads::folder();
+    let path = folder.display().to_string();
+    let count = s.dl.entries.len();
+    let used = crate::downloads::size(s.dl.disk_bytes());
+    let summary = if count == 0 {
+        "Nothing downloaded yet.".to_string()
+    } else {
+        format!("{count} {} · {used} on this Mac", if count == 1 { "item" } else { "items" })
+    };
+    let location = setting_row(ui, "settings/downloads/location", "Download location",
+        &path,
+        Some(action_link(ui, "settings/downloads/open-folder", "Open in Finder", ui.accent(),
+            |_: &mut State, _: &mut Tx| crate::downloads::reveal_in_finder())));
+    let storage = setting_row(ui, "settings/downloads/storage", "Storage used",
+        &summary,
+        Some(action_link(ui, "settings/downloads/open-page", "Open Downloads", ui.accent(),
+            |s: &mut State, tx: &mut Tx| {
+                close(s);
+                crate::open_tab(s, crate::Tab::Downloads);
+                tx.animated();
+            })));
+    col().w_full().gap(20.0)
+        .child(grouped(ui, "Downloads", vec![location, storage], None))
+        .child(text("Movies and episodes downloaded on this Mac play without the server. Deleting a download removes its files from here.").font(SMALL).color(t.text_secondary).wrap())
+}
+
+#[cfg(any(target_arch = "wasm32", target_os = "ios"))]
+fn downloads_content(_s: &State, ui: &Ui) -> El {
+    unavailable_page(ui)
+}
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+fn downloads_content(s: &State, ui: &Ui) -> El {
+    downloads_section(s, ui)
+}
+
+// ── Storage & Cache ─────────────────────────────────────────────────────────────────
+
+fn storage_section(s: &State, ui: &Ui) -> El {
+    let detail = if s.settings.cache_cleared {
+        "Cleared. Downloaded artwork and cached server responses will be fetched again as you browse."
+    } else {
+        "Clear downloaded artwork and cached server data. Servers, accounts, downloads and settings stay."
+    };
+    let clear = action_link(ui, "settings/storage/clear", "Clear Cache", ui.accent(),
+        |s: &mut State, tx: &mut Tx| {
+            crate::clear_caches(s);
+            s.settings.cache_cleared = true;
+            tx.animated();
+        });
+    grouped(ui, "Cache", vec![
+        setting_row(ui, "settings/storage/cache", "Image and API cache", detail, Some(clear)),
+    ], None)
+}
+
+// ── Updates ─────────────────────────────────────────────────────────────────────────
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+fn updates_section(s: &State, ui: &Ui) -> El {
+    let available = crate::update::enabled();
+    let working = s.updates.working();
+    let ready = matches!(s.updates.state, crate::update::Check::Ready(_));
+    let checking = matches!(s.updates.state, crate::update::Check::Checking
+        | crate::update::Check::Downloading { .. } | crate::update::Check::Restarting(_));
+    let mut detail = if available {
+        "Check GitHub Releases for a newer version of Splice.".to_string()
+    } else {
+        "No update feed is configured for this build.".to_string()
+    };
+    if available && !matches!(s.updates.state, crate::update::Check::Idle) {
+        detail.push(' ');
+        detail.push_str(&s.updates.info());
+    }
+    let control = if available && !working {
+        let label = if ready { "Restart to update" } else { "Check Now" };
+        Some(action_link(ui, "settings/updates/check", label, ui.accent(), |s: &mut State, tx: &mut Tx| {
+            crate::update::check(s, tx);
+        }))
+    } else if checking {
+        Some(text("Working…").font(ACTION).color(ui.t.text_secondary))
+    } else {
+        None
+    };
+    let rows = vec![
+        setting_row(ui, "settings/updates/version", "Current version",
+            &about_version(), None),
+        setting_row(ui, "settings/updates/check-row", "Check for updates",
+            &detail, control),
+        setting_row(ui, "settings/updates/whats-new", "What's new",
+            "Read the release notes for this version.",
+            Some(action_link(ui, "settings/updates/whats-new/open", "Open", ui.accent(),
+                |s: &mut State, _: &mut Tx| crate::changelog::open(s)))),
+    ];
+    grouped(ui, "Updates", rows, None)
+}
+
+#[cfg(any(target_arch = "wasm32", target_os = "ios"))]
+fn updates_content(_s: &State, ui: &Ui) -> El {
+    unavailable_page(ui)
+}
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+fn updates_content(s: &State, ui: &Ui) -> El {
+    updates_section(s, ui)
+}
+
+#[cfg(any(target_arch = "wasm32", target_os = "ios"))]
+fn unavailable_page(ui: &Ui) -> El {
+    text("This page isn't available on this platform.").font(BODY).color(ui.t.text_secondary).wrap()
+}
+
+// ── Labs ────────────────────────────────────────────────────────────────────────────
+
+fn labs_section(s: &State, ui: &Ui) -> El {
+    let t = &ui.t;
+    let available: Vec<labs::Lab> = labs::Lab::ALL.into_iter().filter(|lab| lab.available()).collect();
+    if available.is_empty() {
+        return col().w_full()
+            .child(text("No labs are available on this platform.").font(BODY).color(t.text_secondary));
+    }
+    let rows: Vec<El> = available.into_iter().map(|lab| {
+        let on = labs::enabled(s, lab);
+        toggle_row(ui, format!("labs/{}", lab.id()), format!("labs/toggle/{}", lab.id()),
+            lab.title(), lab.description(), on,
+            move |s: &mut State, on: bool| labs::set(s, lab, on))
+    }).collect();
+    grouped(ui, "Experimental", rows, None)
 }
 
 // ── About ───────────────────────────────────────────────────────────────────────────
@@ -559,137 +1109,6 @@ pub fn dialog(s: &State, ui: &Ui, layer: &mut Vec<El>) {
     }));
 }
 
-// ── Playback ────────────────────────────────────────────────────────────────────────
-
-/// The Playback pane: the defaults the Labs expose, each row shown only while its lab is on.
-fn playback_section(s: &State, ui: &Ui) -> El {
-    #[cfg(target_os = "ios")]
-    {
-        return coming_soon(Section::Playback, ui);
-    }
-    #[cfg(not(target_os = "ios"))]
-    {
-        let t = &ui.t;
-        let prefs = crate::playback::prefs();
-        let mut groups: Vec<El> = Vec::new();
-        if labs::enabled(s, labs::Lab::SkipSegments) {
-            let rows = vec![
-                pref_row(ui, "auto-skip-intro", "Auto-skip intros",
-                    "Jump past the intro as soon as it starts.", prefs.auto_skip_intro,
-                    |s, on| crate::playback::set_prefs(s, |p| p.auto_skip_intro = on)),
-                pref_row(ui, "auto-skip-recap", "Auto-skip recaps",
-                    "Jump past the \"previously on\" recap as soon as it starts.", prefs.auto_skip_recap,
-                    |s, on| crate::playback::set_prefs(s, |p| p.auto_skip_recap = on)),
-                pref_row(ui, "play-next-on-credits", "Play next episode after credits",
-                    "Start the next episode when the credits roll, after a short countdown.", prefs.play_next_on_credits,
-                    |s, on| crate::playback::set_prefs(s, |p| p.play_next_on_credits = on)),
-            ];
-            groups.push(pref_group(ui, "Skip segments", rows));
-        }
-        if labs::enabled(s, labs::Lab::AudioModes) {
-            let rows = vec![
-                pref_row(ui, "dialogue-boost", "Dialogue boost",
-                    "Lift speech and centre-channel dialogue over the rest of the mix.", prefs.dialogue_boost,
-                    |s, on| crate::playback::set_prefs(s, |p| p.dialogue_boost = on)),
-                pref_row(ui, "night-mode", "Night mode",
-                    "Compress loud moments and even out the volume for quiet listening.", prefs.night_mode,
-                    |s, on| crate::playback::set_prefs(s, |p| p.night_mode = on)),
-            ];
-            groups.push(pref_group(ui, "Audio modes", rows));
-        }
-        if groups.is_empty() {
-            return col().w_full().max_w(CONTENT_W).gap(10.0)
-                .child(text("Playback defaults come from Labs").font(STRONG).color(t.text))
-                .child(text("Turn on Skip segments or Audio modes in Labs to set their defaults here.")
-                    .font(BODY).color(t.text_secondary).wrap());
-        }
-        col().w_full().max_w(CONTENT_W).gap(18.0).children(groups)
-    }
-}
-
-/// One grouped card of preference rows, with a quiet heading above it like the Labs pane.
-fn pref_group(ui: &Ui, title: &str, rows: Vec<El>) -> El {
-    let t = &ui.t;
-    let mut card = col().w_full().max_w(CONTENT_W).radius(12.0).clip_rounded(12.0)
-        .fill(popover::menu_bg(t)).border(1.0, t.card_border);
-    for (i, row) in rows.into_iter().enumerate() {
-        if i > 0 { card = card.child(el().w_full().h(1.0).fill(t.separator).mx(16.0)); }
-        card = card.child(row);
-    }
-    col().w_full().gap(8.0)
-        .child(text(title.to_owned()).font(GROUP).color(t.text_secondary).px(2.0))
-        .child(card)
-}
-
-fn pref_row(
-    ui: &Ui, key: &'static str, title: &str, detail: &str, on: bool,
-    toggle: impl Fn(&mut State, bool) + 'static,
-) -> El {
-    let t = &ui.t;
-    row().key(format!("settings/playback/{key}")).w_full().px(16.0).py(20.0).gap(14.0).items_center()
-        .child(col().gap(4.0).grow(1.0).shrink().min_w(0.0)
-            .child(text(title.to_owned()).font(LAB_TITLE).color(t.text).wrap())
-            .child(text(detail.to_owned()).font(SMALL).color(t.text_secondary).wrap()))
-        .child(switch::switch(ui, format!("settings/playback/toggle/{key}"), on, title, toggle))
-}
-
-// ── Labs ────────────────────────────────────────────────────────────────────────────
-
-fn labs_section(s: &State, ui: &Ui) -> El {
-    let t = &ui.t;
-    let available: Vec<labs::Lab> = labs::Lab::ALL.into_iter().filter(|lab| lab.available()).collect();
-    if available.is_empty() {
-        return col().w_full().max_w(CONTENT_W)
-            .child(text("No labs are available on this platform.").font(SMALL).color(t.text_secondary));
-    }
-    let mut card = col().w_full().max_w(CONTENT_W).radius(12.0).clip_rounded(12.0)
-        .fill(popover::menu_bg(t)).border(1.0, t.card_border);
-    for (i, lab) in available.into_iter().enumerate() {
-        if i > 0 { card = card.child(el().w_full().h(1.0).fill(t.separator).mx(16.0)); }
-        card = card.child(lab_row(s, ui, lab));
-    }
-    card
-}
-
-fn lab_row(s: &State, ui: &Ui, lab: labs::Lab) -> El {
-    let t = &ui.t;
-    let on = labs::enabled(s, lab);
-    let mut details = col().gap(4.0).grow(1.0).shrink().min_w(0.0)
-        .child(text(lab.title()).font(LAB_TITLE).color(t.text).wrap())
-        .child(text(lab.description()).font(SMALL).color(t.text_secondary).wrap());
-    let warning = ui.k.c.warning.fg;
-    if on {
-        let hint = match lab {
-            labs::Lab::Trickplay if s.settings.trickplay_hint == Some(true) => Some(crate::trickplay::NO_TRICKPLAY_HINT),
-            labs::Lab::SkipSegments if s.settings.skip_hint == Some(true) => Some(crate::skip_segments::NO_SEGMENTS_HINT),
-            _ => None,
-        };
-        if let Some(hint) = hint {
-            let hint = if lab == labs::Lab::SkipSegments {
-                skip_hint(ui, hint, warning)
-            } else {
-                text(hint).font(SMALL).color(warning).wrap()
-            };
-            details = details.child(hint.key(format!("labs/hint/{}", lab.id())).mt(2.0));
-        }
-    }
-    row().key(format!("labs/{}", lab.id())).w_full().px(16.0).py(20.0).gap(14.0).items_center()
-        .child(details)
-        .child(switch::switch(ui, format!("labs/toggle/{}", lab.id()), on, lab.title(),
-            move |s: &mut State, on: bool| labs::set(s, lab, on)))
-}
-
-/// The Skip segments warning with its trailing install-guide link in the accent colour.
-fn skip_hint(ui: &Ui, hint: &'static str, warning: Color) -> El {
-    let label = crate::skip_segments::INSTALL_LABEL;
-    let url = crate::skip_segments::INSTALL_URL;
-    let start = hint.rfind(label).unwrap_or(hint.len());
-    let span = Span::new(start, start + label.len()).color(ui.accent()).underline(ui.accent());
-    rich(hint, vec![span]).font(SMALL).color(warning).wrap()
-        .link(Link::new(start..start + label.len(), url).href(url))
-        .on_link(|_: &mut State, url: &str, tx: &mut Tx| { let _ = tx.open_url(url); })
-}
-
 // ── Accounts ────────────────────────────────────────────────────────────────────────
 
 fn accounts_section(s: &State, ui: &Ui) -> El {
@@ -700,8 +1119,10 @@ fn accounts_section(s: &State, ui: &Ui) -> El {
     }
     let mut c = col().key("settings/accounts/body").w_full().gap(18.0).motion(rune::Spring::new(0.22, 0.0));
     if s.servers.add_open { c = c.child(servers::add_form(s, ui)); }
-    c.child(cards)
-        .child(text("Each server keeps its own accounts.").key("settings/accounts/note").font(SMALL).color(ui.t.text_secondary))
+    c = c.child(col().w_full().gap(8.0)
+        .child(group_title(ui, "Servers"))
+        .child(cards));
+    c.child(text("Each server keeps its own accounts.").key("settings/accounts/note").font(SMALL).color(ui.t.text_secondary))
 }
 
 fn account_card(s: &State, ui: &Ui, i: usize, server: &profiles::Server) -> El {
@@ -715,16 +1136,16 @@ fn account_card(s: &State, ui: &Ui, i: usize, server: &profiles::Server) -> El {
         || s.servers.editing_url.as_deref() == Some(server.url.as_str());
     if transient { return head; }
     let mut card = col().key(format!("settings/account-card/{}", server.url)).w_full()
-        .radius(12.0).clip_rounded(12.0).fill(popover::menu_bg(t)).border(1.0, t.card_border)
+        .radius(12.0).clip_rounded(12.0).fill(card_fill(ui)).border(1.0, card_border(ui))
         .child(head);
     if server.list.is_empty() {
-        card = card.child(text("No accounts signed in.").font(SMALL).color(t.text_secondary).px(16.0).pb(14.0));
+        card = card.child(text("No accounts signed in.").font(SMALL).color(t.text_secondary).px(CARD_PX).pb(14.0));
     }
     for (i, p) in server.list.iter().enumerate() {
-        if i == 0 { card = card.child(el().w_full().h(1.0).fill(t.separator).mx(16.0)); }
+        if i == 0 { card = card.child(card_divider(ui)); }
         card = card.child(account_row(s, ui, server, p, me == Some(p.user_id.as_str())));
     }
-    card = card.child(el().w_full().h(1.0).fill(t.separator).mx(16.0));
+    card = card.child(card_divider(ui));
     card.child(add_account_row(ui, server))
 }
 
@@ -738,16 +1159,16 @@ fn account_row(s: &State, ui: &Ui, server: &profiles::Server, p: &Profile, curre
     } else {
         let (u, uid) = (url.clone(), id.clone());
         actions = actions.child(text("Switch").key(format!("settings/account/{}/switch/{}", url, id))
-            .role("link").label(format!("Switch to {}", p.name)).focusable(true).font(SMALL).color(ui.accent())
+            .role("link").label(format!("Switch to {}", p.name)).focusable(true).font(ACTION).color(ui.accent())
             .cursor(rune::Cursor::Pointer)
             .on_press(move |s: &mut State, tx: &mut Tx| profiles::switch_to_account(s, &u, &uid, Some(tx))));
     }
     let (u, uid) = (url.clone(), id.clone());
     actions = actions.child(text("Sign out").key(format!("settings/account/{}/sign-out/{}", url, id))
-        .role("link").label(format!("Sign out {}", p.name)).focusable(true).font(SMALL).color(ui.danger())
+        .role("link").label(format!("Sign out {}", p.name)).focusable(true).font(ACTION).color(ui.danger())
         .cursor(rune::Cursor::Pointer)
         .on_press(move |s: &mut State, tx: &mut Tx| profiles::sign_out_on(s, &u, &uid, Some(tx))));
-    row().key(format!("settings/account/{}/{}", url, id)).w_full().px(16.0).py(9.0).gap(10.0).items_center()
+    row().key(format!("settings/account/{}/{}", url, id)).w_full().px(CARD_PX).py(10.0).gap(10.0).items_center()
         .child(profiles::avatar_for(s, ui, p, &server.url, 28.0))
         .child(text(p.name.as_str()).font(BODY).color(t.text).grow(1.0).shrink().min_w(0.0).truncate())
         .child(actions)
@@ -758,11 +1179,11 @@ fn add_account_row(ui: &Ui, server: &profiles::Server) -> El {
     let url = server.url.clone();
     row().key(format!("settings/account/add/{}", server.url)).role("button")
         .label(format!("Add account on {}", server.name)).focusable(true)
-        .w_full().px(16.0).py(11.0).gap(8.0).items_center().cursor(rune::Cursor::Pointer)
+        .w_full().px(CARD_PX).py(12.0).gap(8.0).items_center().cursor(rune::Cursor::Pointer)
         .hover_fill(t.control_off)
         .on_press(move |s: &mut State, tx: &mut Tx| profiles::add_on(s, &url, Some(tx)))
         .child(icon(&profiles::PLUS, 14.0).color(t.text_secondary).a11y_hidden())
-        .child(text("Add account").font(SMALL).color(t.text_secondary))
+        .child(text("Add account").font(ACTION).color(t.text_secondary))
 }
 
 // ── Scenes ──────────────────────────────────────────────────────────────────────────
@@ -799,4 +1220,28 @@ pub fn open_servers_menu(s: &mut State, i: usize) {
     let Some(v) = s.profiles.servers.get(i) else { return };
     let (url, name) = (v.url.clone(), v.name.clone());
     servers::open_card_menu_headless(s, i, &url, &name);
+}
+
+/// A headless Playback demo with settings on (for comparing the page with its mock).
+pub fn seed_playback_demo(s: &mut State) {
+    #[cfg(not(target_os = "ios"))]
+    {
+        crate::playback::set_prefs(s, |p| {
+            p.auto_skip_intro = true;
+            p.scrub_previews = Some(true);
+            p.chapter_marks = Some(true);
+        });
+    }
+    #[cfg(target_os = "ios")]
+    {
+        let _ = s;
+    }
+    refresh_playback_hints(s);
+}
+
+/// A headless Playback scene where both server setup warnings are visible.
+pub fn seed_playback_warnings(s: &mut State) {
+    seed_playback_demo(s);
+    s.settings.skip_hint = Some(true);
+    s.settings.trickplay_hint = Some(true);
 }

@@ -1,4 +1,4 @@
-//! Dialogue boost and night mode (Labs: [`crate::labs::Lab::AudioModes`]): the two audio
+//! Dialogue boost and night mode (Settings › Subtitles & Audio): the two audio
 //! processing modes the player's settings menu can toggle, remembered globally in `player.json`.
 //!
 //! The platform players apply them differently:

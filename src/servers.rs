@@ -117,7 +117,7 @@ pub fn server_header(s: &State, ui: &Ui, i: usize, v: &profiles::Server) -> El {
     let menu_url = url.clone();
     // One line holds the dot, name, badge and "…" so all four centre on the same axis; the URL
     // sits below, indented past the dot column.
-    col().key(format!("server/header/{url}")).w_full().px(16.0).py(14.0).gap(3.0)
+    col().key(format!("server/header/{url}")).w_full().px(18.0).py(16.0).gap(3.0)
         .child(row().w_full().gap(11.0).items_center()
             .child(dot(ui, reach(s, &url)))
             .child(text(v.name.as_str()).font(STRONG).color(t.text).grow(1.0).shrink().min_w(0.0).truncate())

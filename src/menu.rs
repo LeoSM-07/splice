@@ -42,6 +42,8 @@ pub enum Action {
     Smart { series: Option<String> },
     /// A server card's "…" menu on the Servers page (Rename / Remove).
     Server { url: String },
+    /// A select control on the Settings screen (quality, skip lengths, subtitle style).
+    SettingsPick,
 }
 
 /// The open menu: its model and what its rows act on.
@@ -201,6 +203,7 @@ fn choose(s: &mut State, id: &str, tx: &mut Tx) {
         #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
         Action::Smart { series } => crate::smart_downloads::pick_menu(s, series.as_deref(), id),
         Action::Server { url } => crate::servers::pick_menu(s, &url, id, tx),
+        Action::SettingsPick => crate::settings::pick_menu(s, id, tx),
     }
 }
 

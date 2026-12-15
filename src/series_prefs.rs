@@ -64,6 +64,9 @@ pub struct Pref {
     pub subtitle: Option<SubPref>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speed: Option<f64>,
+    /// The show's (or movie's) title for the Settings list; older entries fall back to their key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
 }
 
 impl Pref {
@@ -373,6 +376,47 @@ fn profile_key(session: &ApiSession) -> String {
     format!("{}|{}", session.server.trim_end_matches('/'), session.user_id)
 }
 
+/// A remembered show or movie, for the Per-show choices list in Settings.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Remembered {
+    pub key: String,
+    pub title: String,
+    pub summary: String,
+}
+
+/// Every remembered choice for the signed-in profile, sorted by title.
+pub fn list(session: &ApiSession) -> Vec<Remembered> {
+    let profile = profile_key(session);
+    with_db(|st| {
+        let Some(map) = st.db.profiles.get(&profile) else { return Vec::new() };
+        let mut out: Vec<Remembered> = map.iter().filter_map(|(key, pref)| {
+            let summary = summary(pref);
+            if summary.is_empty() { return None; }
+            let title = pref.title.clone().filter(|t| !t.trim().is_empty()).unwrap_or_else(|| key.clone());
+            Some(Remembered { key: key.clone(), title, summary })
+        }).collect();
+        out.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()).then_with(|| a.key.cmp(&b.key)));
+        out
+    })
+}
+
+/// Forgets one remembered show or movie for the signed-in profile.
+pub fn forget(session: &ApiSession, key: &str) -> bool {
+    remove_pref(&profile_key(session), key)
+}
+
+/// Whether per-show choices are enabled, read from `player.json` for editions that don't keep
+/// the desktop/web preference cache in memory (iOS). Falls back to the old lab flag.
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+pub fn remembered_choices_from_disk() -> bool {
+    #[derive(Deserialize)]
+    struct Saved { remember_choices: Option<bool> }
+    crate::store::read("player.json")
+        .and_then(|b| serde_json::from_slice::<Saved>(&b).ok())
+        .and_then(|s| s.remember_choices)
+        .unwrap_or_else(|| crate::labs::legacy_on("series-choices"))
+}
+
 fn load_pref(profile: &str, key: &str) -> Option<Pref> {
     with_db(|st| st.db.profiles.get(profile)?.get(key).cloned())
 }
@@ -434,6 +478,8 @@ pub struct Session {
     enabled: bool,
     profile: String,
     item_id: String,
+    /// The show's (or movie's) title, stored with a remembered choice for the Settings list.
+    title: String,
     resolved: bool,
     series_id: Option<String>,
     key: Option<String>,
@@ -443,9 +489,10 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn new(enabled: bool, session: &ApiSession, item_id: &str) -> Self {
+    pub fn new(enabled: bool, session: &ApiSession, item_id: &str, title: &str) -> Self {
         Session {
             enabled, profile: profile_key(session), item_id: item_id.to_string(),
+            title: title.to_string(),
             resolved: false, series_id: None, key: None, pref: None,
             tracks_applied: false, speed_applied: false,
         }
@@ -520,6 +567,8 @@ impl Session {
         let Some(key) = self.key.clone() else { return };
         let mut pref = self.pref.clone().unwrap_or_default();
         f(&mut pref);
+        let title = self.title.trim();
+        if !title.is_empty() { pref.title = Some(title.to_string()); }
         if pref.has_any() {
             store_pref(&self.profile, &key, pref.clone());
             if std::env::var_os("SPLICE_DEBUG").is_some() {
@@ -630,6 +679,7 @@ mod tests {
             audio: Some(AudioPref { lang: Some("en".into()), title: None }),
             subtitle: Some(SubPref::Off),
             speed: Some(1.25),
+            ..Default::default()
         };
         assert_eq!(summary(&pref), "English · Subtitles off · 1.25×");
     }
