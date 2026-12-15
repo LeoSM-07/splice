@@ -11,7 +11,7 @@ use crate::icons;
 use crate::popover;
 use crate::{Detail, Grid, Load, Screen, State, Tab};
 use rune::tok::{self, TextStyle, Theme};
-use rune::{Align, AutoComplete, Color, Cx, El, HasPopup, Icon, IntersectionSpec, PixelsWrap, ScrollSpec, Side, Span, Spring, SpringPair, SurfaceFit, Transition, Tx, col, el, icon, row, text, text_input};
+use rune::{Align, Anim, AutoComplete, Color, Cx, El, HasPopup, Icon, IntersectionSpec, PixelsWrap, ScrollSpec, Side, Span, Spring, SpringPair, SurfaceFit, Transition, Tx, col, el, icon, row, text, text_input};
 use rune_kit_core::{IconButton, Kit, Palette, ScrollBar, ScrollBarStyle, SegmentedControl, SegmentedMetrics};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -87,22 +87,15 @@ pub(crate) fn theme(dark: bool) -> Theme {
     } else {
         (Color::srgb(0xebebeb), Color::srgb(0xf5f5f5))
     };
-    // The tokens below are authored for sRGB-space blending, as browsers, the headless scenes
-    // and Splice's `WideColorBlend::Srgb` window composite them. Re-solve each translucent token
-    // over the surface it normally sits on so it still matches if the wide-color surface falls
-    // back to linear-light blending (a driver exposing only ExtendedSrgbLinear, e.g. DX12):
-    // `for_blend` is a no-op whenever `theme::blends_srgb()` is true.
-    let over_bg = |c: Color| rune::theme::for_blend(c, bg);
-    let over_card = |c: Color| rune::theme::for_blend(c, card);
     Theme {
-        bg, card, card_border: over_card(neutral(t.card_border)),
+        bg, card, card_border: neutral(t.card_border),
         text: neutral(t.text), text_secondary: neutral(t.text_secondary),
-        separator: over_card(neutral(t.separator)), control_track: over_bg(neutral(t.control_track)),
-        control_off: over_card(neutral(t.control_off)),
-        // The segmented control's selected pill. Opaque so sRGB and linear wide-color windows
-        // composite the same colour, one OpenCode grey step above the old #161616 card fill.
+        separator: neutral(t.separator), control_track: neutral(t.control_track),
+        control_off: neutral(t.control_off),
+        // The segmented control's selected pill: an explicit opaque OpenCode grey step
+        // (#242424), clearly above the #161616 card fill.
         indicator: if dark { Color::srgb(0x242424) } else { Color::srgb(0xf5f5f5) },
-        knob: neutral(t.knob), hover: over_card(neutral(t.hover)), press: over_card(neutral(t.press)),
+        knob: neutral(t.knob), hover: neutral(t.hover), press: neutral(t.press),
         // These are already achromatic; just carry them over.
         shadow: t.shadow, shadow_soft: t.shadow_soft, edge: t.edge, knob_shadow: t.knob_shadow,
     }
@@ -138,19 +131,17 @@ fn kit(dark: bool, t: &Theme) -> Kit {
     *text_base = t.text;
     *text_muted = t.text_secondary;
     // Faint text still clears WCAG AA (4.5:1) on every dark card; 0.8 over #242424 was 4.49.
-    *text_faint = rune::theme::for_blend(t.text_secondary.alpha(0.85), t.card);
+    *text_faint = t.text_secondary.alpha(0.85);
     *text_inverse = t.card;
     *text_contrast = t.card;
     *icon_base = t.text;
     *icon_muted = t.text_secondary;
-    *icon_faint = rune::theme::for_blend(t.text_secondary.alpha(0.75), t.card);
+    *icon_faint = t.text_secondary.alpha(0.75);
     *icon_inverse = t.card;
     *icon_contrast = t.card;
     *border_muted = t.separator;
     *border_base = t.card_border;
-    // The segmented control draws its active pill with a 0.5 pt ring in `border_strong`; keep
-    // that ring off the titlebar pills (it shows as a feathered side stroke in wide-color).
-    *border_strong = Color::TRANSPARENT;
+    *border_strong = t.separator;
     *hover = t.hover;
     *pressed = t.press;
     *surface_base = t.control_track;
@@ -172,7 +163,6 @@ fn kit(dark: bool, t: &Theme) -> Kit {
     *std_icon_invert = t.card;
     *std_icon_strong = t.text;
     *std_text = t.text;
-    k.blend_over = Some(t.card);
     k
 }
 
@@ -184,7 +174,6 @@ impl Ui {
     pub fn accent(&self) -> Color { tok::accent(0, self.dark) }
     /// A soft top-lit rim for the app's inset content panels: a faint highlight along the top
     /// edge that fades down the sides into the panel fill, so the bottom edge nearly vanishes.
-    /// Solid stops keep the look identical in sRGB and linear wide-color blending.
     pub fn panel_rim(&self, e: El) -> El {
         let top = if self.dark { Color::srgb(0x2f2f2f) } else { Color::srgb(0xffffff) };
         e.border_gradient(1.0, top, self.t.card)
@@ -678,7 +667,7 @@ fn nav_search(s: &State, ui: &Ui) -> El {
         .on_focus_change(|s: &mut State, focused: bool, _: &mut Tx| crate::nav_focus_changed(s, focused));
     if let Some(key) = selected { field = field.active_descendant(key); }
     row().key(crate::NAV_FIELD).role("search").w(176.0).h(28.0).pl(9.0).pr(5.0).gap(6.0).items_center().radius(7.0)
-        .fill(t.control_track).hover_fill(t.control_off)
+        .fill(t.control_track).border(1.0, t.card_border).hover_fill(t.control_off)
         .child(icon(&icons::SEARCH, 13.0).color(t.text_secondary).a11y_hidden())
         .child(field)
         .child(el().px(5.0).h(18.0).center().radius(4.0).fill(t.control_off)
@@ -767,7 +756,8 @@ fn search_note(ui: &Ui, q: &crate::Search, has_items: bool, term: &str, prefix: 
 }
 
 /// The result list shared by both searches: headers where the group changes, rows keyed by what
-/// they show so the ones that stay slide to their new places, and the highlight where `sel` is.
+/// they show so the ones that stay slide to their new places, and the highlight where `sel` is
+/// (with instant frame motion, so moving the selection never slides it between rows).
 /// `hover` and `pick` are the owner's (palette or popover) handlers.
 #[allow(clippy::too_many_arguments)]
 fn result_rows(
@@ -825,7 +815,9 @@ fn result_rows(
     if dim { list = list.opacity(0.5); }
     let mut rows = el().w_full().pt(top_pad).pb(6.0);
     if let Some(y) = hl_y {
-        rows = rows.child(el().key(format!("{prefix}/highlight")).absolute(0.0, y + top_pad).w_full().h(PALETTE_ROW_H).radius(8.0).fill(t.control_track));
+        // The highlight snaps straight to the selected row: its own frame motion is instant, so
+        // arrow keys and hover never slide it across the rows between.
+        rows = rows.child(el().key(format!("{prefix}/highlight")).absolute(0.0, y + top_pad).w_full().h(PALETTE_ROW_H).radius(8.0).fill(t.control_track).frame_motion(Anim::INSTANT));
     }
     rows.child(col().w_full().child(list).children(note))
 }
@@ -836,7 +828,7 @@ const PALETTE_HEAD_H: f32 = 26.0;
 /// The ⌘K palette: the field, then rows grouped Go to / Movies / Shows. Rows are keyed by what
 /// they show, so as results change the ones that stay slide to their new places, new ones fade
 /// in and gone ones fade out; the card's height follows on the same spring, and the highlight
-/// glides between rows. While a search is on its way the last results stay, dimmed.
+/// lands immediately on the chosen row. While a search is on its way the last results stay, dimmed.
 fn palette(s: &State, ui: &Ui) -> El {
     let t = &ui.t;
     let Some(p) = &s.palette else { return el() };
@@ -1572,8 +1564,7 @@ fn season_picker_offset(inset: f32, seg_w: f32, gap: f32, content_w: f32, n: usi
 }
 
 /// The picked season's pill on the recessed #080808 track: one clear but quiet step above the
-/// titlebar pill. Opaque so linear wide-color blending cannot re-solve a translucent fill a second
-/// time (the old sRGB blend of `control_off` collapsed to almost the track colour there).
+/// titlebar pill, opaque so its grey renders as authored.
 fn season_pill_fill(dark: bool) -> Color {
     if dark { Color::srgb(0x2c2c2c) } else { Color::srgb(0xbfbfbf) }
 }

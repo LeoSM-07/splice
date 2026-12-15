@@ -726,14 +726,8 @@ pub(crate) fn divider_color(ui: &Ui) -> Color {
     if is_dark(ui) { Color::srgb(0x2e2e2e) } else { ui.t.separator }
 }
 
-/// Inside a #242424 card the #2e2e2e header rule is only ~10 levels lighter than its surface;
-/// lift it by the same 24 levels the header rule has over #161616 so both read with one weight.
-pub(crate) fn card_divider_color(ui: &Ui) -> Color {
-    if is_dark(ui) { Color::srgb(0x3c3c3c) } else { ui.t.separator }
-}
-
-pub(crate) fn card_divider(ui: &Ui) -> El {
-    el().w_full().h(1.0).fill(card_divider_color(ui)).mx(CARD_PX)
+fn card_divider(ui: &Ui) -> El {
+    el().w_full().h(1.0).fill(divider_color(ui)).mx(CARD_PX)
 }
 
 pub(crate) fn sidebar_selected(ui: &Ui) -> Color {
