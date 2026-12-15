@@ -156,7 +156,11 @@ pub fn set(s: &mut State, lab: Lab, on: bool) {
     s.labs.set(lab, on);
     if lab == Lab::Trickplay {
         if on { crate::trickplay::refresh_server_hint(s); }
-        else { s.settings.trickplay_hint = None; }
+        else {
+            s.settings.trickplay_hint = None;
+            #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+            crate::local_trickplay::cancel();
+        }
     }
 }
 

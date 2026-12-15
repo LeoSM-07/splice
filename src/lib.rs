@@ -16,6 +16,8 @@ mod downloads;
 mod downloads_view;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 mod smart_downloads;
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+mod local_trickplay;
 #[cfg_attr(target_arch = "wasm32", path = "http_web.rs")]
 mod http;
 mod icons;
@@ -687,11 +689,15 @@ impl State {
         if !self.sync { return; }
         for url in urls {
             if self.images.contains_key(&url) || self.image_states.contains_key(&url) { continue; }
-            let bytes = cache::image_get(&url).or_else(|| downloaded_art(&url)).or_else(|| {
-                let b = api::bytes(&url).ok()?;
-                cache::image_put(&url, &b);
-                Some(b)
-            });
+            let bytes = if is_local_trickplay_url(&url) {
+                local_trickplay_image(&url)
+            } else {
+                cache::image_get(&url).or_else(|| downloaded_art(&url)).or_else(|| {
+                    let b = api::bytes(&url).ok()?;
+                    cache::image_put(&url, &b);
+                    Some(b)
+                })
+            };
             if let Some(b) = bytes {
                 let img = self.image_cache(None).load(b);
                 let _ = img.wait();
@@ -756,6 +762,13 @@ fn check_now(_s: &mut State) {}
 fn downloaded_art(url: &str) -> Option<Vec<u8>> { downloads::art_get(url) }
 #[cfg(target_os = "ios")]
 fn downloaded_art(_url: &str) -> Option<Vec<u8>> { None }
+
+/// Locally generated trickplay frames (desktop downloads): read from disk, never fetched.
+fn is_local_trickplay_url(url: &str) -> bool { url.starts_with(trickplay::LOCAL_SCHEME) }
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+pub(crate) fn local_trickplay_image(url: &str) -> Option<Vec<u8>> { local_trickplay::image_get(url) }
+#[cfg(any(target_arch = "wasm32", target_os = "ios"))]
+pub(crate) fn local_trickplay_image(_url: &str) -> Option<Vec<u8>> { None }
 
 /// `SPLICE_DEBUG`: counts image loads from disk vs. network.
 fn debug_count(disk: bool) {
