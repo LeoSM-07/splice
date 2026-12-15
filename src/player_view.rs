@@ -789,7 +789,12 @@ fn subs_menu(s: &mut State, tx: &mut Tx) {
 
 /// Settings: quality, speed, audio, subtitles (tracks and style), and other options, as submenus.
 fn settings_menu(s: &mut State, tx: &mut Tx) {
-    let Some(p) = s.playing.as_ref() else { return };
+    let Some(menu) = settings_menu_model(s) else { return };
+    crate::menu::open(s, menu, crate::menu::Action::Settings, tx);
+}
+
+fn settings_menu_model(s: &State) -> Option<popover::Menu> {
+    let p = s.playing.as_ref()?;
     let prefs = pb::prefs();
     let item = |id: String, title: String, on: bool| popover::Item::new(id, title).checked(on);
     let quality = pb::quality(prefs.quality);
@@ -821,14 +826,17 @@ fn settings_menu(s: &mut State, tx: &mut Tx) {
             subtitles.push(item(format!("sid:{}", t.id), t.label(), t.selected));
         }
     }
+    if crate::labs::enabled(s, crate::labs::Lab::SubtitleSearch) {
+        subtitles.push(popover::Item::new("sub:search", "Search online…").group(1));
+    }
     #[cfg(not(target_arch = "wasm32"))]
     {
         let sizes = [(0.75, "Small"), (1.0, "Normal"), (1.25, "Large"), (1.5, "Extra Large")];
         let size = sizes.iter().map(|(v, n)| item(format!("subscale:{v}"), n.to_string(), (v - prefs.sub_scale).abs() < 0.01)).collect::<Vec<_>>();
         let places = [(100, "Bottom"), (92, "Raised"), (84, "Higher")];
         let place = places.iter().map(|(v, n)| item(format!("subpos:{v}"), n.to_string(), *v == prefs.sub_pos)).collect::<Vec<_>>();
-        subtitles.push(popover::Item::new("sub:size", "Size").group(1).submenu(size));
-        subtitles.push(popover::Item::new("sub:place", "Position").group(1).submenu(place));
+        subtitles.push(popover::Item::new("sub:size", "Size").group(2).submenu(size));
+        subtitles.push(popover::Item::new("sub:place", "Position").group(2).submenu(place));
     }
     let mut other = vec![
         popover::Item::new("sub:back", format!("Skip Back: {} s", prefs.skip_back)).submenu(back),
@@ -853,9 +861,17 @@ fn settings_menu(s: &mut State, tx: &mut Tx) {
     if !audio.is_empty() { rows.push(popover::Item::new("sub:audio", "Audio").submenu(audio)); }
     if !subtitles.is_empty() { rows.push(popover::Item::new("sub:subs", "Subtitles").submenu(subtitles)); }
     rows.push(popover::Item::new("sub:other", "Other").group(1).submenu(other));
-    let menu = popover::Menu::new("Settings", 260.0,
-        popover::Anchor::Element { key: "player/settings".into(), side: Side::Top, align: Align::End }, rows).instant();
-    crate::menu::open(s, menu, crate::menu::Action::Settings, tx);
+    Some(popover::Menu::new("Settings", 260.0,
+        popover::Anchor::Element { key: "player/settings".into(), side: Side::Top, align: Align::End }, rows).instant())
+}
+
+/// Opens the player's Settings menu (with the Subtitles submenu expanded) and seeds the Labs
+/// subtitle-search sub-panel with sample results, for the headless screenshot scene.
+pub(crate) fn open_subtitle_search_scene(s: &mut State) {
+    let Some(mut menu) = settings_menu_model(s) else { return };
+    if let Some(idx) = menu.rows.iter().position(|r| r.id == "sub:subs") { menu.path.push(idx); }
+    s.menu = Some(crate::menu::Open { menu, action: crate::menu::Action::Settings });
+    crate::subtitle_search::seed_scene(s);
 }
 
 /// A settings row (`speed:1.5`, `aid:<id>`, `back:30`, …) applied to the player.

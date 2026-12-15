@@ -49,6 +49,7 @@ mod skip_segments;
 #[cfg(not(target_os = "ios"))]
 mod sleep_timer;
 mod store;
+mod subtitle_search;
 mod switch;
 mod task;
 mod toast;
@@ -345,6 +346,8 @@ pub struct State {
     pub confirm_delete: Option<card_menu::Target>,
     /// The one open in-app overlay menu (cards, downloads, player), a themed popover.
     pub menu: Option<menu::Open>,
+    /// The player's Labs subtitle-search sub-panel state.
+    pub subsearch: subtitle_search::Panel,
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
     pub dl: downloads::Downloads,
     /// Smart Downloads / Travel mode (behind the Smart Downloads lab), per profile.
@@ -446,6 +449,7 @@ impl State {
             search: rune::Latest::default().debounce(Duration::from_millis(200)),
             confirm_delete: None,
             menu: None,
+            subsearch: subtitle_search::Panel::default(),
             #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
             dl: downloads::Downloads::default(),
             #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
@@ -2561,6 +2565,14 @@ fn run_desktop() {
                         h.update(move |s, _| { playback::set_track(s, "sid", &track); playback::poke(s); });
                     });
                 }
+            }),
+            // The Labs subtitle-search sub-panel over the player's Settings › Subtitles menu, with
+            // sample provider results (run with SPLICE_LABS=all).
+            ("player-subtitle-search", |s| {
+                scene_session(s);
+                s.sync = false;
+                playback::play(s, "m13".into(), "Subtitle Test".into(), "2024".into(), 0.0);
+                crate::player_view::open_subtitle_search_scene(s);
             }),
             // Downloads SPLICE_TEST_ITEM (a movie or an episode): run with --realtime and SPLICE_DEBUG=1.
             #[cfg(not(target_arch = "wasm32"))]

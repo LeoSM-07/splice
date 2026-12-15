@@ -1033,6 +1033,7 @@ fn report(s: &mut State, path: &'static str, event: Option<&str>) {
 /// Leaves the player: reports where it stopped and refreshes resume points.
 pub fn stop(s: &mut State, tx: Option<&mut Tx>) {
     let Some(mut p) = s.playing.take() else { return };
+    crate::subtitle_search::close(s);
     crate::local_trickplay::cancel();
     crate::now_playing::closed(s);
     for u in p.sheets.drain(..) { s.forget_image(&u); }
@@ -1257,6 +1258,50 @@ pub fn set_track(s: &mut State, kind: &str, id: &str) {
         }
         if let Some(m) = &p.player { m.set(&kind, &id) }
     })
+}
+
+/// Stream request matching the current playback, plus the stream indices it already knows, for
+/// refreshing the item's streams after a Labs subtitle-search download.
+pub fn subtitle_refresh_context(s: &State) -> Option<(api::StreamOpts, Vec<i64>)> {
+    let p = s.playing.as_ref()?;
+    let pb = p.pb.as_ref()?;
+    let (audio, sub) = picks(p);
+    let opts = api::StreamOpts {
+        max_bitrate: p.quality as u64,
+        max_height: quality(p.quality).height,
+        start: 0.0,
+        audio_index: audio,
+        subtitle_index: sub,
+        source_id: Some(pb.media_source_id.clone()),
+    };
+    Some((opts, pb.streams.iter().map(|s| s.index).collect()))
+}
+
+/// Adds the newly downloaded external subtitle to the running mpv through `sub-add` with the
+/// server's delivery URL, selects it, and keeps the refreshed stream list for track mapping.
+pub fn apply_downloaded_subtitle(s: &mut State, new_pb: api::Playback, stream: api::MediaStream) -> Result<(), String> {
+    let Some(p) = s.playing.as_mut() else {
+        return Err("Playback ended before the subtitle could be added.".into());
+    };
+    if p.item_id != new_pb.item_id {
+        return Err("Playback changed before the subtitle could be added.".into());
+    }
+    let Some(url) = stream.delivery_url.clone().filter(|u| !u.is_empty()) else {
+        return Err("The server didn't offer a playable URL for the new subtitle.".into());
+    };
+    let Some(player) = &p.player else {
+        return Err("The player isn't ready for the new subtitle yet.".into());
+    };
+    if let Some(pb) = &mut p.pb {
+        pb.streams = new_pb.streams;
+        pb.default_subtitle = Some(stream.index);
+    }
+    player.command(&["sub-add", &url, "select"]);
+    p.active = Instant::now();
+    let label = stream.title.as_deref().filter(|t| !t.trim().is_empty()).map(String::from)
+        .or_else(|| stream.language.clone()).unwrap_or_else(|| "Subtitle".into());
+    p.sub_notice = Some(Notice::new(format!("Subtitles: {label}")));
+    Ok(())
 }
 
 /// "Forget settings for this show" from the player's settings menu: drops the remembered

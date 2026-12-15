@@ -14,10 +14,10 @@ use crate::State;
 const KEY: &str = "labs";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Lab { UpNext, SmartDownloads, SkipRecaps }
+pub enum Lab { UpNext, SmartDownloads, SkipRecaps, SubtitleSearch }
 
 impl Lab {
-    pub const ALL: [Lab; 3] = [Lab::UpNext, Lab::SmartDownloads, Lab::SkipRecaps];
+    pub const ALL: [Lab; 4] = [Lab::UpNext, Lab::SmartDownloads, Lab::SkipRecaps, Lab::SubtitleSearch];
 
     /// Stable persisted key.
     pub fn id(self) -> &'static str {
@@ -25,6 +25,7 @@ impl Lab {
             Lab::UpNext => "up-next",
             Lab::SmartDownloads => "smart-downloads",
             Lab::SkipRecaps => "skip-recaps-previews",
+            Lab::SubtitleSearch => "subtitle-search",
         }
     }
 
@@ -33,6 +34,7 @@ impl Lab {
             Lab::UpNext => "Up Next card",
             Lab::SmartDownloads => "Smart downloads",
             Lab::SkipRecaps => "Skip recaps and previews",
+            Lab::SubtitleSearch => "Subtitle search",
         }
     }
 
@@ -41,6 +43,7 @@ impl Lab {
             Lab::UpNext => "When an episode reaches its credits, shrink the video into a corner and show an Up next card for the next episode.",
             Lab::SmartDownloads => "Keep the next few episodes of shows you're watching downloaded and remove watched ones. Includes a travel mode that fills a size you choose.",
             Lab::SkipRecaps => "Skip “Previously on…” recaps after a three-second countdown and offer a Skip button for end-of-episode previews. Cancel once to stop auto-skipping recaps for that show.",
+            Lab::SubtitleSearch => "Search online subtitle providers from the player and add a subtitle without leaving playback.",
         }
     }
 
@@ -48,7 +51,7 @@ impl Lab {
     #[allow(dead_code)]
     pub fn hint(self) -> Option<&'static str> {
         match self {
-            Lab::UpNext | Lab::SmartDownloads | Lab::SkipRecaps => None,
+            Lab::UpNext | Lab::SmartDownloads | Lab::SkipRecaps | Lab::SubtitleSearch => None,
         }
     }
 
@@ -59,7 +62,7 @@ impl Lab {
         match self {
             Lab::UpNext => native_desktop || has_web,
             Lab::SmartDownloads => native_desktop,
-            Lab::SkipRecaps => !cfg!(target_os = "ios"),
+            Lab::SkipRecaps | Lab::SubtitleSearch => !cfg!(target_os = "ios"),
         }
     }
 
