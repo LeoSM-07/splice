@@ -284,14 +284,6 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     // should draw over it.
     crate::changelog::dialog(s, &ui, &mut layer);
     for e in layer { root = root.child(e); }
-    // Labs Picture in Picture: the 1×1 native host that keeps the AVSampleBufferDisplayLayer
-    // in the window hierarchy, mounted while something is playing (even in PiP, when the
-    // player screen above is hidden and the library is interactive). Kept last so no overlay
-    // occludes the host.
-    #[cfg(target_os = "macos")]
-    if crate::labs::enabled(s, crate::labs::Lab::PictureInPicture) {
-        root = root.child(crate::pip::host_el());
-    }
     root
 }
 
