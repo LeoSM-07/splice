@@ -890,15 +890,20 @@ fn palette(s: &State, ui: &Ui) -> El {
     // The card is a modal dialog anchored at the top: it traps Tab, makes the page under it
     // inert to keyboard and assistive technology, and a press outside or Escape goes back a
     // palette level (closing the root); closing hands focus back to where it was.
+    // The scrim is a separate leaf: keeping the scale/fade transition off the full-window root
+    // means opening the palette isolates only the card-sized layer, not the whole window.
+    let scrim = el().key("palette/scrim").role("presentation").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .fill(Color::srgb(0).alpha(if ui.dark { 0.35 } else { 0.12 }))
+        .transition(Transition::opacity().springs(springs()));
     let card = col().key("palette/card").role("dialog").label(if dev { "Developer Tools" } else { "Search" })
         .modal_tx(true, |s: &mut State, tx: &mut Tx| crate::palette_back(s, tx))
         .w(560.0).radius(14.0).fill(t.card).border(1.0, t.card_border)
         .shadow(18.0, 48.0, t.shadow).clip_rounded(14.0)
+        .transition(pop_transition(ui))
         .child(head)
         .child(col().w_full().px(6.0).max_h(ui.h * 0.6).scroll(ScrollSpec::default()).child(rows));
     el().key("palette").role("presentation").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .fill(Color::srgb(0).alpha(if ui.dark { 0.35 } else { 0.12 }))
-        .transition(pop_transition(ui))
+        .child(scrim)
         // Top-aligned, so the card is as tall as its rows and grows and shrinks with them.
         .child(row().w_full().pt(BAR_H + 30.0).justify_center().items_start().child(card))
 }
