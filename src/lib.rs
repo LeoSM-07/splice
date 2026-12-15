@@ -55,6 +55,7 @@ mod skip_segments;
 #[cfg(not(target_os = "ios"))]
 mod sleep_timer;
 mod store;
+mod subtitle_search;
 mod switch;
 mod task;
 mod toast;
@@ -351,6 +352,8 @@ pub struct State {
     pub confirm_delete: Option<card_menu::Target>,
     /// The one open in-app overlay menu (cards, downloads, player), a themed popover.
     pub menu: Option<menu::Open>,
+    /// The player's Labs subtitle-search sub-panel state.
+    pub subsearch: subtitle_search::Panel,
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
     pub dl: downloads::Downloads,
     /// Smart Downloads / Travel mode (behind the Smart Downloads lab), per profile.
@@ -461,6 +464,7 @@ impl State {
             search: rune::Latest::default().debounce(Duration::from_millis(200)),
             confirm_delete: None,
             menu: None,
+            subsearch: subtitle_search::Panel::default(),
             #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
             dl: downloads::Downloads::default(),
             #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
@@ -1156,7 +1160,10 @@ pub fn open_from(s: &mut State, it: &Item, from: Option<CardSource>, mut tx: Opt
     load_similar(s, false);
     // Keyboard focus moves with the page: the detail sheet itself takes focus (announcing its
     // title), and Tab then reaches its actions and episodes in order.
-    if let Some(tx) = tx { tx.focus_when_shown(format!("detail/{id}"), true); }
+    if let Some(tx) = tx {
+        let ring = tx.focus_visible();
+        tx.focus_when_shown(format!("detail/{id}"), ring);
+    }
     let fetch = id.clone();
     s.revalidate(key, false, move |ss| api::info(ss, &fetch), move |s, r| {
         if let Ok(i) = &r { s.infos.insert(id.clone(), i.clone()); want_hero(s, i); }
@@ -2350,7 +2357,8 @@ fn on_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
         Some(ScreenBack::Settings) => {
             settings::close(s);
             tx.animated();
-            tx.focus_when_shown("titlebar/account", true);
+            let ring = tx.focus_visible();
+            tx.focus_when_shown("titlebar/account", ring);
             return true;
         }
         // Escape leaves a detail page, as the titlebar's Back does (Settings owns it above, and
@@ -2597,6 +2605,14 @@ fn run_desktop() {
                     });
                 }
             }),
+            // The Labs subtitle-search sub-panel over the player's Settings › Subtitles menu, with
+            // sample provider results (run with SPLICE_LABS=all).
+            ("player-subtitle-search", |s| {
+                scene_session(s);
+                s.sync = false;
+                playback::play(s, "m13".into(), "Subtitle Test".into(), "2024".into(), 0.0);
+                crate::player_view::open_subtitle_search_scene(s);
+            }),
             // Downloads SPLICE_TEST_ITEM (a movie or an episode): run with --realtime and SPLICE_DEBUG=1.
             #[cfg(not(target_arch = "wasm32"))]
             ("download", |s| {
@@ -2643,6 +2659,36 @@ fn run_desktop() {
                     }
                 }
                 s.tab = Tab::Downloads;
+            }),
+            // The Downloads page with the Smart Downloads settings popover open.
+            #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+            ("smart-downloads-popover", |s| {
+                scene_session(s);
+                s.sync = true;
+                if let Some(session) = s.session.clone() {
+                    crate::smart_downloads::set_show(s, "s1", "Severance", true);
+                    if let Ok(info) = api::info(&session, "m1") {
+                        downloads::add(s, vec![downloads::movie(&info)]);
+                    }
+                }
+                for e in &mut s.dl.entries {
+                    if e.status != downloads::Status::Done {
+                        e.status = downloads::Status::Done;
+                        let mb = if e.smart { 734_003_200 } else { 1_468_006_400 };
+                        e.total = mb;
+                        e.done = mb;
+                    }
+                }
+                s.tab = Tab::Downloads;
+                s.smart.panel_open = true;
+            }),
+            // The "Download for a trip…" options sheet, before planning.
+            #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+            ("travel-config", |s| {
+                scene_session(s);
+                s.sync = true;
+                open_tab(s, Tab::Downloads);
+                crate::smart_downloads::open_travel(s);
             }),
             // The travel-mode plan dialog, computed against the test server.
             #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]

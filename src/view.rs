@@ -236,9 +236,15 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     // The library filter bar's popover (scrim + anchored panel), built on the shared popover
     // surface like the menus below it.
     layer.extend(crate::filters::overlay(s, &ui));
+    // The Downloads page's Smart Downloads settings popover.
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+    crate::smart_downloads::overlay(s, &ui, &mut layer);
     // Every context menu (cards, downloads, the player's) is one in-app popover, not a native
     // one: its scrim and surface sit above the page, below any confirmation it asks for.
     crate::menu::render(s, &ui, &mut layer);
+    // The Labs subtitle-search sub-panel nests beside the player's Subtitles submenu.
+    #[cfg(not(target_os = "ios"))]
+    layer.extend(crate::subtitle_search::overlay(s, &ui));
     // The server picker on "Who's watching?" (the Servers page itself is a screen, not a layer).
     layer.extend(crate::servers::menu(s, &ui));
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
@@ -517,7 +523,8 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
         Some(crate::view::titlebar_back(ui, |s: &mut State, tx: &mut Tx| {
             crate::settings::close(s);
             tx.animated();
-            tx.focus_when_shown("titlebar/account", true);
+            let ring = tx.focus_visible();
+            tx.focus_when_shown("titlebar/account", ring);
         }))
     } else if s.detail.is_some() {
         Some(crate::view::titlebar_back(ui, |s: &mut State, _: &mut Tx| crate::close_detail(s)))
