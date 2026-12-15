@@ -382,6 +382,33 @@ pub fn info(s: &Session, id: &str) -> Result<Info, String> {
     })
 }
 
+/// A resolved display name and Jellyfin type for one item, for the saved-shows list.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ItemName {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+}
+
+/// Resolves names and types for a batch of item ids with one `/Items?Ids=…` request.
+pub fn item_names(s: &Session, ids: &[String]) -> Result<Vec<ItemName>, String> {
+    let mut out = Vec::new();
+    for chunk in ids.chunks(80) {
+        let joined = chunk.join(",");
+        let v = get(s, &format!("/Items?userId={}&Ids={}&Recursive=true&EnableImages=false&EnableUserData=false", s.user_id, joined))?;
+        for item in v.get("Items").and_then(|x| x.as_array()).into_iter().flatten() {
+            let id = item["Id"].as_str().unwrap_or_default();
+            if id.is_empty() { continue; }
+            out.push(ItemName {
+                id: id.to_string(),
+                name: item["Name"].as_str().unwrap_or_default().to_string(),
+                kind: item["Type"].as_str().unwrap_or_default().to_string(),
+            });
+        }
+    }
+    Ok(out)
+}
+
 /// "More Like This" for a movie or series, as portrait cards on the detail page.
 pub fn similar(s: &Session, id: &str) -> Result<Vec<Item>, String> {
     let v = get(s, &format!("/Items/{id}/Similar?userId={}&Limit=24&{FIELDS}", s.user_id))?;
