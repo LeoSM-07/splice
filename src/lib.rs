@@ -855,6 +855,9 @@ pub(crate) fn clear(s: &mut State) {
     s.account = None;
     s.adding_back = None;
     s.settings.notices = false;
+    s.settings.saved_open = false;
+    s.settings.confirm_forget_all = false;
+    s.settings.saved_names_loading = false;
     s.servers.menu = None;
     s.servers.add_open = false;
     s.servers.confirm_remove = None;
@@ -2641,6 +2644,36 @@ fn run_desktop() {
             ("settings-labs", |s| {
                 scene_session(s);
                 settings::open_at(s, settings::Section::Labs);
+            }),
+            ("settings-profile", |s| {
+                scene_session(s);
+                settings::open_at(s, settings::Section::Profile);
+            }),
+            ("settings-playback", |s| {
+                scene_session(s);
+                settings::open_at(s, settings::Section::Playback);
+                settings::seed_playback_demo(s);
+            }),
+            ("settings-playback-warnings", |s| {
+                scene_session(s);
+                settings::open_at(s, settings::Section::Playback);
+                settings::seed_playback_warnings(s);
+            }),
+            ("settings-subtitles", |s| {
+                scene_session(s);
+                settings::open_at(s, settings::Section::SubtitlesAudio);
+            }),
+            ("settings-downloads", |s| {
+                scene_session(s);
+                settings::open_at(s, settings::Section::Downloads);
+            }),
+            ("settings-storage", |s| {
+                scene_session(s);
+                settings::open_at(s, settings::Section::Storage);
+            }),
+            ("settings-updates", |s| {
+                scene_session(s);
+                settings::open_at(s, settings::Section::Updates);
             }),
             ("settings-notices", |s| {
                 scene_session(s);

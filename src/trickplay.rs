@@ -113,6 +113,19 @@ pub fn parse_chapters(v: &Value) -> Vec<Chapter> {
     }).collect()
 }
 
+
+/// Whether scrub previews are enabled (desktop/web preference; never on iOS).
+#[cfg(not(target_os = "ios"))]
+pub fn previews_enabled(_s: &crate::State) -> bool { crate::playback::prefs().show_scrub_previews() }
+#[cfg(target_os = "ios")]
+pub fn previews_enabled(_s: &crate::State) -> bool { false }
+
+/// Whether chapter marks and the chapters list are enabled.
+#[cfg(not(target_os = "ios"))]
+pub fn chapters_enabled(_s: &crate::State) -> bool { crate::playback::prefs().show_chapter_marks() }
+#[cfg(target_os = "ios")]
+pub fn chapters_enabled(_s: &crate::State) -> bool { false }
+
 /// Shown when the server has no trickplay data for an item (or no library has extraction on),
 /// so the person knows to turn it on in Jellyfin rather than blame the lab.
 pub const NO_TRICKPLAY_HINT: &str = "Trickplay isn't enabled on your Jellyfin server. Turn on trickplay image extraction for a library, then run Generate Trickplay Images in Scheduled Tasks.";
@@ -135,7 +148,7 @@ pub fn refresh_server_hint(s: &mut crate::State) {
         s.settings.trickplay_hint = c.trickplay_missing;
         return;
     }
-    let Some(h) = s.handle.clone() else {
+    let Some(h) = s.handle.clone().filter(|_| !s.sync) else {
         let missing = crate::api::get(&session, "/Library/VirtualFolders").ok()
             .and_then(|v| parse_library_trickplay(&v)).map(|on| !on);
         let entry = s.settings.hints.entry(key).or_default();
@@ -234,9 +247,8 @@ mod ui {
     fn white(a: f32) -> Color { Color::srgb(0xffffff).alpha(a) }
     fn black(a: f32) -> Color { Color::srgb(0x000000).alpha(a) }
 
-    fn on(s: &State) -> bool {
-        crate::labs::enabled(s, crate::labs::Lab::Trickplay)
-    }
+    fn previews_on(_s: &State) -> bool { crate::playback::prefs().show_scrub_previews() }
+    fn chapters_on(_s: &State) -> bool { crate::playback::prefs().show_chapter_marks() }
 
     fn round(key: &str, glyph: &'static Icon, label: &str, size: f32) -> rune::El {
         row().key(key).role("button").label(label).help(label).help_above().focusable(true).w(40.0).h(40.0).center()
@@ -271,7 +283,7 @@ mod ui {
     /// Asks for the sheet under `secs` and prefetches the next one; keeps the most recently used
     /// sheets decoded in memory and the image pool caches their bytes on disk.
     pub fn want_sheet(s: &mut State, secs: f64) {
-        if !on(s) { return; }
+        if !previews_on(s) { return; }
         let Some((current, next)) = s.playing.as_ref().and_then(|p| sheet_urls(s, p, secs)) else { return };
         let mut order = vec![current];
         if let Some(n) = next { order.push(n); }
@@ -304,7 +316,7 @@ mod ui {
 
     /// Prefetches the chapter thumbnails (and keeps them for the tooltip fallback and the list).
     pub fn want_chapters(s: &mut State) {
-        if !on(s) { return; }
+        if !(previews_on(s) || chapters_on(s)) { return; }
         let Some(session) = s.session.clone() else { return };
         let Some(p) = s.playing.as_ref() else { return };
         let Some(meta) = p.meta.as_ref() else { return };
@@ -320,7 +332,7 @@ mod ui {
 
     /// Where the chapter keys jump from the playing position.
     pub fn step_chapter(s: &mut State, forward: bool) -> bool {
-        if !on(s) { return false; }
+        if !chapters_on(s) { return false; }
         let Some(p) = s.playing.as_ref() else { return false };
         let Some(meta) = p.meta.as_ref() else { return false };
         let Some(at) = chapter_target(&meta.chapters, p.position(), forward) else { return false };
@@ -329,7 +341,7 @@ mod ui {
     }
 
     pub fn has_chapters(s: &State) -> bool {
-        on(s) && s.playing.as_ref().and_then(|p| p.meta.as_ref()).is_some_and(|m| !m.chapters.is_empty())
+        chapters_on(s) && s.playing.as_ref().and_then(|p| p.meta.as_ref()).is_some_and(|m| !m.chapters.is_empty())
     }
 
     /// Chapter mark positions (0..1 along the seek bar), excluding the start.
@@ -371,7 +383,7 @@ mod ui {
     /// name underneath.
     pub fn scrub_tip(s: &State, p: &Playing, x: f32, w: f32) -> rune::El {
         let secs = (x / w.max(1.0)).clamp(0.0, 1.0) as f64 * p.snap.duration;
-        let enabled = on(s);
+        let enabled = previews_on(s);
         let tw = 176.0;
         let mut tip = rune::col().items_center().gap(6.0);
         let mut width = 120.0;

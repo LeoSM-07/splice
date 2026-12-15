@@ -64,6 +64,13 @@ pub struct Pref {
     pub subtitle: Option<SubPref>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speed: Option<f64>,
+    /// The show's (or movie's) title for the Settings list; older entries resolve it from the
+    /// server and fall back to a generic label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Whether the entry is a "show" or a "movie", for the Settings list and its fallback label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
 }
 
 impl Pref {
@@ -373,6 +380,117 @@ fn profile_key(session: &ApiSession) -> String {
     format!("{}|{}", session.server.trim_end_matches('/'), session.user_id)
 }
 
+/// A remembered show or movie, for the Per-show choices list in Settings.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Remembered {
+    pub key: String,
+    pub title: String,
+    pub summary: String,
+    /// Whether this entry already has a stored display name.
+    pub named: bool,
+}
+
+fn fallback_title(pref: &Pref) -> String {
+    if pref.kind.as_deref() == Some("movie") { "Unknown movie".into() } else { "Unknown show".into() }
+}
+
+/// Every remembered choice for the signed-in profile, sorted by title. Entries without a stored
+/// title show a generic fallback rather than their raw Jellyfin id.
+pub fn list(session: &ApiSession) -> Vec<Remembered> {
+    let profile = profile_key(session);
+    with_db(|st| {
+        let Some(map) = st.db.profiles.get(&profile) else { return Vec::new() };
+        let mut out: Vec<Remembered> = map.iter().filter_map(|(key, pref)| {
+            let summary = summary(pref);
+            if summary.is_empty() { return None; }
+            let stored = pref.title.clone().filter(|t| !t.trim().is_empty());
+            let named = stored.is_some();
+            let title = stored.unwrap_or_else(|| fallback_title(pref));
+            Some(Remembered { key: key.clone(), title, summary, named })
+        }).collect();
+        out.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()).then_with(|| a.key.cmp(&b.key)));
+        out
+    })
+}
+
+/// Keys of remembered entries that still have no display name, sorted.
+pub fn missing_names(session: &ApiSession) -> Vec<String> {
+    let profile = profile_key(session);
+    with_db(|st| {
+        let Some(map) = st.db.profiles.get(&profile) else { return Vec::new() };
+        let mut out: Vec<String> = map.iter().filter_map(|(key, pref)| {
+            let summary = summary(pref);
+            let named = pref.title.as_deref().is_some_and(|t| !t.trim().is_empty());
+            if summary.is_empty() || named { None } else { Some(key.clone()) }
+        }).collect();
+        out.sort();
+        out
+    })
+}
+
+/// Stores resolved display names and kinds for remembered entries that lacked them, writing the
+/// prefs file back so the resolution is cached for offline launches too.
+pub fn set_titles(session: &ApiSession, names: &[(String, String, String)]) -> bool {
+    let profile = profile_key(session);
+    let (changed, rev) = with_db(|st| {
+        let mut changed = false;
+        let mut rev = st.rev;
+        if let Some(map) = st.db.profiles.get_mut(&profile) {
+            for (key, name, kind) in names {
+                let name = name.trim();
+                if name.is_empty() { continue; }
+                let Some(pref) = map.get_mut(key) else { continue };
+                let mut touched = false;
+                if pref.title.as_deref().map_or(true, |t| t.trim().is_empty()) {
+                    pref.title = Some(name.to_string());
+                    touched = true;
+                }
+                if pref.kind.is_none() {
+                    pref.kind = Some(if kind == "Movie" { "movie" } else { "show" }.into());
+                    touched = true;
+                }
+                changed |= touched;
+            }
+            if changed {
+                st.rev += 1;
+                rev = st.rev;
+            }
+        }
+        (changed, rev)
+    });
+    if changed { schedule_save(rev); }
+    changed
+}
+
+/// Forgets one remembered show or movie for the signed-in profile.
+pub fn forget(session: &ApiSession, key: &str) -> bool {
+    remove_pref(&profile_key(session), key)
+}
+
+/// Forgets every remembered show or movie for the signed-in profile.
+pub fn forget_all(session: &ApiSession) -> bool {
+    let profile = profile_key(session);
+    let (existed, rev) = with_db(|st| {
+        let existed = st.db.profiles.remove(&profile).is_some();
+        if existed { st.rev += 1; }
+        (existed, st.rev)
+    });
+    if existed { schedule_save(rev); }
+    existed
+}
+
+/// Whether per-show choices are enabled, read from `player.json` for editions that don't keep
+/// the desktop/web preference cache in memory (iOS). Falls back to the old lab flag.
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+pub fn remembered_choices_from_disk() -> bool {
+    #[derive(Deserialize)]
+    struct Saved { remember_choices: Option<bool> }
+    crate::store::read("player.json")
+        .and_then(|b| serde_json::from_slice::<Saved>(&b).ok())
+        .and_then(|s| s.remember_choices)
+        .unwrap_or_else(|| crate::labs::legacy_on("series-choices"))
+}
+
 fn load_pref(profile: &str, key: &str) -> Option<Pref> {
     with_db(|st| st.db.profiles.get(profile)?.get(key).cloned())
 }
@@ -434,6 +552,10 @@ pub struct Session {
     enabled: bool,
     profile: String,
     item_id: String,
+    /// The show's (or movie's) title, stored with a remembered choice for the Settings list.
+    title: String,
+    /// Whether this playback remembers into a show or a movie bucket ("show"/"movie").
+    kind: Option<String>,
     resolved: bool,
     series_id: Option<String>,
     key: Option<String>,
@@ -443,9 +565,10 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn new(enabled: bool, session: &ApiSession, item_id: &str) -> Self {
+    pub fn new(enabled: bool, session: &ApiSession, item_id: &str, title: &str) -> Self {
         Session {
             enabled, profile: profile_key(session), item_id: item_id.to_string(),
+            title: title.to_string(), kind: None,
             resolved: false, series_id: None, key: None, pref: None,
             tracks_applied: false, speed_applied: false,
         }
@@ -461,6 +584,7 @@ impl Session {
     pub fn resolve(&mut self, series_id: Option<String>) -> bool {
         if !self.enabled || self.resolved { return self.pref.is_some(); }
         self.resolved = true;
+        self.kind = Some(if series_id.is_some() { "show" } else { "movie" }.into());
         self.series_id = series_id;
         let key = self.series_id.clone().unwrap_or_else(|| self.item_id.clone());
         self.key = Some(key.clone());
@@ -520,6 +644,9 @@ impl Session {
         let Some(key) = self.key.clone() else { return };
         let mut pref = self.pref.clone().unwrap_or_default();
         f(&mut pref);
+        let title = self.title.trim();
+        if !title.is_empty() { pref.title = Some(title.to_string()); }
+        if let Some(kind) = &self.kind { pref.kind = Some(kind.clone()); }
         if pref.has_any() {
             store_pref(&self.profile, &key, pref.clone());
             if std::env::var_os("SPLICE_DEBUG").is_some() {
@@ -568,6 +695,7 @@ mod tests {
             index, kind: kind.into(), language: Some(lang.into()), title: Some(title.into()),
             codec: Some("srt".into()), text: true, delivery: None, forced: false, hearing_impaired: false,
             width: None, height: None, channels: None, profile: None, video_range: None, delivery_url: None,
+            dv_profile: None, dv_level: None, hdr10_plus: false, color_transfer: None,
         }
     }
 
@@ -630,6 +758,7 @@ mod tests {
             audio: Some(AudioPref { lang: Some("en".into()), title: None }),
             subtitle: Some(SubPref::Off),
             speed: Some(1.25),
+            ..Default::default()
         };
         assert_eq!(summary(&pref), "English · Subtitles off · 1.25×");
     }

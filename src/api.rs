@@ -382,6 +382,33 @@ pub fn info(s: &Session, id: &str) -> Result<Info, String> {
     })
 }
 
+/// A resolved display name and Jellyfin type for one item, for the saved-shows list.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ItemName {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+}
+
+/// Resolves names and types for a batch of item ids with one `/Items?Ids=…` request.
+pub fn item_names(s: &Session, ids: &[String]) -> Result<Vec<ItemName>, String> {
+    let mut out = Vec::new();
+    for chunk in ids.chunks(80) {
+        let joined = chunk.join(",");
+        let v = get(s, &format!("/Items?userId={}&Ids={}&Recursive=true&EnableImages=false&EnableUserData=false", s.user_id, joined))?;
+        for item in v.get("Items").and_then(|x| x.as_array()).into_iter().flatten() {
+            let id = item["Id"].as_str().unwrap_or_default();
+            if id.is_empty() { continue; }
+            out.push(ItemName {
+                id: id.to_string(),
+                name: item["Name"].as_str().unwrap_or_default().to_string(),
+                kind: item["Type"].as_str().unwrap_or_default().to_string(),
+            });
+        }
+    }
+    Ok(out)
+}
+
 /// "More Like This" for a movie or series, as portrait cards on the detail page.
 pub fn similar(s: &Session, id: &str) -> Result<Vec<Item>, String> {
     let v = get(s, &format!("/Items/{id}/Similar?userId={}&Limit=24&{FIELDS}", s.user_id))?;
@@ -685,6 +712,13 @@ pub struct MediaStream {
     pub channels: Option<u32>,
     pub profile: Option<String>,
     pub video_range: Option<String>,
+    /// Dolby Vision profile/level (`DvProfile`, `DvLevel`).
+    pub dv_profile: Option<u32>,
+    pub dv_level: Option<u32>,
+    /// `Hdr10PlusPresentFlag` from Jellyfin's stream metadata.
+    pub hdr10_plus: bool,
+    /// `ColorTransfer`, e.g. "smpte2084" (PQ) or "arib-std-b67" (HLG).
+    pub color_transfer: Option<String>,
     /// A text subtitle (mpv's own tracks, and the ones the server can burn in).
     pub text: bool,
     /// A forced subtitle stream (`IsForced`).
@@ -1041,6 +1075,7 @@ fn playback_info(s: &Session, item: &str, o: &StreamOpts, profile: Value) -> Res
     let source = &v["MediaSources"][0];
     let ms = source["Id"].as_str().ok_or("This item has nothing to play.")?.to_string();
     let session = v["PlaySessionId"].as_str().unwrap_or_default().to_string();
+    let small_u32 = |x: &Value, k: &str| x[k].as_u64().or_else(|| x[k].as_str().and_then(|s| s.parse().ok())).map(|v| v as u32);
     let streams: Vec<MediaStream> = source["MediaStreams"].as_array().cloned().unwrap_or_default().iter().filter_map(|x| Some(MediaStream {
         index: x["Index"].as_i64()?,
         kind: x["Type"].as_str().unwrap_or_default().to_string(),
@@ -1052,6 +1087,10 @@ fn playback_info(s: &Session, item: &str, o: &StreamOpts, profile: Value) -> Res
         channels: x["Channels"].as_u64().map(|v| v as u32),
         profile: x["Profile"].as_str().filter(|p| !p.is_empty()).map(String::from),
         video_range: x["VideoRangeType"].as_str().or_else(|| x["VideoRange"].as_str()).filter(|r| !r.is_empty()).map(String::from),
+        dv_profile: small_u32(x, "DvProfile"),
+        dv_level: small_u32(x, "DvLevel"),
+        hdr10_plus: x["Hdr10PlusPresentFlag"].as_bool().unwrap_or(false),
+        color_transfer: x["ColorTransfer"].as_str().filter(|t| !t.is_empty()).map(String::from),
         text: x["IsTextSubtitleStream"].as_bool().unwrap_or(false),
         forced: x["IsForced"].as_bool().unwrap_or(false),
         hearing_impaired: x["IsHearingImpaired"].as_bool().unwrap_or(false),
