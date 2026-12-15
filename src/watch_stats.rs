@@ -1092,7 +1092,7 @@ fn card_border(ui: &Ui) -> Color {
 }
 
 fn divider(ui: &Ui) -> Color {
-    if is_dark(ui) { Color::srgb(0x3c3c3c) } else { ui.t.separator }
+    if is_dark(ui) { Color::srgb(0x2e2e2e) } else { ui.t.separator }
 }
 
 fn card(ui: &Ui, children: Vec<El>) -> El {
