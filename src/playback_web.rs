@@ -409,7 +409,7 @@ fn start(
     let seeded = seed.is_some();
     let skip = seed.map(seg::Skip::seeded).unwrap_or_default();
     let choices = crate::labs::enabled(s, crate::labs::Lab::SeriesChoices);
-    let prefs = crate::series_prefs::Session::new(choices, &session, &item_id, &title);
+    let prefs = crate::series_prefs::Session::new(choices, &session, &item_id);
     s.playing = Some(Playing {
         instance, item_id: item_id.clone(), title, subtitle, resume, surface: NativeSurface::new(), player: None,
         pb: None, snap: Snapshot { paused: false, speed: 1.0, volume: gp.volume, muted: gp.muted, ..Default::default() },
@@ -569,12 +569,6 @@ fn pref_selection(p: &mut Playing, pb: &Playback) -> Option<(Option<i64>, Option
             p.item_id, want_audio, want_sub, server_audio, server_sub);
     }
     p.prefs.mark_tracks();
-    p.prefs.maybe_pill(applied);
-    if let Some(pill) = p.prefs.pill()
-        && api::env_os("SPLICE_DEBUG").is_some()
-    {
-        eprintln!("splice: pill {pill}");
-    }
     if need_audio_restart || need_sub_restart {
         let new_audio = if need_audio_restart { want_audio } else { current_audio };
         let new_sub = if need_sub_restart { want_sub } else { p.sub };
@@ -593,12 +587,6 @@ fn apply_speed_pref(p: &mut Playing) {
     p.snap.speed = v;
     if api::env_os("SPLICE_DEBUG").is_some() { eprintln!("splice: applied remembered speed {v}"); }
     p.prefs.mark_speed();
-    p.prefs.maybe_pill(true);
-    if let Some(pill) = p.prefs.pill()
-        && api::env_os("SPLICE_DEBUG").is_some()
-    {
-        eprintln!("splice: pill {pill}");
-    }
 }
 
 /// Runs after `meta` resolves the series id for a playback that is already running: applies the
@@ -1238,7 +1226,6 @@ pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
     let now = Instant::now();
     if let Some(p) = s.playing.as_mut() {
         apply_audio_modes(p, lab);
-        changed |= p.prefs.tick(tx);
         let (speed_left, speed_retired) = pstate::tick_notice(&mut p.speed_notice, pstate::SPEED_NOTICE, now);
         if speed_retired { changed = true; } else if let Some(d) = speed_left { tx.wake_after_key(SPEED_WAKE, d); }
         let (sub_left, sub_retired) = pstate::tick_notice(&mut p.sub_notice, pstate::SUB_NOTICE, now);

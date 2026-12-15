@@ -114,7 +114,7 @@ fn start(
     if debug() { eprintln!("splice: play {item_id} from {resume:.1}s"); }
     let seeded = seed.is_some();
     let skip = seed.map(seg::Skip::seeded).unwrap_or_default();
-    let prefs = crate::series_prefs::Session::new(choices, &session, &item_id, &title);
+    let prefs = crate::series_prefs::Session::new(choices, &session, &item_id);
     CURRENT.with(|c| *c.borrow_mut() = Some(Active {
         instance, item_id: item_id.clone(), title, subtitle, resume, session: session.clone(), handle,
         pb: None, snap: Snap::default(), begun: false, started: false,
@@ -267,14 +267,12 @@ fn pick_tracks(p: &mut Active, pb: &Playback) {
     let stream = |i: Option<i64>| i.and_then(|i| pb.streams.iter().find(|s| s.index == i));
     let remember = p.prefs.enabled() && p.prefs.is_resolved();
     let pref = p.prefs.pref_snapshot().cloned().unwrap_or_default();
-    let mut applied = false;
     let mut audio_done = false;
     if remember && let Some(ap) = &pref.audio {
         if let Some(i) = crate::series_prefs::pick_audio_stream(&pb.streams, ap) {
             if let Some(a) = stream(Some(i)) {
                 let ok = player::select(player::Media::Audio, a.language.as_deref(), a.title.as_deref());
                 if debug() { eprintln!("splice: audio (remembered) {:?} {:?}: {ok}", a.language, a.title); }
-                applied |= ok;
                 audio_done = ok;
             }
         }
@@ -290,7 +288,6 @@ fn pick_tracks(p: &mut Active, pb: &Playback) {
             crate::series_prefs::SubPick::Off => {
                 let ok = player::deselect(player::Media::Subtitles);
                 if debug() { eprintln!("splice: subtitles off: {ok}"); }
-                applied |= ok;
                 sub_done = true;
             }
             crate::series_prefs::SubPick::Track(i) => {
@@ -299,7 +296,6 @@ fn pick_tracks(p: &mut Active, pb: &Playback) {
                 {
                     let ok = player::select(player::Media::Subtitles, s.language.as_deref(), s.title.as_deref());
                     if debug() { eprintln!("splice: subtitles (remembered) {:?} {:?}: {ok}", s.language, s.title); }
-                    applied |= ok;
                     sub_done = ok;
                 }
             }
@@ -314,7 +310,6 @@ fn pick_tracks(p: &mut Active, pb: &Playback) {
     }
     if remember && p.prefs.needs_tracks() {
         p.prefs.mark_tracks();
-        p.prefs.maybe_pill(applied);
     }
 }
 

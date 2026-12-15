@@ -333,7 +333,7 @@ fn start(
     let seeded = seed.is_some();
     let skip = seed.map(seg::Skip::seeded).unwrap_or_default();
     let choices = crate::labs::enabled(s, crate::labs::Lab::SeriesChoices);
-    let prefs = crate::series_prefs::Session::new(choices, &session, &item_id, &title);
+    let prefs = crate::series_prefs::Session::new(choices, &session, &item_id);
     s.playing = Some(Playing {
         instance, item_id: item_id.clone(), title, subtitle, resume, surface, player: None, pb: None,
         snap: Snapshot { paused: false, speed: 1.0, volume: gp.volume, muted: gp.muted, ..Default::default() },
@@ -411,7 +411,6 @@ pub fn set_quality(s: &mut State, bits: u32) {
 /// and picks a track by language/flags/title, never by stream index.
 fn apply_show_prefs(p: &mut Playing) {
     if p.player.is_none() { return; }
-    let pill_before = p.prefs.pill().is_some();
     if p.prefs.needs_speed()
         && let Some(v) = p.prefs.pref_snapshot().and_then(|pr| pr.speed)
     {
@@ -419,42 +418,30 @@ fn apply_show_prefs(p: &mut Playing) {
         if let Some(m) = &p.player { m.set("speed", &format!("{v}")); }
         if api::env_os("SPLICE_DEBUG").is_some() { eprintln!("splice: applied remembered speed {v}"); }
         p.prefs.mark_speed();
-        p.prefs.maybe_pill(true);
     }
     if p.prefs.needs_tracks() && p.snap.loaded && !p.snap.tracks.is_empty()
         && let Some(pref) = p.prefs.pref_snapshot().cloned()
     {
-        let mut applied = false;
         if let Some(ap) = &pref.audio
             && let Some(id) = crate::series_prefs::pick_audio(&p.snap.tracks, ap)
         {
             if let Some(m) = &p.player { m.set("aid", &id.to_string()); }
             if api::env_os("SPLICE_DEBUG").is_some() { eprintln!("splice: applied remembered audio track {id}"); }
-            applied = true;
         }
         if let Some(sp) = &pref.subtitle {
             match crate::series_prefs::pick_sub(&p.snap.tracks, sp) {
                 crate::series_prefs::SubPick::Off => {
                     if let Some(m) = &p.player { m.set("sid", "no"); }
                     if api::env_os("SPLICE_DEBUG").is_some() { eprintln!("splice: applied remembered subtitles off"); }
-                    applied = true;
                 }
                 crate::series_prefs::SubPick::Track(id) => {
                     if let Some(m) = &p.player { m.set("sid", &id.to_string()); }
                     if api::env_os("SPLICE_DEBUG").is_some() { eprintln!("splice: applied remembered subtitle track {id}"); }
-                    applied = true;
                 }
                 crate::series_prefs::SubPick::Unmatched => {}
             }
         }
         p.prefs.mark_tracks();
-        p.prefs.maybe_pill(applied);
-    }
-    if !pill_before
-        && let Some(pill) = p.prefs.pill()
-        && api::env_os("SPLICE_DEBUG").is_some()
-    {
-        eprintln!("splice: pill {pill}");
     }
 }
 
@@ -1376,7 +1363,6 @@ pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
     let mut poll_now = false;
     if let Some(p) = s.playing.as_mut() {
         apply_audio_modes(p, &prefs(), audio_lab);
-        changed |= p.prefs.tick(tx);
         let (speed_left, speed_retired) = pstate::tick_notice(&mut p.speed_notice, pstate::SPEED_NOTICE, now);
         if speed_retired { changed = true; } else if let Some(d) = speed_left { tx.wake_after_key(SPEED_WAKE, d); }
         let (sub_left, sub_retired) = pstate::tick_notice(&mut p.sub_notice, pstate::SUB_NOTICE, now);
