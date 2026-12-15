@@ -24,7 +24,7 @@ pub fn switch(
         .border(1.0, if on { Color::TRANSPARENT } else { t.card_border })
         .cursor(rune::Cursor::Pointer)
         // The knob glides on a short, bounce-free spring; a toggle never moves anything else.
-        .motion(Spring::new(0.16, 0.0))
+        .motion(if ui.reduced { Spring::NONE } else { Spring::new(0.16, 0.0) })
         .on_press(move |s: &mut State, tx: &mut Tx| {
             press(s, !on);
             tx.animated();

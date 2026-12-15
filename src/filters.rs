@@ -1128,7 +1128,7 @@ fn filter_chip(ui: &Ui, lib: &Library, lf: &LibraryFilters, panel: Panel) -> El 
         .on_press(move |s: &mut State, tx: &mut Tx| open_panel(s, tx, lib_open.clone(), panel));
     let mut outer = row().key(format!("filters/chip/{}/box", panel.id())).h(30.0).radius(15.0).items_center()
         .fill(bg).hover_fill(if active { t.text.alpha(0.9) } else { t.hover })
-        .motion(Spring::new(0.18, 0.0))
+        .motion(if ui.reduced { Spring::NONE } else { Spring::new(0.18, 0.0) })
         .child(trigger);
     if active {
         let clear_label = format!("Clear {} filter", panel.title());
@@ -1160,7 +1160,7 @@ fn favorites_chip(ui: &Ui, lib: &Library, lf: &LibraryFilters) -> El {
         });
     let mut outer = row().key("filters/chip/favorites/box").h(30.0).radius(15.0).items_center()
         .fill(bg).hover_fill(if active { t.text.alpha(0.9) } else { t.hover })
-        .motion(Spring::new(0.18, 0.0))
+        .motion(if ui.reduced { Spring::NONE } else { Spring::new(0.18, 0.0) })
         .child(trigger);
     if active {
         outer = outer.child(el().key("filter/clear/favorites").role("button").label("Clear favorites filter").help("Clear favorites filter")

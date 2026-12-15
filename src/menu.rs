@@ -324,7 +324,7 @@ pub fn render(s: &State, ui: &Ui, layer: &mut Vec<El>) {
             match (&menu.anchor, point) {
                 (Anchor::Element { key, side, align }, _) => anchored(surface, key, *side, *align, 6.0),
                 (_, Some(at)) if !animate => surface.absolute(at.x, at.y),
-                (_, Some(at)) => surface.absolute(at.x, at.y).transition(crate::view::pop_transition()),
+                (_, Some(at)) => surface.absolute(at.x, at.y).transition(crate::view::pop_transition(ui)),
                 _ => surface,
             }
         } else {

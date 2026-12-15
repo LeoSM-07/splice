@@ -51,13 +51,21 @@ const FLY: Spring = Spring::new(0.3, 0.0);
 /// A page enters by lifting a few points and fading. Deliberately scale-free: a scale needs an
 /// anchor, and when a keyed page is replaced that anchor can belong to the element that just
 /// left — it then appears to grow out of that element's corner instead of its own centre.
-fn page_transition() -> Transition { Transition::opacity().combined(Transition::offset(0.0, 6.0)).springs(springs()) }
+fn page_transition(ui: &Ui) -> Transition {
+    if ui.reduced { Transition::opacity().springs(springs()) }
+    else { Transition::opacity().combined(Transition::offset(0.0, 6.0)).springs(springs()) }
+}
 /// The detail sheet enters as a plain crossfade. It used to lift in from the right, but its big
 /// hero image is then carried by that transform while its blurs and backdrops fade in underneath
 /// it; a crossfade keeps the hero perfectly still (the page's no-movement-while-loading rule).
 fn sheet_transition() -> Transition { Transition::opacity().springs(springs()) }
 /// The entrance for in-app popups: a crossfade and a small scale, on the shared spring.
-pub(crate) fn pop_transition() -> Transition { Transition::opacity().combined(Transition::scale(0.98)).springs(springs()) }
+pub(crate) fn pop_transition(ui: &Ui) -> Transition {
+    if ui.reduced { Transition::opacity().springs(springs()) }
+    else { Transition::opacity().combined(Transition::scale(0.98)).springs(springs()) }
+}
+/// Layout springs jump when the system asks to reduce motion.
+fn move_spring(ui: &Ui) -> Spring { if ui.reduced { Spring::NONE } else { MOVE } }
 
 /// Rune's `tok::theme` is a blue-grey (chroma 0.004–0.008). Keep every lightness and alpha but
 /// drop the chroma, so the app reads as the neutral gray of the OpenCode / Crypt theme instead.
@@ -212,7 +220,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let mut root = el().w_full().h_full().fill(ui.t.bg).child(if s.playing.is_some() { page.inert() } else { page });
     #[cfg(not(target_os = "ios"))]
     if let Some(p) = &s.playing {
-        root = root.child(crate::player_view::player(s, p, lead, &ui).transition(pop_transition()));
+        root = root.child(crate::player_view::player(s, p, lead, &ui).transition(pop_transition(&ui)));
     }
     let mut layer = Vec::new();
     // The library filter bar's popover (scrim + anchored panel), built on the shared popover
@@ -250,9 +258,11 @@ pub(crate) fn labelled(glyph: Option<&'static Icon>, label: &str, font: TextStyl
 /// The titlebar's Back: the same control the detail page uses, so Settings leaves exactly the
 /// way a detail page does (same place, same hit target, same ⌘[ / Esc help).
 pub(crate) fn titlebar_back(ui: &Ui, on: impl Fn(&mut State, &mut Tx) + 'static) -> El {
+    let enter = if ui.reduced { Transition::opacity().springs(springs()) }
+        else { Transition::opacity().combined(Transition::offset(-6.0, 0.0)).springs(springs()) };
     IconButton::new(&icons::CHEVRON_LEFT).label("Back").help("Back (⌘[)")
         .on_press(on).build(&ui.k).key(TITLEBAR_BACK)
-        .transition(Transition::opacity().combined(Transition::offset(-6.0, 0.0)).springs(springs()))
+        .transition(enter)
 }
 
 fn button(ui: &Ui, key: &str, label: &str, primary: bool) -> El { button_icon(ui, key, None, label, primary) }
@@ -510,7 +520,7 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
             // as a child, and the column's layout spring glides the change.
             .child(col().key("titlebar/title").gap(1.0).shrink().min_w(0.0).max_w(title_room)
                 .justify_center()
-                .motion(Spring::new(0.22, 0.0))
+                .motion(if ui.reduced { Spring::NONE } else { Spring::new(0.22, 0.0) })
                 .child_exit(Transition::opacity().springs(springs()))
                 .child(text(crate::edition::DISPLAY_NAME).key("titlebar/app").font(STRONG).color(t.text))
                 .children(has_context.then(|| el().key("titlebar/context").w_full().h(16.0)
@@ -553,7 +563,7 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
     // A new key makes the old page leave and the new Home play its transition again. `page_transition`
     // is scale-free (a fade and a 6 pt lift), so nothing here pivots on an element's corner.
     let page = el().key(format!("page/{:?}/{}", s.tab, s.session.as_ref().map(|x| x.user_id.as_str()).unwrap_or_default()))
-        .w_full().h_full().transition(page_transition()).enter_in_instant().child(browse);
+        .w_full().h_full().transition(page_transition(ui)).enter_in_instant().child(browse);
     let mut panel = el().key("panel").grow(1.0).min_h(0.0).mx(INSET).mb(INSET).radius(PANEL_R).clip_rounded(PANEL_R)
         .fill(t.card).border(1.0, t.card_border)
         .child(page);
@@ -842,7 +852,7 @@ fn palette(s: &State, ui: &Ui) -> El {
         .child(col().w_full().px(6.0).max_h(ui.h * 0.6).scroll(ScrollSpec::default()).child(rows));
     el().key("palette").role("presentation").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .fill(Color::srgb(0).alpha(if ui.dark { 0.35 } else { 0.12 }))
-        .transition(pop_transition())
+        .transition(pop_transition(ui))
         // Top-aligned, so the card is as tall as its rows and grows and shrinks with them.
         .child(row().w_full().pt(BAR_H + 30.0).justify_center().items_start().child(card))
 }
@@ -879,7 +889,8 @@ fn home(s: &State, ui: &Ui) -> El {
     // Home does not assemble itself out of the old profile's card positions (which read as the
     // page streaming in from wherever those cards sat — often the bottom right).
     let who = s.session.as_ref().map(|x| x.user_id.as_str()).unwrap_or_default();
-    let mut c = col().key("home/rows").gap(32.0).motion(MOVE);
+    let motion = move_spring(ui);
+    let mut c = col().key("home/rows").gap(32.0).motion(motion);
     // Each row is its own page scope for the poster↔detail handover (`poster`), so an item in two
     // rows is two ids and the one pressed is the one that flies.
     for (title, items) in rows.iter().filter(|r| !r.1.is_empty()) {
@@ -889,7 +900,7 @@ fn home(s: &State, ui: &Ui) -> El {
         // Full-bleed like the detail page's shelves: the viewport spans the panel edge to edge
         // and the strip carries the page inset itself, so the first card lines up with the row
         // title at rest and the row scrolls out under both edges instead of clipping inside it.
-        c = c.child(col().key(format!("rowcol/{title}")).w_full().gap(12.0).motion(MOVE)
+        c = c.child(col().key(format!("rowcol/{title}")).w_full().gap(12.0).motion(motion)
             .child(text(title.as_str()).font(H2).color(ui.t.text).px(PAD))
             .child(el().key(format!("row/{title}")).w_full().scroll_x().child(strip.px(PAD))));
     }
@@ -1065,13 +1076,13 @@ fn poster(s: &State, ui: &Ui, scope: &str, it: &Item, w: f32, page: Option<&str>
             // Rune takes a flight's curve from the element that *arrives*: closing, that is this
             // picture, so it names the same spring the page's poster does. On the default reflow
             // spring the return is slower and stays lifted longer (`PLAQUE_SETTLE`).
-            .matched_motion(FLY);
+            .matched_motion(if ui.reduced { Spring::NONE } else { FLY });
         match plaque { Some(id) => pic.matched(id), None => pic }
     };
     let source = page.map(|page| crate::CardSource { page: page.to_string(), card: it.id.clone() });
     // Keyed by item id (never by row), so the same episode keeps one identity when it moves from
     // Next Up to Continue Watching. `home` adds the matching id that flies it between rows.
-    col().key(format!("poster/{}", it.id)).motion(MOVE)
+    col().key(format!("poster/{}", it.id)).motion(move_spring(ui))
         .role("button").label(it.title.trim()).focusable(true)
         .w(w).gap(6.0)
         .child(marks(ui, art, w, it.played, it.progress))
@@ -1089,7 +1100,7 @@ fn marks(ui: &Ui, mut pic: El, w: f32, played: bool, progress: Option<f64>) -> E
     if let Some(p) = progress.filter(|_| !played) {
         pic = pic
             .child(el().pin(Some(0.0), None, Some(0.0), Some(0.0)).h(4.0).fill(ui.t.edge))
-            .child(el().pin(Some(0.0), None, None, Some(0.0)).h(4.0).w(w * p as f32).motion(MOVE).fill(ui.accent()));
+            .child(el().pin(Some(0.0), None, None, Some(0.0)).h(4.0).w(w * p as f32).motion(move_spring(ui)).fill(ui.accent()));
     }
     if played {
         pic = pic.child(el().absolute(w - 30.0, 8.0).size(22.0, 22.0).radius(11.0).fill(ui.accent()).center()
@@ -1349,7 +1360,7 @@ fn hero(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
         // starting a flight from the poster's off-screen rect is what sent the card in from
         // above the window. A partly visible poster still intersects, so it still flies.
         .on_intersection(IntersectionSpec::new(), |s: &mut State, e, _| s.plaque_onscreen = e.is_intersecting);
-    let poster = if s.plaque_onscreen { poster.matched(plaque).matched_motion(FLY) } else { poster };
+    let poster = if s.plaque_onscreen { poster.matched(plaque).matched_motion(if ui.reduced { Spring::NONE } else { FLY }) } else { poster };
     let block = col().gap(10.0).shrink().grow(1.0).min_w(0.0).child(title_box).child(meta_line).child(genre_line);
     let over = row().key("hero/over").pin(Some(32.0), None, Some(32.0), Some(24.0)).gap(24.0).items_end().child(poster).child(block);
 

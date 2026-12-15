@@ -587,7 +587,7 @@ fn saved_shows_control(ui: &Ui, open: bool) -> El {
         })
         .child(text(if open { "Hide" } else { "Show" }).font(ACTION).color(ink).shrink().min_w(0.0).truncate())
         .child(icon(&icons::CHEVRON_DOWN, 12.0).key("settings/subtitles/saved-shows/chevron")
-            .motion(Spring::new(0.16, 0.0))
+            .motion(if ui.reduced { Spring::NONE } else { Spring::new(0.16, 0.0) })
             .icon_rotation(if open { std::f32::consts::PI } else { 0.0 })
             .color(ink).a11y_hidden())
 }
@@ -1233,7 +1233,7 @@ fn forget_all_dialog(s: &State, ui: &Ui, layer: &mut Vec<El>) {
 // ── Accounts ────────────────────────────────────────────────────────────────────────
 
 fn accounts_section(s: &State, ui: &Ui) -> El {
-    let motion = rune::Spring::new(0.22, 0.0);
+    let motion = if ui.reduced { Spring::NONE } else { rune::Spring::new(0.22, 0.0) };
     let mut cards = col().key("settings/accounts/cards").w_full().gap(14.0).motion(motion);
     for (i, server) in s.profiles.servers.iter().enumerate() { cards = cards.child(account_card(s, ui, i, server)); }
     if s.profiles.servers.is_empty() {

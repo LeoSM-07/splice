@@ -705,9 +705,14 @@ pub fn menu(s: &State, ui: &Ui) -> Vec<El> {
     if let Some(i) = m.lit.filter(|i| *i < list.len()) {
         surface = surface.active_descendant(format!("account/row/{i}"));
     }
+    let surface = if ui.reduced {
+        surface.anchored_fit(TRIGGER.to_owned(), Side::Bottom, Align::End, 6.0).anchored_round()
+    } else {
+        popover::place(surface, TRIGGER, Side::Bottom, Align::End, 6.0)
+    };
     vec![
         popover::scrim("account/scrim", |s: &mut State, _: &mut Tx| s.account = None),
-        popover::place(surface, TRIGGER, Side::Bottom, Align::End, 6.0),
+        surface,
     ]
 }
 
@@ -717,12 +722,18 @@ pub fn menu(s: &State, ui: &Ui) -> Vec<El> {
 /// keyed node can still carry the one belonging to the element it replaced, which is what made it
 /// appear to grow out of a corner. A fade and a straight vertical offset need no anchor.
 fn springs() -> SpringPair { SpringPair::new(Spring::new(0.22, 0.0), Spring::new(0.17, 0.0)) }
-fn who_transition() -> Transition { Transition::opacity().combined(Transition::offset(0.0, 6.0)).springs(springs()) }
+fn who_transition(ui: &Ui) -> Transition {
+    if ui.reduced { Transition::opacity().springs(springs()) }
+    else { Transition::opacity().combined(Transition::offset(0.0, 6.0)).springs(springs()) }
+}
 
 /// A tile leaving: it fades while sinking 12 pt, and does not scale. Its *parent* must not move
 /// either — the grid keeps a fixed width below, so removing a tile never re-centres the row and
 /// drags the departing tile sideways (that read as a slide to the bottom-right).
-fn tile_exit() -> Transition { Transition::opacity().combined(Transition::offset(0.0, 12.0)).springs(springs()) }
+fn tile_exit(ui: &Ui) -> Transition {
+    if ui.reduced { Transition::opacity().springs(springs()) }
+    else { Transition::opacity().combined(Transition::offset(0.0, 12.0)).springs(springs()) }
+}
 
 // ── Dragging tiles into a new order ──────────────────────────────────────────────────
 
@@ -826,7 +837,7 @@ pub fn who(s: &State, ui: &Ui) -> El {
             if !ui.reduced { t2 = t2.scale(1.03).shadow(16.0, 28.0, t.shadow); }
             t2 = t2.offset((from as f32 - to as f32) * PITCH + dx, 0.0);
         }
-        grid = grid.child(t2.transition(tile_exit()));
+        grid = grid.child(t2.transition(tile_exit(ui)));
     }
     let plus = el().size(96.0, 96.0).radius(48.0).border(1.5, t.card_border).center()
         .child(rune::icon(&PLUS, 30.0).color(t.text_secondary));
@@ -843,7 +854,7 @@ pub fn who(s: &State, ui: &Ui) -> El {
             .on_press(|s: &mut State| { s.who_manage = false; s.screen = Screen::Main; }));
     }
     col().key("screen/who").w_full().h_full().center().window_drag()
-        .transition(who_transition())
+        .transition(who_transition(ui))
         .child(c)
 }
 
