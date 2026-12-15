@@ -123,12 +123,24 @@ pub enum Kind { Intro, Recap, Outro, Preview, Commercial, Other }
 impl Kind {
     fn parse(s: &str) -> Kind {
         match s.trim().to_ascii_lowercase().as_str() {
-            "intro" => Kind::Intro,
+            "intro" | "introduction" => Kind::Intro,
             "recap" => Kind::Recap,
             "outro" | "credits" => Kind::Outro,
             "preview" => Kind::Preview,
             "commercial" => Kind::Commercial,
             _ => Kind::Other,
+        }
+    }
+
+    /// Maps the plugin's `AnalysisMode` keys (`Introduction`, `Credits`, ...).
+    fn map_mode_key(key: &str) -> Option<Kind> {
+        match key.trim().to_ascii_lowercase().as_str() {
+            "introduction" | "intro" => Some(Kind::Intro),
+            "credits" | "outro" => Some(Kind::Outro),
+            "recap" => Some(Kind::Recap),
+            "preview" => Some(Kind::Preview),
+            "commercial" => Some(Kind::Commercial),
+            _ => None,
         }
     }
 
@@ -697,6 +709,7 @@ pub fn parse_media_segments(v: &Value, duration: f64) -> Option<Vec<Segment>> {
 fn fetch_plugin(session: &Session, item_id: &str, duration: f64) -> Option<Vec<Segment>> {
     for path in [
         format!("/Episode/{item_id}/IntroSkipperSegments"),
+        format!("/Episode/{item_id}/Timestamps"),
         format!("/IntroSkipper/Segments?itemId={item_id}"),
     ] {
         if let Ok(v) = crate::api::get(session, &path)
@@ -729,28 +742,44 @@ fn fetch_plugin(session: &Session, item_id: &str, duration: f64) -> Option<Vec<S
     Some(sort(out))
 }
 
-/// A best-effort parse for the newer plugin's `/IntroSkipper/Segments` shape: a list (or
-/// `Items`/`Segments` list) of objects carrying a type and seconds or ticks.
+/// A best-effort parse for the newer plugin's routes: either a list (or `Items`/`Segments` list)
+/// of objects carrying a type and seconds or ticks, or the `AnalysisMode`-keyed object returned
+/// by `/Episode/{id}/IntroSkipperSegments` and `/Episode/{id}/Timestamps` (seconds).
 fn parse_flexible_segments(v: &Value, duration: f64) -> Option<Vec<Segment>> {
+    let num = |x: &Value, keys: &[&str]| -> Option<f64> {
+        for k in keys {
+            if let Some(n) = x.get(*k).and_then(|n| n.as_f64()) {
+                return Some(if n > 1_000_000.0 { n / 10_000_000.0 } else { n });
+            }
+        }
+        None
+    };
+    if let Some(obj) = v.as_object() {
+        let mut out = Vec::new();
+        for (key, x) in obj {
+            let Some(kind) = Kind::map_mode_key(key) else { continue };
+            if x.get("Valid").and_then(|b| b.as_bool()) == Some(false) { continue; }
+            let (Some(start), Some(end)) = (
+                num(x, &["StartTicks", "Start", "start", "StartSeconds", "startSeconds"]),
+                num(x, &["EndTicks", "End", "end", "EndSeconds", "endSeconds"]),
+            ) else { continue };
+            if start < 0.0 || end <= start + 0.05 { continue; }
+            let end = if duration > 0.0 { end.min(duration) } else { end };
+            out.push(Segment { kind, start, end });
+        }
+        if !out.is_empty() { return Some(sort(out)); }
+    }
     let list = if let Some(a) = v.as_array() {
         a
     } else {
         v.get("Items").or_else(|| v.get("Segments")).and_then(|x| x.as_array())?
     };
-    let num = |x: &Value, keys: &[&str], ticks: bool| -> Option<f64> {
-        for k in keys {
-            if let Some(n) = x.get(*k).and_then(|n| n.as_f64()) {
-                return Some(if ticks || n > 1_000_000.0 { n / 10_000_000.0 } else { n });
-            }
-        }
-        None
-    };
     let mut out = Vec::new();
     for x in list {
         let kind_s = ["Type", "type", "SegmentType", "segmentType"].iter()
             .find_map(|k| x.get(*k).and_then(|t| t.as_str()))?;
-        let start = num(x, &["StartTicks", "Start", "start", "StartSeconds", "startSeconds"], false)?;
-        let end = num(x, &["EndTicks", "End", "end", "EndSeconds", "endSeconds"], false).unwrap_or(0.0);
+        let start = num(x, &["StartTicks", "Start", "start", "StartSeconds", "startSeconds"])?;
+        let end = num(x, &["EndTicks", "End", "end", "EndSeconds", "endSeconds"]).unwrap_or(0.0);
         let end = if end <= 0.0 || duration <= 0.0 { end } else { end.min(duration) };
         out.push(Segment { kind: Kind::parse(kind_s), start, end });
     }
