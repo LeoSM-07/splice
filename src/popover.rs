@@ -52,7 +52,9 @@ pub fn hover_bg(t: &Theme) -> Color {
     if is_dark(t) { Color::WHITE.alpha(0.10) } else { Color::BLACK.alpha(0.04) }
 }
 pub fn sep_color(t: &Theme) -> Color {
-    if is_dark(t) { Color::WHITE.alpha(0.08) } else { Color::BLACK.alpha(0.08) }
+    // Opaque on the #242424 surface, matching the Settings cards' in-card rule (same visible
+    // weight as the #2e2e2e header rule over #161616) in both sRGB and linear blending.
+    if is_dark(t) { Color::srgb(0x3c3c3c) } else { Color::BLACK.alpha(0.08) }
 }
 
 /// The menu surface's floating elevation, OpenCode's `--v2-elevation-floating` tokens: two soft
@@ -283,9 +285,10 @@ impl Menu {
     pub fn instant(mut self) -> Self { self.animate = false; self }
 }
 
-/// A full-width hairline between groups, with 4 pt of room above and below.
+/// A full-width 1 pt rule between groups, with 4 pt of room above and below. Painted solid like
+/// the Settings card rules so the #3c3c3c grey has the same visible weight on the #242424 surface.
 pub fn divider(t: &Theme) -> El {
-    el().w_full().py(4.0).child(rune::hairline(sep_color(t)).w_full())
+    el().w_full().py(4.0).child(el().w_full().h(1.0).fill(sep_color(t)))
 }
 
 /// What a key asks an open popover to do.

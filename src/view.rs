@@ -95,7 +95,10 @@ pub(crate) fn theme(dark: bool) -> Theme {
         bg, card, card_border: over_card(neutral(t.card_border)),
         text: neutral(t.text), text_secondary: neutral(t.text_secondary),
         separator: over_card(neutral(t.separator)), control_track: over_bg(neutral(t.control_track)),
-        control_off: over_card(neutral(t.control_off)), indicator: neutral(t.indicator),
+        control_off: over_card(neutral(t.control_off)),
+        // The segmented control's selected pill. Opaque so sRGB and linear wide-color windows
+        // composite the same colour, one OpenCode grey step above the old #161616 card fill.
+        indicator: if dark { Color::srgb(0x242424) } else { Color::srgb(0xf5f5f5) },
         knob: neutral(t.knob), hover: over_card(neutral(t.hover)), press: over_card(neutral(t.press)),
         // These are already achromatic; just carry them over.
         shadow: t.shadow, shadow_soft: t.shadow_soft, edge: t.edge, knob_shadow: t.knob_shadow,
@@ -117,7 +120,9 @@ fn kit(dark: bool, t: &Theme) -> Kit {
         text_strong, text_weak, text_invert_strong, icon_weaker,
         std_border, std_icon, std_icon_invert, std_icon_strong, std_text, .. } = &mut k.c;
     *page = t.bg;
-    *bg_base = t.card;
+    // The kit's segmented indicator paints `bg_base`; use the dedicated pill token rather than
+    // the content card so the selected segment reads clearly on the titlebar and recessed tracks.
+    *bg_base = t.indicator;
     *bg_deep = t.bg;
     *layer_01 = t.bg;
     *layer_02 = t.control_track;
@@ -1559,16 +1564,11 @@ fn season_picker_offset(inset: f32, seg_w: f32, gap: f32, content_w: f32, n: usi
     (chip_mid - viewport_w * 0.5).clamp(0.0, max)
 }
 
-/// The picked season's pill, in the Download Season button's fill: that button's translucent
-/// `control_off` resolved over the page's `card`, then kept opaque. On the button it sits on the
-/// page; on the segmented control it sits on the darker track, where the same token alone would
-/// read as barely more than the track — this is the grey the button actually shows.
-fn season_pill_fill(t: &Theme) -> Color {
-    let (top, behind) = (t.control_off, t.card);
-    let a = top.a;
-    let ch = |x: f32, y: f32| rune::color::extended_srgb_decode(
-        rune::color::extended_srgb_encode(x) * a + rune::color::extended_srgb_encode(y) * (1.0 - a));
-    Color { r: ch(top.r, behind.r), g: ch(top.g, behind.g), b: ch(top.b, behind.b), a: 1.0 }
+/// The picked season's pill on the recessed #080808 track: one clear but quiet step above the
+/// titlebar pill. Opaque so linear wide-color blending cannot re-solve a translucent fill a second
+/// time (the old sRGB blend of `control_off` collapsed to almost the track colour there).
+fn season_pill_fill(dark: bool) -> Color {
+    if dark { Color::srgb(0x2c2c2c) } else { Color::srgb(0xbfbfbf) }
 }
 
 fn seasons(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
@@ -1608,9 +1608,10 @@ fn seasons(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
             // The layout callback below corrects this from the real rect on first layout/resize.
             let viewport_est = (ui.w - 2.0 * (INSET + 32.0 + SEASON_TRACK_PAD)).max(0.0);
             // The kit paints the picked segment's raised pill in `bg_base`; point just this
-            // control's copy at the Download Season grey, leaving the rest of the page's kit be.
+            // control's copy at the season pill grey on the recessed track, leaving the rest of
+            // the page's kit on the titlebar pill token.
             let mut pill_kit = ui.k.clone();
-            pill_kit.c.bg_base = season_pill_fill(t);
+            pill_kit.c.bg_base = season_pill_fill(ui.dark);
             let control = SegmentedControl::new(&names, at).label("Seasons").fit().scrolls(true)
                 .on_pick(move |s: &mut State, i: usize, _: &mut Tx| {
                     if let Some(id) = ids.get(i) {
