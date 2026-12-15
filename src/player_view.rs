@@ -10,7 +10,7 @@ use crate::view::Ui;
 use crate::playback::{self as pb, Playing, SKIPS, SPEEDS, clock};
 use rune::tok::TextStyle;
 use crate::popover;
-use rune::{Align, Color, Cursor, Cycle, DotCycle, DotCycleDot, Drag, El, GrowthSpec, HasPopup, Icon, Phase, ScrollSpec, Side, Spring, SpringPair, SurfaceFit, Transition, Tx, col, el, icon, row, text};
+use rune::{Align, Color, Cursor, Cycle, DotCycle, DotCycleDot, Drag, El, GrowthSpec, HasPopup, Icon, Key, KeyEvent, Mods, Phase, ScrollSpec, Side, Spring, SpringPair, SurfaceFit, Transition, Tx, col, el, icon, row, text};
 use std::rc::Rc;
 
 const LABEL: TextStyle = TextStyle::new(13.0, 600.0);
@@ -180,10 +180,25 @@ pub fn player(s: &State, p: &Playing, lead: f32, ui: &Ui) -> El {
         .on_focus_within_change(|s: &mut State, focused: bool, _: &mut Tx| {
             if let Some(p) = s.playing.as_mut() { p.keyboard_focus = focused; }
         })
+        // Return belongs to the skip prompt/Up Next card until keyboard navigation has moved
+        // focus to another control; the programmatic play/pause focus must not capture it.
+        .on_key(|s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
+            if ev.key != Key::Enter || ev.mods != Mods::default() || !return_owns_player(tx) { return false; }
+            if crate::skip_segments::enabled(s) && pb::activate_prompt(s) { tx.instant(); }
+            true
+        })
         .focus_return(player_return_key(s, p));
     if !p.queue.is_empty() { root = root.child(queue_panel(p, ui.accent())); }
     if crate::trickplay::has_chapters(s) { root = root.child(crate::trickplay::chapters_panel(s, p, ui.accent())); }
     root
+}
+
+/// Whether plain Return/Enter belongs to the player's own prompt (Skip / Cancel / Play now)
+/// instead of the focused control. Only keyboard-driven focus (`:focus-visible` modality) on a
+/// control other than the programmatically focused play/pause button keeps Return for that
+/// control; pointer-modality focus and the initial play/pause focus let it through to the player.
+pub(crate) fn return_owns_player(tx: &Tx) -> bool {
+    !(tx.focus_visible() && tx.focused().is_some_and(|key| key != "player/play"))
 }
 
 /// Where focus goes when the player closes: the episode row that played it, the detail page's
