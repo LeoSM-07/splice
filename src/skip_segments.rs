@@ -25,6 +25,81 @@ pub fn enabled(s: &crate::State) -> bool {
     crate::labs::enabled(s, crate::labs::Lab::SkipSegments)
 }
 
+/// Shown when no media segment provider or segments are detected, so the person knows how to
+/// set up skip markers in Jellyfin.
+pub const NO_SEGMENTS_HINT: &str = "No intro/credits segments detected on your Jellyfin server. Intro Skipper is a community plugin not in Jellyfin's default catalog; add via Dashboard › Plugins › Manage Repositories. Install guide";
+
+/// Official Intro Skipper installation instructions (from the project README/wiki).
+pub const INSTALL_URL: &str = "https://github.com/intro-skipper/intro-skipper/wiki/Installation";
+/// The clickable part at the end of [`NO_SEGMENTS_HINT`].
+pub const INSTALL_LABEL: &str = "Install guide";
+
+/// Names of plugins that provide media segments, matched case-insensitively.
+fn is_segment_plugin(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    ["intro skipper", "introskipper", "chapter segment", "media segment", "edl", "skip intro"]
+        .iter().any(|k| n.contains(k))
+}
+
+/// Whether a readable `/Plugins` list includes a media segment provider.
+pub fn plugins_have_segments(v: &Value) -> Option<bool> {
+    let list = v.as_array()?;
+    Some(list.iter().any(|p| p.get("Name").and_then(|n| n.as_str()).is_some_and(is_segment_plugin)))
+}
+
+/// Whether the server appears to have no media segment provider / segments.
+/// `None` when detection is impossible (non-admin who can't list plugins and no probe answer,
+/// offline, or no episode to probe): the UI then shows nothing.
+pub fn detect_server_missing(session: &Session) -> Option<bool> {
+    // Admins can list plugins: a known provider is enough, an empty/other list means none.
+    if let Ok(v) = crate::api::get(session, "/Plugins")
+        && let Some(has) = plugins_have_segments(&v)
+    {
+        return Some(!has);
+    }
+    // Non-admins can't read /Plugins; probe one recent episode's core media segments route instead.
+    let items = crate::api::get(session, &format!(
+        "/Items?userId={}&IncludeItemTypes=Episode&Recursive=true&Limit=1&SortBy=DateCreated&SortOrder=Descending",
+        session.user_id)).ok()?;
+    let id = items.get("Items")?.as_array()?.first()?["Id"].as_str()?;
+    if id.is_empty() { return None; }
+    let v = crate::api::get(session, &format!("/MediaSegments/{id}")).ok()?;
+    Some(parse_media_segments(&v, 0.0)?.is_empty())
+}
+
+/// Asks the server whether it offers intro/credits segments and updates the Settings hint
+/// (`Some(true)` means none detected). Cached per server.
+pub fn refresh_server_hint(s: &mut crate::State) {
+    s.settings.skip_hint = None;
+    let Some(session) = s.session.clone() else { return };
+    let key = crate::settings::hint_key(&session);
+    if let Some(c) = s.settings.hints.get(&key) && c.skip_checked {
+        s.settings.skip_hint = c.skip_missing;
+        return;
+    }
+    let Some(h) = s.handle.clone() else {
+        let missing = detect_server_missing(&session);
+        let entry = s.settings.hints.entry(key).or_default();
+        entry.skip_checked = true;
+        entry.skip_missing = missing;
+        s.settings.skip_hint = missing;
+        return;
+    };
+    let generation = s.generation;
+    crate::task::spawn("skip-check", move || {
+        let missing = detect_server_missing(&session);
+        let _ = h.update(move |s, tx| {
+            if s.generation == generation {
+                let entry = s.settings.hints.entry(key).or_default();
+                entry.skip_checked = true;
+                entry.skip_missing = missing;
+                tx.instant();
+                s.settings.skip_hint = missing;
+            }
+        });
+    });
+}
+
 /// What kind of segment the server marked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind { Intro, Recap, Outro, Preview, Commercial, Other }

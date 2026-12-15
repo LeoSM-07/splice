@@ -10,15 +10,16 @@ use crate::State;
 const KEY: &str = "labs";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Lab { SkipSegments, SmartDownloads, SeriesChoices, Trickplay, AudioModes }
+pub enum Lab { SkipSegments, SmartDownloads, SeriesChoices, Trickplay, AudioModes, SleepTimer }
 
 impl Lab {
-    pub const ALL: [Lab; 5] = [
+    pub const ALL: [Lab; 6] = [
         Lab::SkipSegments,
         Lab::SmartDownloads,
         Lab::SeriesChoices,
         Lab::Trickplay,
         Lab::AudioModes,
+        Lab::SleepTimer,
     ];
 
     /// Stable persisted key.
@@ -29,6 +30,7 @@ impl Lab {
             Lab::SeriesChoices => "series-choices",
             Lab::Trickplay => "trickplay",
             Lab::AudioModes => "audio-modes",
+            Lab::SleepTimer => "sleep-timer",
         }
     }
 
@@ -39,6 +41,7 @@ impl Lab {
             Lab::SeriesChoices => "Remember choices per show",
             Lab::Trickplay => "Scrub previews and chapters",
             Lab::AudioModes => "Dialogue boost and night mode",
+            Lab::SleepTimer => "Sleep timer",
         }
     }
 
@@ -49,16 +52,7 @@ impl Lab {
             Lab::SeriesChoices => "Keep your audio language, subtitles and speed for every episode of a show.",
             Lab::Trickplay => "Show thumbnails while scrubbing, and chapter marks you can jump between.",
             Lab::AudioModes => "Make voices clearer and loud scenes quieter.",
-        }
-    }
-
-    /// A short setup note shown once the lab is on, when the feature depends on the server.
-    pub fn hint(self) -> Option<&'static str> {
-        match self {
-            Lab::SkipSegments => Some(
-                "Skip markers come from your Jellyfin server. If no Skip button appears, install the Intro Skipper plugin in Dashboard › Plugins › Catalog (or enable a media segment provider, such as Chapter Segments Provider, for the library), then run the Media Segment Scan task.",
-            ),
-            _ => None,
+            Lab::SleepTimer => "Choose a duration in the player's settings menu, and playback fades out and pauses when it runs out.",
         }
     }
 
@@ -69,7 +63,7 @@ impl Lab {
         match self {
             Lab::SkipSegments | Lab::SeriesChoices | Lab::Trickplay => native_desktop || has_web,
             Lab::SmartDownloads => native_desktop,
-            Lab::AudioModes => native_desktop || has_web,
+            Lab::AudioModes | Lab::SleepTimer => native_desktop || has_web,
         }
     }
 
@@ -154,13 +148,20 @@ pub fn enabled(s: &State, lab: Lab) -> bool {
 pub fn set(s: &mut State, lab: Lab, on: bool) {
     let on = on && lab.available();
     s.labs.set(lab, on);
-    if lab == Lab::Trickplay {
-        if on { crate::trickplay::refresh_server_hint(s); }
-        else {
+    match lab {
+        Lab::Trickplay if on => crate::trickplay::refresh_server_hint(s),
+        Lab::Trickplay => {
             s.settings.trickplay_hint = None;
             #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
             crate::local_trickplay::cancel();
         }
+        Lab::SkipSegments if on => crate::skip_segments::refresh_server_hint(s),
+        Lab::SkipSegments => s.settings.skip_hint = None,
+        Lab::SleepTimer if !on => {
+            #[cfg(not(target_os = "ios"))]
+            crate::playback::clear_sleep(s);
+        }
+        _ => {}
     }
 }
 
