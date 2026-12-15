@@ -9,6 +9,7 @@
 //! mpv's render context, and an event thread that turns mpv events into `Snapshot`s.
 
 mod ffi;
+pub(crate) mod thumb;
 
 use ffi::*;
 use rune::NativeSurface;

@@ -40,6 +40,10 @@ objc2-media-player = { version = "0.3", default-features = false, features = ["s
 # versions matching Rune's own objc2 stack so Cargo reuses the same crates. `rune-core` is Rune's
 # own crate and is already in the graph; it gives us a main-queue hop for installing view
 # hierarchy changes outside a Rune frame.
+# Trickplay frame encoding for downloaded videos (desktop only; already in Cargo.lock via Rune).
+[target.'cfg(not(any(target_arch = "wasm32", target_os = "ios")))'.dependencies]
+png = "0.18"
+
 [target.'cfg(target_os = "ios")'.dependencies]
 block2 = "0.6"
 objc2 = "0.6"

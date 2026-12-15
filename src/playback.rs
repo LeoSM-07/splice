@@ -325,6 +325,8 @@ fn start(
     sleep.carry();
     let Some(session) = s.session.clone() else { return };
     let local = crate::downloads::local(s, &item_id);
+    let local_path = local.as_ref().map(|(p, _, _)| std::path::PathBuf::from(p));
+    let offline = s.offline;
     let resume = crate::downloads::resume_for(s, &item_id).unwrap_or(resume);
     let gp = prefs();
     let cap = quality(gp.quality);
@@ -348,9 +350,13 @@ fn start(
     });
     crate::now_playing::sync(s);
     if lab && !seeded { load_segments(s, instance, item_id.clone()); }
-    load_meta(s, instance, item_id.clone(), lab);
+    // Offline local playback has nobody to ask: the local trickplay cache is all it needs.
+    if local_path.is_none() || !offline {
+        load_meta(s, instance, item_id.clone(), lab, local_path.clone());
+    }
     if let Some((path, media_source_id, subs)) = local {
         if api::env_os("SPLICE_DEBUG").is_some() { eprintln!("splice: playing from disk {path}"); }
+        let tp_item = item_id.clone();
         let pb = Playback {
             item_id, url: path, media_source_id,
             play_session_id: format!("splice-{instance}-{}", std::process::id()),
@@ -359,6 +365,9 @@ fn start(
             streams: Vec::new(), default_audio: None, default_subtitle: None,
         };
         begin(s, instance, Ok(pb), subs);
+        if let Some(lp) = &local_path {
+            crate::local_trickplay::start(s, instance, &tp_item, lp, resume);
+        }
         return;
     }
     let opts = api::StreamOpts {
@@ -691,6 +700,48 @@ fn begin(s: &mut State, instance: u64, r: Result<Playback, String>, sub_files: V
 }
 
 
+// ── Local trickplay hooks ─────────────────────────────────────────────────────────────
+
+fn hover_secs(p: &Playing) -> Option<f64> {
+    let (x, w) = p.drag.or(p.hover)?;
+    if p.snap.duration <= 0.0 { return None; }
+    Some((x / w.max(1.0)).clamp(0.0, 1.0) as f64 * p.snap.duration)
+}
+
+fn local_trickplay_set(s: &mut State, instance: u64, item: &str, set: crate::trickplay::TrickplaySet) -> bool {
+    if !crate::labs::enabled(s, crate::labs::Lab::Trickplay) { return false; }
+    let Some(p) = s.playing.as_mut().filter(|p| p.instance == instance && p.item_id == item && p.local()) else {
+        return false;
+    };
+    p.meta.get_or_insert_with(Meta::default).trickplay = Some(set);
+    true
+}
+
+/// Seeds the player's meta with a cached local trickplay set (no UI wake; called at start).
+pub(crate) fn local_trickplay_seed(s: &mut State, instance: u64, item: &str, set: crate::trickplay::TrickplaySet) {
+    local_trickplay_set(s, instance, item, set);
+}
+
+/// The generator worked out the item's dimensions/count: attach the set and refresh a hover tip.
+pub(crate) fn local_trickplay_meta_ui(s: &mut State, tx: &mut Tx, instance: u64, item: &str, set: crate::trickplay::TrickplaySet) {
+    if !local_trickplay_set(s, instance, item, set) { return; }
+    let secs = s.playing.as_ref().filter(|p| p.instance == instance).and_then(hover_secs);
+    if let Some(secs) = secs { crate::trickplay::want_sheet(s, secs); }
+    tx.animated();
+}
+
+/// A frame was written: if the pointer is over that frame (or the next prefetch), refresh it.
+pub(crate) fn local_trickplay_frame_ui(s: &mut State, tx: &mut Tx, instance: u64, item: &str, frame: u32) {
+    if !crate::labs::enabled(s, crate::labs::Lab::Trickplay) { return; }
+    let Some(p) = s.playing.as_ref().filter(|p| p.instance == instance && p.item_id == item && p.local()) else { return };
+    let Some(secs) = hover_secs(p) else { return };
+    let Some(tp) = p.meta.as_ref().and_then(|m| m.trickplay.as_ref()).and_then(|set| set.best(crate::scale())) else { return };
+    let (sheet, _, _) = tp.locate(secs);
+    if frame != sheet && frame != sheet + 1 { return; }
+    tx.animated();
+    crate::trickplay::want_sheet(s, secs);
+}
+
 /// Labs: fetches the item's media segments once, as playback starts.
 fn load_segments(s: &mut State, instance: u64, item_id: String) {
     let (Some(session), Some(h)) = (s.session.clone(), s.handle.clone()) else { return };
@@ -706,7 +757,7 @@ fn load_segments(s: &mut State, instance: u64, item_id: String) {
 }
 
 /// Fetches the item's favourite flag, chapters and trickplay, then the series' episodes.
-fn load_meta(s: &mut State, instance: u64, item_id: String, lab: bool) {
+fn load_meta(s: &mut State, instance: u64, item_id: String, lab: bool, local_path: Option<std::path::PathBuf>) {
     let (Some(session), Some(h)) = (s.session.clone(), s.handle.clone()) else { return };
     let extras = crate::labs::enabled(s, crate::labs::Lab::Trickplay);
     std::thread::spawn(move || {
@@ -716,10 +767,16 @@ fn load_meta(s: &mut State, instance: u64, item_id: String, lab: bool) {
         };
         let series = meta.series_id.clone();
         let meta_series = series.clone();
+        let meta_item = item_id.clone();
         h.update(move |s, _| {
             let Some(p) = s.playing.as_mut().filter(|p| p.instance == instance) else { return };
             p.favorite = meta.favorite;
             p.meta = Some(meta);
+            // A downloaded file always uses its local thumbnails, never the server's sheets.
+            if extras && local_path.is_some() {
+                let local = local_path.as_ref().and_then(|path| crate::local_trickplay::cached_set(&meta_item, path));
+                if let Some(m) = &mut p.meta { m.trickplay = local; }
+            }
             p.prefs.resolve(meta_series);
             apply_show_prefs(p);
             crate::trickplay::want_chapters(s);
@@ -939,6 +996,7 @@ fn report(s: &mut State, path: &'static str, event: Option<&str>) {
 /// Leaves the player: reports where it stopped and refreshes resume points.
 pub fn stop(s: &mut State, tx: Option<&mut Tx>) {
     let Some(mut p) = s.playing.take() else { return };
+    crate::local_trickplay::cancel();
     crate::now_playing::closed(s);
     for u in p.sheets.drain(..) { s.forget_image(&u); }
     if p.full_screen && let Some(tx) = tx { tx.set_full_screen(false); }
