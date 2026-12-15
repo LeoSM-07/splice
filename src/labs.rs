@@ -2,8 +2,8 @@
 //!
 //! Flags are stored in `labs.json` next to `profiles.json` (a file under the support directory on
 //! the desktop/iOS, `localStorage` on the web) and loaded into [`State`] at startup. All labs are
-//! off by default. `SPLICE_LABS=all` or `SPLICE_LABS=smart-downloads` forces labs on for headless
-//! scenes and tests regardless of what was saved.
+//! off by default. `SPLICE_LABS=all` or `SPLICE_LABS=smart-downloads,sleep-timer` forces labs on
+//! for headless scenes and tests regardless of what was saved.
 //!
 //! Most of the original labs have been promoted to ordinary settings (Playback, Subtitles &
 //! Audio). Their old ids are kept in `labs.json` harmlessly, and [`legacy_on`] lets the new
@@ -14,27 +14,30 @@ use crate::State;
 const KEY: &str = "labs";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Lab { SmartDownloads }
+pub enum Lab { SmartDownloads, SleepTimer }
 
 impl Lab {
-    pub const ALL: [Lab; 1] = [Lab::SmartDownloads];
+    pub const ALL: [Lab; 2] = [Lab::SmartDownloads, Lab::SleepTimer];
 
     /// Stable persisted key.
     pub fn id(self) -> &'static str {
         match self {
             Lab::SmartDownloads => "smart-downloads",
+            Lab::SleepTimer => "sleep-timer",
         }
     }
 
     pub fn title(self) -> &'static str {
         match self {
             Lab::SmartDownloads => "Smart downloads",
+            Lab::SleepTimer => "Sleep timer",
         }
     }
 
     pub fn description(self) -> &'static str {
         match self {
             Lab::SmartDownloads => "Keep the next few episodes of shows you're watching downloaded and remove watched ones. Includes a travel mode that fills a size you choose.",
+            Lab::SleepTimer => "Choose a duration in the player's settings menu, and playback fades out and pauses when it runs out.",
         }
     }
 
@@ -42,15 +45,17 @@ impl Lab {
     #[allow(dead_code)]
     pub fn hint(self) -> Option<&'static str> {
         match self {
-            Lab::SmartDownloads => None,
+            Lab::SmartDownloads | Lab::SleepTimer => None,
         }
     }
 
     /// False where a lab can't work (platform); hidden in UI.
     pub fn available(self) -> bool {
         let native_desktop = !cfg!(any(target_arch = "wasm32", target_os = "ios"));
+        let has_web = cfg!(target_arch = "wasm32");
         match self {
             Lab::SmartDownloads => native_desktop,
+            Lab::SleepTimer => native_desktop || has_web,
         }
     }
 
@@ -157,6 +162,10 @@ pub fn enabled(s: &State, lab: Lab) -> bool {
 pub fn set(s: &mut State, lab: Lab, on: bool) {
     let on = on && lab.available();
     s.labs.set(lab, on);
+    if lab == Lab::SleepTimer && !on {
+        #[cfg(not(target_os = "ios"))]
+        crate::playback::clear_sleep(s);
+    }
 }
 
 #[cfg(test)]
@@ -172,8 +181,7 @@ mod tests {
         assert!(raw.iter().any(|x| x == Lab::SmartDownloads.id()));
         assert!(decode_raw("not json").is_empty());
         assert_eq!(parse_env("all"), Lab::ALL.to_vec());
-        assert_eq!(parse_env("smart-downloads"), vec![Lab::SmartDownloads]);
-        assert!(legacy_env("trickplay") == legacy_env("trickplay"));
+        assert_eq!(parse_env("smart-downloads, sleep-timer"), vec![Lab::SmartDownloads, Lab::SleepTimer]);
     }
 
     #[test]

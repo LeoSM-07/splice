@@ -124,7 +124,7 @@ impl Section {
             Section::Downloads => "offline storage files folder finder location downloads",
             Section::Storage => "storage cache clear image api cached data",
             Section::Updates => "version build commit updates check release what's new",
-            Section::Labs => "experimental labs features flags smart downloads travel",
+            Section::Labs => "experimental labs features flags smart downloads travel sleep timer",
             Section::About => "version build commit credits licence license updates what's new trademark",
         }
     }
