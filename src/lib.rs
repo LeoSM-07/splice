@@ -3089,6 +3089,11 @@ fn run_desktop() {
     let app = App::new(spec).color_scheme(APPEARANCE).titlebar(rune::Titlebar::new(view::BAR_H))
         .wide_color(true).wide_color_blend(rune::WideColorBlend::Srgb)
         .font_smoothing(if cfg!(target_os = "macos") { rune::FontSmoothing::Off } else { rune::FontSmoothing::default() })
+        // Palette, filter popovers and menus animate their entrance through isolated layers
+        // (opacity/scale) and the player's skip menu uses a backdrop blur; compile those
+        // pipelines on the background worker after the first frame instead of stalling the UI
+        // thread for hundreds of ms the first time the palette or a menu opens.
+        .prewarm_effects(rune::PrewarmEffects::ALL.with(rune::PrewarmEffects::SECONDARY))
         .tab_visits_controls(true);
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
     let app = app.on_edr_headroom(|_, headroom, _| {
