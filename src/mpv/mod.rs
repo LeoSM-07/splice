@@ -43,6 +43,9 @@ pub struct Player {
     render: Option<JoinHandle<()>>,
     events: Option<JoinHandle<()>>,
     wake_render: Arc<(Mutex<bool>, Condvar)>,
+    /// Published by the render thread: whether the presentation surface is a true HDR/EDR
+    /// target (16-bit float PQ/HLG) rather than the 8-bit SDR surface mpv tone-maps into.
+    output_hdr: Arc<AtomicBool>,
     pub surface: NativeSurface,
 }
 
@@ -106,17 +109,18 @@ impl Player {
         let rc = unsafe { mpv_initialize(raw) };
         if rc < 0 { unsafe { mpv_terminate_destroy(raw) }; return Err(format!("mpv: {}", error(rc))); }
 
-        for name in ["time-pos", "duration", "pause", "volume", "mute", "speed", "track-list", "paused-for-cache", "seeking", "demuxer-cache-state", "video-params/hdr"] {
+        for name in ["time-pos", "duration", "pause", "volume", "mute", "speed", "track-list", "paused-for-cache", "seeking", "demuxer-cache-state", "video-params", "video-out-params"] {
             unsafe { mpv_observe_property(raw, 0, cstr(name).as_ptr(), MPV_FORMAT_NONE) };
         }
 
         let quit = Arc::new(AtomicBool::new(false));
         let wake_render = Arc::new((Mutex::new(false), Condvar::new()));
+        let output_hdr = Arc::new(AtomicBool::new(false));
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
         let render = {
-            let (mpv, quit, wake, surface) = (mpv.clone(), quit.clone(), wake_render.clone(), surface.clone());
+            let (mpv, quit, wake, surface, output_hdr) = (mpv.clone(), quit.clone(), wake_render.clone(), surface.clone(), output_hdr.clone());
             std::thread::Builder::new().name("mpv-render".into())
-                .spawn(move || render_thread(mpv, quit, wake, surface, ready_tx)).map_err(|e| e.to_string())?
+                .spawn(move || render_thread(mpv, quit, wake, surface, output_hdr, ready_tx)).map_err(|e| e.to_string())?
         };
         if let Err(e) = ready_rx.recv().unwrap_or_else(|_| Err("mpv render thread exited".into())) {
             quit.store(true, Ordering::SeqCst);
@@ -129,7 +133,7 @@ impl Player {
             std::thread::Builder::new().name("mpv-events".into())
                 .spawn(move || event_thread(mpv, quit, on_event)).map_err(|e| e.to_string())?
         };
-        let player = Player { mpv, quit, render: Some(render), events: Some(events), wake_render, surface };
+        let player = Player { mpv, quit, render: Some(render), events: Some(events), wake_render, output_hdr, surface };
         player.command(&["loadfile", &opts.url, "replace"]);
         Ok(player)
     }
@@ -146,6 +150,10 @@ impl Player {
     }
 
     pub fn get(&self, name: &str) -> Option<String> { get(&self.mpv, name) }
+
+    /// Whether the renderer is currently presenting to an HDR/EDR surface. Renderer-agnostic:
+    /// the render thread publishes what its output target actually supports.
+    pub fn output_hdr(&self) -> bool { self.output_hdr.load(Ordering::Relaxed) }
 }
 
 impl Drop for Player {
@@ -219,8 +227,22 @@ fn snapshot(mpv: &Handle) -> Snapshot {
         buffered: buffered_ahead(mpv, time),
         tracks: get(mpv, "track-list").and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default(),
         loaded: num("duration").is_some(),
-        hdr: flag("video-params/hdr"),
+        hdr: video_params_hdr(mpv),
     }
+}
+
+/// Whether mpv's decoded `video-params` describe an HDR source: PQ/HLG transfer, BT.2020
+/// primaries, or HDR peak-luma metadata.
+fn video_params_hdr(mpv: &Handle) -> bool {
+    let Some(vp) = get(mpv, "video-params").and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()) else {
+        return false;
+    };
+    let gamma = vp["gamma"].as_str().unwrap_or("");
+    let primaries = vp["primaries"].as_str().unwrap_or("");
+    let peak = vp.get("max-cll").is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.is_empty()))
+        || vp["max-luma"].as_f64().is_some_and(|v| v > 203.0)
+        || vp["sig-peak"].as_f64().is_some_and(|v| v > 1.0);
+    crate::player_state::source_hdr_label("", None, None, false, None, gamma, primaries, peak).0
 }
 
 fn event_thread(mpv: Arc<Handle>, quit: Arc<AtomicBool>, on_event: impl Fn(Event)) {
@@ -303,8 +325,13 @@ fn render_thread(
     quit: Arc<AtomicBool>,
     wake: Arc<(Mutex<bool>, Condvar)>,
     surface: NativeSurface,
+    output_hdr: Arc<AtomicBool>,
     ready: std::sync::mpsc::Sender<Result<(), String>>,
 ) {
+    // Today's IOSurface pool is 8-bit SDR, so mpv tone-maps HDR sources into it. When the HDR
+    // output path switches the pool to a 16-bit float PQ/HLG EDR surface, publish `true` here
+    // (and turn off hdr-tone-mapping) so the playback info overlay reports the real output.
+    output_hdr.store(false, Ordering::Relaxed);
     unsafe {
         let attrs = [kCGLPFAOpenGLProfile, kCGLOGLPVersion_3_2_Core, kCGLPFAAccelerated, kCGLPFAAllowOfflineRenderers, 0];
         let (mut pix, mut n, mut cgl) = (std::ptr::null_mut(), 0, std::ptr::null_mut());

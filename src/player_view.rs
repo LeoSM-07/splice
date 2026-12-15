@@ -340,7 +340,7 @@ fn playback_info_overlay(p: &Playing) -> El {
         info_fps(st.fps),
         st.bit_depth.map(|d| format!("{d}-bit")).unwrap_or_default(),
         if st.hdr {
-            if st.hdr_kind.is_empty() || st.hdr_kind == "SDR" { "HDR".into() } else { st.hdr_kind.clone() }
+            if st.hdr_kind.is_empty() { "HDR".into() } else { st.hdr_kind.clone() }
         } else { "SDR".into() },
     ]);
     let audio_track = p.snap.tracks.iter().find(|t| t.kind == "audio" && t.selected);
@@ -371,6 +371,7 @@ fn playback_info_overlay(p: &Playing) -> El {
         .child(info_line("Playback", mode))
         .child(info_line("Container", info_container(&st.container)))
         .child(info_line("Video", video_title))
+        .child(info_line("Output", if st.output.is_empty() { "—".into() } else { st.output.clone() }))
         .child(info_line("Video rate", video_bps))
         .child(info_line("Audio", audio))
         .child(info_line("Subtitle", subtitle))

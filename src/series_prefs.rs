@@ -568,6 +568,7 @@ mod tests {
             index, kind: kind.into(), language: Some(lang.into()), title: Some(title.into()),
             codec: Some("srt".into()), text: true, delivery: None, forced: false, hearing_impaired: false,
             width: None, height: None, channels: None, profile: None, video_range: None, delivery_url: None,
+            dv_profile: None, dv_level: None, hdr10_plus: false, color_transfer: None,
         }
     }
 

@@ -1366,10 +1366,11 @@ fn sample_playback_info(p: &Playing) -> PlaybackStats {
         .and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(serde_json::Value::Null);
     let parsed_codec = m.get("video-codec").unwrap_or_default();
     let (video_codec, mut video_profile) = split_codec(&parsed_codec);
+    let video_stream = p.pb.as_ref().and_then(|pb| pb.streams.iter()
+        .find(|s| s.kind.eq_ignore_ascii_case("video")));
     if (video_profile.is_empty() || video_profile.to_ascii_lowercase().contains("coding"))
         && p.play_method() != api::PlayMethod::Transcode
-        && let Some(profile) = p.pb.as_ref().and_then(|pb| pb.streams.iter()
-            .find(|s| s.kind.eq_ignore_ascii_case("video")).and_then(|s| s.profile.clone()))
+        && let Some(profile) = video_stream.and_then(|s| s.profile.clone())
     {
         video_profile = profile;
     }
@@ -1378,11 +1379,48 @@ fn sample_playback_info(p: &Playing) -> PlaybackStats {
     let height = vp["h"].as_u64().or_else(|| vp["dh"].as_u64()).unwrap_or(0) as u32;
     let pix = vp["hw-pixelformat"].as_str().filter(|s| !s.is_empty())
         .or_else(|| vp["pixelformat"].as_str()).unwrap_or("");
-    let hdr = vp["hdr"].as_bool().unwrap_or(p.snap.hdr) || p.snap.hdr;
     let gamma = vp["gamma"].as_str().unwrap_or("");
-    let hdr_kind = if hdr || gamma == "pq" || gamma == "hlg" {
-        match gamma { "pq" => "HDR10", "hlg" => "HLG", _ => "HDR" }.to_string()
-    } else { "SDR".into() };
+    let primaries = vp["primaries"].as_str().unwrap_or("");
+    let mpv_peak = vp.get("max-cll").is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.is_empty()))
+        || vp["max-luma"].as_f64().is_some_and(|v| v > 203.0)
+        || vp["sig-peak"].as_f64().is_some_and(|v| v > 1.0);
+    let (hdr, hdr_kind) = pstate::source_hdr_label(
+        video_stream.and_then(|s| s.video_range.as_deref()).unwrap_or(""),
+        video_stream.and_then(|s| s.dv_profile),
+        video_stream.and_then(|s| s.dv_level),
+        video_stream.is_some_and(|s| s.hdr10_plus),
+        video_stream.and_then(|s| s.color_transfer.as_deref()),
+        gamma,
+        primaries,
+        mpv_peak,
+    );
+    // What the renderer actually presents: `video-out-params` (after mpv's conversion/tone
+    // mapping) plus whether the render thread's surface is an HDR/EDR target.
+    let op: serde_json::Value = m.get("video-out-params")
+        .and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(serde_json::Value::Null);
+    let out_gamma = op["gamma"].as_str().unwrap_or("").to_ascii_lowercase();
+    let out_primaries = op["primaries"].as_str().unwrap_or("").to_ascii_lowercase();
+    let out_pq = matches!(out_gamma.as_str(), "pq" | "smpte2084" | "bt.2100-pq")
+        || (out_primaries.starts_with("bt.2020") && op["sig-peak"].as_f64().is_some_and(|v| v > 1.0));
+    let out_hlg = matches!(out_gamma.as_str(), "hlg" | "arib-std-b67" | "bt.2100-hlg");
+    let output = if hdr && m.output_hdr() {
+        let transfer = if out_pq {
+            "PQ"
+        } else if out_hlg {
+            "HLG"
+        } else if matches!(gamma, "pq" | "smpte2084") {
+            "PQ"
+        } else if matches!(gamma, "hlg" | "arib-std-b67") {
+            "HLG"
+        } else {
+            "HDR"
+        };
+        format!("HDR ({transfer}, EDR)")
+    } else if hdr {
+        "SDR (tone-mapped)".into()
+    } else {
+        "SDR".into()
+    };
     let audio_track = p.snap.tracks.iter().find(|t| t.kind == "audio" && t.selected);
     let audio_codec = m.get("audio-codec-name").filter(|s| !s.is_empty())
         .or_else(|| audio_track.and_then(|t| t.codec.clone())).unwrap_or_default();
@@ -1415,6 +1453,7 @@ fn sample_playback_info(p: &Playing) -> PlaybackStats {
         bit_depth: bit_depth(pix),
         hdr,
         hdr_kind,
+        output,
         video_bitrate,
         audio_codec,
         audio_channels,
