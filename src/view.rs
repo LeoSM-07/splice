@@ -308,12 +308,24 @@ pub(crate) fn titlebar_back(ui: &Ui, on: impl Fn(&mut State, &mut Tx) + 'static)
 fn button(ui: &Ui, key: &str, label: &str, primary: bool) -> El { button_icon(ui, key, None, label, primary) }
 
 pub(crate) fn button_icon(ui: &Ui, key: &str, glyph: Option<&'static Icon>, label: &str, primary: bool) -> El {
+    button_icon_tinted(ui, key, glyph, label, primary, None)
+}
+
+/// `button_icon` with the glyph in `glyph_color` (defaults to the label's ink), for toggled
+/// buttons that mark their on state with a subtly accented icon.
+pub(crate) fn button_icon_tinted(ui: &Ui, key: &str, glyph: Option<&'static Icon>, label: &str, primary: bool, glyph_color: Option<Color>) -> El {
     let t = &ui.t;
+    let ink = if primary { t.bg } else { t.text };
+    let mut words = row().gap(7.0).items_center();
+    if let Some(g) = glyph {
+        words = words.child(icon(g, 14.0).color(glyph_color.unwrap_or(ink)).a11y_hidden());
+    }
+    words = words.child(text(label).font(STRONG).color(ink));
     el().key(key).role("button").label(label).focusable(true).h(38.0).px(18.0).center().radius(8.0)
         .fill(if primary { t.text } else { t.control_off })
         .hover_fill(if primary { t.text.alpha(0.85) } else { t.control_track })
         .cursor(rune::Cursor::Pointer)
-        .child(labelled(glyph, label, STRONG, if primary { t.bg } else { t.text }))
+        .child(words)
 }
 
 fn chip(ui: &Ui, key: String, label: &str, on: bool) -> El {
