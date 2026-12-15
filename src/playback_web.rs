@@ -218,6 +218,7 @@ impl WebPlayer {
             renderer: "canvas (copy)".into(),
             hdr: false,
             hdr_kind: "SDR".into(),
+            output: "Unknown (browser)".into(),
             ..Default::default()
         }
     }
@@ -241,14 +242,25 @@ fn sample_web_info(p: &Playing, player: &WebPlayer) -> PlaybackStats {
     } else { Some(true) };
     let video_changed = method == api::PlayMethod::Transcode && video_direct != Some(true);
     let audio_changed = method == api::PlayMethod::Transcode && audio_direct != Some(true);
+    // The browser canvas doesn't expose what compositor range it actually presents, so report
+    // the source from Jellyfin's metadata and leave the output explicitly unknown.
+    let (source_hdr, source_kind) = pstate::source_hdr_label(
+        video.and_then(|s| s.video_range.as_deref()).unwrap_or(""),
+        video.and_then(|s| s.dv_profile),
+        video.and_then(|s| s.dv_level),
+        video.is_some_and(|s| s.hdr10_plus),
+        video.and_then(|s| s.color_transfer.as_deref()),
+        "", "", false,
+    );
+    st.hdr = source_hdr;
+    st.hdr_kind = source_kind;
+    st.output = "Unknown (browser)".into();
     if video_changed {
         st.video_codec = live.and_then(|l| l.video_codec.clone())
             .or_else(|| info.output_video_codec.clone()).unwrap_or_else(|| "h264".into());
         if st.width == 0 { st.width = live.and_then(|l| l.width).or(info.output_width).unwrap_or(0); }
         if st.height == 0 { st.height = live.and_then(|l| l.height).or(info.output_height).unwrap_or(0); }
         st.bit_depth = Some(8);
-        st.hdr = false;
-        st.hdr_kind = "SDR".into();
     } else {
         st.video_codec = video.and_then(|s| s.codec.clone()).unwrap_or_default();
         st.video_profile = video.and_then(|s| s.profile.clone()).unwrap_or_default();
@@ -257,15 +269,6 @@ fn sample_web_info(p: &Playing, player: &WebPlayer) -> PlaybackStats {
         let profile = st.video_profile.clone();
         st.bit_depth = if profile.contains("12") { Some(12) }
             else if profile.contains("10") { Some(10) } else { Some(8) };
-        let range = video.and_then(|s| s.video_range.clone()).unwrap_or_default();
-        let range_upper = range.to_ascii_uppercase();
-        if !range.is_empty() && range_upper != "SDR" {
-            st.hdr = true;
-            st.hdr_kind = if range_upper.contains("DOVI") || range_upper.contains("DOLBY") { "Dolby Vision".into() }
-                else if range_upper.contains("HLG") { "HLG".into() }
-                else if range_upper.contains("HDR") { if range_upper.contains("10") { "HDR10".into() } else { "HDR".into() } }
-                else { range };
-        }
     }
     if audio_changed {
         st.audio_codec = live.and_then(|l| l.audio_codec.clone())
