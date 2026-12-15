@@ -167,6 +167,7 @@ impl Downloads {
     /// a file that vanished from the folder behind the app's back.
     fn forget(&mut self, id: &str) {
         self.stop(id);
+        crate::local_trickplay::remove(id);
         let Some(pos) = self.entries.iter().position(|e| e.id == id) else { return };
         let e = self.entries.remove(pos);
         if let Some(dir) = &self.dir {

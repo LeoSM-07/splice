@@ -150,7 +150,11 @@ pub fn set(s: &mut State, lab: Lab, on: bool) {
     s.labs.set(lab, on);
     match lab {
         Lab::Trickplay if on => crate::trickplay::refresh_server_hint(s),
-        Lab::Trickplay => s.settings.trickplay_hint = None,
+        Lab::Trickplay => {
+            s.settings.trickplay_hint = None;
+            #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+            crate::local_trickplay::cancel();
+        }
         Lab::SkipSegments if on => crate::skip_segments::refresh_server_hint(s),
         Lab::SkipSegments => s.settings.skip_hint = None,
         Lab::SleepTimer if !on => {

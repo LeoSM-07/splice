@@ -77,14 +77,39 @@ fn round_ink(key: &str, glyph: &'static Icon, label: &str, size: f32, ink: Color
 
 fn dimmed(e: El) -> El { e.disabled(true).opacity(0.35).cursor(Cursor::Default).hover_fill(black(0.0)).press_fill(black(0.0)) }
 
+/// A click on the video: the first click waits briefly for a possible second click before
+/// pausing (see `playback::click_pause`). A second click inside that same window cancels the
+/// pending pause and toggles full screen, so a double-click never pauses first. Keyboard or
+/// assistive activation can't pair with a second click, so it pauses at once.
+fn click_video(s: &mut State, tx: &mut Tx) {
+    if tx.press_clicks() == 0 {
+        tx.instant();
+        pb::toggle_pause(s);
+    } else if pb::take_pending_click(s, tx) {
+        pb::toggle_full_screen(s, tx);
+    } else {
+        pb::click_pause(s, tx);
+    }
+}
+
+/// A click on the bottom bar's empty overlay: the same deferred single-click pause as the video,
+/// but a double-click there is swallowed (neither pause nor full screen).
+fn click_bar(s: &mut State, tx: &mut Tx) {
+    if tx.press_clicks() == 0 {
+        tx.instant();
+        pb::toggle_pause(s);
+    } else if !pb::take_pending_click(s, tx) {
+        pb::click_pause(s, tx);
+    }
+}
+
 pub fn player(s: &State, p: &Playing, lead: f32, ui: &Ui) -> El {
     // A menu holding the subtitle or settings buttons keeps the bar up: its anchor must stay.
     let visible = p.controls_visible() || s.menu.is_some();
     let mut stage = el().key("player/stage").h_full().grow(1.0).min_w(0.0)
         .on_pointer_move(|s: &mut State, _| pb::poke(s))
         .child(el().key("player/video").w_full().h_full().native_surface(&p.surface, SurfaceFit::Fit)
-            .on_press(|s: &mut State, tx: &mut Tx| { tx.instant(); pb::toggle_pause(s) })
-            .on_double_press(|s: &mut State, tx: &mut Tx| pb::toggle_full_screen(s, tx)));
+            .on_press(click_video));
     if !visible { stage = stage.cursor(Cursor::Hidden); }
 
     // Centre: errors, and loading/buffering.
@@ -468,8 +493,7 @@ fn bottom_bar(s: &State, p: &Playing) -> El {
     // double-click there must not fall through to the video's fullscreen toggle.
     col().key("player/bottom").pin(Some(0.0), None, Some(0.0), Some(0.0)).px(20.0).pt(48.0).pb(12.0).gap(4.0)
         .linear_gradient(std::f32::consts::PI, [(0.0, black(0.0)), (1.0, black(0.8))])
-        .on_background_press(|s: &mut State, tx: &mut Tx| { tx.instant(); pb::toggle_pause(s) })
-        .on_double_press(|_: &mut State, _: &mut Tx| {})
+        .on_background_press(click_bar)
         .child(timeline)
         .child(row().w_full().items_center().child(left).child(el().grow(1.0)).child(right))
 }

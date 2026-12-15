@@ -15,6 +15,9 @@ pub struct Trickplay {
     pub rows: u32,
     pub count: u32,
     pub interval: f64,
+    /// Locally generated thumbnails for a download: one `cols=1, rows=1` frame per sheet, read
+    /// from disk instead of fetched from the server.
+    pub local: bool,
 }
 
 impl Trickplay {
@@ -62,6 +65,7 @@ impl TrickplaySet {
                 rows: n("TileHeight"),
                 count: n("ThumbnailCount"),
                 interval: info["Interval"].as_f64().unwrap_or(10_000.0) / 1000.0,
+                local: false,
             };
             if t.width == 0 || t.height == 0 || t.cols == 0 || t.rows == 0 || t.count == 0 || t.interval <= 0.0 {
                 continue;
@@ -156,7 +160,16 @@ pub fn refresh_server_hint(s: &mut crate::State) {
     });
 }
 
+/// The URL scheme local trickplay frames use; the image fetch worker resolves it from disk.
+pub const LOCAL_SCHEME: &str = "splice-trickplay://";
+
+/// The URL for one locally generated thumbnail frame.
+pub fn local_sheet_url(item: &str, sheet: u32) -> String {
+    format!("{LOCAL_SCHEME}{item}/{sheet}.png")
+}
+
 pub fn trickplay_url(s: &Session, item: &str, t: &Trickplay, sheet: u32) -> String {
+    if t.local { return local_sheet_url(item, sheet); }
     format!("{}/Videos/{item}/Trickplay/{}/{sheet}.jpg?MediaSourceId={}&api_key={}",
         s.server, t.width, t.source, s.token.as_deref().unwrap_or_default())
 }
@@ -238,11 +251,14 @@ mod ui {
 
     #[cfg(not(target_os = "ios"))]
     fn sheet_urls(s: &State, p: &Playing, secs: f64) -> Option<(String, Option<String>)> {
-        let session = s.session.as_ref()?;
         let tp = active(p)?;
         let (sheet, _, _) = tp.locate(secs);
-        let current = trickplay_url(session, &p.item_id, tp, sheet);
-        let next = (sheet + 1 < tp.sheets()).then(|| trickplay_url(session, &p.item_id, tp, sheet + 1));
+        let url = |sheet: u32| -> Option<String> {
+            if tp.local { Some(local_sheet_url(&p.item_id, sheet)) }
+            else { Some(trickplay_url(s.session.as_ref()?, &p.item_id, tp, sheet)) }
+        };
+        let current = url(sheet)?;
+        let next = if sheet + 1 < tp.sheets() { url(sheet + 1) } else { None };
         Some((current, next))
     }
 
@@ -268,6 +284,15 @@ mod ui {
             if p.sheets.len() > MAX_SHEETS { p.sheets.drain(..p.sheets.len() - MAX_SHEETS).collect() } else { Vec::new() }
         };
         for url in old { s.forget_image(&url); }
+        // A local frame that wasn't generated yet when it was first asked for is retried now.
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+        for url in &order {
+            if crate::local_trickplay::is_local(url)
+                && matches!(s.image_states.get(url), Some(crate::images::ImgState::Failed))
+            {
+                s.forget_image(url);
+            }
+        }
         for (i, url) in order.into_iter().enumerate() {
             #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
             let tier = if i == 0 { crate::images::TIER_URGENT } else { crate::images::TIER_BACKGROUND };
@@ -435,7 +460,7 @@ mod tests {
     fn variant(width: u32) -> Trickplay {
         Trickplay {
             source: "src".into(), width, height: width * 9 / 16,
-            cols: 5, rows: 3, count: 30, interval: 10.0,
+            cols: 5, rows: 3, count: 30, interval: 10.0, local: false,
         }
     }
 
