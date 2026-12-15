@@ -21,6 +21,7 @@ blurhash = "0.2.3"
 ureq = { version = "2", features = ["json"] }
 base64 = "0.22"
 ring = "0.17"
+libc = "0.2"
 # The downloads folder is watched for files deleted or moved out from under the app
 # (FSEvents on macOS). Downloads don't exist on the web, so this stays native-only.
 notify = "9"
