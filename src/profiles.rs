@@ -567,7 +567,7 @@ pub fn cancel_add(s: &mut State) {
 pub struct Menu { pub lit: Option<usize> }
 
 #[derive(Clone)]
-enum Entry { Switch(String), Who, Settings }
+enum Entry { Switch(String), Who, WatchStats, Settings }
 
 /// The menu is just the other profiles, "Manage profiles" and "Settings…". Adding, signing out
 /// and refreshing all live elsewhere: adding on the "Who's watching?" screen, signing out in its
@@ -576,6 +576,9 @@ fn entries(s: &State) -> Vec<Entry> {
     let me = s.session.as_ref().map(|x| x.user_id.clone()).unwrap_or_default();
     let mut out: Vec<Entry> = s.profiles.list().iter().filter(|p| p.user_id != me).map(|p| Entry::Switch(p.user_id.clone())).collect();
     out.push(Entry::Who);
+    if crate::labs::enabled(s, crate::labs::Lab::WatchStats) {
+        out.push(Entry::WatchStats);
+    }
     out.push(Entry::Settings);
     out
 }
@@ -592,6 +595,7 @@ fn pick(s: &mut State, e: Entry, tx: &mut Tx) {
     match e {
         Entry::Switch(id) => switch(s, &id, Some(tx)),
         Entry::Who => manage(s, Some(tx)),
+        Entry::WatchStats => crate::settings::open_on(s, crate::settings::Section::WatchStats, Some(tx)),
         Entry::Settings => crate::settings::open_on(s, crate::settings::Section::Accounts, Some(tx)),
     }
 }
@@ -677,6 +681,7 @@ pub fn menu(s: &State, ui: &Ui) -> Vec<El> {
                 (p.name.clone(), avatar(s, ui, &p, 22.0))
             }
             Entry::Who => ("Manage profiles".into(), popover::glyph(&PEOPLE, muted)),
+            Entry::WatchStats => ("Watch stats".into(), popover::glyph(&crate::icons::CHART, muted)),
             Entry::Settings => ("Settings…".into(), popover::glyph(&crate::icons::GEAR, muted)),
         };
         let e = e.clone();

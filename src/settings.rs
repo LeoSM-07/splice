@@ -47,7 +47,7 @@ const WEBSITE_URL: &str = "https://splice.leomindlin.xyz";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Section {
-    Profile, Accounts, Playback, SubtitlesAudio, Downloads, Storage, Updates, Labs, About,
+    Profile, Accounts, WatchStats, Playback, SubtitlesAudio, Downloads, Storage, Updates, Labs, About,
 }
 
 impl Section {
@@ -55,6 +55,7 @@ impl Section {
         match self {
             Section::Profile => "profile",
             Section::Accounts => "accounts",
+            Section::WatchStats => "watch-stats",
             Section::Playback => "playback",
             Section::SubtitlesAudio => "subtitles-audio",
             Section::Downloads => "downloads",
@@ -69,6 +70,7 @@ impl Section {
         match self {
             Section::Profile => "Profile",
             Section::Accounts => "Accounts & Servers",
+            Section::WatchStats => "Watch stats",
             Section::Playback => "Playback",
             Section::SubtitlesAudio => "Subtitles & Audio",
             Section::Downloads => "Downloads",
@@ -83,6 +85,7 @@ impl Section {
         match self {
             Section::Profile => "The account you're signed in with.",
             Section::Accounts => "Servers and the people signed in on them.",
+            Section::WatchStats => "Hours watched, top shows and genres, and your longest binge.",
             Section::Playback => "Player defaults, quality and skipping. Changes apply on this device.",
             Section::SubtitlesAudio => "Subtitles, audio processing and per-show choices. Changes apply on this device.",
             Section::Downloads => "Download storage and where files are kept.",
@@ -95,7 +98,7 @@ impl Section {
 
     fn group(self) -> &'static str {
         match self {
-            Section::Profile | Section::Accounts => "Account",
+            Section::Profile | Section::Accounts | Section::WatchStats => "Account",
             Section::Playback | Section::SubtitlesAudio | Section::Downloads => "Playback",
             Section::Storage | Section::Updates | Section::Labs | Section::About => "App",
         }
@@ -105,6 +108,7 @@ impl Section {
         match self {
             Section::Profile => &icons::USER,
             Section::Accounts => &profiles::PEOPLE,
+            Section::WatchStats => &icons::CHART,
             Section::Playback => &icons::PLAY_OUTLINE,
             Section::SubtitlesAudio => &icons::CAPTIONS,
             Section::Downloads => &icons::DOWNLOAD,
@@ -121,12 +125,13 @@ impl Section {
         match self {
             Section::Profile => "profile account avatar name user sign out current",
             Section::Accounts => "servers profiles users jellyfin connection address url rename remove add switch sign out account",
+            Section::WatchStats => "watch stats statistics history hours episodes movies shows genres binge playback reporting",
             Section::Playback => "player video quality streaming bitrate skip back forward segments intros recaps credits auto-skip next episode trickplay scrub previews thumbnails chapters chapter marks sleep timer",
             Section::SubtitlesAudio => "subtitles captions audio size position dialogue boost night mode audio modes per-show choices remember choices series show forget",
             Section::Downloads => "offline storage files folder finder location downloads",
             Section::Storage => "storage cache clear image api cached data",
             Section::Updates => "version build commit updates check release what's new",
-            Section::Labs => "experimental labs features flags smart downloads travel",
+            Section::Labs => "experimental labs features flags smart downloads travel skip recaps previews watch stats",
             Section::About => "version build commit credits licence license updates what's new trademark",
         }
     }
@@ -150,8 +155,10 @@ fn labs_shown() -> bool {
 
 /// The pages this build offers, in sidebar order. Desktop-only and empty pages stay out of the
 /// sidebar; their content is still gated in code where it exists.
-fn all() -> Vec<Section> {
-    let mut out = vec![Section::Profile, Section::Accounts, Section::Playback, Section::SubtitlesAudio];
+fn all(s: &State) -> Vec<Section> {
+    let mut out = vec![Section::Profile, Section::Accounts];
+    if labs::enabled(s, labs::Lab::WatchStats) { out.push(Section::WatchStats); }
+    out.extend([Section::Playback, Section::SubtitlesAudio]);
     if crate::DOWNLOADS { out.push(Section::Downloads); }
     out.push(Section::Storage);
     if updates_shown() { out.push(Section::Updates); }
@@ -163,7 +170,7 @@ fn all() -> Vec<Section> {
 /// The pages the search field leaves visible. An empty query keeps everything.
 fn visible(s: &State) -> Vec<Section> {
     let q = s.settings.query.text.trim();
-    all().into_iter()
+    all(s).into_iter()
         .filter(|sec| q.is_empty()
             || [sec.label(), sec.subtitle(), sec.keywords()].iter()
                 .any(|text| crate::fuzzy_score(text, q).is_some()))
@@ -180,6 +187,7 @@ pub fn query_changed(s: &mut State) -> bool {
     if next == Section::Accounts { servers::refresh_reach(s); profiles::want_all_avatars(s); }
     if next == Section::Profile { profiles::want_avatars(s); }
     if next == Section::Playback { refresh_playback_hints(s); }
+    if next == Section::Labs { refresh_labs_hint(s); }
     if next == Section::SubtitlesAudio { refresh_saved_names(s); }
     true
 }
@@ -199,6 +207,10 @@ pub struct Settings {
     pub trickplay_hint: Option<bool>,
     /// Whether the server appears to have no media segment provider / segments.
     pub skip_hint: Option<bool>,
+    /// Whether the server appears to lack the Playback Reporting plugin (Watch stats).
+    pub reporting_hint: Option<bool>,
+    /// Subtitle search prerequisite warning (provider missing or no permission), when the lab is on.
+    pub subtitle_hint: Option<crate::subtitle_search::ServerSetup>,
     /// Cached feature detection per server (and account), keyed by [`hint_key`].
     pub hints: std::collections::HashMap<String, CachedHints>,
     /// The cache was cleared this visit, for the row's feedback line.
@@ -219,6 +231,10 @@ pub struct CachedHints {
     pub trickplay_missing: Option<bool>,
     pub skip_checked: bool,
     pub skip_missing: Option<bool>,
+    pub reporting_checked: bool,
+    pub reporting_missing: Option<bool>,
+    pub subtitle_checked: bool,
+    pub subtitle_setup: Option<crate::subtitle_search::ServerSetup>,
 }
 
 /// The cache key for a session: per server and signed-in user (admin rights differ by user).
@@ -230,7 +246,8 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             section: Section::About, back: Screen::Main, query: TextEdit::new(""), notices: false,
-            trickplay_hint: None, skip_hint: None, hints: std::collections::HashMap::new(),
+            trickplay_hint: None, skip_hint: None, reporting_hint: None, subtitle_hint: None,
+            hints: std::collections::HashMap::new(),
             cache_cleared: false, saved_open: false, confirm_forget_all: false,
             saved_names_loading: false,
         }
@@ -257,6 +274,9 @@ pub fn open_on(s: &mut State, section: Section, tx: Option<&mut Tx>) {
 
 /// Opens Settings on `section` (the palette's "Settings…", server menus, and scene entries).
 pub fn open_at(s: &mut State, section: Section) {
+    let mut section = section;
+    // Watch stats is a Labs page: without the lab it doesn't exist, so fall back quietly.
+    if section == Section::WatchStats && !labs::enabled(s, labs::Lab::WatchStats) { section = Section::Profile; }
     if s.screen != Screen::Settings { s.settings.back = s.screen; }
     s.settings.section = section;
     s.settings.query = TextEdit::new("");
@@ -270,7 +290,9 @@ pub fn open_at(s: &mut State, section: Section) {
     s.screen = Screen::Settings;
     match section {
         Section::Accounts => servers::refresh_reach(s),
+        Section::WatchStats => crate::watch_stats::on_open(s),
         Section::Playback => refresh_playback_hints(s),
+        Section::Labs => refresh_labs_hint(s),
         Section::SubtitlesAudio => refresh_saved_names(s),
         _ => {}
     }
@@ -313,6 +335,27 @@ fn refresh_playback_hints(s: &mut State) {
     }
 }
 
+/// Asks the server about the Labs features that depend on it: the Skip recaps and previews
+/// segment-provider warning, and the Subtitle search provider/permission check.
+fn refresh_labs_hint(s: &mut State) {
+    #[cfg(not(target_os = "ios"))]
+    {
+        if labs::enabled(s, labs::Lab::SkipRecaps) {
+            crate::skip_segments::refresh_server_hint(s);
+        }
+        if labs::enabled(s, labs::Lab::WatchStats) {
+            crate::watch_stats::refresh_server_hint(s);
+        } else {
+            s.settings.reporting_hint = None;
+        }
+    }
+    if labs::enabled(s, labs::Lab::SubtitleSearch) {
+        crate::subtitle_search::refresh_server_hint(s);
+    } else {
+        s.settings.subtitle_hint = None;
+    }
+}
+
 /// Fills in saved shows from before names were stored: first from the in-memory library index,
 /// then with one batched `/Items?Ids=…` request. Resolved names are written back to the prefs
 /// file so the list stays named offline.
@@ -346,6 +389,7 @@ fn refresh_saved_names(s: &mut State) {
 
 fn select(s: &mut State, section: Section, tx: &mut Tx) {
     if s.settings.section == section { return; }
+    if section == Section::WatchStats && !labs::enabled(s, labs::Lab::WatchStats) { return; }
     s.settings.section = section;
     s.settings.notices = false;
     s.settings.cache_cleared = false;
@@ -353,7 +397,9 @@ fn select(s: &mut State, section: Section, tx: &mut Tx) {
     s.settings.confirm_forget_all = false;
     if section == Section::Accounts { servers::refresh_reach(s); profiles::want_all_avatars(s); }
     if section == Section::Profile { profiles::want_avatars(s); }
+    if section == Section::WatchStats { crate::watch_stats::on_open(s); }
     if section == Section::Playback { refresh_playback_hints(s); }
+    if section == Section::Labs { refresh_labs_hint(s); }
     if section == Section::SubtitlesAudio { refresh_saved_names(s); }
     // A section is a different pane, not a variation of the last one: swap it in this frame,
     // with no layout spring and no shared node to morph through. The sidebar's selected fill
@@ -441,6 +487,8 @@ fn content(s: &State, ui: &Ui, section: Section) -> El {
     let body = match section {
         Section::Profile => profile_section(s, ui),
         Section::Accounts => accounts_section(s, ui),
+        Section::WatchStats if labs::enabled(s, labs::Lab::WatchStats) => crate::watch_stats::page(s, ui),
+        Section::WatchStats => text("Turn on Watch stats in Labs to see this page.").font(BODY).color(ui.t.text_secondary).wrap(),
         Section::Playback => playback_section(s, ui),
         Section::SubtitlesAudio => subtitles_section(s, ui),
         Section::Downloads => downloads_content(s, ui),
@@ -814,9 +862,28 @@ fn skip_hint_widget(ui: &Ui, hint: &'static str, warning: Color) -> El {
     let start = hint.rfind(label).unwrap_or(hint.len());
     let span = Span::new(start, start + label.len()).color(ui.accent()).underline(ui.accent());
     rich(hint, vec![span]).font(SMALL).color(warning).wrap()
-        .focus_within_ring(1.5, 2.0, ui.accent())
+        .focus_visible_within_ring(1.5, 2.0, ui.accent())
         .link(Link::new(start..start + label.len(), url).href(url))
         .on_link(|_: &mut State, url: &str, tx: &mut Tx| { let _ = tx.open_url(url); })
+}
+
+/// The Subtitle search warning: the provider/plugin install guide link, or the permission note.
+fn subtitle_hint_widget(ui: &Ui, setup: crate::subtitle_search::ServerSetup) -> El {
+    let warning = ui.k.c.warning.fg;
+    match setup {
+        crate::subtitle_search::ServerSetup::NoProvider => {
+            let hint = crate::subtitle_search::NO_PROVIDER_HINT;
+            let label = crate::subtitle_search::INSTALL_LABEL;
+            let url = crate::subtitle_search::INSTALL_URL;
+            let start = hint.rfind(label).unwrap_or(hint.len());
+            let span = Span::new(start, start + label.len()).color(ui.accent()).underline(ui.accent());
+            rich(hint, vec![span]).font(SMALL).color(warning).wrap()
+                .focus_within_ring(1.5, 2.0, ui.accent())
+                .link(Link::new(start..start + label.len(), url).href(url))
+                .on_link(|_: &mut State, url: &str, tx: &mut Tx| { let _ = tx.open_url(url); })
+        }
+        _ => text(crate::subtitle_search::NO_PERMISSION_HINT).font(SMALL).color(warning).wrap(),
+    }
 }
 
 // ── Subtitles & Audio ──────────────────────────────────────────────────────────────
@@ -1033,12 +1100,41 @@ fn labs_section(s: &State, ui: &Ui) -> El {
         return col().w_full()
             .child(text("No labs are available on this platform.").font(BODY).color(t.text_secondary));
     }
-    let rows: Vec<El> = available.into_iter().map(|lab| {
+    let mut rows: Vec<El> = Vec::new();
+    for lab in available {
         let on = labs::enabled(s, lab);
-        toggle_row(ui, format!("labs/{}", lab.id()), format!("labs/toggle/{}", lab.id()),
+        rows.push(toggle_row(ui, format!("labs/{}", lab.id()), format!("labs/toggle/{}", lab.id()),
             lab.title(), lab.description(), on,
-            move |s: &mut State, on: bool| labs::set(s, lab, on))
-    }).collect();
+            move |s: &mut State, on: bool| {
+                labs::set(s, lab, on);
+                if lab == labs::Lab::SkipRecaps {
+                    if on { crate::skip_segments::refresh_server_hint(s); }
+                    else if crate::playback::prefs().skip_active() { crate::skip_segments::refresh_server_hint(s); }
+                    else { s.settings.skip_hint = None; }
+                }
+                if lab == labs::Lab::SubtitleSearch {
+                    if on { crate::subtitle_search::refresh_server_hint(s); }
+                    else { s.settings.subtitle_hint = None; }
+                }
+                if lab == labs::Lab::WatchStats {
+                    if on { crate::watch_stats::refresh_server_hint(s); }
+                    else { s.settings.reporting_hint = None; }
+                }
+            }));
+        if lab == labs::Lab::SkipRecaps && on && s.settings.skip_hint == Some(true) {
+            let warning = ui.k.c.warning.fg;
+            rows.push(warning_row(ui, "labs/hint/skip-recaps",
+                skip_hint_widget(ui, crate::skip_segments::NO_RECAPS_HINT, warning)));
+        }
+        if lab == labs::Lab::SubtitleSearch && on
+            && let Some(hint) = s.settings.subtitle_hint.filter(|h| h.warns())
+        {
+            rows.push(warning_row(ui, "settings/labs/hint/subtitle-search", subtitle_hint_widget(ui, hint)));
+        }
+        if lab == labs::Lab::WatchStats && on && s.settings.reporting_hint == Some(true) {
+            rows.push(warning_row(ui, "labs/hint/watch-stats", crate::watch_stats::labs_hint_widget(ui)));
+        }
+    }
     grouped(ui, "Experimental", rows, None)
 }
 

@@ -256,6 +256,14 @@ export function videoCreate(surfaceId) {
     });
     video.addEventListener('ended', () => pushFrame(p));
     video.addEventListener('error', () => { p.error = describeMediaError(p); });
+    // Labs Picture in Picture: report enter/leave (including the browser's own close button)
+    // back to Rust so the player screen and state stay in step.
+    video.addEventListener('enterpictureinpicture', () => notifyPip(p.id, true));
+    video.addEventListener('leavepictureinpicture', () => notifyPip(p.id, false));
+    video.addEventListener('webkitpresentationmodechanged', () => {
+        if (video.webkitPresentationMode === 'picture-in-picture') notifyPip(p.id, true);
+        else notifyPip(p.id, false);
+    });
     players.set(id, p);
     // Test hooks only: the automation mirror has no handle on a detached <video>, so an
     // automated browser can still read the element it is exercising.
@@ -453,6 +461,29 @@ export function videoCommand(id, name, value) {
                 break;
             }
             case 'mute': v.muted = value === '1' || value === 'true'; break;
+            case 'pip': {
+                const want = value === '1' || value === 'true' || value === 'enter';
+                if (want) {
+                    if (typeof v.requestPictureInPicture === 'function') {
+                        const promise = v.requestPictureInPicture();
+                        if (promise && typeof promise.catch === 'function') {
+                            promise.catch((err) => {
+                                console.warn('splice: picture in picture failed', err);
+                            });
+                        }
+                    } else if (typeof v.webkitSetPresentationMode === 'function') {
+                        v.webkitSetPresentationMode('picture-in-picture');
+                    } else {
+                        return 'Picture in Picture is not available in this browser.';
+                    }
+                } else if (document.pictureInPictureElement === v && typeof document.exitPictureInPicture === 'function') {
+                    const promise = document.exitPictureInPicture();
+                    if (promise && typeof promise.catch === 'function') promise.catch(() => {});
+                } else if (typeof v.webkitSetPresentationMode === 'function') {
+                    try { v.webkitSetPresentationMode('inline'); } catch (e) {}
+                }
+                break;
+            }
             case 'audiomodes': {
                 const parts = String(value).split(':');
                 const night = parts[0] === '1' || parts[0] === 'true';
@@ -474,6 +505,12 @@ export function videoDispose(id) {
     if (!p) return;
     p.disposed = true;
     players.delete(id);
+    if (document.pictureInPictureElement === p.video && typeof document.exitPictureInPicture === 'function') {
+        try {
+            const promise = document.exitPictureInPicture();
+            if (promise && typeof promise.catch === 'function') promise.catch(() => {});
+        } catch (e) {}
+    }
     if (p.rvfc) {
         try {
             if (typeof p.video.cancelVideoFrameCallback === 'function') p.video.cancelVideoFrameCallback(p.rvfc);
@@ -525,6 +562,16 @@ export function videoCaps() {
 
 let mediaState = null;
 let mediaCommandHook = null;
+let pipEventHook = null;
+
+export function pipSetHook(cb) {
+    pipEventHook = cb;
+}
+
+function notifyPip(id, active) {
+    if (typeof pipEventHook !== 'function') return;
+    try { pipEventHook(id, !!active); } catch (e) {}
+}
 let wakeLock = null;
 let wakeWanted = false;
 let wakePending = false;

@@ -47,6 +47,8 @@ pub struct Player {
     /// Published by the render thread: whether frames are currently presented to a true
     /// HDR/EDR target (16-bit float PQ/BT.2020) rather than the 8-bit SDR surface.
     output_hdr: Arc<AtomicBool>,
+    /// Set when a paused/steady surface should be re-rendered into a fresh frame (Labs PiP).
+    redraw: Arc<AtomicBool>,
     pub surface: NativeSurface,
 }
 
@@ -140,12 +142,13 @@ impl Player {
         let quit = Arc::new(AtomicBool::new(false));
         let wake_render = Arc::new((Mutex::new(false), Condvar::new()));
         let output_hdr = Arc::new(AtomicBool::new(false));
+        let redraw = Arc::new(AtomicBool::new(false));
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
         let render = {
-            let (mpv, quit, wake, surface, output_hdr) =
-                (mpv.clone(), quit.clone(), wake_render.clone(), surface.clone(), output_hdr.clone());
+            let (mpv, quit, wake, surface, output_hdr, redraw) =
+                (mpv.clone(), quit.clone(), wake_render.clone(), surface.clone(), output_hdr.clone(), redraw.clone());
             std::thread::Builder::new().name("mpv-render".into())
-                .spawn(move || render_thread(mpv, quit, wake, surface, output_hdr, ready_tx)).map_err(|e| e.to_string())?
+                .spawn(move || render_thread(mpv, quit, wake, surface, output_hdr, redraw, ready_tx)).map_err(|e| e.to_string())?
         };
         if let Err(e) = ready_rx.recv().unwrap_or_else(|_| Err("mpv render thread exited".into())) {
             quit.store(true, Ordering::SeqCst);
@@ -158,7 +161,7 @@ impl Player {
             std::thread::Builder::new().name("mpv-events".into())
                 .spawn(move || event_thread(mpv, quit, on_event)).map_err(|e| e.to_string())?
         };
-        let player = Player { mpv, quit, render: Some(render), events: Some(events), wake_render, output_hdr, surface };
+        let player = Player { mpv, quit, render: Some(render), events: Some(events), wake_render, output_hdr, redraw, surface };
         player.command(&["loadfile", &opts.url, "replace"]);
         Ok(player)
     }
@@ -179,6 +182,15 @@ impl Player {
     /// Whether the renderer is currently presenting to a true HDR/EDR target (16-bit float
     /// PQ/BT.2020 surface) rather than the 8-bit SDR surface mpv tone-maps into.
     pub fn output_hdr(&self) -> bool { self.output_hdr.load(Ordering::Relaxed) }
+
+    /// Asks the render thread to render the current frame again even when mpv has no new
+    /// frame to present, so PiP gets an image immediately (even while paused).
+    pub fn request_redraw(&self) {
+        self.redraw.store(true, Ordering::SeqCst);
+        let (lock, cv) = &*self.wake_render;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
 }
 
 impl Drop for Player {
@@ -400,6 +412,7 @@ fn render_thread(
     wake: Arc<(Mutex<bool>, Condvar)>,
     surface: NativeSurface,
     output_hdr: Arc<AtomicBool>,
+    redraw: Arc<AtomicBool>,
     ready: std::sync::mpsc::Sender<Result<(), String>>,
 ) {
     output_hdr.store(false, Ordering::Relaxed);
@@ -448,7 +461,9 @@ fn render_thread(
                 *flag = false;
             }
             if quit.load(Ordering::SeqCst) { break; }
-            if mpv_render_context_update(rctx) & MPV_RENDER_UPDATE_FRAME == 0 { continue; }
+            let forced = redraw.swap(false, Ordering::SeqCst);
+            let updated = mpv_render_context_update(rctx) & MPV_RENDER_UPDATE_FRAME != 0;
+            if !updated && !forced { continue; }
 
             // Render at the video's display size, capped at 4K width.
             let dim = |k: &str| get(&mpv, k).and_then(|v| v.parse::<i32>().ok()).unwrap_or(0);
@@ -463,7 +478,13 @@ fn render_thread(
             // HDR sources on an EDR-capable display render into a 16-bit float PQ/BT.2020
             // surface; SDR sources (and SDR-only displays) keep the original 8-bit path.
             let src = source_hdr(&mpv);
-            let hdr_out = src.hdr && display_hdr_capable();
+            // Labs PiP: AVSampleBufferDisplayLayer takes the 8-bit BGRA SDR path; while PiP is
+            // active mpv tone-maps HDR sources to SDR, and normal HDR returns when it ends.
+            #[cfg(target_os = "macos")]
+            let pip_on = crate::pip_macos::active();
+            #[cfg(not(target_os = "macos"))]
+            let pip_on = false;
+            let hdr_out = src.hdr && display_hdr_capable() && !pip_on;
             let mode = if hdr_out {
                 if src.hlg { OutputTarget::HdrHlg } else { OutputTarget::HdrPq }
             } else {
@@ -536,6 +557,15 @@ fn render_thread(
                     }
                 }
                 let _ = surface.push(buf, frame_id);
+            }
+            #[cfg(target_os = "macos")]
+            if pip_on && !hdr_mode {
+                let time = if crate::pip_macos::active() {
+                    get(&mpv, "time-pos").and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite())
+                } else {
+                    None
+                };
+                crate::pip_macos::submit(pb, time);
             }
             CVPixelBufferRelease(pb);
             mpv_render_context_report_swap(rctx);
