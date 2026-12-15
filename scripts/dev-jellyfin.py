@@ -88,6 +88,317 @@ def _png(width, height, data):
 _IMAGE_CACHE = {}
 _IMAGE_LOCK = threading.Lock()
 
+
+# ── Admin settings fixture state ───────────────────────────────────────────────────────────
+# In-memory state for the Server · Admin pages. Every write mutates this and is logged in
+# ADMIN_LOG so tests can assert the exact request bodies the client sent without touching a
+# real Jellyfin server.
+
+def _iso(days_ago=0, secs_ago=0):
+    t = time.time() - days_ago * 86400 - secs_ago
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(t)) + "Z"
+
+def _policy(admin=False):
+    return {
+        "IsAdministrator": admin, "IsHidden": False, "EnableCollectionManagement": admin,
+        "EnableSubtitleManagement": admin, "EnableLyricManagement": False, "IsDisabled": False,
+        "MaxParentalRating": None, "MaxParentalSubRating": None,
+        "BlockedTags": [], "AllowedTags": [], "EnableUserPreferenceAccess": True,
+        "AccessSchedules": [], "BlockUnratedItems": [], "EnableRemoteControlOfOtherUsers": True,
+        "EnableSharedDeviceControl": True, "EnableRemoteAccess": True,
+        "EnableLiveTvManagement": admin, "EnableLiveTvAccess": True, "EnableMediaPlayback": True,
+        "EnableAudioPlaybackTranscoding": True, "EnableVideoPlaybackTranscoding": True,
+        "EnablePlaybackRemuxing": True, "ForceRemoteSourceTranscoding": False,
+        "EnableContentDeletion": admin, "EnableContentDeletionFromFolders": [],
+        "EnableContentDownloading": True, "EnableSyncTranscoding": True,
+        "EnableMediaConversion": True, "EnabledDevices": [], "EnableAllDevices": True,
+        "EnabledChannels": [], "EnableAllChannels": True, "EnabledFolders": [],
+        "EnableAllFolders": True, "InvalidLoginAttemptCount": 0,
+        "LoginAttemptsBeforeLockout": -1, "MaxActiveSessions": 0,
+        "EnablePublicSharing": True, "BlockedMediaFolders": [], "BlockedChannels": [],
+        "RemoteClientBitrateLimit": 0, "AuthenticationProviderId": "DefaultAuth",
+        "PasswordResetProviderId": "DefaultReset", "SyncPlayAccess": "CreateAndJoinGroups",
+    }
+
+def _user(uid, name, admin=False, hidden=False):
+    return {
+        "Name": name, "ServerId": "dev-server", "ServerName": "Splice Dev Server", "Id": uid,
+        "PrimaryImageTag": None, "HasPassword": False, "HasConfiguredPassword": False,
+        "HasConfiguredEasyPassword": False, "EnableAutoLogin": False,
+        "LastLoginDate": _iso(0, 3600), "LastActivityDate": _iso(0, 120),
+        "Configuration": {
+            "PlayDefaultAudioTrack": True, "SubtitleLanguagePreference": "",
+            "DisplayMissingEpisodes": False, "GroupedFolders": [], "SubtitleMode": "Default",
+            "DisplayCollectionsView": False, "EnableLocalPassword": False,
+            "OrderedViews": [], "LatestItemsExcludes": [], "MyMediaExcludes": [],
+            "HidePlayedInLatest": True, "RememberAudioSelections": True,
+            "RememberSubtitleSelections": True, "EnableNextEpisodeAutoPlay": True,
+        },
+        "Policy": _policy(admin),
+    }
+
+def _folder(name, item_id, kind, location, opt_over=None):
+    opts = {
+        "Enabled": True, "EnablePhotos": True, "EnableRealtimeMonitor": True,
+        "EnableLUFSScan": True, "EnableChapterImageExtraction": False,
+        "ExtractChapterImagesDuringLibraryScan": False, "EnableTrickplayImageExtraction": False,
+        "ExtractTrickplayImagesDuringLibraryScan": False,
+        "PathInfos": [{"Path": location}], "SaveLocalMetadata": False,
+        "EnableInternetProviders": True, "EnableAutomaticSeriesGrouping": False,
+        "EnableEmbeddedTitles": False, "EnableEmbeddedExtrasTitles": False,
+        "EnableEmbeddedEpisodeInfos": False, "AutomaticRefreshIntervalDays": 0,
+        "PreferredMetadataLanguage": "en", "MetadataCountryCode": "US",
+        "SeasonZeroDisplayName": "Specials", "MetadataSavers": ["Nfo"],
+        "DisabledLocalMetadataReaders": [], "LocalMetadataReaderOrder": ["Nfo"],
+        "DisabledSubtitleFetchers": [], "SubtitleFetcherOrder": ["OpenSubtitles"],
+        "DisabledMediaSegmentProviders": [], "MediaSegmentProviderOrder": ["Intro Skipper"],
+        "SkipSubtitlesIfEmbeddedSubtitlesPresent": False,
+        "SkipSubtitlesIfAudioTrackMatches": False, "SubtitleDownloadLanguages": ["en"],
+        "RequirePerfectSubtitleMatch": True, "SaveSubtitlesWithMedia": True,
+        "SaveLyricsWithMedia": False, "SaveTrickplayWithMedia": False,
+        "DisabledLyricFetchers": [], "LyricFetcherOrder": [],
+        "PreferNonstandardArtistsTag": False, "UseCustomTagDelimiters": False,
+        "CustomTagDelimiters": ["/", "|", ";", "\\"], "DelimiterWhitelist": [],
+        "AutomaticallyAddToCollection": False, "AllowEmbeddedSubtitles": "AllowAll",
+        "TypeOptions": [{"Type": "Movie",
+            "MetadataFetchers": ["TheMovieDb", "The Open Movie Database"],
+            "MetadataFetcherOrder": ["TheMovieDb", "The Open Movie Database"],
+            "ImageFetchers": ["TheMovieDb", "Embedded Image Extractor"],
+            "ImageFetcherOrder": ["TheMovieDb", "Embedded Image Extractor"],
+            "ImageOptions": []}],
+    }
+    if opt_over: opts.update(opt_over)
+    return {"Name": name, "Locations": [location], "CollectionType": kind,
+            "LibraryOptions": opts, "ItemId": item_id, "PrimaryImageItemId": item_id,
+            "RefreshStatus": "Idle", "RefreshProgress": None}
+
+def _task(tid, name, category, state="Idle", key=None, desc="", triggers=None, progress=None):
+    return {
+        "Name": name, "State": state, "Id": tid, "Key": key or tid,
+        "Description": desc, "Category": category, "IsHidden": False,
+        "CurrentProgressPercentage": progress,
+        "LastExecutionResult": {
+            "StartTimeUtc": _iso(1, 120), "EndTimeUtc": _iso(1, 8), "Status": "Completed",
+            "Name": name, "Key": key or tid, "Id": tid,
+        },
+        "Triggers": triggers or [{"Type": "IntervalTrigger", "IntervalTicks": 864000000000}],
+    }
+
+ADMIN = {
+    "config": {
+        "ServerName": "Splice Dev Server", "UICulture": "en-US", "CachePath": "",
+        "MetadataPath": "", "QuickConnectAvailable": True,
+        "LibraryScanFanoutConcurrency": 0, "ParallelImageEncodingLimit": 0,
+        "DisplaySpecialsWithinSeasons": True,
+        "EnableGroupingMoviesIntoCollections": False,
+        "EnableGroupingShowsIntoCollections": False, "EnableFolderView": False,
+        "EnableExternalContentInSuggestions": True, "PreferredMetadataLanguage": "en",
+        "MetadataCountryCode": "US", "ChapterImageResolution": "MatchSource",
+        "DummyChapterDuration": 0, "MinResumePct": 5, "MaxResumePct": 90,
+        "MinResumeDurationSeconds": 300, "MinAudiobookResume": 5, "MaxAudiobookResume": 5,
+        "RemoteClientBitrateLimit": 0, "EnableSlowResponseWarning": True,
+        "SlowResponseThresholdMs": 500, "LogFileRetentionDays": 3,
+        "ActivityLogRetentionDays": 30,
+        "TrickplayOptions": {"EnableHwAcceleration": True, "EnableHwEncoding": True,
+            "EnableKeyFrameOnlyExtraction": True, "ScanBehavior": "NonBlocking",
+            "ProcessPriority": "BelowNormal", "Interval": 10000, "WidthResolutions": [320],
+            "TileWidth": 10, "TileHeight": 10, "Qscale": 4, "JpegQuality": 90,
+            "ProcessThreads": 1},
+    },
+    "branding": {"SplashscreenEnabled": False, "CustomCss": "", "LoginDisclaimer": ""},
+    "metadata": {"UseFileCreationTimeForDateAdded": False},
+    "xbmc": {"UserId": "u1", "ReleaseDateFormat": "yyyy-MM-dd", "SaveImagePathsInNfo": True,
+             "EnablePathSubstitution": True, "EnableExtraThumbsDuplication": False},
+    "encoding": {
+        "EncodingThreadCount": -1, "EnableFallbackFont": False, "EnableAudioVbr": False,
+        "DownMixAudioBoost": 2, "DownMixStereoAlgorithm": "Dave750",
+        "MaxMuxingQueueSize": 2048, "EnableThrottling": True, "ThrottleDelaySeconds": 180,
+        "EnableSegmentDeletion": True, "SegmentKeepSeconds": 720,
+        "HardwareAccelerationType": "videotoolbox",
+        "EncoderAppPathDisplay": "/usr/bin/ffmpeg", "VaapiDevice": "/dev/dri/renderD128",
+        "QsvDevice": "", "EnableTonemapping": True, "EnableVppTonemapping": False,
+        "EnableVideoToolboxTonemapping": True, "TonemappingAlgorithm": "bt2390",
+        "TonemappingMode": "auto", "TonemappingRange": "auto", "TonemappingDesat": 0,
+        "TonemappingPeak": 100, "TonemappingParam": 0, "VppTonemappingBrightness": 16,
+        "VppTonemappingContrast": 1, "H264Crf": 23, "H265Crf": 28, "EncoderPreset": "medium",
+        "DeinterlaceDoubleRate": False, "DeinterlaceMethod": "yadif",
+        "EnableEnhancedNvdecDecoder": True, "PreferSystemNativeHwDecoder": True,
+        "EnableIntelLowPowerH264HwEncoder": False, "EnableIntelLowPowerHevcHwEncoder": False,
+        "EnableHardwareEncoding": True, "AllowHevcEncoding": True, "AllowAv1Encoding": False,
+        "EnableSubtitleExtraction": True, "HardwareDecodingCodecs": ["h264", "hevc", "vp9"],
+        "AllowOnDemandMetadataBasedKeyframeExtractionForExtensions": ["mkv"],
+    },
+    "network": {
+        "BaseUrl": "", "EnableHttps": False, "RequireHttps": False, "CertificatePath": "",
+        "CertificatePassword": "", "InternalHttpPort": 18097, "InternalHttpsPort": 8920,
+        "PublicHttpPort": 18097, "PublicHttpsPort": 8920, "AutoDiscovery": True,
+        "EnableUPnP": False, "EnableIPv4": True, "EnableIPv6": False,
+        "EnableRemoteAccess": True, "LocalNetworkSubnets": ["192.168.1.0/24"],
+        "LocalNetworkAddresses": [], "KnownProxies": [], "IgnoreVirtualInterfaces": True,
+        "VirtualInterfaceNames": ["veth"], "EnablePublishedServerUriByRequest": False,
+        "PublishedServerUriBySubnet": [], "RemoteIPFilter": [],
+        "IsRemoteIPFilterBlacklist": False,
+    },
+    "livetv": {
+        "GuideDays": 3, "RecordingPath": "/srv/jellyfin/recordings",
+        "MovieRecordingPath": "", "SeriesRecordingPath": "",
+        "EnableRecordingSubfolders": False, "EnableOriginalAudioWithEncodedRecordings": False,
+        "TunerHosts": [{"Id": "tuner-1", "Type": "hdhomerun", "Url": "http://192.168.1.50",
+                        "DeviceId": "HDHR-1", "FriendlyName": "Living Room HDHomeRun",
+                        "TunerCount": 2, "AllowHWTranscoding": True}],
+        "ListingProviders": [{"Id": "prov-1", "Type": "xmltv", "Path": "http://example.invalid/guide.xml",
+                              "Username": "", "Password": "", "ZipCode": "", "Country": "US"}],
+        "MediaLocationsCreated": [], "PrePaddingSeconds": 30, "PostPaddingSeconds": 30,
+        "RecordingPostProcessor": "", "RecordingPostProcessorArguments": "\"{path}\"",
+        "SaveRecordingNFO": True, "SaveRecordingImages": True,
+    },
+    "info": {
+        "ServerName": "Splice Dev Server", "Version": "10.11.0", "ProductName": "Jellyfin Server",
+        "OperatingSystem": "macOS", "OperatingSystemDisplayName": "macOS 15",
+        "SystemArchitecture": "Arm64", "Id": "dev-server", "HasPendingRestart": True,
+        "HasUpdateAvailable": False, "IsShuttingDown": False,
+        "ProgramDataPath": "/srv/jellyfin/data", "CachePath": "/srv/jellyfin/cache",
+        "LogPath": "/srv/jellyfin/log", "InternalMetadataPath": "/srv/jellyfin/metadata",
+        "TranscodingTempPath": "/srv/jellyfin/transcodes",
+        "EncoderLocation": "/usr/bin/ffmpeg", "StartupWizardCompleted": True,
+    },
+    "counts": {"MovieCount": 18, "SeriesCount": 7, "EpisodeCount": 24, "SongCount": 0,
+               "AlbumCount": 0, "ArtistCount": 0, "BookCount": 0, "BoxSetCount": 1,
+               "TrailerCount": 0, "MusicVideoCount": 0, "ProgramCount": 0, "ItemCount": 50},
+    "sessions": [{
+        "Id": "sess-1", "UserId": "u1", "UserName": "leo", "Client": "Splice",
+        "DeviceName": "Living Room Mac", "DeviceId": "dev-1", "ApplicationVersion": "0.5.2",
+        "RemoteEndPoint": "192.168.1.20", "IsActive": True,
+        "LastActivityDate": _iso(0, 5), "SupportsRemoteControl": True,
+        "PlayState": {"IsPaused": False, "PositionTicks": 1200000000},
+        "NowPlayingItem": {"Id": "m1", "Name": "Arrival", "Type": "Movie"},
+    }],
+    "tasks": [
+        _task("t-scan", "Scan Media Library", "Library", desc="Scan all libraries for new and changed files."),
+        _task("t-audio", "Audio Normalization", "Library", desc="Scans files for audio normalization data."),
+        _task("t-opt", "Optimize database", "Maintenance", state="Running", progress=42,
+              desc="Reorganizes the library database.", triggers=[{"Type": "StartupTrigger"}]),
+        _task("t-guide", "Refresh Guide", "Live TV", key="RefreshGuide",
+              desc="Downloads new guide data.", triggers=[{"Type": "IntervalTrigger", "IntervalTicks": 432000000000}]),
+        _task("t-backup", "Create Backup", "Application", desc="Saves a backup of the server.",
+              triggers=[{"Type": "DailyTrigger", "TimeOfDayTicks": 108000000000}]),
+    ],
+    "activity": {"Items": [
+        {"Id": 5, "Name": "leo is playing Arrival on Living Room Mac", "Type": "VideoPlayback",
+         "Date": _iso(0, 60), "UserId": "u1", "Severity": "Information",
+         "ShortOverview": "IP address: 192.168.1.20"},
+        {"Id": 4, "Name": "leo successfully authenticated", "Type": "AuthenticationSucceeded",
+         "Date": _iso(0, 900), "UserId": "u1", "Severity": "Information",
+         "ShortOverview": "IP address: 192.168.1.20"},
+        {"Id": 3, "Name": "Timer conflict on channel 5", "Type": "TimerConflict",
+         "Date": _iso(1, 300), "UserId": "", "Severity": "Warning",
+         "ShortOverview": "Two recordings overlap"},
+        {"Id": 2, "Name": "Library scan failed for path /mnt/media", "Type": "LibraryScanFailed",
+         "Date": _iso(2, 100), "UserId": "", "Severity": "Error",
+         "ShortOverview": "Access denied"},
+    ]},
+    "activity_total": 128,
+    "drives": [
+        {"Name": "Media", "Path": "/srv/jellyfin/media", "Type": "Directory"},
+        {"Name": "Recordings", "Path": "/srv/jellyfin/recordings", "Type": "Directory"},
+    ],
+    "storage": {
+        "ProgramDataFolder": {"Path": "/srv/jellyfin/data", "FreeSpace": 420000000000, "UsedSpace": 180000000000},
+        "CacheFolder": {"Path": "/srv/jellyfin/cache", "FreeSpace": 420000000000, "UsedSpace": 180000000000},
+        "LogFolder": {"Path": "/srv/jellyfin/log", "FreeSpace": 420000000000, "UsedSpace": 180000000000},
+        "InternalMetadataFolder": {"Path": "/srv/jellyfin/metadata", "FreeSpace": 420000000000, "UsedSpace": 180000000000},
+    },
+    "folders": [
+        _folder("Movies", "f-movies", "movies", "/Volumes/Plex Media/Movies"),
+        _folder("Shows", "f-shows", "tvshows", "/Volumes/Plex Media/Shows"),
+    ],
+    "users": [_user("u1", "leo", admin=True), _user("u2", "sam", admin=False), _user("u3", "riley", admin=False, hidden=True)],
+    "devices": {"Items": [
+        {"Name": "Living Room Mac", "CustomName": "", "Id": "dev-1", "LastUserName": "leo",
+         "AppName": "Splice", "AppVersion": "0.5.2", "LastUserId": "u1",
+         "DateLastActivity": _iso(0, 60)},
+        {"Name": "Chrome", "CustomName": "Kitchen tablet", "Id": "dev-2", "LastUserName": "sam",
+         "AppName": "Jellyfin Web", "AppVersion": "10.11.0", "LastUserId": "u2",
+         "DateLastActivity": _iso(2, 300)},
+    ], "TotalRecordCount": 2, "StartIndex": 0},
+    "plugins": [
+        {"Name": "Intro Skipper", "Version": "1.10.11.24", "ConfigurationFileName": "IntroSkipper.xml",
+         "Description": "Skip intros, recaps and credits automatically.", "Id": "plug-intro",
+         "CanUninstall": True, "HasImage": True, "Status": "Active"},
+        {"Name": "Playback Reporting", "Version": "17.0.0.0", "ConfigurationFileName": "PlaybackReporting.xml",
+         "Description": "Collect and show user play statistics.", "Id": "plug-report",
+         "CanUninstall": True, "HasImage": False, "Status": "Disabled"},
+    ],
+    "packages": [
+        {"name": "Bookshelf", "description": "Manage your books and metadata.", "overview": "Manage your books",
+         "owner": "jellyfin", "category": "Books", "guid": "pkg-books",
+         "versions": [{"version": "13.0.0.0", "repositoryUrl": "https://repo.jellyfin.org/manifest.json"},
+                      {"version": "12.0.0.0", "repositoryUrl": "https://repo.jellyfin.org/manifest.json"}]},
+        {"name": "Intro Skipper", "description": "Skip intros, recaps and credits.", "overview": "Skip intros",
+         "owner": "intro-skipper", "category": "General", "guid": "plug-intro",
+         "versions": [{"version": "1.11.0.0", "repositoryUrl": "https://intro-skipper.org/manifest.json"},
+                      {"version": "1.10.11.24", "repositoryUrl": "https://intro-skipper.org/manifest.json"}]},
+        {"name": "Webhooks", "description": "Send notifications to webhooks.", "overview": "Notifications",
+         "owner": "jellyfin", "category": "Administration", "guid": "pkg-webhooks",
+         "versions": [{"version": "10.0.0.0", "repositoryUrl": "https://repo.jellyfin.org/manifest.json"}]},
+    ],
+    "repos": [
+        {"Name": "Jellyfin Stable", "Url": "https://repo.jellyfin.org/files/plugin/manifest.json", "Enabled": True},
+        {"Name": "Intro Skipper", "Url": "https://intro-skipper.org/manifest.json", "Enabled": True},
+    ],
+    "keys": {"Items": [
+        {"Id": 0, "AccessToken": "key-homepage", "DeviceId": "", "AppName": "Homepage",
+         "AppVersion": "", "DeviceName": "", "UserId": "00000000000000000000000000000000",
+         "IsActive": False, "DateCreated": _iso(30), "DateLastActivity": _iso(20)},
+        {"Id": 0, "AccessToken": "key-seerr", "DeviceId": "", "AppName": "Seerr",
+         "AppVersion": "", "DeviceName": "", "UserId": "00000000000000000000000000000000",
+         "IsActive": False, "DateCreated": _iso(8), "DateLastActivity": _iso(8)},
+    ], "TotalRecordCount": 2, "StartIndex": 0},
+    "backups": [
+        {"ServerVersion": "10.11.0", "BackupEngineVersion": "1.0", "DateCreated": _iso(3),
+         "Path": "backup-2026-12-12.zip",
+         "Options": {"Database": True, "Metadata": True, "Subtitles": True, "Trickplay": False}},
+        {"ServerVersion": "10.11.0", "BackupEngineVersion": "1.0", "DateCreated": _iso(10),
+         "Path": "backup-2026-12-05.zip",
+         "Options": {"Database": True, "Metadata": True, "Subtitles": False, "Trickplay": False}},
+    ],
+    "logs": [
+        {"Name": "log_20261215.log", "Size": 2132206, "DateCreated": _iso(0, 86400),
+         "DateModified": _iso(0, 30)},
+        {"Name": "log_20261214.log", "Size": 2526490, "DateCreated": _iso(1, 86400),
+         "DateModified": _iso(1, 30)},
+        {"Name": "FFmpeg.Transcode-2026-12-14_18-50-38.log", "Size": 13659,
+         "DateCreated": _iso(2), "DateModified": _iso(2)},
+    ],
+    "tuner_types": [{"Name": "HDHomeRun", "Id": "hdhomerun"}, {"Name": "M3U Tuner", "Id": "m3u"},
+                    {"Name": "XMLTV", "Id": "xmltv"}],
+    "listing_default": {"Type": "xmltv", "Path": "", "Username": "", "Password": "",
+                        "ZipCode": "", "Country": "US"},
+    "providers": [{"Name": "Default", "Id": "DefaultAuth"}],
+    "reset_providers": [{"Name": "Default Password Reset Provider", "Id": "DefaultReset"}],
+    "ratings": [
+        {"Name": "Unrated", "Value": 0, "RatingScore": {"score": 0, "subScore": 0}},
+        {"Name": "G", "Value": 0, "RatingScore": {"score": 100, "subScore": 100}},
+        {"Name": "PG", "Value": 0, "RatingScore": {"score": 300, "subScore": 300}},
+        {"Name": "PG-13", "Value": 0, "RatingScore": {"score": 500, "subScore": 500}},
+        {"Name": "R", "Value": 0, "RatingScore": {"score": 700, "subScore": 700}},
+        {"Name": "NC-17", "Value": 0, "RatingScore": {"score": 900, "subScore": 900}},
+    ],
+    "loc": [{"Name": "English", "Value": "en"}, {"Name": "English (US)", "Value": "en-US"},
+            {"Name": "Français", "Value": "fr"}, {"Name": "Deutsch", "Value": "de"},
+            {"Name": "Español", "Value": "es"}],
+    "countries": [
+        {"Name": "United States", "DisplayName": "United States", "TwoLetterISORegionName": "US"},
+        {"Name": "United Kingdom", "DisplayName": "United Kingdom", "TwoLetterISORegionName": "GB"},
+        {"Name": "France", "DisplayName": "France", "TwoLetterISORegionName": "FR"},
+    ],
+    "channels": {"Items": []},
+    "restarts": [],
+    "password_resets": [],
+}
+ADMIN_LOG = []
+ADMIN_DELAY = max(0, int(os.environ.get("SPLICE_ADMIN_DELAY_MS", "0"))) / 1000.0
+
 def generated_png(key, width, height):
     """A deterministic gradient poster with item-specific noise bands (and thus file size)."""
     width = max(8, min(int(width), 1024))
@@ -1320,6 +1631,60 @@ class Handler(BaseHTTPRequestHandler):
         if m:
             FAVORITES.discard(m.group(1))
             return self.send_json({})
+        path = parsed.path
+        query = parse_qs(parsed.query)
+        with LOCK:
+            if path == "/System/Logs/Log":
+                pass
+            elif path == "/Branding/Splashscreen":
+                ADMIN_LOG.append({"method": "DELETE", "path": path, "query": parsed.query, "body": None})
+                ADMIN["branding"]["SplashscreenEnabled"] = False
+                return self.send_empty()
+            elif path == "/Users" or path.startswith("/Users/"):
+                ADMIN_LOG.append({"method": "DELETE", "path": path, "query": parsed.query, "body": None})
+                m2 = re.match(r"^/Users/([^/]+)$", path)
+                if m2:
+                    ADMIN["users"] = [u for u in ADMIN["users"] if u["Id"] != m2.group(1)]
+                return self.send_empty()
+            elif path == "/Devices":
+                did = (query.get("id") or [""])[0]
+                ADMIN_LOG.append({"method": "DELETE", "path": path, "query": parsed.query, "body": None})
+                ADMIN["devices"]["Items"] = [d for d in ADMIN["devices"]["Items"] if d["Id"] != did]
+                ADMIN["devices"]["TotalRecordCount"] = len(ADMIN["devices"]["Items"])
+                return self.send_empty()
+            elif path == "/Plugins" or path.startswith("/Plugins/"):
+                ADMIN_LOG.append({"method": "DELETE", "path": path, "query": parsed.query, "body": None})
+                parts = path.strip("/").split("/")
+                if len(parts) >= 2:
+                    ADMIN["plugins"] = [p for p in ADMIN["plugins"] if p["Id"] != parts[1]]
+                return self.send_empty()
+            elif path.startswith("/Auth/Keys/"):
+                key = path.rsplit("/", 1)[-1]
+                ADMIN_LOG.append({"method": "DELETE", "path": path, "query": parsed.query, "body": None})
+                ADMIN["keys"]["Items"] = [k for k in ADMIN["keys"]["Items"] if k["AccessToken"] != key]
+                ADMIN["keys"]["TotalRecordCount"] = len(ADMIN["keys"]["Items"])
+                return self.send_empty()
+            elif path == "/Library/VirtualFolders":
+                name = (query.get("name") or [""])[0]
+                ADMIN_LOG.append({"method": "DELETE", "path": path, "query": parsed.query, "body": None})
+                ADMIN["folders"] = [f for f in ADMIN["folders"] if f["Name"] != name]
+                return self.send_empty()
+            elif path.startswith("/ScheduledTasks/Running/"):
+                tid = path.rsplit("/", 1)[-1]
+                ADMIN_LOG.append({"method": "DELETE", "path": path, "query": parsed.query, "body": None})
+                for t in ADMIN["tasks"]:
+                    if t["Id"] == tid: t["State"] = "Idle"
+                return self.send_empty()
+            elif path == "/LiveTv/TunerHosts":
+                tid = (query.get("id") or [""])[0]
+                ADMIN_LOG.append({"method": "DELETE", "path": path, "query": parsed.query, "body": None})
+                ADMIN["livetv"]["TunerHosts"] = [t for t in ADMIN["livetv"]["TunerHosts"] if t["Id"] != tid]
+                return self.send_empty()
+            elif path == "/LiveTv/ListingProviders":
+                pid = (query.get("id") or [""])[0]
+                ADMIN_LOG.append({"method": "DELETE", "path": path, "query": parsed.query, "body": None})
+                ADMIN["livetv"]["ListingProviders"] = [p for p in ADMIN["livetv"]["ListingProviders"] if p["Id"] != pid]
+                return self.send_empty()
         self.send_json({})
 
     def do_POST(self):
@@ -1332,6 +1697,10 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             body = {}
         if path.endswith("/AuthenticateByName"):
+            uname = (body.get("Username") if isinstance(body, dict) else None) or "leo"
+            if str(uname).lower() == "sam":
+                return self.send_json({"AccessToken": "sam-token", "ServerId": "dev-server",
+                                       "User": {"Id": "u2", "Name": "sam", "PrimaryImageTag": None}})
             return self.send_json({"AccessToken": "dev-token", "ServerId": "dev-server",
                                    "User": {"Id": "u1", "Name": "leo", "PrimaryImageTag": None}})
         m = re.match(r"^/Items/([^/]+)/PlaybackInfo$", path)
@@ -1350,6 +1719,159 @@ class Handler(BaseHTTPRequestHandler):
         if m:
             FAVORITES.add(m.group(1))
             return self.send_json({})
+        # ── admin fixture writes ──
+        parsed = urlparse(self.path)
+        pquery = parse_qs(parsed.query)
+        def log_write():
+            ADMIN_LOG.append({"method": "POST", "path": path, "query": parsed.query, "body": body})
+        with LOCK:
+            if path == "/System/Configuration":
+                log_write(); ADMIN["config"].update(body); return self.send_empty()
+            if path in ("/System/Configuration/Branding", "/System/Configuration/branding"):
+                log_write(); ADMIN["branding"].update(body); return self.send_empty()
+            if path.startswith("/System/Configuration/"):
+                key = path.rsplit("/", 1)[-1]
+                log_write()
+                if key == "encoding": ADMIN["encoding"].update(body)
+                elif key == "network": ADMIN["network"].update(body)
+                elif key == "metadata": ADMIN["metadata"].update(body)
+                elif key == "xbmcmetadata": ADMIN["xbmc"].update(body)
+                elif key == "livetv": ADMIN["livetv"].update(body)
+                return self.send_empty()
+            if path == "/System/Restart":
+                log_write(); ADMIN["restarts"].append("restart"); ADMIN["info"]["HasPendingRestart"] = False; return self.send_empty()
+            if path == "/System/Shutdown":
+                log_write(); ADMIN["restarts"].append("shutdown"); return self.send_empty()
+            if path == "/Library/Refresh":
+                log_write(); return self.send_empty()
+            m = re.match(r"^/Items/([^/]+)/Refresh$", path)
+            if m:
+                log_write(); return self.send_empty()
+            if path == "/Library/VirtualFolders/LibraryOptions":
+                log_write()
+                fid = body.get("Id")
+                for f in ADMIN["folders"]:
+                    if f["ItemId"] == fid or f["Name"] == fid:
+                        f["LibraryOptions"] = body.get("LibraryOptions", f["LibraryOptions"])
+                return self.send_empty()
+            if path == "/Library/VirtualFolders/Name":
+                log_write()
+                name = (pquery.get("name") or [""])[0]; new = (pquery.get("newName") or [""])[0]
+                for f in ADMIN["folders"]:
+                    if f["Name"] == name: f["Name"] = new
+                return self.send_empty()
+            if path == "/Users/New":
+                log_write()
+                nid = "u" + str(len(ADMIN["users"]) + 1)
+                u = _user(nid, body.get("Name", "new"))
+                if body.get("Password"): u["HasPassword"] = True
+                ADMIN["users"].append(u)
+                return self.send_json(u)
+            if path == "/Users":
+                log_write()
+                uid = (pquery.get("userId") or [""])[0]
+                for i, u in enumerate(ADMIN["users"]):
+                    if u["Id"] == uid:
+                        merged = dict(u); merged.update(body); merged["Id"] = uid
+                        ADMIN["users"][i] = merged
+                        return self.send_json(merged)
+                return self.send_json({}, 404)
+            m = re.match(r"^/Users/([^/]+)/Policy$", path)
+            if m:
+                log_write()
+                uid = m.group(1)
+                for u in ADMIN["users"]:
+                    if u["Id"] == uid: u["Policy"] = body
+                return self.send_empty()
+            if path == "/Users/Password":
+                log_write()
+                uid = (pquery.get("userId") or [""])[0]
+                ADMIN["password_resets"].append({"userId": uid, "body": body})
+                return self.send_empty()
+            if path == "/Users/Configuration":
+                log_write()
+                uid = (pquery.get("userId") or [""])[0]
+                for u in ADMIN["users"]:
+                    if u["Id"] == uid: u["Configuration"] = body
+                return self.send_empty()
+            if path == "/Devices/Options":
+                log_write()
+                did = (pquery.get("id") or [""])[0]
+                for d in ADMIN["devices"]["Items"]:
+                    if d["Id"] == did: d["CustomName"] = body.get("CustomName", "")
+                return self.send_empty()
+            m = re.match(r"^/Plugins/([^/]+)/([^/]+)/(Enable|Disable)$", path)
+            if m:
+                log_write()
+                pid = m.group(1)
+                for p in ADMIN["plugins"]:
+                    if p["Id"] == pid: p["Status"] = "Active" if m.group(3) == "Enable" else "Disabled"
+                return self.send_empty()
+            m = re.match(r"^/Packages/Installed/(.+)$", path)
+            if m:
+                log_write()
+                guid = (pquery.get("assemblyGuid") or [""])[0]
+                ver = (pquery.get("version") or ["0"])[0]
+                pkg = next((p for p in ADMIN["packages"] if p["guid"] == guid), None)
+                name = pkg["name"] if pkg else m.group(1)
+                existing = next((p for p in ADMIN["plugins"] if p["Id"] == guid), None)
+                if existing: existing["Version"] = ver
+                elif pkg:
+                    ADMIN["plugins"].append({"Name": name, "Version": ver, "Id": guid,
+                        "Description": pkg.get("description", ""), "CanUninstall": True,
+                        "HasImage": False, "Status": "Active"})
+                return self.send_empty()
+            if path == "/Repositories":
+                log_write(); ADMIN["repos"] = body; return self.send_empty()
+            if path == "/Auth/Keys":
+                log_write()
+                app = (pquery.get("app") or [""])[0]
+                token = "key-" + str(len(ADMIN["keys"]["Items"]) + 1)
+                ADMIN["keys"]["Items"].append({"Id": 0, "AccessToken": token, "DeviceId": "",
+                    "AppName": app, "AppVersion": "", "DeviceName": "", "UserId": "00000000000000000000000000000000",
+                    "IsActive": True, "DateCreated": _iso(0), "DateLastActivity": _iso(0)})
+                ADMIN["keys"]["TotalRecordCount"] = len(ADMIN["keys"]["Items"])
+                return self.send_empty()
+            if path == "/Backup/Create":
+                log_write()
+                name = "backup-" + _iso(0).replace(":", "-") + ".zip"
+                manifest = {"ServerVersion": ADMIN["info"]["Version"], "BackupEngineVersion": "1.0",
+                            "DateCreated": _iso(0), "Path": name,
+                            "Options": body if isinstance(body, dict) else {}}
+                ADMIN["backups"].append(manifest)
+                return self.send_json(manifest)
+            if path == "/Backup/Restore":
+                log_write(); ADMIN["restarts"].append("restore:" + str(body.get("ArchiveFileName"))); return self.send_empty()
+            m = re.match(r"^/Sessions/([^/]+)/Playing/Stop$", path)
+            if m:
+                log_write()
+                ADMIN["sessions"] = [s for s in ADMIN["sessions"] if s["Id"] != m.group(1)]
+                return self.send_empty()
+            m = re.match(r"^/Sessions/([^/]+)/Message$", path)
+            if m:
+                log_write(); return self.send_empty()
+            m = re.match(r"^/ScheduledTasks/Running/([^/]+)$", path)
+            if m:
+                log_write()
+                for t in ADMIN["tasks"]:
+                    if t["Id"] == m.group(1): t["State"] = "Running"; t["CurrentProgressPercentage"] = 0
+                return self.send_empty()
+            m = re.match(r"^/ScheduledTasks/([^/]+)/Triggers$", path)
+            if m:
+                log_write()
+                for t in ADMIN["tasks"]:
+                    if t["Id"] == m.group(1): t["Triggers"] = body
+                return self.send_empty()
+            if path == "/LiveTv/TunerHosts":
+                log_write()
+                item = dict(body); item["Id"] = "tuner-" + str(len(ADMIN["livetv"]["TunerHosts"]) + 1)
+                ADMIN["livetv"]["TunerHosts"].append(item)
+                return self.send_json(item)
+            if path == "/LiveTv/ListingProviders":
+                log_write()
+                item = dict(body); item["Id"] = "prov-" + str(len(ADMIN["livetv"]["ListingProviders"]) + 1)
+                ADMIN["livetv"]["ListingProviders"].append(item)
+                return self.send_json(item)
         return self.send_json({})
 
     def send_segments(self, item_id):
@@ -1366,12 +1888,140 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         parsed = urlparse(self.path)
         path, query = parsed.path, parse_qs(parsed.query)
+        if ADMIN_DELAY > 0 and path.startswith(("/System", "/Items/Counts", "/Users", "/Library", "/Plugins", "/Packages", "/Repositories", "/Devices", "/Auth", "/Backup", "/Environment", "/ScheduledTasks", "/Localization", "/Branding", "/Channels", "/LiveTv")):
+            time.sleep(ADMIN_DELAY)
         if re.match(r"^/videos/", path, re.I) and self.media(path):
             return
+        if path.startswith("/__admin/"):
+            with LOCK:
+                if path == "/__admin/log":
+                    return self.send_json({"log": ADMIN_LOG})
+                return self.send_json({"state": ADMIN, "log": ADMIN_LOG})
+        if path == "/System/Info":
+            with LOCK: return self.send_json(ADMIN["info"])
+        if path == "/System/Configuration":
+            with LOCK: return self.send_json(ADMIN["config"])
+        if path == "/System/Configuration/Branding":
+            with LOCK: return self.send_json(ADMIN["branding"])
+        if path == "/Branding/Configuration":
+            with LOCK: return self.send_json(dict(ADMIN["branding"]))
+        if path == "/Branding/Css":
+            self.send_response(200); self.cors(); self.send_header("Content-Type", "text/css")
+            data = (ADMIN["branding"].get("CustomCss") or "").encode()
+            self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data); return
+        if path == "/System/Configuration/encoding":
+            with LOCK: return self.send_json(ADMIN["encoding"])
+        if path == "/System/Configuration/network":
+            with LOCK: return self.send_json(ADMIN["network"])
+        if path == "/System/Configuration/metadata":
+            with LOCK: return self.send_json(ADMIN["metadata"])
+        if path == "/System/Configuration/xbmcmetadata":
+            with LOCK: return self.send_json(ADMIN["xbmc"])
+        if path == "/System/Configuration/livetv":
+            with LOCK: return self.send_json(ADMIN["livetv"])
+        if path == "/Items/Counts":
+            with LOCK: return self.send_json(ADMIN["counts"])
+        if path == "/Sessions":
+            with LOCK: return self.send_json(ADMIN["sessions"])
+        if path == "/ScheduledTasks":
+            with LOCK: return self.send_json(ADMIN["tasks"])
+        m = re.match(r"^/ScheduledTasks/([^/]+)$", path)
+        if m:
+            with LOCK:
+                t = next((x for x in ADMIN["tasks"] if x["Id"] == m.group(1)), None)
+                if t: return self.send_json(t)
+            return self.send_json({}, 404)
+        if path == "/System/ActivityLog/Entries":
+            with LOCK:
+                start = int((query.get("startIndex") or ["0"])[0])
+                limit = int((query.get("limit") or ["50"])[0])
+                items = ADMIN["activity"]["Items"][start:start + limit]
+                if "hasUserId" not in {k.lower() for k in query}: pass
+                return self.send_json({"Items": items, "TotalRecordCount": ADMIN["activity_total"], "StartIndex": start})
+        if path == "/Environment/Drives":
+            with LOCK: return self.send_json(ADMIN["drives"])
+        if path == "/System/Info/Storage":
+            with LOCK: return self.send_json(ADMIN["storage"])
+        if path == "/Library/VirtualFolders":
+            with LOCK: return self.send_json(ADMIN["folders"])
+        if path == "/Library/MediaFolders":
+            with LOCK:
+                items = [{"Id": f["ItemId"], "Name": f["Name"], "CollectionType": f["CollectionType"]} for f in ADMIN["folders"]]
+                return self.send_json({"Items": items, "TotalRecordCount": len(items)})
+        if path == "/Users/Me":
+            auth = self.headers.get("Authorization") or ""
+            with LOCK:
+                if "sam-token" in auth:
+                    u = next((x for x in ADMIN["users"] if x["Id"] == "u2"), ADMIN["users"][0])
+                else:
+                    u = next((x for x in ADMIN["users"] if x["Id"] == "u1"), ADMIN["users"][0])
+                return self.send_json(u)
+        if path == "/Users":
+            with LOCK: return self.send_json(ADMIN["users"])
+        m = re.match(r"^/Users/([^/]+)$", path)
+        if m:
+            with LOCK:
+                u = next((x for x in ADMIN["users"] if x["Id"] == m.group(1)), None)
+                if u: return self.send_json(u)
+            return self.send_json({}, 404)
+        if path == "/Devices":
+            with LOCK: return self.send_json(ADMIN["devices"])
+        if path == "/Devices/Options":
+            did = (query.get("id") or [""])[0]
+            with LOCK:
+                d = next((x for x in ADMIN["devices"]["Items"] if x["Id"] == did), None)
+                return self.send_json({"Id": 0, "DeviceId": did, "CustomName": (d or {}).get("CustomName", "")})
+        if path == "/Plugins":
+            with LOCK: return self.send_json(ADMIN["plugins"])
+        if path == "/Packages":
+            with LOCK: return self.send_json(ADMIN["packages"])
+        if path == "/Repositories":
+            with LOCK: return self.send_json(ADMIN["repos"])
+        if path == "/Auth/Keys":
+            with LOCK: return self.send_json(ADMIN["keys"])
+        if path == "/Auth/Providers":
+            with LOCK: return self.send_json(ADMIN["providers"])
+        if path == "/Auth/PasswordResetProviders":
+            with LOCK: return self.send_json(ADMIN["reset_providers"])
+        if path == "/Backup":
+            with LOCK: return self.send_json(ADMIN["backups"])
+        if path == "/System/Logs":
+            with LOCK: return self.send_json(ADMIN["logs"])
+        if path == "/System/Logs/Log":
+            name = (query.get("name") or [""])[0]
+            if not any(l["Name"] == name for l in ADMIN["logs"]): return self.send_json({}, 404)
+            lines = [f"{_iso(0, (600 - i) * 5)} [INF] [{i+1}] Sample Jellyfin log line for {name} — request handled in {i % 50}ms" for i in range(480)]
+            data = ("\n".join(lines) + "\n").encode()
+            self.send_response(200); self.cors(); self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data); return
+        if path == "/Localization/Options":
+            with LOCK: return self.send_json(ADMIN["loc"])
+        if path == "/Localization/Countries":
+            with LOCK: return self.send_json(ADMIN["countries"])
+        if path == "/Localization/ParentalRatings":
+            with LOCK: return self.send_json(ADMIN["ratings"])
+        if path == "/Channels":
+            with LOCK: return self.send_json(ADMIN["channels"])
+        if path == "/LiveTv/Info":
+            with LOCK:
+                return self.send_json({"IsEnabled": True, "EnabledUsers": [], "Services": [
+                    {"Name": "Emby", "Status": "Ok", "Version": "1.0", "HasUpdateAvailable": False,
+                     "IsVisible": True, "Tuners": [{"Id": "tuner-1", "Name": "Living Room HDHomeRun",
+                                                    "Version": "1.0", "Status": "Ok"}]}]})
+        if path == "/LiveTv/TunerHosts/Types":
+            with LOCK: return self.send_json(ADMIN["tuner_types"])
+        if path == "/LiveTv/ListingProviders/Default":
+            with LOCK: return self.send_json(ADMIN["listing_default"])
         if path == "/System/Info/Public":
             return self.send_json({"ServerName": "Splice Dev Server", "Version": "10.11.0", "Id": "dev-server"})
         if path == "/Users/Me":
-            return self.send_json({"Id": "u1", "Name": "leo", "PrimaryImageTag": None})
+            auth = self.headers.get("Authorization") or ""
+            with LOCK:
+                if "sam-token" in auth:
+                    u = next((x for x in ADMIN["users"] if x["Id"] == "u2"), ADMIN["users"][0])
+                else:
+                    u = next((x for x in ADMIN["users"] if x["Id"] == "u1"), ADMIN["users"][0])
+                return self.send_json(u)
         if path == "/UserItems/Resume":
             resume, _, _ = home()
             return self.send_json({"Items": resume, "TotalRecordCount": len(resume)})
