@@ -934,6 +934,7 @@ pub fn drag_seek(s: &mut State, x: f32, w: f32, up: bool, cancelled: bool) {
 }
 
 fn on_event(s: &mut State, instance: u64, ev: Event, tx: &mut Tx) {
+    let up_next_on = crate::labs::enabled(s, crate::labs::Lab::UpNext);
     let Some(p) = s.playing.as_mut().filter(|p| p.instance == instance) else { return };
     match ev {
         Event::Changed(snap) => {
@@ -986,8 +987,10 @@ fn on_event(s: &mut State, instance: u64, ev: Event, tx: &mut Tx) {
                 return;
             }
             // A series episode followed by another in the queue rolls on by itself, even when
-            // the server has no credits markers (the segment countdown's fallback).
-            let next = s.session.as_ref().is_none_or(|sess| sess.auto_play) && p.next().is_some();
+            // the server has no credits markers (the segment countdown's fallback). Keep
+            // watching on the Up Next card opts out of autoplay for this episode.
+            let kept_watching = up_next_on && p.skip.kept_watching();
+            let next = !kept_watching && s.session.as_ref().is_none_or(|sess| sess.auto_play) && p.next().is_some();
             if next {
                 play_next(s);
             } else {
@@ -1037,6 +1040,7 @@ fn report(s: &mut State, path: &'static str, event: Option<&str>) {
 /// Leaves the player: reports where it stopped and refreshes resume points.
 pub fn stop(s: &mut State, tx: Option<&mut Tx>) {
     let Some(mut p) = s.playing.take() else { return };
+    crate::subtitle_search::close(s);
     crate::local_trickplay::cancel();
     crate::now_playing::closed(s);
     let watch = std::mem::take(&mut p.watch);
@@ -1174,6 +1178,8 @@ pub fn set_sleep(s: &mut State, choice: crate::sleep_timer::Choice) {
     p.active = now;
     if let Some(v) = p.sleep.cancel() { set_player_volume(p, v); }
     if choice != crate::sleep_timer::Choice::Off { p.sleep.select(choice, now); }
+    // The sleep timer's interplay with the Up Next countdown may have changed.
+    skip_observe(s);
 }
 
 /// Turns the sleep timer off (the Sleep timer setting was switched off) and restores a fade's volume.
@@ -1261,6 +1267,50 @@ pub fn set_track(s: &mut State, kind: &str, id: &str) {
         }
         if let Some(m) = &p.player { m.set(&kind, &id) }
     })
+}
+
+/// Stream request matching the current playback, plus the stream indices it already knows, for
+/// refreshing the item's streams after a Labs subtitle-search download.
+pub fn subtitle_refresh_context(s: &State) -> Option<(api::StreamOpts, Vec<i64>)> {
+    let p = s.playing.as_ref()?;
+    let pb = p.pb.as_ref()?;
+    let (audio, sub) = picks(p);
+    let opts = api::StreamOpts {
+        max_bitrate: p.quality as u64,
+        max_height: quality(p.quality).height,
+        start: 0.0,
+        audio_index: audio,
+        subtitle_index: sub,
+        source_id: Some(pb.media_source_id.clone()),
+    };
+    Some((opts, pb.streams.iter().map(|s| s.index).collect()))
+}
+
+/// Adds the newly downloaded external subtitle to the running mpv through `sub-add` with the
+/// server's delivery URL, selects it, and keeps the refreshed stream list for track mapping.
+pub fn apply_downloaded_subtitle(s: &mut State, new_pb: api::Playback, stream: api::MediaStream) -> Result<(), String> {
+    let Some(p) = s.playing.as_mut() else {
+        return Err("Playback ended before the subtitle could be added.".into());
+    };
+    if p.item_id != new_pb.item_id {
+        return Err("Playback changed before the subtitle could be added.".into());
+    }
+    let Some(url) = stream.delivery_url.clone().filter(|u| !u.is_empty()) else {
+        return Err("The server didn't offer a playable URL for the new subtitle.".into());
+    };
+    let Some(player) = &p.player else {
+        return Err("The player isn't ready for the new subtitle yet.".into());
+    };
+    if let Some(pb) = &mut p.pb {
+        pb.streams = new_pb.streams;
+        pb.default_subtitle = Some(stream.index);
+    }
+    player.command(&["sub-add", &url, "select"]);
+    p.active = Instant::now();
+    let label = stream.title.as_deref().filter(|t| !t.trim().is_empty()).map(String::from)
+        .or_else(|| stream.language.clone()).unwrap_or_else(|| "Subtitle".into());
+    p.sub_notice = Some(Notice::new(format!("Subtitles: {label}")));
+    Ok(())
 }
 
 /// "Forget settings for this show" from the player's settings menu: drops the remembered
@@ -1535,6 +1585,8 @@ pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
     crate::now_playing::tick(s, tx);
     let sleep_on = prefs().sleep_timer;
     let lab = seg::enabled(s);
+    let up_next_on = crate::labs::enabled(s, crate::labs::Lab::UpNext);
+    let up_next_blocked = up_next_on && up_next_countdown_blocked(s);
     let now = Instant::now();
     let info_on = s.playback_info;
     let mut changed = false;
@@ -1576,6 +1628,7 @@ pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
             }));
         }
         if lab {
+            if up_next_blocked { p.skip.suppress_countdown(); }
             let (duration, chrome) = (p.snap.duration, p.controls_visible());
             let t = p.skip.tick(now, duration, chrome);
             changed |= t.changed;
@@ -1618,7 +1671,7 @@ pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
         seek_to(s, at);
         changed = true;
     }
-    if next && !sleep_end_of_episode_active(s) {
+    if next && !sleep_end_of_episode_active(s) && !(up_next_on && up_next_countdown_blocked(s)) {
         play_next(s);
         changed = true;
     }
@@ -1642,14 +1695,33 @@ pub fn toggle_full_screen(s: &mut State, tx: &mut Tx) {
 
 // ── Labs: skip segments ──────────────────────────────────────────────────────────────
 
-fn skip_flags(recaps: bool, recap_auto: bool, recap_known: bool) -> seg::Flags {
+fn skip_flags(s: &State, recaps: bool, recap_auto: bool, recap_known: bool) -> seg::Flags {
     let p = prefs();
     seg::Flags {
         auto_intro: p.auto_skip_intro,
         auto_recap: p.auto_skip_recap,
         next_on_credits: p.play_next_on_credits,
         recaps, recap_auto, recap_known,
+        up_next: crate::labs::enabled(s, crate::labs::Lab::UpNext),
+        auto_play: s.session.as_ref().is_none_or(|sess| sess.auto_play),
+        countdown_blocked: up_next_countdown_blocked(s),
     }
+}
+
+/// The Labs Up Next countdown is suppressed when the sleep timer is "End of episode" or will
+/// fire before the next episode could start (the countdown is ten seconds).
+fn up_next_countdown_blocked(s: &State) -> bool {
+    if !prefs().sleep_timer { return false; }
+    let Some(p) = s.playing.as_ref() else { return false };
+    if !p.sleep.active() { return false; }
+    match p.sleep.choice {
+        crate::sleep_timer::Choice::EndOfEpisode => true,
+        _ => sleep_remaining(p).is_some_and(|rem| rem <= seg::COUNTDOWN),
+    }
+}
+
+fn up_next_active(s: &State) -> bool {
+    crate::labs::enabled(s, crate::labs::Lab::UpNext) && s.playing.as_ref().is_some_and(|p| p.skip.up_next_active())
 }
 
 /// Feeds the playhead to the segment state; seeks over an auto-skipped intro/recap, or starts
@@ -1657,11 +1729,14 @@ fn skip_flags(recaps: bool, recap_auto: bool, recap_known: bool) -> seg::Flags {
 fn skip_observe(s: &mut State) {
     if !seg::enabled(s) { return; }
     let recaps = seg::recaps_enabled(s);
+    let (recap_auto, recap_known) = s.playing.as_ref()
+        .map(|p| (p.prefs.auto_skip_recaps(), p.prefs.is_resolved()))
+        .unwrap_or((false, false));
+    let flags = skip_flags(s, recaps, recap_auto, recap_known);
     let action = {
         let Some(p) = s.playing.as_mut() else { return };
         let next = p.next().map(|e| e.id.clone());
         let (time, duration) = (p.snap.time, p.snap.duration);
-        let flags = skip_flags(recaps, p.prefs.auto_skip_recaps(), p.prefs.is_resolved());
         p.skip.observe(time, duration, flags, next.as_deref(), Instant::now())
     };
     match action {
@@ -1693,6 +1768,12 @@ pub fn skip_prompt(s: &mut State) {
 
 /// "Watch credits" on the Next Episode card: let the episode play out.
 pub fn dismiss_credits(s: &mut State) {
+    if let Some(p) = s.playing.as_mut() { p.skip.dismiss_credits(); }
+}
+
+/// "Keep watching" on the Labs Up Next card (or Escape / a click on the shrunken video):
+/// dismiss the card and restore the video, with no autoplay for this episode.
+pub fn keep_watching(s: &mut State) {
     if let Some(p) = s.playing.as_mut() { p.skip.dismiss_credits(); }
 }
 
@@ -1741,6 +1822,13 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Down => set_volume_user(s, volume - 5.0),
         Key::Escape if s.playing.as_ref().is_some_and(|p| p.queue_open) => toggle_queue(s, tx),
         Key::Escape if s.playing.as_ref().is_some_and(|p| p.chapters_open) => toggle_chapters(s, tx),
+        Key::Escape if up_next_active(s) => {
+            tx.animated();
+            keep_watching(s);
+            let ring = tx.focus_visible();
+            tx.focus_when_shown("player/play", ring);
+            return true;
+        }
         Key::Escape if seg::enabled(s) && cancel_recap_auto(s) => {
             if tx.focused() == Some("player/recap-cancel") { tx.focus_when_shown("player/skip", false); }
         }

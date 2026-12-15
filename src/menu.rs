@@ -69,6 +69,7 @@ fn return_focus(tx: &mut Tx, anchor: &Anchor) {
 pub fn close(s: &mut State, tx: &mut Tx) {
     let anchor = s.menu.as_ref().map(|m| m.menu.anchor.clone());
     s.menu = None;
+    crate::subtitle_search::close(s);
     popover::closing(tx);
     if let Some(anchor) = anchor { return_focus(tx, &anchor); }
 }
@@ -172,6 +173,24 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 /// so the menu never lingers; an action that also moves something on the page re-asks for an
 /// animated commit from inside `pick`, which wins as the handler's last word.
 fn choose(s: &mut State, id: &str, tx: &mut Tx) {
+    // "Search online…" opens the Labs subtitle-search sub-panel beside its menu row instead of
+    // closing the menu.
+    if id == "sub:search"
+        && let Some(open) = &s.menu
+        && matches!(open.action, Action::Settings)
+    {
+        #[cfg(not(target_os = "ios"))]
+        {
+            if crate::labs::enabled(s, crate::labs::Lab::SubtitleSearch) {
+                crate::subtitle_search::open(s, tx);
+            } else {
+                close(s, tx);
+            }
+        }
+        #[cfg(target_os = "ios")]
+        close(s, tx);
+        return;
+    }
     let Some(open) = s.menu.take() else { return };
     popover::closing(tx);
     return_focus(tx, &open.menu.anchor);

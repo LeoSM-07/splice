@@ -14,32 +14,38 @@ use crate::State;
 const KEY: &str = "labs";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Lab { SmartDownloads, SkipRecaps, WatchStats }
+pub enum Lab { UpNext, SmartDownloads, SkipRecaps, SubtitleSearch, WatchStats }
 
 impl Lab {
-    pub const ALL: [Lab; 3] = [Lab::SmartDownloads, Lab::SkipRecaps, Lab::WatchStats];
+    pub const ALL: [Lab; 5] = [Lab::UpNext, Lab::SmartDownloads, Lab::SkipRecaps, Lab::SubtitleSearch, Lab::WatchStats];
 
     /// Stable persisted key.
     pub fn id(self) -> &'static str {
         match self {
+            Lab::UpNext => "up-next",
             Lab::SmartDownloads => "smart-downloads",
             Lab::SkipRecaps => "skip-recaps-previews",
+            Lab::SubtitleSearch => "subtitle-search",
             Lab::WatchStats => "watch-stats",
         }
     }
 
     pub fn title(self) -> &'static str {
         match self {
+            Lab::UpNext => "Up Next card",
             Lab::SmartDownloads => "Smart downloads",
             Lab::SkipRecaps => "Skip recaps and previews",
+            Lab::SubtitleSearch => "Subtitle search",
             Lab::WatchStats => "Watch stats",
         }
     }
 
     pub fn description(self) -> &'static str {
         match self {
+            Lab::UpNext => "When an episode reaches its credits, shrink the video into a corner and show an Up next card for the next episode.",
             Lab::SmartDownloads => "Keep the next few episodes of shows you're watching downloaded and remove watched ones. Includes a travel mode that fills a size you choose.",
             Lab::SkipRecaps => "Skip “Previously on…” recaps after a three-second countdown and offer a Skip button for end-of-episode previews. Cancel once to stop auto-skipping recaps for that show.",
+            Lab::SubtitleSearch => "Search online subtitle providers from the player and add a subtitle without leaving playback.",
             Lab::WatchStats => "A quiet page of hours watched, top shows and genres, and your longest binge. Records sessions on this device and estimates the rest from Jellyfin's history.",
         }
     }
@@ -48,7 +54,7 @@ impl Lab {
     #[allow(dead_code)]
     pub fn hint(self) -> Option<&'static str> {
         match self {
-            Lab::SmartDownloads | Lab::SkipRecaps | Lab::WatchStats => None,
+            Lab::UpNext | Lab::SmartDownloads | Lab::SkipRecaps | Lab::SubtitleSearch | Lab::WatchStats => None,
         }
     }
 
@@ -57,8 +63,9 @@ impl Lab {
         let native_desktop = !cfg!(any(target_arch = "wasm32", target_os = "ios"));
         let has_web = cfg!(target_arch = "wasm32");
         match self {
+            Lab::UpNext => native_desktop || has_web,
             Lab::SmartDownloads => native_desktop,
-            Lab::SkipRecaps => !cfg!(target_os = "ios"),
+            Lab::SkipRecaps | Lab::SubtitleSearch => !cfg!(target_os = "ios"),
             Lab::WatchStats => native_desktop || has_web,
         }
     }
