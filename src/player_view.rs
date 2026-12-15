@@ -81,7 +81,8 @@ pub fn player(s: &State, p: &Playing, lead: f32, ui: &Ui) -> El {
     let mut stage = el().key("player/stage").h_full().grow(1.0).min_w(0.0)
         .on_pointer_move(|s: &mut State, _| pb::poke(s))
         .child(el().key("player/video").w_full().h_full().native_surface(&p.surface, SurfaceFit::Fit)
-            .on_press(|s: &mut State, tx: &mut Tx| { tx.instant(); pb::toggle_pause(s) }));
+            .on_press(|s: &mut State, tx: &mut Tx| { tx.instant(); pb::toggle_pause(s) })
+            .on_double_press(|s: &mut State, tx: &mut Tx| pb::toggle_full_screen(s, tx)));
     if !visible { stage = stage.cursor(Cursor::Hidden); }
 
     // Centre: errors, and loading/buffering.
@@ -275,8 +276,12 @@ fn bottom_bar(s: &State, p: &Playing) -> El {
         .child(if p.full_screen { round("player/full", &ic::MINIMIZE, "Exit Full Screen", 22.0) } else { round("player/full", &ic::MAXIMIZE, "Full Screen", 22.0) }
             .on_press(|s: &mut State, tx: &mut Tx| pb::toggle_full_screen(s, tx)));
 
+    // The bar is an overlay: clicks on its empty space still toggle pause like the video, but a
+    // double-click there must not fall through to the video's fullscreen toggle.
     col().key("player/bottom").pin(Some(0.0), None, Some(0.0), Some(0.0)).px(20.0).pt(48.0).pb(12.0).gap(4.0)
         .linear_gradient(std::f32::consts::PI, [(0.0, black(0.0)), (1.0, black(0.8))])
+        .on_background_press(|s: &mut State, tx: &mut Tx| { tx.instant(); pb::toggle_pause(s) })
+        .on_double_press(|_: &mut State, _: &mut Tx| {})
         .child(timeline)
         .child(row().w_full().items_center().child(left).child(el().grow(1.0)).child(right))
 }
