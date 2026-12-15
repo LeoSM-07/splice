@@ -431,7 +431,7 @@ fn bottom_bar(s: &State, p: &Playing) -> El {
             .on_press(move |s: &mut State| pb::seek_by(s, fwd as f64)))
         .child(next);
     let ends_secs = (dur > 0.0 && p.snap.loaded).then(|| (dur - pos).max(0.0) / p.snap.speed.max(0.1));
-    let sleep_secs = crate::labs::enabled(s, crate::labs::Lab::SleepTimer).then(|| pb::sleep_remaining(p)).flatten();
+    let sleep_secs = prefs.sleep_timer.then(|| pb::sleep_remaining(p)).flatten();
     if ends_secs.is_some() || sleep_secs.is_some() {
         let mut line = String::new();
         if let Some(secs) = ends_secs { line.push_str(&format!("Ends at {}", pb::ends_at(secs))); }
@@ -748,7 +748,7 @@ fn settings_menu(s: &mut State, tx: &mut Tx) {
         popover::Item::new("sub:quality", format!("Quality: {quality_name}")).submenu(qualities),
         popover::Item::new("sub:speed", format!("Speed: {}×", trim(p.snap.speed))).submenu(speed),
     ];
-    if crate::labs::enabled(s, crate::labs::Lab::SleepTimer) {
+    if prefs.sleep_timer {
         let current = p.sleep.choice;
         let options = crate::sleep_timer::Choice::ALL.into_iter()
             .map(|c| item(format!("sleep:{}", c.id()), c.label().into(), c == current))
