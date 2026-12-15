@@ -396,14 +396,15 @@ fn search_field(s: &State, ui: &Ui) -> El {
 fn nav_rows(s: &State, ui: &Ui, visible: &[Section]) -> El {
     let t = &ui.t;
     if visible.is_empty() {
-        return col().w_full().child(text("No settings found").font(SMALL).color(t.text_secondary).px(9.0).py(10.0));
+        return col().key("settings/nav/empty").w_full()
+            .child(text("No settings found").key("settings/nav/empty-text").font(SMALL).color(t.text_secondary).px(9.0).py(10.0));
     }
-    let mut list = col().w_full().gap(1.0);
+    let mut list = col().key("settings/nav/list").w_full().gap(1.0);
     let mut group = "";
     for &section in visible {
         if section.group() != group {
             group = section.group();
-            list = list.child(text(group).font(GROUP).color(t.text_secondary.alpha(0.7)).px(9.0).pt(12.0).pb(3.0));
+            list = list.child(text(group).key(format!("settings/nav/group/{group}")).font(GROUP).color(t.text_secondary.alpha(0.7)).px(9.0).pt(12.0).pb(3.0));
         }
         list = list.child(nav_row(ui, section, section == s.settings.section));
     }
@@ -511,10 +512,17 @@ fn group_title(ui: &Ui, title: &str) -> El {
 fn card_with(ui: &Ui, rows: Vec<El>, footer: Option<El>) -> El {
     let mut card = col().w_full().radius(12.0).clip_rounded(12.0)
         .fill(card_fill(ui)).border(1.0, card_border(ui));
-    let mut first = true;
-    for child in rows.into_iter().chain(footer.into_iter()) {
-        if !first { card = card.child(card_divider(ui)); }
-        first = false;
+    for (i, child) in rows.into_iter().chain(footer.into_iter()).enumerate() {
+        if i > 0 {
+            // Key each divider to the row it precedes: rows appended or removed later (saved
+            // shows, setup warnings) keep their dividers attached instead of reusing a divider
+            // at a shifted index.
+            let key = match child.key_ref() {
+                Some(k) => format!("card-divider/{k}"),
+                None => format!("card-divider/unkeyed/{i}"),
+            };
+            card = card.child(card_divider(ui).key(key));
+        }
         card = card.child(child);
     }
     card
@@ -522,7 +530,7 @@ fn card_with(ui: &Ui, rows: Vec<El>, footer: Option<El>) -> El {
 
 fn grouped(ui: &Ui, title: &str, rows: Vec<El>, footer: Option<El>) -> El {
     col().w_full().gap(8.0)
-        .child(group_title(ui, title))
+        .child(group_title(ui, title).key(format!("settings/group/{title}")))
         .child(card_with(ui, rows, footer))
 }
 
@@ -646,10 +654,10 @@ fn profile_section(s: &State, ui: &Ui) -> El {
     let profile = server.and_then(|v| v.get(&session.user_id));
     let mut identity = row().key("settings/profile/identity").w_full().px(CARD_PX).py(16.0).gap(16.0).items_center();
     if let (Some(profile), Some(server)) = (profile, server) {
-        identity = identity.child(profiles::avatar_for(s, ui, profile, &server.url, 44.0));
+        identity = identity.child(profiles::avatar_for(s, ui, profile, &server.url, 44.0).key("settings/profile/avatar"));
     }
     identity = identity
-        .child(col().gap(4.0).grow(1.0).shrink().min_w(0.0)
+        .child(col().key("settings/profile/copy").gap(4.0).grow(1.0).shrink().min_w(0.0)
             .child(text(session.user_name.as_str()).font(BODY).color(t.text).wrap())
             .child(text(format!("Signed in to {} · {}", session.server_name, session.server))
                 .font(BODY).color(t.text_secondary).wrap()));
@@ -971,7 +979,7 @@ fn updates_section(s: &State, ui: &Ui) -> El {
             crate::update::check(s, tx);
         }))
     } else if checking {
-        Some(text("Working…").font(ACTION).color(ui.t.text_secondary))
+        Some(text("Working…").key("settings/updates/working").font(ACTION).color(ui.t.text_secondary))
     } else {
         None
     };
@@ -1213,16 +1221,21 @@ fn forget_all_dialog(s: &State, ui: &Ui, layer: &mut Vec<El>) {
 // ── Accounts ────────────────────────────────────────────────────────────────────────
 
 fn accounts_section(s: &State, ui: &Ui) -> El {
-    let mut cards = col().key("settings/accounts/cards").w_full().gap(14.0).motion(rune::Spring::new(0.22, 0.0));
+    let motion = rune::Spring::new(0.22, 0.0);
+    let mut cards = col().key("settings/accounts/cards").w_full().gap(14.0).motion(motion);
     for (i, server) in s.profiles.servers.iter().enumerate() { cards = cards.child(account_card(s, ui, i, server)); }
     if s.profiles.servers.is_empty() {
-        cards = cards.child(text("No servers yet.").font(SMALL).color(ui.t.text_secondary));
+        cards = cards.child(text("No servers yet.").key("settings/accounts/empty").font(SMALL).color(ui.t.text_secondary));
     }
-    let mut c = col().key("settings/accounts/body").w_full().gap(18.0).motion(rune::Spring::new(0.22, 0.0));
+    let mut c = col().key("settings/accounts/body").w_full().gap(18.0).motion(motion);
     if s.servers.add_open { c = c.child(servers::add_form(s, ui)); }
-    c = c.child(col().w_full().gap(8.0)
-        .child(group_title(ui, "Servers"))
-        .child(cards));
+    // The Servers section is one stable keyed node ahead of the keyed footer note. Without the
+    // key, opening the add form at index 0 would move this unkeyed column to index 1, so Rune
+    // would fade out the old heading/cards and fade in a new copy instead of sliding them down.
+    let servers_section = col().key("settings/accounts/servers").w_full().gap(8.0)
+        .child(group_title(ui, "Servers").key("settings/accounts/servers-heading"))
+        .child(cards);
+    c = c.child(servers_section);
     c.child(text("Each server keeps its own accounts.").key("settings/accounts/note").font(SMALL).color(ui.t.text_secondary))
 }
 
@@ -1231,22 +1244,29 @@ fn account_card(s: &State, ui: &Ui, i: usize, server: &profiles::Server) -> El {
     let current_server = s.profiles.current.as_deref() == Some(server.url.as_str());
     let me = s.session.as_ref().map(|x| x.user_id.as_str()).filter(|_| current_server);
     let head = servers::server_card(s, ui, i, server);
-    // Rename / Edit URL / Remove replace the whole card with their form.
+    let card_key = format!("settings/accounts/server/{}", server.url);
+    // Rename / Edit URL / Remove replace the card's contents with their form. Keep the outer card
+    // keyed across both states so the card itself stays mounted (and its neighbours slide) instead
+    // of the card cross-fading out and a new form card fading in.
     let transient = s.servers.confirm_remove.as_deref() == Some(server.url.as_str())
         || s.servers.renaming.as_deref() == Some(server.url.as_str())
         || s.servers.editing_url.as_deref() == Some(server.url.as_str());
-    if transient { return head; }
-    let mut card = col().key(format!("settings/account-card/{}", server.url)).w_full()
+    if transient {
+        return col().key(card_key).w_full()
+            .radius(12.0).clip_rounded(12.0).fill(card_fill(ui)).border(1.0, card_border(ui))
+            .child(head);
+    }
+    let mut card = col().key(card_key.clone()).w_full()
         .radius(12.0).clip_rounded(12.0).fill(card_fill(ui)).border(1.0, card_border(ui))
         .child(head);
     if server.list.is_empty() {
-        card = card.child(text("No accounts signed in.").font(SMALL).color(t.text_secondary).px(CARD_PX).pb(14.0));
+        card = card.child(text("No accounts signed in.").key(format!("{card_key}/empty")).font(SMALL).color(t.text_secondary).px(CARD_PX).pb(14.0));
     }
     for (i, p) in server.list.iter().enumerate() {
-        if i == 0 { card = card.child(card_divider(ui)); }
+        if i == 0 { card = card.child(card_divider(ui).key(format!("{card_key}/divider/accounts"))); }
         card = card.child(account_row(s, ui, server, p, me == Some(p.user_id.as_str())));
     }
-    card = card.child(card_divider(ui));
+    card = card.child(card_divider(ui).key(format!("{card_key}/divider/add")));
     card.child(add_account_row(ui, server))
 }
 
@@ -1254,9 +1274,9 @@ fn account_row(s: &State, ui: &Ui, server: &profiles::Server, p: &Profile, curre
     let t = &ui.t;
     let url = server.url.clone();
     let id = p.user_id.clone();
-    let mut actions = row().gap(12.0).items_center();
+    let mut actions = row().key(format!("settings/account/{}/actions/{}", url, id)).gap(12.0).items_center();
     if current {
-        actions = actions.child(servers::current_badge(ui));
+        actions = actions.child(servers::current_badge(ui).key(format!("settings/account/{}/current/{}", url, id)));
     } else {
         let (u, uid) = (url.clone(), id.clone());
         actions = actions.child(text("Switch").key(format!("settings/account/{}/switch/{}", url, id))
