@@ -18,7 +18,7 @@ use crate::switch;
 use crate::view::{BODY, SMALL, Ui};
 use crate::{Screen, State};
 use rune::tok::TextStyle;
-use rune::{Align, Color, El, Icon, Link, ScrollSpec, Side, Span, SurfaceFit, TextEdit, Tx, col, el, icon, rich, row, text, text_input};
+use rune::{Align, Color, El, Icon, Link, ScrollSpec, Side, Span, Spring, SurfaceFit, TextEdit, Tx, col, el, icon, rich, row, text, text_input};
 
 /// The screen's key and its search field.
 pub const PAGE: &str = "screen/settings";
@@ -34,6 +34,8 @@ const GROUP: TextStyle = TextStyle::new(11.0, 600.0);
 const HEAD_TITLE: TextStyle = TextStyle::new(22.0, 650.0).tracking(-0.015);
 const CONTROL: TextStyle = TextStyle::new(13.0, 400.0);
 const ACTION: TextStyle = TextStyle::new(13.0, 500.0);
+/// Setting row title and description, on the standard 13-point body size.
+const ROW_TEXT: TextStyle = TextStyle::new(13.0, 400.0);
 
 /// The card's inset: rows and their dividers share this horizontal padding.
 const CARD_PX: f32 = 18.0;
@@ -530,11 +532,11 @@ fn setting_row(ui: &Ui, key: impl Into<String>, title: &str, detail: &str, contr
     let t = &ui.t;
     let key: String = key.into();
     let mut copy = col().gap(4.0).grow(1.0).shrink().min_w(0.0)
-        .child(text(title.to_owned()).font(BODY).color(t.text).wrap());
+        .child(text(title.to_owned()).font(ROW_TEXT).color(t.text).wrap());
     if !detail.is_empty() {
-        copy = copy.child(text(detail.to_owned()).font(BODY).color(t.text_secondary).wrap());
+        copy = copy.child(text(detail.to_owned()).font(ROW_TEXT).color(t.text_secondary).wrap());
     }
-    let mut r = row().key(key).w_full().px(CARD_PX).py(16.0).gap(16.0).items_center().child(copy);
+    let mut r = row().key(key).w_full().px(CARD_PX).py(15.0).gap(16.0).items_center().child(copy);
     if let Some(control) = control { r = r.child(control); }
     r
 }
@@ -559,20 +561,22 @@ fn action_link(
 }
 
 fn saved_shows_control(ui: &Ui, open: bool) -> El {
-    let t = &ui.t;
+    let ink = ui.accent();
     row().key("settings/subtitles/saved-shows/control").role("button")
         .label(if open { "Hide saved shows" } else { "Show saved shows" }).expanded(open).focusable(true)
-        .h(32.0).min_w(112.0).pl(11.0).pr(10.0).gap(10.0).items_center().radius(8.0)
-        .fill(select_fill(ui)).border(1.0, select_border(ui)).hover_fill(t.control_off)
-        .cursor(rune::Cursor::Pointer)
+        .h(32.0).min_w(112.0).pl(11.0).pr(10.0).gap(5.0).items_center().justify_end().radius(8.0)
+        .cursor(rune::Cursor::Pointer).hover_brightness(1.25).press_brightness(1.1)
         .on_press(|s: &mut State, tx: &mut Tx| {
             s.settings.saved_open = !s.settings.saved_open;
             s.settings.confirm_forget_all = false;
             if s.settings.saved_open { refresh_saved_names(s); }
             tx.animated();
         })
-        .child(text(if open { "Hide" } else { "Show" }).font(CONTROL).color(t.text).grow(1.0).shrink().min_w(0.0).truncate())
-        .child(icon(if open { &icons::CHEVRON_UP } else { &icons::CHEVRON_DOWN }, 12.0).color(t.text_secondary).a11y_hidden())
+        .child(text(if open { "Hide" } else { "Show" }).font(ACTION).color(ink).shrink().min_w(0.0).truncate())
+        .child(icon(&icons::CHEVRON_DOWN, 12.0).key("settings/subtitles/saved-shows/chevron")
+            .motion(Spring::new(0.16, 0.0))
+            .icon_rotation(if open { std::f32::consts::PI } else { 0.0 })
+            .color(ink).a11y_hidden())
 }
 
 fn select_control(
@@ -644,15 +648,15 @@ fn profile_section(s: &State, ui: &Ui) -> El {
     };
     let server = s.profiles.current();
     let profile = server.and_then(|v| v.get(&session.user_id));
-    let mut identity = row().key("settings/profile/identity").w_full().px(CARD_PX).py(16.0).gap(16.0).items_center();
+    let mut identity = row().key("settings/profile/identity").w_full().px(CARD_PX).py(15.0).gap(16.0).items_center();
     if let (Some(profile), Some(server)) = (profile, server) {
         identity = identity.child(profiles::avatar_for(s, ui, profile, &server.url, 44.0));
     }
     identity = identity
         .child(col().gap(4.0).grow(1.0).shrink().min_w(0.0)
-            .child(text(session.user_name.as_str()).font(BODY).color(t.text).wrap())
+            .child(text(session.user_name.as_str()).font(ROW_TEXT).color(t.text).wrap())
             .child(text(format!("Signed in to {} · {}", session.server_name, session.server))
-                .font(BODY).color(t.text_secondary).wrap()));
+                .font(ROW_TEXT).color(t.text_secondary).wrap()));
 
     let name = session.user_name.clone();
     let server_name = session.server_name.clone();
@@ -1271,7 +1275,7 @@ fn account_row(s: &State, ui: &Ui, server: &profiles::Server, p: &Profile, curre
         .on_press(move |s: &mut State, tx: &mut Tx| profiles::sign_out_on(s, &u, &uid, Some(tx))));
     row().key(format!("settings/account/{}/{}", url, id)).w_full().px(CARD_PX).py(10.0).gap(10.0).items_center()
         .child(profiles::avatar_for(s, ui, p, &server.url, 28.0))
-        .child(text(p.name.as_str()).font(BODY).color(t.text).grow(1.0).shrink().min_w(0.0).truncate())
+        .child(text(p.name.as_str()).font(ROW_TEXT).color(t.text).grow(1.0).shrink().min_w(0.0).truncate())
         .child(actions)
 }
 
