@@ -200,8 +200,17 @@ pub struct Prefs {
     /// Labs (skip segments): jump over intros / recaps on their own.
     pub auto_skip_intro: bool,
     pub auto_skip_recap: bool,
-    /// Labs: play the next episode when an episode's credits segment starts (after a countdown).
+    /// Play the next episode when an episode's credits segment starts (after a countdown).
     pub play_next_on_credits: bool,
+    /// Show trickplay thumbnails while scrubbing (`None` falls back to the old trickplay lab).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scrub_previews: Option<bool>,
+    /// Show chapter marks on the timeline and the chapters list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chapter_marks: Option<bool>,
+    /// Remember audio, subtitle and speed choices per show (`None` falls back to the old lab).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remember_choices: Option<bool>,
 }
 
 impl Default for Prefs {
@@ -210,7 +219,28 @@ impl Default for Prefs {
             skip_back: 10, skip_forward: 30, sub_scale: 1.0, sub_pos: 100, quality: 0,
             dialogue_boost: false, night_mode: false,
             auto_skip_intro: false, auto_skip_recap: false, play_next_on_credits: true,
+            scrub_previews: None, chapter_marks: None, remember_choices: None,
         }
+    }
+}
+
+impl Prefs {
+    pub fn show_scrub_previews(&self) -> bool { self.scrub_previews.unwrap_or(false) }
+    pub fn show_chapter_marks(&self) -> bool { self.chapter_marks.unwrap_or(false) }
+    pub fn remember_choices(&self) -> bool { self.remember_choices.unwrap_or(false) }
+    pub fn skip_active(&self) -> bool {
+        self.auto_skip_intro || self.auto_skip_recap || self.play_next_on_credits
+    }
+}
+
+fn resolve_legacy(p: &mut Prefs) {
+    if p.scrub_previews.is_none() || p.chapter_marks.is_none() {
+        let on = crate::labs::legacy_on("trickplay");
+        if p.scrub_previews.is_none() { p.scrub_previews = Some(on); }
+        if p.chapter_marks.is_none() { p.chapter_marks = Some(on); }
+    }
+    if p.remember_choices.is_none() {
+        p.remember_choices = Some(crate::labs::legacy_on("series-choices"));
     }
 }
 
@@ -241,9 +271,10 @@ static PREFS: OnceLock<Mutex<Prefs>> = OnceLock::new();
 
 pub fn prefs() -> Prefs {
     *PREFS.get_or_init(|| {
-        let p = crate::store::read("player.json")
+        let mut p = crate::store::read("player.json")
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
+        resolve_legacy(&mut p);
         Mutex::new(p)
     }).lock().unwrap()
 }
@@ -289,7 +320,7 @@ fn start(
     let lab = seg::enabled(s);
     let seeded = seed.is_some();
     let skip = seed.map(seg::Skip::seeded).unwrap_or_default();
-    let choices = crate::labs::enabled(s, crate::labs::Lab::SeriesChoices);
+    let choices = prefs().remember_choices();
     let prefs = crate::series_prefs::Session::new(choices, &session, &item_id, &title);
     s.playing = Some(Playing {
         instance, item_id: item_id.clone(), title, subtitle, resume, surface: NativeSurface::new(), player: None,
@@ -377,11 +408,11 @@ fn default_audio(pb: &Playback) -> Option<i64> {
         .or_else(|| pb.streams.iter().find(|s| s.kind == "Audio").map(|s| s.index))
 }
 
-/// Rebuilds the browser's Web Audio graph from the Labs gate and the saved toggles. With the lab
-/// off (or both toggles off) the graph is bypassed, leaving the `<video>`'s audio untouched.
-fn apply_audio_modes(p: &mut Playing, lab: bool) {
+/// Rebuilds the browser's Web Audio graph from the saved toggles. With both toggles off the graph
+/// is bypassed, leaving the `<video>`'s audio untouched.
+fn apply_audio_modes(p: &mut Playing) {
     let prefs = prefs();
-    let target = if lab { (prefs.night_mode, prefs.dialogue_boost) } else { (false, false) };
+    let target = (prefs.night_mode, prefs.dialogue_boost);
     if target == p.audio_applied { return; }
     if let Some(player) = &p.player {
         let _ = player.command("audiomodes", &format!("{}:{}", target.0 as u8, target.1 as u8));
@@ -396,15 +427,14 @@ pub fn audio_modes_supported() -> bool {
         .ok().and_then(|v| v.as_bool()).unwrap_or(false)
 }
 
-/// Flips one Labs audio toggle, persists it to localStorage and applies it live.
+/// Flips one audio toggle, persists it to localStorage and applies it live.
 pub fn toggle_audio_mode(s: &mut State, mode: Mode) {
-    if !crate::labs::enabled(s, crate::labs::Lab::AudioModes) { return; }
     let cur = prefs();
     let on = match mode { Mode::Dialogue => !cur.dialogue_boost, Mode::Night => !cur.night_mode };
     set_prefs(s, |p| match mode { Mode::Dialogue => p.dialogue_boost = on, Mode::Night => p.night_mode = on });
     if let Some(p) = s.playing.as_mut() {
         p.mode_notice = Some(Notice::new(audio_modes::notice(mode, on)));
-        apply_audio_modes(p, true);
+        apply_audio_modes(p);
     }
 }
 
@@ -503,7 +533,6 @@ fn apply_resolved_prefs(s: &mut State, instance: u64) {
 
 /// Starts the video for what `play` found to play.
 fn begin(s: &mut State, instance: u64, r: Result<Playback, String>) {
-    let lab = crate::labs::enabled(s, crate::labs::Lab::AudioModes);
     let mut restart_to: Option<(Option<i64>, Option<i64>)> = None;
     let mut started = false;
     {
@@ -528,7 +557,7 @@ fn begin(s: &mut State, instance: u64, r: Result<Playback, String>) {
                             p.transcode = pb.transcode;
                             p.snap.tracks = tracks_from(&pb, p.audio, p.sub);
                             p.pb = Some(pb);
-                            apply_audio_modes(p, lab);
+                            apply_audio_modes(p);
                             if p.prefs.enabled() { apply_speed_pref(p); }
                             started = true;
                         }
@@ -578,7 +607,8 @@ fn load_segments(s: &mut State, instance: u64, item_id: String) {
 /// Fetches the item's favourite flag, chapters and trickplay, then the series' episodes.
 fn load_meta(s: &mut State, instance: u64, item_id: String, lab: bool) {
     let (Some(session), Some(h)) = (s.session.clone(), s.handle.clone()) else { return };
-    let extras = crate::labs::enabled(s, crate::labs::Lab::Trickplay);
+    let p = prefs();
+    let extras = p.show_scrub_previews() || p.show_chapter_marks();
     crate::task::spawn("player-meta", move || {
         let meta = match papi::meta_with(&session, &item_id, extras) {
             Ok(m) => m,
@@ -1033,11 +1063,10 @@ const MODE_WAKE: WakeKey = WakeKey::new(0x6175_6469_6f6d_6f64);
 /// its card is open.
 pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
     crate::now_playing::tick(s, tx);
-    let lab = crate::labs::enabled(s, crate::labs::Lab::AudioModes);
     let mut changed = false;
     let now = Instant::now();
     if let Some(p) = s.playing.as_mut() {
-        apply_audio_modes(p, lab);
+        apply_audio_modes(p);
         changed |= p.prefs.tick(tx);
         let (speed_left, speed_retired) = pstate::tick_notice(&mut p.speed_notice, pstate::SPEED_NOTICE, now);
         if speed_retired { changed = true; } else if let Some(d) = speed_left { tx.wake_after_key(SPEED_WAKE, d); }

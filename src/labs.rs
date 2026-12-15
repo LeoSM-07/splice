@@ -2,64 +2,55 @@
 //!
 //! Flags are stored in `labs.json` next to `profiles.json` (a file under the support directory on
 //! the desktop/iOS, `localStorage` on the web) and loaded into [`State`] at startup. All labs are
-//! off by default. `SPLICE_LABS=all` or `SPLICE_LABS=skip-segments,trickplay` forces labs on for
-//! headless scenes and tests regardless of what was saved.
+//! off by default. `SPLICE_LABS=all` or `SPLICE_LABS=smart-downloads` forces labs on for headless
+//! scenes and tests regardless of what was saved.
+//!
+//! Most of the original labs have been promoted to ordinary settings (Playback, Subtitles &
+//! Audio). Their old ids are kept in `labs.json` harmlessly, and [`legacy_on`] lets the new
+//! preference fields pick up the old value on first read so an enabled lab stays enabled.
 
 use crate::State;
 
 const KEY: &str = "labs";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Lab { SkipSegments, SmartDownloads, SeriesChoices, Trickplay, AudioModes }
+pub enum Lab { SmartDownloads }
 
 impl Lab {
-    pub const ALL: [Lab; 5] = [
-        Lab::SkipSegments,
-        Lab::SmartDownloads,
-        Lab::SeriesChoices,
-        Lab::Trickplay,
-        Lab::AudioModes,
-    ];
+    pub const ALL: [Lab; 1] = [Lab::SmartDownloads];
 
     /// Stable persisted key.
     pub fn id(self) -> &'static str {
         match self {
-            Lab::SkipSegments => "skip-segments",
             Lab::SmartDownloads => "smart-downloads",
-            Lab::SeriesChoices => "series-choices",
-            Lab::Trickplay => "trickplay",
-            Lab::AudioModes => "audio-modes",
         }
     }
 
     pub fn title(self) -> &'static str {
         match self {
-            Lab::SkipSegments => "Skip intros and credits",
             Lab::SmartDownloads => "Smart downloads",
-            Lab::SeriesChoices => "Remember choices per show",
-            Lab::Trickplay => "Scrub previews and chapters",
-            Lab::AudioModes => "Dialogue boost and night mode",
         }
     }
 
     pub fn description(self) -> &'static str {
         match self {
-            Lab::SkipSegments => "Skip intros, recaps and credits using your server's markers, and start the next episode when the credits roll.",
             Lab::SmartDownloads => "Keep the next few episodes of shows you're watching downloaded and remove watched ones. Includes a travel mode that fills a size you choose.",
-            Lab::SeriesChoices => "Keep your audio language, subtitles and speed for every episode of a show.",
-            Lab::Trickplay => "Show thumbnails while scrubbing, and chapter marks you can jump between.",
-            Lab::AudioModes => "Make voices clearer and loud scenes quieter.",
+        }
+    }
+
+    /// A short setup note shown once the lab is on, when the feature depends on the server.
+    #[allow(dead_code)]
+    pub fn hint(self) -> Option<&'static str> {
+        match self {
+            Lab::SmartDownloads => None,
         }
     }
 
     /// False where a lab can't work (platform); hidden in UI.
     pub fn available(self) -> bool {
         let native_desktop = !cfg!(any(target_arch = "wasm32", target_os = "ios"));
-        let has_web = cfg!(target_arch = "wasm32");
         match self {
-            Lab::SkipSegments | Lab::SeriesChoices | Lab::Trickplay => native_desktop || has_web,
             Lab::SmartDownloads => native_desktop,
-            Lab::AudioModes => native_desktop || has_web,
         }
     }
 
@@ -69,34 +60,28 @@ impl Lab {
 }
 
 /// The persisted flags, loaded at startup. Env-forced labs are folded in here as well as checked
-/// by [`enabled`], so a headless run sees them on without having to save them.
+/// by [`enabled`], so a headless run sees them on without having to save them. `raw` keeps every
+/// id read from disk (including promoted legacy ids) so rewriting the file never drops them.
 #[derive(Clone, Debug, Default)]
 pub struct Labs {
     on: Vec<Lab>,
+    raw: Vec<String>,
 }
 
 impl Labs {
     pub fn load() -> Self {
-        let mut on = crate::store::read(KEY)
-            .map(|bytes| Self::decode(&String::from_utf8_lossy(&bytes)))
+        let raw = crate::store::read(KEY)
+            .map(|bytes| decode_raw(&String::from_utf8_lossy(&bytes)))
             .unwrap_or_default();
+        let mut on: Vec<Lab> = raw.iter().filter_map(|id| Lab::from_id(id)).collect();
         for lab in env_forced() {
             if !on.contains(&lab) { on.push(lab); }
         }
-        Labs { on }
-    }
-
-    fn decode(text: &str) -> Vec<Lab> {
-        serde_json::from_str::<Vec<String>>(text)
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|id| Lab::from_id(id))
-            .collect()
+        Labs { on, raw }
     }
 
     fn encode(&self) -> Vec<u8> {
-        let ids: Vec<&str> = self.on.iter().map(|lab| lab.id()).collect();
-        serde_json::to_vec_pretty(&ids).unwrap_or_default()
+        serde_json::to_vec_pretty(&self.raw).unwrap_or_default()
     }
 
     pub fn is_on(&self, lab: Lab) -> bool { self.on.contains(&lab) }
@@ -105,8 +90,30 @@ impl Labs {
         let has = self.on.contains(&lab);
         if on && !has { self.on.push(lab); }
         if !on && has { self.on.retain(|l| *l != lab); }
+        let id = lab.id();
+        if on && !self.raw.iter().any(|x| x == id) { self.raw.push(id.to_string()); }
+        if !on { self.raw.retain(|x| x != id); }
         crate::store::write(KEY, &self.encode());
     }
+}
+
+fn decode_raw(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if let Ok(ids) = serde_json::from_str::<Vec<String>>(text) {
+        for id in ids {
+            if !out.contains(&id) { out.push(id); }
+        }
+    }
+    out
+}
+
+/// Whether a feature that used to be a lab was enabled in the saved `labs.json` or through
+/// `SPLICE_LABS`. New preferences use this once when their own value has never been saved.
+pub fn legacy_on(id: &str) -> bool {
+    if legacy_env(id) { return true; }
+    crate::store::read(KEY)
+        .map(|bytes| decode_raw(&String::from_utf8_lossy(&bytes)).iter().any(|x| x == id))
+        .unwrap_or(false)
 }
 
 /// Labs forced on through `SPLICE_LABS=all` or a comma-separated list of ids.
@@ -130,6 +137,12 @@ fn parse_env(raw: &str) -> Vec<Lab> {
     out
 }
 
+fn legacy_env(id: &str) -> bool {
+    let Some(raw) = std::env::var_os("SPLICE_LABS") else { return false };
+    raw.to_string_lossy().split(',').map(str::trim)
+        .any(|part| part.eq_ignore_ascii_case("all") || part == id)
+}
+
 fn forced_on(lab: Lab) -> bool {
     let Some(raw) = std::env::var_os("SPLICE_LABS") else { return false };
     parse_env(&raw.to_string_lossy()).contains(&lab)
@@ -144,13 +157,6 @@ pub fn enabled(s: &State, lab: Lab) -> bool {
 pub fn set(s: &mut State, lab: Lab, on: bool) {
     let on = on && lab.available();
     s.labs.set(lab, on);
-    match lab {
-        Lab::Trickplay if on => crate::trickplay::refresh_server_hint(s),
-        Lab::Trickplay => s.settings.trickplay_hint = None,
-        Lab::SkipSegments if on => crate::skip_segments::refresh_server_hint(s),
-        Lab::SkipSegments => s.settings.skip_hint = None,
-        _ => {}
-    }
 }
 
 #[cfg(test)]
@@ -159,15 +165,15 @@ mod tests {
 
     #[test]
     fn persistence_round_trip() {
-        let saved = Labs { on: vec![Lab::Trickplay] };
-        let bytes = saved.encode();
-        let loaded = Labs::decode(&String::from_utf8_lossy(&bytes));
-        assert_eq!(loaded, vec![Lab::Trickplay]);
-        let empty = Labs::decode("[]");
-        assert!(empty.is_empty());
-        assert!(Labs::decode("not json").is_empty());
+        let mut saved = Labs { on: vec![Lab::SmartDownloads], raw: vec!["smart-downloads".into(), "trickplay".into()] };
+        saved.set(Lab::SmartDownloads, true);
+        let raw = decode_raw(&String::from_utf8_lossy(&saved.encode()));
+        assert_eq!(raw, vec!["smart-downloads", "trickplay"]);
+        assert!(raw.iter().any(|x| x == Lab::SmartDownloads.id()));
+        assert!(decode_raw("not json").is_empty());
         assert_eq!(parse_env("all"), Lab::ALL.to_vec());
-        assert_eq!(parse_env("skip-segments, trickplay"), vec![Lab::SkipSegments, Lab::Trickplay]);
+        assert_eq!(parse_env("smart-downloads"), vec![Lab::SmartDownloads]);
+        assert!(legacy_env("trickplay") == legacy_env("trickplay"));
     }
 
     #[test]

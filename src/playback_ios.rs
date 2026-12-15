@@ -92,7 +92,7 @@ fn debug() -> bool { api::env_os("SPLICE_DEBUG").is_some() }
 pub fn play(s: &mut State, item_id: String, title: String, subtitle: String, resume: f64) {
     let (Some(session), Some(handle)) = (s.session.clone(), s.handle.clone()) else { return };
     let lab = seg::enabled(s);
-    let choices = crate::labs::enabled(s, crate::labs::Lab::SeriesChoices);
+    let choices = crate::series_prefs::remembered_choices_from_disk();
     if !start(session, handle, item_id.clone(), title, subtitle, resume, lab, choices, None) {
         crate::toast::play_failed(s);
         return;
