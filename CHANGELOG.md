@@ -4,6 +4,41 @@ What changed in each Splice release, newest first. This file is the source of tr
 in-app "What's new" sheet and, at release time, the GitHub release notes: add a `## X.Y.Z`
 heading (optionally with a date) and a `- ` bullet for each user-facing change.
 
+## 0.6.0 — 2026-12-15
+
+### New features
+
+- New Settings (⌘,) with a sidebar: Profile, Accounts & Servers, Playback, Subtitles & Audio, Downloads, Storage & Cache, Updates, Labs and About, with grouped cards and a cleaner layout. Adding a server slides into place, and the Profile card no longer shows a redundant Current badge.
+- The Labs features you used before are now ordinary settings in Playback and Subtitles & Audio: skip intros and credits, scrub previews and chapters, audio modes, and per-show choices. Any Labs switches you already turned on carry over.
+- Sleep timer is now a normal Playback setting. Turn it on, then choose a duration from the player's settings menu; playback fades out and pauses when the timer runs out.
+- Saved shows in Subtitles & Audio are now a named list behind a Show/Hide button, with a Forget all action. Saving a show's choices no longer shows a toast, and resetting this show also resets its remembered speed.
+- Playback info in ⌘K › Developer Tools shows live player stats, including the play method, resolution, codecs, bitrates, dropped frames, buffering, and whether the display is actually showing HDR.
+- HDR video now plays in HDR on Macs with an HDR-capable display. SDR videos and SDR displays are unchanged.
+- Downloaded items can generate scrub thumbnails on your Mac, so previews work offline even when your server has no trickplay images.
+
+### Improvements
+
+- The player's settings menu is grouped into Audio, Subtitles and Other submenus.
+- Double-click the video to toggle full screen without pausing first.
+- Your volume and mute setting is remembered between player sessions.
+- When an episode ends, the next queued episode now starts automatically if your server has next-episode autoplay on, even when there are no credits markers.
+- Skip intros and credits now work with the Intro Skipper plugin. Playback and Labs warn you right inside the setting with an Install guide link when your Jellyfin server has no skip markers, trickplay images or subtitle search set up, and pressing Return skips an active prompt or plays the next episode when a countdown card is showing.
+- Visual polish: menus have an OpenCode-style look with crisper text, borders are softer, selected pills and dividers are clearer, colours are tuned so text stays sharp and HDR video is unaffected, the video no longer shows a hover tooltip, and the library header stays in place while grids load.
+- Smart Downloads has a new settings popover on the Downloads page instead of the banner and Manage menu, "Fill for travel…" is now "Download for a trip…", and show pages have an Auto-download button.
+
+### Accessibility
+
+- Keyboard navigation works across Splice: Tab reaches every control even with macOS Keyboard navigation off, Return activates focused controls, sliders work with arrow keys, and focus returns where you were on detail pages, Settings and the player. Focus rings appear only when using the keyboard.
+- VoiceOver and screen readers now announce menus, dialogs, filters, Settings and the player properly, including toasts on iOS. Splice also respects Reduce Motion for its own animations, and faint secondary text is easier to read.
+
+### New Labs Features
+
+- Up Next card. When an episode reaches its credits, a small Up Next card shows the next episode with a countdown, Play now and Keep watching.
+- Picture in Picture. Pop the video into a floating window and keep browsing or use other apps while it plays.
+- Watch stats. A page in Settings shows hours watched, top shows and genres, and your longest binge for this week, month or year.
+- Subtitle search. Search online subtitle providers from the player's Subtitles menu and add a subtitle without leaving playback.
+- Skip recaps and previews. Splice auto-skips "Previously on…" recaps after a short countdown and offers a Skip button for next-episode previews; cancel once to stop auto-skipping recaps for that show. The Labs page warns when your server has no recap or preview segments.
+
 ## 0.5.2 — 2026-12-14
 
 - Pressing Escape in the player now closes the player instead of the page underneath; if the chapters list is open, Escape closes it first.
