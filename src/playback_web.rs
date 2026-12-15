@@ -106,6 +106,8 @@ pub struct Playing {
     pub prefs: crate::series_prefs::Session,
     /// Sleep timer: countdown, fade and restored volume for this player session.
     pub sleep: crate::sleep_timer::Timer,
+    /// Labs watch stats: records watched seconds locally while that lab is on.
+    pub watch: crate::watch_stats::Recorder,
 }
 
 impl Playing {
@@ -455,6 +457,7 @@ fn start(
     let skip = seed.map(seg::Skip::seeded).unwrap_or_default();
     let choices = prefs().remember_choices();
     let prefs = crate::series_prefs::Session::new(choices, &session, &item_id, &title);
+    let watch = crate::watch_stats::Recorder::begin(s, &session, &item_id);
     s.playing = Some(Playing {
         instance, item_id: item_id.clone(), title, subtitle, resume, surface: NativeSurface::new(), player: None,
         pb: None, snap: Snapshot { paused: false, speed: 1.0, volume: gp.volume, muted: gp.muted, ..Default::default() },
@@ -463,7 +466,7 @@ fn start(
         speed_notice: None, sub_notice: None, mode_notice: None,
         transcode_state: TranscodeState::default(), info: PlaybackInfoState::default(), audio_applied: (false, false),
         last_scrub_seek: Instant::now(), sheets: Vec::new(),        started: false, last_report: Instant::now(), last_paused: false,
-        transcode: false, quality: cap.bits, audio, sub, hls: caps.hls, skip, prefs, sleep,
+        transcode: false, quality: cap.bits, audio, sub, hls: caps.hls, skip, prefs, sleep, watch,
     });
     crate::now_playing::sync(s);
     if lab && !seeded { load_segments(s, instance, item_id.clone()); }
@@ -897,6 +900,8 @@ pub fn stop(s: &mut State, tx: Option<&mut Tx>) {
     let Some(mut p) = s.playing.take() else { return };
     crate::subtitle_search::close(s);
     crate::now_playing::closed(s);
+    let watch = std::mem::take(&mut p.watch);
+    watch.finish(s, p.meta.as_ref(), &p.title, &p.subtitle);
     for u in p.sheets.drain(..) { s.forget_image(&u); }
     if p.full_screen && let Some(tx) = tx { tx.set_full_screen(false); }
     let session = s.session.clone();
@@ -1400,6 +1405,8 @@ pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
             p.snap = snap;
             changed = true;
         }
+        let (wt, paused, started) = (p.snap.time, p.snap.paused, p.started && p.snap.loaded);
+        p.watch.observe(wt, paused, started, false);
         if ended {
             // End of episode parks paused on the last frame instead of rolling on; a timer that
             // already fired also blocks autoplay.
