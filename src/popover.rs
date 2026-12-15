@@ -290,7 +290,11 @@ impl Menu {
     pub fn instant(mut self) -> Self { self.animate = false; self }
 }
 
-/// A full-width hairline between groups, with 4 pt of room above and below.
+/// A full-width single-device-pixel hairline between groups, with 4 pt of room above and below.
+/// Matches OpenCode's `menu-v2` separator (`opencode-ui/src/popup/view.rs`: `rune::hairline`
+/// in `border-border-muted`, the menu's 1 pt rule box) now that menus composite in sRGB like
+/// OpenCode: the translucent 8% token resolves to the authored hairline instead of being
+/// amplified by linear-light blending.
 pub fn divider(t: &Theme) -> El {
     el().w_full().py(4.0).child(rune::hairline(sep_color(t)).w_full())
 }

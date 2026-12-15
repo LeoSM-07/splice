@@ -139,38 +139,13 @@ pub fn parse_library_trickplay(v: &Value) -> Option<bool> {
 }
 
 /// Asks the server (when the signed-in user is an admin) whether any library extracts
-/// trickplay, and updates the Settings hint: `Some(true)` means none do. Cached per server.
+/// trickplay, and updates the Settings hint: `Some(true)` means none do. Renders the persisted
+/// answer immediately, then revalidates in the background each time the page opens.
 pub fn refresh_server_hint(s: &mut crate::State) {
-    s.settings.trickplay_hint = None;
-    let Some(session) = s.session.clone() else { return };
-    let key = crate::settings::hint_key(&session);
-    if let Some(c) = s.settings.hints.get(&key) && c.trickplay_checked {
-        s.settings.trickplay_hint = c.trickplay_missing;
-        return;
-    }
-    let Some(h) = s.handle.clone().filter(|_| !s.sync) else {
-        let missing = crate::api::get(&session, "/Library/VirtualFolders").ok()
-            .and_then(|v| parse_library_trickplay(&v)).map(|on| !on);
-        let entry = s.settings.hints.entry(key).or_default();
-        entry.trickplay_checked = true;
-        entry.trickplay_missing = missing;
-        s.settings.trickplay_hint = missing;
-        return;
-    };
-    let generation = s.generation;
-    crate::task::spawn("trickplay-check", move || {
-        let missing = crate::api::get(&session, "/Library/VirtualFolders").ok()
-            .and_then(|v| parse_library_trickplay(&v)).map(|on| !on);
-        let _ = h.update(move |s, tx| {
-            if s.generation == generation {
-                let entry = s.settings.hints.entry(key).or_default();
-                entry.trickplay_checked = true;
-                entry.trickplay_missing = missing;
-                tx.instant();
-                s.settings.trickplay_hint = missing;
-            }
-        });
-    });
+    let Some(session) = s.session.clone() else { s.settings.trickplay_hint = None; return; };
+    crate::settings::refresh_bool_hint(s, crate::settings::BoolHint::Trickplay, "trickplay-check", session,
+        |session| crate::api::get(session, "/Library/VirtualFolders").ok()
+            .and_then(|v| parse_library_trickplay(&v)).map(|on| !on));
 }
 
 /// The URL scheme local trickplay frames use; the image fetch worker resolves it from disk.

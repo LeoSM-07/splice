@@ -2,10 +2,12 @@
 //!
 //! The mpv render thread produces SDR IOSurface-backed `CVPixelBuffer`s (32BGRA). Each frame is
 //! wrapped in a `CMSampleBuffer` with its media presentation time and enqueued into an
-//! `AVSampleBufferDisplayLayer` hosted in a 1×1 hidden Rune `NativeView` in the window. An
-//! `AVPictureInPictureController` built with `AVPictureInPictureControllerContentSource`
-//! presents that layer in the system PiP window; its playback delegate forwards play/pause,
-//! skip and timeline queries to `State` through `crate::pip`.
+//! `AVSampleBufferDisplayLayer`. The layer lives in an offscreen borderless `NSWindow` sized to
+//! the video: AVKit sizes the PiP video renderer from the layer's visible bounds, so a tiny or
+//! clipped host would produce a 0-pixel PiP render target. An `AVPictureInPictureController`
+//! built with `AVPictureInPictureControllerContentSource` presents that layer in the system PiP
+//! window; its playback delegate forwards play/pause, skip and timeline queries to `State`
+//! through `crate::pip`.
 //!
 //! The AVKit classes are called through the Objective-C runtime (`msg_send!`) because Splice
 //! does not link an AVKit binding crate; CoreMedia types/functions come from `objc2-core-media`.
@@ -19,14 +21,15 @@ use objc2::runtime::{AnyClass, AnyObject};
 use objc2::runtime::Bool;
 use objc2::{ClassType, MainThreadMarker, define_class, msg_send, sel};
 use objc2_core_foundation::CFRetained;
+use objc2_core_foundation::kCFBooleanTrue;
 use objc2_core_media::{
     CMClock, CMSampleBuffer, CMSampleTimingInfo, CMTime, CMTimeRange,
     CMTimebase, CMVideoDimensions, CMVideoFormatDescription,
-    kCMTimeInvalid, kCMTimePositiveInfinity,
+    kCMTimeInvalid, kCMTimePositiveInfinity, kCMSampleAttachmentKey_DisplayImmediately,
 };
 use objc2_core_video::{CVImageBuffer, CVPixelBufferGetHeight, CVPixelBufferGetWidth};
-use objc2_foundation::{NSObject, NSRect};
-use std::cell::RefCell;
+use objc2_foundation::{NSObject, NSRect, NSSize};
+use std::cell::{Cell, RefCell};
 use std::ffi::{c_char, c_void};
 use std::ptr::{self, NonNull};
 use std::sync::Mutex;
@@ -63,12 +66,14 @@ unsafe extern "C" {
     static _dispatch_main_q: c_void;
     fn objc_getProtocol(name: *const c_char) -> *mut c_void;
     fn class_addProtocol(cls: *mut c_void, protocol: *mut c_void) -> bool;
+    fn CMSetAttachment(target: *mut c_void, key: *const c_void, value: *const c_void, mode: u32);
 }
 
 // ── Shared state between the UI thread, AVKit's delegates and the mpv render thread ────
 
 static INFO: Mutex<Info> = Mutex::new(Info {
     time: 0.0, duration: 0.0, paused: false, speed: 1.0, loaded: false, buffering: false,
+    width: 0, height: 0,
 });
 
 /// Whether a PiP session exists (including one still waiting for its first frame to start).
@@ -102,13 +107,16 @@ struct Objects {
     controller: Retained<AnyObject>,
     _source: Retained<AnyObject>,
     layer: Retained<AnyObject>,
+    window: Retained<AnyObject>,
+    content: Retained<AnyObject>,
     _delegate: Retained<AnyObject>,
-    #[allow(dead_code)]
     timebase: CFRetained<CMTimebase>,
 }
 
 thread_local! {
     static OBJECTS: RefCell<Option<Objects>> = const { RefCell::new(None) };
+    /// Last `(width, height)` the PiP layer/window were sized to, main thread only.
+    static APPLIED_SIZE: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
 }
 
 fn as_ptr(obj: &AnyObject) -> *mut AnyObject { obj as *const AnyObject as *mut AnyObject }
@@ -131,14 +139,39 @@ fn cleanup_session() {
             unsafe {
                 let layer = as_ptr(&obj.layer);
                 let _: () = msg_send![layer, removeFromSuperlayer];
+                let _: () = msg_send![as_ptr(&obj.window), orderOut: ptr::null_mut::<AnyObject>()];
             }
-            // Dropping obj releases controller, source, delegate, layer and timebase on the
-            // main thread after the layer is detached.
+            APPLIED_SIZE.with(|s| s.set((0, 0)));
+            // Dropping obj releases controller, source, delegate, layer, window and timebase on
+            // the main thread after the layer is detached.
         }
     });
 }
 
 // ── Delegate object (AVPictureInPictureControllerDelegate + sample buffer playback) ────
+
+/// Sizes the layer and its offscreen host window to the video's pixel dimensions on the main
+/// thread. AVKit measures the PiP video render size from the layer's visible extent, so the host
+/// must match the video rather than being a tiny placeholder.
+fn resize_on_main(width: usize, height: usize) {
+    let (width, height) = (width.max(1), height.max(1));
+    if APPLIED_SIZE.with(|s| s.get()) == (width, height) { return; }
+    let rect = NSRect {
+        origin: objc2_foundation::NSPoint { x: 0.0, y: 0.0 },
+        size: NSSize { width: width as f64, height: height as f64 },
+    };
+    OBJECTS.with(|o| {
+        if let Some(obj) = o.borrow().as_ref() {
+            unsafe {
+                let _: () = msg_send![as_ptr(&obj.layer), setFrame: rect];
+                let _: () = msg_send![as_ptr(&obj.layer), setBounds: rect];
+                let _: () = msg_send![as_ptr(&obj.content), setFrame: rect];
+                let _: () = msg_send![as_ptr(&obj.window), setContentSize: NSSize { width: width as f64, height: height as f64 }];
+            }
+            APPLIED_SIZE.with(|s| s.set((width, height)));
+        }
+    });
+}
 
 fn with_timebase(f: impl FnOnce(&CMTimebase)) {
     OBJECTS.with(|o| {
@@ -344,8 +377,6 @@ pub fn start(info: Info) -> Result<(), String> {
             return Err("Picture in Picture needs macOS 12 or later.".into());
         }
     }
-    let view_ptr = crate::pip::host_view_ptr()
-        .ok_or_else(|| "Picture in Picture is not ready yet (no window view).".to_string())?;
     init();
 
     *INFO.lock().unwrap_or_else(|e| e.into_inner()) = info;
@@ -366,8 +397,16 @@ pub fn start(info: Info) -> Result<(), String> {
         tb
     };
 
-    // AVSampleBufferDisplayLayer, attached to the host view's layer.
-    let layer: Retained<AnyObject> = unsafe {
+    let size = if info.width > 0 && info.height > 0 {
+        (usize::try_from(info.width).unwrap_or(1280).min(3840), usize::try_from(info.height).unwrap_or(720).min(3840))
+    } else {
+        (1280, 720)
+    };
+
+    // AVSampleBufferDisplayLayer in a borderless offscreen window sized to the video. AVKit
+    // requires the layer to be in a window hierarchy and sizes the PiP renderer to the layer's
+    // visible bounds; the window sits far off every screen so nothing shows in the app window.
+    let (layer, content): (Retained<AnyObject>, Retained<AnyObject>) = unsafe {
         let cls = AnyClass::get(c"AVSampleBufferDisplayLayer")
             .ok_or_else(|| "AVSampleBufferDisplayLayer is unavailable.".to_string())?;
         let alloc: *mut AnyObject = msg_send![cls, alloc];
@@ -375,16 +414,26 @@ pub fn start(info: Info) -> Result<(), String> {
         let layer = Retained::from_raw(raw)
             .ok_or_else(|| "Could not create the PiP display layer.".to_string())?;
         let _: () = msg_send![as_ptr(&layer), setControlTimebase: CFRetained::as_ptr(&timebase).as_ptr()];
-        let view = &*(view_ptr as *const AnyObject);
-        let _: () = msg_send![view, setWantsLayer: Bool::YES];
-        let parent: *mut AnyObject = msg_send![view, layer];
+
+        let view_cls = AnyClass::get(c"NSView")
+            .ok_or_else(|| "Could not create the PiP host view.".to_string())?;
+        let rect = NSRect {
+            origin: objc2_foundation::NSPoint { x: 0.0, y: 0.0 },
+            size: NSSize { width: size.0 as f64, height: size.1 as f64 },
+        };
+        let content_alloc: *mut AnyObject = msg_send![view_cls, alloc];
+        let content = Retained::from_raw(msg_send![content_alloc, initWithFrame: rect])
+            .ok_or_else(|| "Could not create the PiP host view.".to_string())?;
+        let _: () = msg_send![as_ptr(&content), setWantsLayer: Bool::YES];
+        let parent: *mut AnyObject = msg_send![as_ptr(&content), layer];
         if parent.is_null() {
             return Err("The PiP host view has no layer.".into());
         }
-        let bounds: NSRect = msg_send![view, bounds];
-        let _: () = msg_send![as_ptr(&layer), setFrame: bounds];
+        let _: () = msg_send![as_ptr(&layer), setFrame: rect];
+        let _: () = msg_send![as_ptr(&layer), setBounds: rect];
         let _: () = msg_send![parent, addSublayer: as_ptr(&layer)];
-        layer
+
+        (layer, content)
     };
 
     // Delegate.
@@ -410,14 +459,40 @@ pub fn start(info: Info) -> Result<(), String> {
         (source, controller)
     };
 
+    // Created after the controller succeeds so a failed start never leaves an ordered window.
+    let window: Retained<AnyObject> = unsafe {
+        let win_cls = AnyClass::get(c"NSWindow")
+            .ok_or_else(|| "Could not create the PiP host window.".to_string())?;
+        let frame = NSRect {
+            origin: objc2_foundation::NSPoint { x: -20_000.0, y: -20_000.0 },
+            size: NSSize { width: size.0 as f64, height: size.1 as f64 },
+        };
+        let win_alloc: *mut AnyObject = msg_send![win_cls, alloc];
+        let window = Retained::from_raw(msg_send![win_alloc,
+            initWithContentRect: frame,
+            styleMask: 0u64,
+            backing: 2i64,
+            defer: Bool::NO])
+            .ok_or_else(|| "Could not create the PiP host window.".to_string())?;
+        let _: () = msg_send![as_ptr(&window), setContentView: as_ptr(&content)];
+        let _: () = msg_send![as_ptr(&window), setReleasedWhenClosed: Bool::NO];
+        let _: () = msg_send![as_ptr(&window), setIgnoresMouseEvents: Bool::YES];
+        let _: () = msg_send![as_ptr(&window), setHasShadow: Bool::NO];
+        let _: () = msg_send![as_ptr(&window), orderFront: ptr::null_mut::<AnyObject>()];
+        window
+    };
+
     OBJECTS.with(|o| {
         *o.borrow_mut() = Some(Objects {
             controller,
             _source: source,
             layer: Retained::clone(&layer),
+            window,
+            content,
             _delegate: delegate,
             timebase: timebase.clone(),
         });
+        APPLIED_SIZE.with(|s| s.set(size));
     });
 
     STOP_INTENT.store(0, Ordering::SeqCst);
@@ -467,6 +542,11 @@ pub fn stop() {
 
 extern "C" fn start_on_main(_: *mut c_void) {
     if !ACTIVE.load(Ordering::SeqCst) { return; }
+    let size = FEED.lock().unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .filter(|f| f.width > 0 && f.height > 0)
+        .map(|f| (f.width, f.height));
+    if let Some((w, h)) = size { resize_on_main(w, h); }
     let controller = OBJECTS.with(|o| {
         o.borrow().as_ref().map(|obj| as_ptr(&obj.controller) as usize)
     });
@@ -566,6 +646,15 @@ pub fn submit(pb: *mut c_void, time_hint: Option<f64>) {
         CFRetained::<CMSampleBuffer>::from_raw(NonNull::new(sb).unwrap())
     };
     unsafe {
+        // mpv already paces frames as they render; show each sample as soon as it is enqueued
+        // (also lets a paused first frame display) while the control timebase still drives PiP's
+        // timeline and play/pause state.
+        let key = kCMSampleAttachmentKey_DisplayImmediately as *const _ as *const c_void;
+        let value = kCFBooleanTrue
+            .map_or(ptr::null(), |v| v as *const _ as *const c_void);
+        if !value.is_null() {
+            CMSetAttachment(CFRetained::as_ptr(&sb).as_ptr().cast(), key, value, 1);
+        }
         let _: () = msg_send![layer, enqueueSampleBuffer: CFRetained::as_ptr(&sb).as_ptr()];
     }
     feed.last_time = time;
@@ -583,6 +672,11 @@ pub fn submit(pb: *mut c_void, time_hint: Option<f64>) {
 /// Updates the shared playback snapshot and keeps the layer's control timebase in step with
 /// the player (play/pause, speed, seeks and duration changes), telling AVKit to refresh its UI.
 pub fn sync(info: Info) {
+    let size = FEED.lock().unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .filter(|f| f.width > 0 && f.height > 0)
+        .map(|f| (f.width, f.height));
+    if let Some((w, h)) = size { resize_on_main(w, h); }
     let prev = {
         let mut i = INFO.lock().unwrap_or_else(|e| e.into_inner());
         let prev = *i;
