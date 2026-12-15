@@ -375,8 +375,8 @@ pub fn page(s: &State, ui: &Ui) -> El {
     // same element to Rune and could be animated from one section's layout to the next.
     let pane = if visible.is_empty() { "search" } else { s.settings.section.key() };
     let content = content.key(format!("settings/pane/{pane}"));
-    let panel = el().key("settings/panel").grow(1.0).min_w(0.0).h_full().radius(12.0).clip_rounded(12.0)
-        .fill(t.card).border(1.0, t.card_border)
+    let panel = ui.panel_rim(el().key("settings/panel").grow(1.0).min_w(0.0).h_full().radius(12.0).clip_rounded(12.0)
+        .fill(t.card))
         .child(content);
     // The titlebar is the main shell's, outside this overlay. Section switches replace this
     // pane instantly; only the titlebar's one-line context changes in place. The root is opaque
@@ -463,7 +463,7 @@ fn content_shell(ui: &Ui, title: &str, subtitle: &str, action: Option<El>, body:
         .children(action);
     col().w_full().h_full()
         .child(head)
-        .child(el().w_full().h(1.0).fill(t.separator))
+        .child(el().w_full().h(1.0).fill(divider_color(ui)))
         .child(col().w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default())
             .child(col().w_full().items_center().px(28.0)
                 .child(col().w_full().max_w(CONTENT_W).pt(28.0).pb(36.0).child(body.w_full()))))

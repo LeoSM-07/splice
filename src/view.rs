@@ -85,12 +85,18 @@ pub(crate) fn theme(dark: bool) -> Theme {
     } else {
         (Color::srgb(0xebebeb), Color::srgb(0xf5f5f5))
     };
+    // The tokens below are authored for sRGB-space blending (as browsers and the headless
+    // scenes composite them). The HDR/wide-color window blends in linear light, which would
+    // otherwise turn a 5% white hairline into a bright ~#444 stroke; re-solve each translucent
+    // token over the surface it normally sits on so the UI looks the same in both spaces.
+    let over_bg = |c: Color| rune::theme::for_blend(c, bg);
+    let over_card = |c: Color| rune::theme::for_blend(c, card);
     Theme {
-        bg, card, card_border: neutral(t.card_border),
+        bg, card, card_border: over_card(neutral(t.card_border)),
         text: neutral(t.text), text_secondary: neutral(t.text_secondary),
-        separator: neutral(t.separator), control_track: neutral(t.control_track),
-        control_off: neutral(t.control_off), indicator: neutral(t.indicator),
-        knob: neutral(t.knob), hover: neutral(t.hover), press: neutral(t.press),
+        separator: over_card(neutral(t.separator)), control_track: over_bg(neutral(t.control_track)),
+        control_off: over_card(neutral(t.control_off)), indicator: neutral(t.indicator),
+        knob: neutral(t.knob), hover: over_card(neutral(t.hover)), press: over_card(neutral(t.press)),
         // These are already achromatic; just carry them over.
         shadow: t.shadow, shadow_soft: t.shadow_soft, edge: t.edge, knob_shadow: t.knob_shadow,
     }
@@ -124,17 +130,19 @@ fn kit(dark: bool, t: &Theme) -> Kit {
     *text_base = t.text;
     *text_muted = t.text_secondary;
     // Faint text still clears WCAG AA (4.5:1) on every dark card; 0.8 over #242424 was 4.49.
-    *text_faint = t.text_secondary.alpha(0.85);
+    *text_faint = rune::theme::for_blend(t.text_secondary.alpha(0.85), t.card);
     *text_inverse = t.card;
     *text_contrast = t.card;
     *icon_base = t.text;
     *icon_muted = t.text_secondary;
-    *icon_faint = t.text_secondary.alpha(0.75);
+    *icon_faint = rune::theme::for_blend(t.text_secondary.alpha(0.75), t.card);
     *icon_inverse = t.card;
     *icon_contrast = t.card;
     *border_muted = t.separator;
     *border_base = t.card_border;
-    *border_strong = t.separator;
+    // The segmented control draws its active pill with a 0.5 pt ring in `border_strong`; keep
+    // that ring off the titlebar pills (it shows as a feathered side stroke in wide-color).
+    *border_strong = Color::TRANSPARENT;
     *hover = t.hover;
     *pressed = t.press;
     *surface_base = t.control_track;
@@ -156,6 +164,7 @@ fn kit(dark: bool, t: &Theme) -> Kit {
     *std_icon_invert = t.card;
     *std_icon_strong = t.text;
     *std_text = t.text;
+    k.blend_over = Some(t.card);
     k
 }
 
@@ -165,6 +174,13 @@ pub(crate) struct Ui { pub t: Theme, pub k: Kit, pub dark: bool, pub w: f32, pub
 impl Ui {
     pub fn danger(&self) -> Color { if self.dark { Color::srgb(0xff6b6b) } else { Color::srgb(0xd92d20) } }
     pub fn accent(&self) -> Color { tok::accent(0, self.dark) }
+    /// A soft top-lit rim for the app's inset content panels: a faint highlight along the top
+    /// edge that fades down the sides into the panel fill, so the bottom edge nearly vanishes.
+    /// Solid stops keep the look identical in sRGB and linear wide-color blending.
+    pub fn panel_rim(&self, e: El) -> El {
+        let top = if self.dark { Color::srgb(0x2f2f2f) } else { Color::srgb(0xffffff) };
+        e.border_gradient(1.0, top, self.t.card)
+    }
 }
 
 /// The gold of a rating star (#F2B01D), the same ink in both themes.
@@ -565,8 +581,8 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
     // is scale-free (a fade and a 6 pt lift), so nothing here pivots on an element's corner.
     let page = el().key(format!("page/{:?}/{}", s.tab, s.session.as_ref().map(|x| x.user_id.as_str()).unwrap_or_default()))
         .w_full().h_full().transition(page_transition(ui)).enter_in_instant().child(browse);
-    let mut panel = el().key("panel").grow(1.0).min_h(0.0).mx(INSET).mb(INSET).radius(PANEL_R).clip_rounded(PANEL_R)
-        .fill(t.card).border(1.0, t.card_border)
+    let mut panel = ui.panel_rim(el().key("panel").grow(1.0).min_h(0.0).mx(INSET).mb(INSET).radius(PANEL_R).clip_rounded(PANEL_R)
+        .fill(t.card))
         .child(page);
     if let Some(d) = &s.detail {
         panel = panel.child(crate::images::with_boost(0, || crate::images::with_root("detail/scroll", || detail(s, ui, d))));
@@ -626,7 +642,7 @@ fn nav_search(s: &State, ui: &Ui) -> El {
         .on_focus_change(|s: &mut State, focused: bool, _: &mut Tx| crate::nav_focus_changed(s, focused));
     if let Some(key) = selected { field = field.active_descendant(key); }
     row().key(crate::NAV_FIELD).role("search").w(176.0).h(28.0).pl(9.0).pr(5.0).gap(6.0).items_center().radius(7.0)
-        .fill(t.control_track).border(1.0, t.card_border).hover_fill(t.control_off)
+        .fill(t.control_track).hover_fill(t.control_off)
         .child(icon(&icons::SEARCH, 13.0).color(t.text_secondary).a11y_hidden())
         .child(field)
         .child(el().px(5.0).h(18.0).center().radius(4.0).fill(t.control_off)
