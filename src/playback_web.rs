@@ -1044,6 +1044,7 @@ pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
     if poll_now { poll_transcode(s); }
     let mut what: Option<(&'static str, Option<&'static str>)> = None;
     let mut stop_now = false;
+    let mut play_next_on_end = false;
     if let Some(p) = s.playing.as_mut()
         && let Some(player) = &p.player
     {
@@ -1058,6 +1059,10 @@ pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
         }
         if ended {
             stop_now = true;
+            play_next_on_end = s.session.as_ref().is_none_or(|sess| sess.auto_play) && {
+                let index = p.queue.iter().position(|e| e.id == p.item_id);
+                index.is_some_and(|i| i + 1 < p.queue.len())
+            };
         } else if !p.started && p.snap.loaded {
             p.started = true;
             what = Some(("Playing", None));
@@ -1068,7 +1073,14 @@ pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
         }
     }
     if stop_now {
-        stop(s, Some(tx));
+        // A series episode followed by another in the queue rolls on by itself, even when the
+        // server has no credits markers (the segment countdown's fallback).
+        if play_next_on_end {
+            play_next(s);
+            crate::now_playing::sync(s);
+        } else {
+            stop(s, Some(tx));
+        }
         return true;
     }
     if let Some((path, event)) = what { report(s, path, event); }

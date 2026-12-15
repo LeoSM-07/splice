@@ -339,6 +339,7 @@ fn debug_drive(duration: f64) {
 /// The item played to its end: the next episode in the same player, or close it.
 fn play_on(instance: u64) {
     let next = with(instance, |p| {
+        if !p.session.auto_play { return None; }
         let next = p.next().cloned()?;
         let seed = p.skip.take_prefetched(&next.id);
         Some((next, p.session.clone(), p.handle.clone(), p.title.clone(), p.queue.clone(), p.lab, p.prefs.enabled(), seed))

@@ -611,10 +611,15 @@ fn labs_section(s: &State, ui: &Ui) -> El {
 fn lab_row(s: &State, ui: &Ui, lab: labs::Lab) -> El {
     let t = &ui.t;
     let on = labs::enabled(s, lab);
+    let mut details = col().gap(4.0).grow(1.0).shrink().min_w(0.0)
+        .child(text(lab.title()).font(LAB_TITLE).color(t.text).wrap())
+        .child(text(lab.description()).font(SMALL).color(t.text_secondary).wrap());
+    if on && let Some(hint) = lab.hint() {
+        details = details.child(text(hint).key(format!("labs/hint/{}", lab.id()))
+            .font(SMALL).color(t.text_secondary).wrap().mt(2.0));
+    }
     row().key(format!("labs/{}", lab.id())).w_full().px(16.0).py(20.0).gap(14.0).items_center()
-        .child(col().gap(4.0).grow(1.0).shrink().min_w(0.0)
-            .child(text(lab.title()).font(LAB_TITLE).color(t.text).wrap())
-            .child(text(lab.description()).font(SMALL).color(t.text_secondary).wrap()))
+        .child(details)
         .child(switch::switch(ui, format!("labs/toggle/{}", lab.id()), on, lab.title(),
             move |s: &mut State, on: bool| labs::set(s, lab, on)))
 }

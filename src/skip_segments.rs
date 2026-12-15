@@ -294,14 +294,19 @@ impl Skip {
 /// The item's media segments, from Jellyfin 10.10+ or the Intro Skipper plugin; empty when the
 /// server has neither.
 pub fn fetch(session: &Session, item_id: &str, duration: f64) -> Vec<Segment> {
+    // Core's `/MediaSegments` route exists on 10.10+ even with no provider installed and answers
+    // with an empty list: only a non-empty answer means the server actually has segments. An
+    // empty core answer must fall through to the plugin routes below.
     if let Ok(v) = crate::api::get(session, &format!("/MediaSegments/{item_id}"))
         && let Some(segs) = parse_media_segments(&v, duration)
+        && !segs.is_empty()
     {
         return segs;
     }
     // Some 10.10 builds route the same data under the item.
     if let Ok(v) = crate::api::get(session, &format!("/Items/{item_id}/MediaSegments"))
         && let Some(segs) = parse_media_segments(&v, duration)
+        && !segs.is_empty()
     {
         return segs;
     }
@@ -333,10 +338,15 @@ pub fn parse_media_segments(v: &Value, duration: f64) -> Option<Vec<Segment>> {
 /// The Intro Skipper plugin's own routes, for servers that predate media segments (or a plugin
 /// that didn't register itself as a segment provider).
 fn fetch_plugin(session: &Session, item_id: &str, duration: f64) -> Option<Vec<Segment>> {
-    if let Ok(v) = crate::api::get(session, &format!("/IntroSkipper/Segments?itemId={item_id}"))
-        && let Some(segs) = parse_flexible_segments(&v, duration)
-    {
-        return Some(segs);
+    for path in [
+        format!("/Episode/{item_id}/IntroSkipperSegments"),
+        format!("/IntroSkipper/Segments?itemId={item_id}"),
+    ] {
+        if let Ok(v) = crate::api::get(session, &path)
+            && let Some(segs) = parse_flexible_segments(&v, duration)
+        {
+            return Some(segs);
+        }
     }
     let v = crate::api::get(session, &format!("/Episode/{item_id}/IntroTimestamps")).ok()?;
     if v.get("Valid").and_then(|x| x.as_bool()) == Some(false) { return Some(Vec::new()); }
