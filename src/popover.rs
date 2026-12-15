@@ -12,7 +12,7 @@
 //! module only draws and maps keys.
 
 use rune::tok::{TextStyle, Theme};
-use rune::{Align, Color, El, Icon, Key, KeyEvent, Shadow, Side, Spring, SpringPair, Transition, Tx, Vec2, col, el, icon, row, text};
+use rune::{Align, Color, El, HasPopup, Icon, Key, KeyEvent, Shadow, Side, Spring, SpringPair, Transition, Tx, Vec2, col, el, icon, row, text};
 use rune_kit_core::Kit;
 use rune_kit_core::glyphs::{CHECK, CHEVRON_RIGHT};
 
@@ -130,9 +130,11 @@ pub fn place(surface: El, anchor: &str, side: Side, align: Align, gap: f32) -> E
 /// It carries no transition, so it is gone the frame its popover closes however that commit runs
 /// (`Transition::none`, not the default 0.24 s fade a bare scrim would leave over the page).
 pub fn scrim<S: 'static>(key: &str, close: impl Fn(&mut S, &mut Tx) + 'static) -> El {
-    el().key(key.to_owned()).absolute(0.0, 0.0).w_full().h_full().focusable(false)
+    el().key(key.to_owned()).role("presentation").absolute(0.0, 0.0).w_full().h_full().focusable(false)
         .transition(Transition::none())
-        .on_press(move |s: &mut S, tx: &mut Tx| { tx.instant(); close(s, tx); })
+        // A press on the scrim dismisses; it is not a control of its own (no unnamed button in
+        // the accessibility tree, no web-focus Tab stop).
+        .on_background_press(move |s: &mut S, tx: &mut Tx| { tx.instant(); close(s, tx); })
 }
 
 /// A commit that opens a popover: it plays its entrance, but colours (the trigger's pressed
@@ -211,8 +213,8 @@ pub fn line<S: 'static>(
         .children(line.lead)
         .child(text(line.label.to_owned()).font(LABEL).color(ink).grow(1.0).shrink().min_w(0.0).truncate());
     if let Some(spring) = line.hover_spring { r = r.hover_motion(spring, spring); }
-    if line.checked { r = r.child(icon(&CHECK, CHECK_W).color(if lit { t.text } else { t.text_secondary }).a11y_hidden()); }
-    if line.submenu { r = r.child(icon(&CHEVRON_RIGHT, CHEVRON_W).color(t.text_secondary).a11y_hidden()); }
+    if line.checked { r = r.checked(true).child(icon(&CHECK, CHECK_W).color(if lit { t.text } else { t.text_secondary }).a11y_hidden()); }
+    if line.submenu { r = r.has_popup(HasPopup::Menu).child(icon(&CHEVRON_RIGHT, CHEVRON_W).color(t.text_secondary).a11y_hidden()); }
     r
 }
 

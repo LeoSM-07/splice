@@ -11,7 +11,7 @@ use crate::icons;
 use crate::popover;
 use crate::{Detail, Grid, Load, Screen, State, Tab};
 use rune::tok::{self, TextStyle, Theme};
-use rune::{Align, Color, Cx, El, Icon, IntersectionSpec, PixelsWrap, ScrollSpec, Side, Span, Spring, SpringPair, SurfaceFit, Transition, Tx, col, el, icon, row, text, text_input};
+use rune::{Align, AutoComplete, Color, Cx, El, HasPopup, Icon, IntersectionSpec, PixelsWrap, ScrollSpec, Side, Span, Spring, SpringPair, SurfaceFit, Transition, Tx, col, el, icon, row, text, text_input};
 use rune_kit_core::{IconButton, Kit, Palette, ScrollBar, ScrollBarStyle, SegmentedControl, SegmentedMetrics};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -170,6 +170,17 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
     crate::mpv::set_display_headroom(cx.edr_headroom());
     crate::images::begin_view();
+    // Keyboard conventions across the piece: Return activates the focused control as Space does,
+    // Tab moves into popovers with `focus_return`, Option-Tab always walks every control on
+    // macOS, and Tab into a scrolled view starts at its first visible stop. On the web edition
+    // focus behaves like a page's: pressable controls are Tab stops and take focus on click.
+    cx.press_on_return();
+    cx.focus_into_popovers();
+    cx.tab_into_view();
+    #[cfg(target_os = "macos")]
+    cx.option_tab();
+    #[cfg(target_arch = "wasm32")]
+    cx.web_focus();
     // `APPEARANCE` forces dark for now (see `main::forced_dark`); everything below still has
     // both palettes, so returning `None` here restores system matching.
     let dark = crate::forced_dark().unwrap_or_else(|| cx.system_dark());
@@ -397,7 +408,7 @@ fn setup(s: &State, ui: &Ui) -> El {
         }
     }
     if let Some(e) = &s.error {
-        card = card.child(text(e.as_str()).key("error").font(SMALL).color(ui.danger()).wrap());
+        card = card.child(text(e.as_str()).key("error").role("alert").font(SMALL).color(ui.danger()).wrap());
     }
     // The whole backdrop moves the window; the card's controls keep their presses. Keyed as its
     // own screen: signing in replaces it with Main's shell, and two unkeyed full-window columns
@@ -590,21 +601,25 @@ fn nav_search(s: &State, ui: &Ui) -> El {
             .on_press(|s: &mut State, tx: &mut Tx| crate::focus_nav_search(s, tx, false))
             .build(&ui.k).key(crate::NAV_INPUT);
     }
-    row().key(crate::NAV_FIELD).w(176.0).h(28.0).pl(9.0).pr(5.0).gap(6.0).items_center().radius(7.0)
+    let selected = s.nav_search.open.then(|| crate::nav_results(s)).and_then(|rows| rows.get(s.nav_search.sel).map(|r| format!("nav-search/row/{}", r.key)));
+    let mut field = text_input(&s.nav_search.search.query, SMALL).key(crate::NAV_INPUT).label("Search")
+        .role("combobox").has_popup(HasPopup::Listbox).auto_complete(AutoComplete::List).expanded(s.nav_search.open)
+        .placeholder("Search", t.text_secondary).color(t.text)
+        .single_line().grow(1.0).shrink().min_w(0.0).h(26.0).align_y(rune::Align::Center)
+        .select_all_on_focus(true)
+        .on_edit(|s: &mut State| &mut s.nav_search.search.query)
+        // Typing lands at once in Rune unless asked; the rows it adds and drops should move.
+        .on_input_change(|s: &mut State, tx: &mut Tx| { tx.animated(); crate::nav_query_changed(s) })
+        .on_input_key(|s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx| crate::nav_on_input_key(s, ev, tx))
+        .on_focus_change(|s: &mut State, focused: bool, _: &mut Tx| crate::nav_focus_changed(s, focused));
+    if let Some(key) = selected { field = field.active_descendant(key); }
+    row().key(crate::NAV_FIELD).role("search").w(176.0).h(28.0).pl(9.0).pr(5.0).gap(6.0).items_center().radius(7.0)
         .fill(t.control_track).border(1.0, t.card_border).hover_fill(t.control_off)
         .child(icon(&icons::SEARCH, 13.0).color(t.text_secondary).a11y_hidden())
-        .child(text_input(&s.nav_search.search.query, SMALL).key(crate::NAV_INPUT).label("Search")
-            .placeholder("Search", t.text_secondary).color(t.text)
-            .single_line().grow(1.0).shrink().min_w(0.0).h(26.0).align_y(rune::Align::Center)
-            .select_all_on_focus(true)
-            .on_edit(|s: &mut State| &mut s.nav_search.search.query)
-            // Typing lands at once in Rune unless asked; the rows it adds and drops should move.
-            .on_input_change(|s: &mut State, tx: &mut Tx| { tx.animated(); crate::nav_query_changed(s) })
-            .on_input_key(|s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx| crate::nav_on_input_key(s, ev, tx))
-            .on_focus_change(|s: &mut State, focused: bool, _: &mut Tx| crate::nav_focus_changed(s, focused)))
+        .child(field)
         .child(el().px(5.0).h(18.0).center().radius(4.0).fill(t.control_off)
             .child(text("⌘F").font(TextStyle::new(11.0, 500.0)).color(t.text_secondary).a11y_hidden()))
-        .on_press(|s: &mut State, tx: &mut Tx| crate::focus_nav_search(s, tx, false))
+        .on_background_press(|s: &mut State, tx: &mut Tx| crate::focus_nav_search(s, tx, false))
 }
 
 /// The titlebar search's results: a raised surface anchored under the field (or its glyph), at
@@ -627,18 +642,22 @@ fn nav_search_popover(s: &State, ui: &Ui) -> El {
     // left inset (6 + 10), and later group headers sit 6 pt further down to keep the same gap.
     let rows = result_rows(s, ui, &results, n.sel, "nav-search", crate::nav_hover, crate::nav_pick, dim, note, 4.0, 6.0);
 
+    let selected = results.get(n.sel).map(|r| format!("nav-search/row/{}", r.key));
     let field = nav_narrow().then(|| {
+        let mut input = text_input(&n.search.query, BODY).key(crate::NAV_POPOVER_INPUT).label("Search")
+            .role("combobox").has_popup(HasPopup::Listbox).auto_complete(AutoComplete::List).expanded(true)
+            .placeholder(if crate::DOWNLOADS && s.offline { "Search your downloads…" } else { "Search movies and shows…" }, t.text_secondary).color(t.text)
+            .single_line().grow(1.0).h(28.0).align_y(rune::Align::Center)
+            .select_all_on_focus(true)
+            .on_edit(|s: &mut State| &mut s.nav_search.search.query)
+            .on_input_change(|s: &mut State, tx: &mut Tx| { tx.animated(); crate::nav_query_changed(s) })
+            .on_input_key(|s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx| crate::nav_on_input_key(s, ev, tx))
+            .on_focus_change(|s: &mut State, focused: bool, _: &mut Tx| crate::nav_focus_changed(s, focused));
+        if let Some(key) = selected.clone() { input = input.active_descendant(key); }
         row().key("nav-search/field").w_full().px(10.0).py(8.0).gap(8.0).items_center()
             .border_sides([0.0, 0.0, 1.0, 0.0], t.separator)
             .child(icon(&icons::SEARCH, 14.0).color(t.text_secondary).a11y_hidden())
-            .child(text_input(&n.search.query, BODY).key(crate::NAV_POPOVER_INPUT).label("Search")
-                .placeholder(if crate::DOWNLOADS && s.offline { "Search your downloads…" } else { "Search movies and shows…" }, t.text_secondary).color(t.text)
-                .single_line().grow(1.0).h(28.0).align_y(rune::Align::Center)
-                .select_all_on_focus(true)
-                .on_edit(|s: &mut State| &mut s.nav_search.search.query)
-                .on_input_change(|s: &mut State, tx: &mut Tx| { tx.animated(); crate::nav_query_changed(s) })
-                .on_input_key(|s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx| crate::nav_on_input_key(s, ev, tx))
-                .on_focus_change(|s: &mut State, focused: bool, _: &mut Tx| crate::nav_focus_changed(s, focused)))
+            .child(input)
     });
 
     let body = col().w_full().px(6.0).pt(0.0).pb(6.0).max_h(ui.h * 0.55).scroll(ScrollSpec::default()).child(rows);
@@ -646,7 +665,7 @@ fn nav_search_popover(s: &State, ui: &Ui) -> El {
     // reaches its release (`on_press`) instead of blurring the field and unmounting the popover
     // first. The scrim under it still takes presses outside.
     let card = popover::surface::<State>(&ui.k, t, "nav-search/card", "Search results", 440.0)
-        .preserve_focus_on_press(true);
+        .role("dialog").preserve_focus_on_press(true);
     let card = match field {
         Some(field) => card.child(field).child(el().w_full().h(1.0).fill(t.separator)).child(body),
         None => card.child(body),
@@ -693,7 +712,7 @@ fn result_rows(
     dim: bool, note: Option<El>, top_pad: f32, group_gap: f32,
 ) -> El {
     let t = &ui.t;
-    let mut list = col().key(format!("{prefix}/list")).w_full();
+    let mut list = col().key(format!("{prefix}/list")).role("listbox").label("Results").w_full();
     let (mut y, mut hl_y, mut group) = (0.0f32, None, "");
     for (i, r) in results.iter().enumerate() {
         if r.group != group {
@@ -732,7 +751,7 @@ fn result_rows(
                 .on_hover(move |s: &mut State| hover(s, i))
                 .on_press(move |s: &mut State, tx: &mut Tx| pick(s, i, tx));
         } else {
-            row_el = row_el.opacity(0.45);
+            row_el = row_el.opacity(0.45).aria_disabled(true);
         }
         list = list.child(swap(format!("{prefix}/row/{}", r.key), row_el));
         y += PALETTE_ROW_H;
@@ -759,8 +778,10 @@ fn palette(s: &State, ui: &Ui) -> El {
     let dev = p.page == crate::PalettePage::Developer;
     let results = crate::palette_results(s);
     let term = p.search.term();
-    let field = text_input(&p.search.query, BODY).key("palette/input")
+    let selected = results.get(p.sel).map(|r| format!("palette/row/{}", r.key));
+    let mut field_el = text_input(&p.search.query, BODY).key("palette/input")
         .label(if dev { "Search developer tools" } else { "Search" })
+        .role("combobox").has_popup(HasPopup::Listbox).auto_complete(AutoComplete::List).expanded(true)
         .placeholder(if dev {
             "Refresh or clear cache…"
         } else if crate::DOWNLOADS && s.offline {
@@ -786,6 +807,7 @@ fn palette(s: &State, ui: &Ui) -> El {
             let sel = s.palette.as_ref().map_or(0, |p| p.sel);
             crate::palette_pick(s, sel, tx)
         });
+    if let Some(key) = selected { field_el = field_el.active_descendant(key); }
 
     // Local matches show at once; only a stale server answer with nothing local dims.
     // Profiles count as matches: a name that only hits a profile must not also read "No results".
@@ -805,20 +827,23 @@ fn palette(s: &State, ui: &Ui) -> El {
     } else {
         head.child(icon(&icons::SEARCH, 16.0).color(t.text_secondary))
     };
-    head = head.child(field)
+    head = head.child(field_el)
         .child(el().px(6.0).h(20.0).center().radius(5.0).fill(t.control_off).child(text("esc").font(TextStyle::new(11.0, 500.0)).color(t.text_secondary)));
 
-    let card = col().key("palette/card").w(560.0).radius(14.0).fill(t.card).border(1.0, t.card_border)
+    // The card is a modal dialog anchored at the top: it traps Tab, makes the page under it
+    // inert to keyboard and assistive technology, and a press outside or Escape goes back a
+    // palette level (closing the root); closing hands focus back to where it was.
+    let card = col().key("palette/card").role("dialog").label(if dev { "Developer Tools" } else { "Search" })
+        .modal_tx(true, |s: &mut State, tx: &mut Tx| crate::palette_back(s, tx))
+        .w(560.0).radius(14.0).fill(t.card).border(1.0, t.card_border)
         .shadow(18.0, 48.0, t.shadow).clip_rounded(14.0)
         .child(head)
         .child(col().w_full().px(6.0).max_h(ui.h * 0.6).scroll(ScrollSpec::default()).child(rows));
-    // A press outside closes it; Escape goes back a palette level (and closes the root).
-    el().key("palette").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(Color::srgb(0).alpha(if ui.dark { 0.35 } else { 0.12 }))
+    el().key("palette").role("presentation").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .fill(Color::srgb(0).alpha(if ui.dark { 0.35 } else { 0.12 }))
         .transition(pop_transition())
-        .on_press(|s: &mut State| s.palette = None)
-        .on_escape(|s: &mut State, tx: &mut Tx| crate::palette_back(s, tx))
         // Top-aligned, so the card is as tall as its rows and grows and shrinks with them.
-        .child(row().w_full().pt(BAR_H + 30.0).justify_center().items_start().child(card.on_press(|_: &mut State| {})))
+        .child(row().w_full().pt(BAR_H + 30.0).justify_center().items_start().child(card))
 }
 
 /// A failed load; offline, a quiet note instead of an error.
@@ -827,7 +852,7 @@ pub(crate) fn failed(s: &State, ui: &Ui, e: &str, retry: fn(&mut State)) -> El {
 }
 
 pub(crate) fn status(ui: &Ui, msg: &str, error: bool, retry: fn(&mut State)) -> El {
-    let mut c = col().w_full().py(60.0).gap(14.0).center()
+    let mut c = col().role("status").w_full().py(60.0).gap(14.0).center()
         .child(text(msg).font(BODY).color(if error { ui.danger() } else { ui.t.text_secondary }).wrap());
     if error {
         c = c.child(button(ui, "retry", "Try again", false).on_press(move |s: &mut State| retry(s)));
@@ -1046,7 +1071,7 @@ fn poster(s: &State, ui: &Ui, scope: &str, it: &Item, w: f32, page: Option<&str>
     // Keyed by item id (never by row), so the same episode keeps one identity when it moves from
     // Next Up to Continue Watching. `home` adds the matching id that flies it between rows.
     col().key(format!("poster/{}", it.id)).motion(MOVE)
-        .role("button").label(it.title.as_str()).focusable(true)
+        .role("button").label(it.title.trim()).focusable(true)
         .w(w).gap(6.0)
         .child(marks(ui, art, w, it.played, it.progress))
         .child(text(it.title.as_str()).font(BODY).color(ui.t.text).truncate())
@@ -1678,7 +1703,7 @@ fn episode(s: &State, ui: &Ui, e: &Episode, info: &Info, season_id: Option<Strin
     else if let Some(p) = e.progress { meta = format!("{meta} · {}% watched", (p * 100.0).round()); }
     let (id, series, name, resume) = (e.id.clone(), series.to_string(), e.title.clone(), if e.played { 0.0 } else { e.resume });
     let target = crate::card_menu::Target::episode(e, info, season_id.clone());
-    row().key(format!("episode/{}", e.id)).role("button").label(e.title.as_str()).focusable(true).w_full().h(EP_ROW_H).gap(16.0)
+    row().key(format!("episode/{}", e.id)).role("button").label(title.as_str()).focusable(true).w_full().h(EP_ROW_H).gap(16.0)
         .padding(6.0).radius(10.0).hover_fill(t.hover)
         .cursor(rune::Cursor::Pointer)
         .on_press(move |s: &mut State| crate::playback::play(s, id.clone(), series.clone(), name.clone(), resume))

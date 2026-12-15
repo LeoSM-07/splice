@@ -16,7 +16,7 @@ use crate::popover::{self, Nav};
 use crate::view::Ui;
 use crate::{Load, Screen, State, open_tab};
 use rune::tok::TextStyle;
-use rune::{Align, Color, Drag, El, Icon, KeyEvent, Phase, Side, Spring, SpringPair, SurfaceFit, TextEdit, Transition, Tx, col, el, row, text};
+use rune::{Align, Color, Drag, El, HasPopup, Icon, KeyEvent, Phase, Side, Spring, SpringPair, SurfaceFit, TextEdit, Transition, Tx, col, el, row, text};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 #[cfg(not(target_arch = "wasm32"))]
@@ -641,7 +641,7 @@ pub fn trigger(s: &State, ui: &Ui) -> El {
         image_tag: None, token: String::new(), device_id: String::new(),
     });
     let open = s.account.is_some();
-    el().key(TRIGGER).role("button").label(format!("Account: {}", p.name)).expanded(open).focusable(true)
+    el().key(TRIGGER).role("button").label(format!("Account: {}", p.name)).expanded(open).has_popup(HasPopup::Menu).focusable(true)
         .size(32.0, 32.0).radius(16.0).center().cursor(rune::Cursor::Pointer)
         .fill(if open { ui.t.control_track } else { Color::TRANSPARENT }).hover_fill(ui.t.control_track)
         .on_press(|s: &mut State, tx: &mut Tx| toggle(s, tx))
@@ -698,10 +698,13 @@ pub fn menu(s: &State, ui: &Ui) -> Vec<El> {
         body = body.child(row);
     }
 
-    let surface = popover::surface::<State>(&ui.k, t, MENU, "Account", 272.0).focusable(true)
+    let mut surface = popover::surface::<State>(&ui.k, t, MENU, "Account", 272.0).focusable(true)
         .on_key(on_key)
         .on_escape(|s: &mut State, tx: &mut Tx| close(s, tx))
         .child(body);
+    if let Some(i) = m.lit.filter(|i| *i < list.len()) {
+        surface = surface.active_descendant(format!("account/row/{i}"));
+    }
     vec![
         popover::scrim("account/scrim", |s: &mut State, _: &mut Tx| s.account = None),
         popover::place(surface, TRIGGER, Side::Bottom, Align::End, 6.0),

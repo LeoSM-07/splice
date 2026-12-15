@@ -15,7 +15,7 @@ use crate::profiles;
 use crate::view::{BODY, SMALL, STRONG, Ui, button_icon};
 use crate::{Screen, State};
 use rune::tok::TextStyle;
-use rune::{Align, Color, El, KeyEvent, Side, Spring, TextEdit, Transition, Tx, col, el, icon, row, text, text_input};
+use rune::{Align, Color, El, HasPopup, KeyEvent, Side, Spring, TextEdit, Transition, Tx, col, el, icon, row, text, text_input};
 use rune_kit_core::{Button, ButtonVariant};
 use std::collections::HashMap;
 use rune::time::Instant;
@@ -88,7 +88,13 @@ pub fn dot(ui: &Ui, reach: Reach) -> El {
         Reach::Offline => ui.danger(),
         Reach::Checking | Reach::Unknown => ui.t.text_secondary.alpha(0.55),
     };
-    el().size(8.0, 8.0).radius(4.0).fill(c).a11y_hidden()
+    let status = match reach {
+        Reach::Online => "Online",
+        Reach::Offline => "Offline",
+        Reach::Checking => "Checking connection",
+        Reach::Unknown => "Connection unknown",
+    };
+    el().size(8.0, 8.0).radius(4.0).fill(c).role("img").label(status)
 }
 
 /// The dot in a slot exactly one text line tall, so it centres on a row's first line rather than
@@ -175,7 +181,8 @@ pub fn trigger(s: &State, ui: &Ui) -> El {
     let name = s.profiles.server_name();
     let open = s.servers.menu.is_some();
     let reach = if s.offline { Reach::Offline } else { Reach::Online };
-    row().key(TRIGGER).role("button").label(format!("Server: {name}")).expanded(open).focusable(true)
+    let reach_text = match reach { Reach::Offline => "Offline", _ => "Online" };
+    row().key(TRIGGER).role("button").label(format!("Server: {name}")).description(format!("{name} is {reach_text}")).expanded(open).has_popup(HasPopup::Menu).focusable(true)
         .h(28.0).px(9.0).gap(7.0).items_center().radius(7.0).cursor(rune::Cursor::Pointer)
         .fill(if open { ui.t.control_track } else { Color::TRANSPARENT })
         .hover_fill(ui.t.control_track)
@@ -285,11 +292,14 @@ pub fn menu(s: &State, ui: &Ui) -> Vec<El> {
     }
     body = body.child(manage);
 
-    let surface = popover::surface::<State>(&ui.k, t, MENU, "Servers", 280.0).focusable(true)
+    let mut surface = popover::surface::<State>(&ui.k, t, MENU, "Servers", 280.0).focusable(true)
         .on_key(on_key)
         .on_escape(close)
         .transition(Transition::none())
         .child(body);
+    if let Some(i) = m.lit.filter(|i| *i <= n) {
+        surface = surface.active_descendant(format!("server/row/{i}"));
+    }
     vec![
         popover::scrim(SCRIM, close),
         surface.anchored_fit(TRIGGER.to_owned(), Side::Bottom, Align::Center, 8.0).anchored_round(),
@@ -306,7 +316,7 @@ fn server_row(ui: &Ui, key: String, i: usize, name: &str, sub: Option<&str>, rea
     if let Some(sub) = sub {
         ink = ink.child(text(sub.to_owned()).font(TextStyle::new(11.5, 400.0)).color(ui.danger()).truncate());
     }
-    let mut r = row().key(key).role("menuitem").label(format!("Server {name}")).h(if sub.is_some() { ROW_H_SUB } else { ROW_H })
+    let mut r = row().key(key).role("menuitemradio").label(format!("Server {name}")).checked(current).h(if sub.is_some() { ROW_H_SUB } else { ROW_H })
         .mx(popover::INSET).pl(popover::ROW_PX).pr(popover::ROW_PR).gap(8.0).items_start().radius(popover::ROW_R)
         .fill(if lit { popover::hover_bg(t) } else { Color::TRANSPARENT })
         .hover_fill(popover::hover_bg(t))
@@ -549,7 +559,7 @@ pub fn add_form(s: &State, ui: &Ui) -> El {
                     tx.focus_when_shown("servers/add-open", false);
                 }).build(&ui.k).key("servers/add/cancel")));
     if let Some(e) = &s.servers.error {
-        panel = panel.child(text(e.as_str()).key("servers/error").font(SMALL).color(ui.danger()).wrap());
+        panel = panel.child(text(e.as_str()).key("servers/error").role("alert").font(SMALL).color(ui.danger()).wrap());
     }
     panel
 }
@@ -677,7 +687,7 @@ pub fn server_card(s: &State, ui: &Ui, i: usize, v: &profiles::Server) -> El {
         if s.servers.edit_error.is_some() { edit = edit.border(1.0, ui.danger()); }
         let mut panel = col().w_full().gap(6.0).child(edit);
         if let Some(e) = &s.servers.edit_error {
-            panel = panel.child(text(e.as_str()).key(format!("servers/url/{i}/error")).font(SMALL).color(ui.danger()).wrap());
+            panel = panel.child(text(e.as_str()).key(format!("servers/url/{i}/error")).role("alert").font(SMALL).color(ui.danger()).wrap());
         }
         return panel;
     }

@@ -18,7 +18,7 @@ use crate::popover;
 use crate::view::{self, Ui};
 use crate::{Grid, GridCache, Load, State, Tab};
 use rune::tok::TextStyle;
-use rune::{Align, Color, Cursor, El, Icon, Key, KeyEvent, ScrollSpec, Side, Spring, SpringPair, TextEdit, Transition, Tx, col, el, icon, row, text, text_input};
+use rune::{Align, AutoComplete, Color, Cursor, El, HasPopup, Icon, Key, KeyEvent, ScrollSpec, Side, Spring, SpringPair, TextEdit, Transition, Tx, col, el, icon, row, text, text_input};
 use rune_kit_core::glyphs::{CHECK, CHEVRON_DOWN, CLOSE, STAR, STAR_FILLED};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -1120,7 +1120,7 @@ fn filter_chip(ui: &Ui, lib: &Library, lf: &LibraryFilters, panel: Panel) -> El 
     let chev = if active { t.bg.alpha(0.65) } else { t.text_secondary };
     let (lib_open, lib_clear) = (lib.clone(), lib.clone());
     let access = if active { format!("{} filter, {} selected", panel.title(), full) } else { format!("{} filter", panel.title()) };
-    let trigger = row().key(panel.anchor_key()).role("button").label(access).focusable(true)
+    let trigger = row().key(panel.anchor_key()).role("button").label(access).has_popup(HasPopup::Menu).focusable(true)
         .h(30.0).pl(11.0).pr(if active { 4.0 } else { 9.0 }).gap(5.0).items_center()
         .cursor(Cursor::Pointer)
         .child(text(label).font(if active { FILTER_LABEL_STRONG } else { FILTER_LABEL }).color(ink).max_w(190.0).truncate())
@@ -1131,7 +1131,9 @@ fn filter_chip(ui: &Ui, lib: &Library, lf: &LibraryFilters, panel: Panel) -> El 
         .motion(Spring::new(0.18, 0.0))
         .child(trigger);
     if active {
-        outer = outer.child(el().key(format!("filter/clear/{}", panel.id())).size(22.0, 22.0).mr(4.0).center().radius(11.0)
+        let clear_label = format!("Clear {} filter", panel.title());
+        outer = outer.child(el().key(format!("filter/clear/{}", panel.id())).role("button").label(clear_label.clone()).help(clear_label)
+            .focusable(true).size(22.0, 22.0).mr(4.0).center().radius(11.0)
             .cursor(Cursor::Pointer)
             .on_press(move |s: &mut State, tx: &mut Tx| clear_panel(s, tx, &lib_clear, panel))
             .child(icon(&CLOSE, 11.0).color(ink).a11y_hidden()));
@@ -1161,7 +1163,8 @@ fn favorites_chip(ui: &Ui, lib: &Library, lf: &LibraryFilters) -> El {
         .motion(Spring::new(0.18, 0.0))
         .child(trigger);
     if active {
-        outer = outer.child(el().key("filter/clear/favorites").size(22.0, 22.0).mr(4.0).center().radius(11.0)
+        outer = outer.child(el().key("filter/clear/favorites").role("button").label("Clear favorites filter").help("Clear favorites filter")
+            .focusable(true).size(22.0, 22.0).mr(4.0).center().radius(11.0)
             .cursor(Cursor::Pointer)
             .on_press(move |s: &mut State, tx: &mut Tx| {
                 s.filters.for_lib_mut(&lib_clear.id).filter.favorites = false;
@@ -1178,7 +1181,7 @@ fn sort_button(ui: &Ui, lib: &Library, lf: &LibraryFilters) -> El {
     let active = !lf.sort.is_default();
     let label = lf.sort.summary();
     let lib_open = lib.clone();
-    let trigger = row().key("filter/sort").role("button").label(format!("{label}, choose sort order")).focusable(true)
+    let trigger = row().key("filter/sort").role("button").label(format!("{label}, choose sort order")).has_popup(HasPopup::Menu).focusable(true)
         .h_full().px(10.0).gap(6.0).items_center().cursor(Cursor::Pointer)
         .child(icon(&SORT_ICON, 14.0).color(if active { t.text } else { t.text_secondary }).a11y_hidden())
         .child(text(label).font(TextStyle::new(12.5, if active { 550.0 } else { 480.0 })).color(t.text))
@@ -1437,18 +1440,22 @@ fn control(ui: &Ui, checked: bool, radio: bool) -> El {
 fn panel_body(s: &State, ui: &Ui, lib: &Library, lf: &LibraryFilters, panel: Panel) -> El {
     let t = &ui.t;
     let data = panel_data(s, lib, lf, panel);
+    let selected_row = s.filters.lit.filter(|i| *i < data.rows.len()).map(|i| row_key(panel, &data.rows[i].id));
     let mut body = col().w_full();
     if panel.searchable() {
+        let mut search = text_input(&s.filters.search, TextStyle::new(13.5, 420.0)).key("filter/search")
+            .role("combobox").auto_complete(AutoComplete::List).expanded(true)
+            .label("Search").placeholder(if panel == Panel::Genre { "Search genres" } else { "Search studios" }, t.text_secondary)
+            .color(t.text).single_line().grow(1.0).shrink().min_w(0.0).h(30.0).align_y(Align::Center)
+            .select_all_on_focus(true)
+            .on_edit(search_query_mut)
+            .on_input_change(|s: &mut State, tx: &mut Tx| search_changed(s, tx))
+            .on_input_key(|s: &mut State, ev: &KeyEvent, tx: &mut Tx| search_key(s, ev, tx));
+        if let Some(key) = selected_row.clone() { search = search.active_descendant(key); }
         body = body.child(
             row().w_full().h(38.0).px(10.0).gap(8.0).items_center()
                 .child(icon(&crate::icons::SEARCH, 14.0).color(t.text_secondary).a11y_hidden())
-                .child(text_input(&s.filters.search, TextStyle::new(13.5, 420.0)).key("filter/search")
-                    .label("Search").placeholder(if panel == Panel::Genre { "Search genres" } else { "Search studios" }, t.text_secondary)
-                    .color(t.text).single_line().grow(1.0).shrink().min_w(0.0).h(30.0).align_y(Align::Center)
-                    .select_all_on_focus(true)
-                    .on_edit(search_query_mut)
-                    .on_input_change(|s: &mut State, tx: &mut Tx| search_changed(s, tx))
-                    .on_input_key(|s: &mut State, ev: &KeyEvent, tx: &mut Tx| search_key(s, ev, tx))),
+                .child(search),
         );
     }
     let mut list = col().key("filter/list").w_full().py(3.0);
@@ -1505,12 +1512,18 @@ pub fn overlay(s: &State, ui: &Ui) -> Vec<El> {
     let t = &ui.t;
     let mut layer = Vec::with_capacity(2);
     layer.push(popover::scrim("filter/scrim", close));
-    let surface = popover::surface::<State>(&ui.k, t, "filter/popover", panel.title(), panel.width())
+    let mut surface = popover::surface::<State>(&ui.k, t, "filter/popover", panel.title(), panel.width())
         .preserve_focus_on_press(true)
         .focusable(true)
         .on_key(popover_key)
         .on_escape(close)
         .child(panel_body(s, ui, &lib, &lf, panel));
+    if !panel.searchable() {
+        let data = panel_data(s, &lib, &lf, panel);
+        if let Some(key) = s.filters.lit.filter(|i| *i < data.rows.len()).map(|i| row_key(panel, &data.rows[i].id)) {
+            surface = surface.active_descendant(key);
+        }
+    }
     let anchor = panel.anchor_key();
     let align = if panel == Panel::Sort { Align::End } else { Align::Start };
     let placed = if ui.reduced {

@@ -10,7 +10,7 @@ use crate::view::Ui;
 use crate::playback::{self as pb, Playing, SKIPS, SPEEDS, clock};
 use rune::tok::TextStyle;
 use crate::popover;
-use rune::{Align, Color, Cursor, Cycle, DotCycle, DotCycleDot, Drag, El, GrowthSpec, Icon, Phase, ScrollSpec, Side, Spring, SpringPair, SurfaceFit, Transition, Tx, col, el, icon, row, text};
+use rune::{Align, Color, Cursor, Cycle, DotCycle, DotCycleDot, Drag, El, GrowthSpec, HasPopup, Icon, Phase, ScrollSpec, Side, Spring, SpringPair, SurfaceFit, Transition, Tx, col, el, icon, row, text};
 use std::rc::Rc;
 
 const LABEL: TextStyle = TextStyle::new(13.0, 600.0);
@@ -108,7 +108,8 @@ pub fn player(s: &State, p: &Playing, lead: f32, ui: &Ui) -> El {
     let visible = p.controls_visible() || s.menu.is_some();
     let mut stage = el().key("player/stage").h_full().grow(1.0).min_w(0.0)
         .on_pointer_move(|s: &mut State, _| pb::poke(s))
-        .child(el().key("player/video").w_full().h_full().native_surface(&p.surface, SurfaceFit::Fit)
+        .child(el().key("player/video").role("button").label("Play or pause the video")
+            .w_full().h_full().native_surface(&p.surface, SurfaceFit::Fit)
             .on_press(click_video));
     if !visible { stage = stage.cursor(Cursor::Hidden); }
 
@@ -458,7 +459,11 @@ fn bottom_bar(s: &State, p: &Playing) -> El {
     // Right: favourite, subtitles, volume, queue, settings, full screen.
     let has_subs = p.snap.tracks.iter().any(|t| t.kind == "sub");
     let subs_on = p.snap.tracks.iter().any(|t| t.kind == "sub" && t.selected);
-    let cc = round("player/subs", if subs_on { &ic::CC_ON } else { &ic::CC }, "Subtitles (C)", 24.0);
+    let menu_open = |want: fn(&crate::menu::Action) -> bool| s.menu.as_ref().is_some_and(|m| want(&m.action));
+    let subs_open = menu_open(|a| matches!(a, crate::menu::Action::Subs));
+    let settings_open = menu_open(|a| matches!(a, crate::menu::Action::Settings));
+    let cc = round("player/subs", if subs_on { &ic::CC_ON } else { &ic::CC }, "Subtitles (C)", 24.0)
+        .has_popup(HasPopup::Menu).expanded(subs_open);
     let cc = if has_subs { cc.on_press(|s: &mut State, tx: &mut Tx| subs_menu(s, tx)) } else { dimmed(cc) };
     let vol = if p.snap.muted { 0.0 } else { p.vol_scrub.unwrap_or(p.snap.volume) };
     let vol_icon = if vol <= 0.0 { &ic::VOLUME_OFF } else if vol < 50.0 { &ic::VOLUME_LOW } else { &ic::VOLUME_HIGH };
@@ -477,16 +482,18 @@ fn bottom_bar(s: &State, p: &Playing) -> El {
         .child(volume.mr(6.0));
     if crate::trickplay::has_chapters(s) {
         right = right.child(round("player/chapters", &ic::CHAPTERS, if p.chapters_open { "Hide Chapters" } else { "Chapters" }, 22.0)
+            .expanded(p.chapters_open)
             .fill(if p.chapters_open { white(0.16) } else { black(0.0) })
             .on_press(|s: &mut State, tx: &mut Tx| pb::toggle_chapters(s, tx)));
     }
     if !p.queue.is_empty() {
         right = right.child(round("player/queue", &ic::QUEUE, if p.queue_open { "Hide Queue" } else { "Queue" }, 22.0)
+            .expanded(p.queue_open)
             .fill(if p.queue_open { white(0.16) } else { black(0.0) })
             .on_press(|s: &mut State, tx: &mut Tx| pb::toggle_queue(s, tx)));
     }
     right = right
-        .child(round("player/settings", &ic::SETTINGS, "Settings", 22.0).on_press(settings_menu))
+        .child(round("player/settings", &ic::SETTINGS, "Settings", 22.0).has_popup(HasPopup::Menu).expanded(settings_open).on_press(settings_menu))
         .child(if p.full_screen { round("player/full", &ic::MINIMIZE, "Exit Full Screen", 22.0) } else { round("player/full", &ic::MAXIMIZE, "Full Screen", 22.0) }
             .on_press(|s: &mut State, tx: &mut Tx| pb::toggle_full_screen(s, tx)));
 

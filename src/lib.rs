@@ -2695,7 +2695,10 @@ fn run_desktop() {
     // titlebar, traffic lights and native menus share the palette the view draws with.
     // Wide-color extended-range output (Rgba16Float + EDR layer on macOS) so HDR video reaches
     // the display without tone-mapping to SDR; SDR UI colours are unchanged.
-    let app = App::new(spec).color_scheme(APPEARANCE).titlebar(rune::Titlebar::new(view::BAR_H)).wide_color(true);
+    // Tab always walks every control, including buttons, even when macOS "Keyboard navigation"
+    // is off (AppKit's default); Option-Tab is also enabled in the view.
+    let app = App::new(spec).color_scheme(APPEARANCE).titlebar(rune::Titlebar::new(view::BAR_H))
+        .wide_color(true).tab_visits_controls(true);
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
     let app = app.on_edr_headroom(|_, headroom, _| {
         crate::mpv::set_display_headroom(headroom);

@@ -137,12 +137,13 @@ fn reach(s: &State, url: &str) -> Reach {
 }
 
 fn dot(u: &ui::Frame, r: Reach) -> El {
-    let color = match r {
-        Reach::Online => u.online(),
-        Reach::Offline => u.danger(),
-        Reach::Checking | Reach::Unknown => u.t.text_secondary.alpha(0.55),
+    let (color, status) = match r {
+        Reach::Online => (u.online(), "Online"),
+        Reach::Offline => (u.danger(), "Offline"),
+        Reach::Checking => (u.t.text_secondary.alpha(0.55), "Checking connection"),
+        Reach::Unknown => (u.t.text_secondary.alpha(0.55), "Connection unknown"),
     };
-    el().size(8.0, 8.0).radius(4.0).fill(color).a11y_hidden()
+    el().size(8.0, 8.0).radius(4.0).fill(color).role("img").label(status)
 }
 
 pub fn servers(s: &State, u: &ui::Frame) -> El {

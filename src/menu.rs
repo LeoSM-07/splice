@@ -264,6 +264,7 @@ pub fn render(s: &State, ui: &Ui, layer: &mut Vec<El>) {
                         choose(s, &id, tx);
                     }
                 });
+            if has_sub { row = row.expanded(menu.path.get(p) == Some(&i)); }
             // A submenu opens as soon as the pointer is on its row: one commit, no hover-intent
             // wait, so the row lights and the panel appears together.
             if has_sub || folds || menu.lit.is_some() {
@@ -309,7 +310,11 @@ pub fn render(s: &State, ui: &Ui, layer: &mut Vec<El>) {
             else { surface.anchored_fit(key.to_owned(), side, align, gap).anchored_round() }
         };
         let width = if p == 0 { root_w } else { popover::fit_width(rows, menu.width) };
-        let surface = popover::surface::<State>(&ui.k, t, &format!("menu/{p}"), &menu.label, width).child(body);
+        let mut surface = popover::surface::<State>(&ui.k, t, &format!("menu/{p}"), &menu.label, width).child(body);
+        if p == 0 && let Some(i) = menu.lit && i < rows.len() {
+            // The menu surface holds keyboard focus; point assistive technology at the lit row.
+            surface = surface.active_descendant(format!("menu/{depth}/row/{i}"));
+        }
         // An instant menu carries no presence motion, so it is gone in the frame it closes even
         // when a pick animates the page behind it (a card leaving a Home row, say) in the same
         // commit; the default 0.24 s fade would otherwise leave it hanging over that motion.

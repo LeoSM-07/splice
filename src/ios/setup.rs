@@ -64,7 +64,7 @@ pub fn view(s: &State, u: &ui::Frame) -> El {
         }
     }
     if let Some(e) = &s.error {
-        body = body.child(text(e.as_str()).key("ios/error").font(SMALL).color(u.danger()).wrap());
+        body = body.child(text(e.as_str()).key("ios/error").role("alert").font(SMALL).color(u.danger()).wrap());
     }
     body = body.child(el().h(12.0)).child(
         text("Your credentials go only to the server you enter.")

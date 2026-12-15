@@ -809,7 +809,7 @@ pub fn detail_button(s: &State, ui: &Ui, info: &Info) -> El {
 
 fn choice_pill(ui: &Ui, key: String, label: &str, selected: bool, press: impl Fn(&mut State) + 'static) -> El {
     let t = &ui.t;
-    el().key(key).role("button").label(label.to_owned()).focusable(true)
+    el().key(key).role("button").label(label.to_owned()).checked(selected).focusable(true)
         .h(32.0).px(13.0).center().radius(8.0)
         .fill(if selected { t.text } else { t.control_off })
         .hover_fill(if selected { t.text.alpha(0.9) } else { t.hover })

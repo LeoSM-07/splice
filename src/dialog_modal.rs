@@ -55,9 +55,9 @@ pub fn build(ui: &Ui, m: Modal<'_>) -> El {
     if let Some(footer) = m.footer {
         surface = surface.child(divider()).child(row().w_full().px(24.0).py(14.0).gap(10.0).justify_end().child(footer));
     }
-    el().key(format!("{}/backdrop", m.key)).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+    el().key(format!("{}/backdrop", m.key)).role("presentation").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .fill(Color::srgb(0).alpha(0.45))
-        .on_press(m.on_close)
+        .on_background_press(m.on_close)
         .on_escape(m.on_close)
         .child(row().w_full().h_full().center().child(surface))
 }

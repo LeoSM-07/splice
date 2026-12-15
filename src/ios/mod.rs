@@ -234,7 +234,7 @@ pub fn run() {
         scenes: &[],
         ..AppSpec::new(crate::APP_NAME, (393.0, 852.0), || unreachable!(), view)
     };
-    let app = App::new(spec).color_scheme(ColorScheme::System);
+    let app = App::new(spec).color_scheme(ColorScheme::System).tab_visits_controls(true);
     let handle = app.handle();
     tab_bar::set_app_handle(handle.clone());
     let ready = handle.clone();
@@ -353,6 +353,9 @@ fn debug_start(s: &mut State) {
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     crate::images::begin_view();
+    cx.press_on_return();
+    cx.focus_into_popovers();
+    cx.tab_into_view();
     let dark = cx.system_dark();
     let (w, h) = cx.window_size();
     crate::images::set_viewport(w, h);

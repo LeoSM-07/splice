@@ -18,7 +18,7 @@ use crate::switch;
 use crate::view::{BODY, SMALL, Ui};
 use crate::{Screen, State};
 use rune::tok::TextStyle;
-use rune::{Align, Color, El, Icon, Link, ScrollSpec, Side, Span, Spring, SurfaceFit, TextEdit, Tx, col, el, icon, rich, row, text, text_input};
+use rune::{Align, Color, El, HasPopup, Icon, Link, ScrollSpec, Side, Span, Spring, SurfaceFit, TextEdit, Tx, col, el, icon, rich, row, text, text_input};
 
 /// The screen's key and its search field.
 pub const PAGE: &str = "screen/settings";
@@ -594,7 +594,7 @@ fn select_control(
     let t = &ui.t;
     let key = key.into();
     let anchor_key = key.clone();
-    row().key(key).role("button").label(format!("{title}: {current}")).focusable(true)
+    row().key(key).role("button").label(format!("{title}: {current}")).has_popup(HasPopup::Menu).focusable(true)
         .h(32.0).min_w(190.0).max_w(230.0).pl(11.0).pr(10.0).gap(10.0).items_center().radius(8.0)
         .fill(select_fill(ui)).border(1.0, select_border(ui)).hover_fill(t.control_off)
         .cursor(rune::Cursor::Pointer)
