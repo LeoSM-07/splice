@@ -717,7 +717,11 @@ fn after_skip_toggle(s: &mut State) {
 fn after_trickplay_toggle(s: &mut State) {
     let prefs = crate::playback::prefs();
     if prefs.show_scrub_previews() { crate::trickplay::refresh_server_hint(s); }
-    else { s.settings.trickplay_hint = None; }
+    else {
+        s.settings.trickplay_hint = None;
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+        crate::local_trickplay::cancel();
+    }
 }
 
 /// The Skip segments warning with its trailing install-guide link in the accent colour.

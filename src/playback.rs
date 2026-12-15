@@ -29,6 +29,8 @@ pub struct Playing {
     pub vol_scrub: Option<f64>,
     /// Last pointer move or key: the controls hide 3 s after it while playing.
     pub active: Instant,
+    /// A single click waiting out the double-click window before it pauses (None if cancelled).
+    pending_click: Option<Instant>,
     pub full_screen: bool,
     /// Favourite flag, chapters and trickplay, once fetched.
     pub meta: Option<Meta>,
@@ -357,6 +359,8 @@ fn start(
     sleep.carry();
     let Some(session) = s.session.clone() else { return };
     let local = crate::downloads::local(s, &item_id);
+    let local_path = local.as_ref().map(|(p, _, _)| std::path::PathBuf::from(p));
+    let offline = s.offline;
     let resume = crate::downloads::resume_for(s, &item_id).unwrap_or(resume);
     let gp = prefs();
     let cap = quality(gp.quality);
@@ -371,7 +375,7 @@ fn start(
     s.playing = Some(Playing {
         instance, item_id: item_id.clone(), title, subtitle, resume, surface, player: None, pb: None,
         snap: Snapshot { paused: false, speed: 1.0, volume: gp.volume, muted: gp.muted, ..Default::default() },
-        error: None, scrub: None, vol_scrub: None, active: Instant::now(), full_screen: false,
+        error: None, scrub: None, vol_scrub: None, active: Instant::now(), pending_click: None, full_screen: false,
         meta: None, favorite: false, queue: Vec::new(), queue_open: false, chapters_open: false, hover: None, drag: None,
         speed_notice: None, sub_notice: None, mode_notice: None,
         transcode_state: TranscodeState::default(), info: PlaybackInfoState::default(), audio_af: String::new(),
@@ -380,9 +384,13 @@ fn start(
     });
     crate::now_playing::sync(s);
     if lab && !seeded { load_segments(s, instance, item_id.clone()); }
-    load_meta(s, instance, item_id.clone(), lab);
+    // Offline local playback has nobody to ask: the local trickplay cache is all it needs.
+    if local_path.is_none() || !offline {
+        load_meta(s, instance, item_id.clone(), lab, local_path.clone());
+    }
     if let Some((path, media_source_id, subs)) = local {
         if api::env_os("SPLICE_DEBUG").is_some() { eprintln!("splice: playing from disk {path}"); }
+        let tp_item = item_id.clone();
         let pb = Playback {
             item_id, url: path, media_source_id,
             play_session_id: format!("splice-{instance}-{}", std::process::id()),
@@ -391,6 +399,9 @@ fn start(
             streams: Vec::new(), default_audio: None, default_subtitle: None,
         };
         begin(s, instance, Ok(pb), subs);
+        if let Some(lp) = &local_path {
+            crate::local_trickplay::start(s, instance, &tp_item, lp, resume);
+        }
         return;
     }
     let opts = api::StreamOpts {
@@ -722,6 +733,48 @@ fn begin(s: &mut State, instance: u64, r: Result<Playback, String>, sub_files: V
 }
 
 
+// ── Local trickplay hooks ─────────────────────────────────────────────────────────────
+
+fn hover_secs(p: &Playing) -> Option<f64> {
+    let (x, w) = p.drag.or(p.hover)?;
+    if p.snap.duration <= 0.0 { return None; }
+    Some((x / w.max(1.0)).clamp(0.0, 1.0) as f64 * p.snap.duration)
+}
+
+fn local_trickplay_set(s: &mut State, instance: u64, item: &str, set: crate::trickplay::TrickplaySet) -> bool {
+    if !prefs().show_scrub_previews() { return false; }
+    let Some(p) = s.playing.as_mut().filter(|p| p.instance == instance && p.item_id == item && p.local()) else {
+        return false;
+    };
+    p.meta.get_or_insert_with(Meta::default).trickplay = Some(set);
+    true
+}
+
+/// Seeds the player's meta with a cached local trickplay set (no UI wake; called at start).
+pub(crate) fn local_trickplay_seed(s: &mut State, instance: u64, item: &str, set: crate::trickplay::TrickplaySet) {
+    local_trickplay_set(s, instance, item, set);
+}
+
+/// The generator worked out the item's dimensions/count: attach the set and refresh a hover tip.
+pub(crate) fn local_trickplay_meta_ui(s: &mut State, tx: &mut Tx, instance: u64, item: &str, set: crate::trickplay::TrickplaySet) {
+    if !local_trickplay_set(s, instance, item, set) { return; }
+    let secs = s.playing.as_ref().filter(|p| p.instance == instance).and_then(hover_secs);
+    if let Some(secs) = secs { crate::trickplay::want_sheet(s, secs); }
+    tx.animated();
+}
+
+/// A frame was written: if the pointer is over that frame (or the next prefetch), refresh it.
+pub(crate) fn local_trickplay_frame_ui(s: &mut State, tx: &mut Tx, instance: u64, item: &str, frame: u32) {
+    if !prefs().show_scrub_previews() { return; }
+    let Some(p) = s.playing.as_ref().filter(|p| p.instance == instance && p.item_id == item && p.local()) else { return };
+    let Some(secs) = hover_secs(p) else { return };
+    let Some(tp) = p.meta.as_ref().and_then(|m| m.trickplay.as_ref()).and_then(|set| set.best(crate::scale())) else { return };
+    let (sheet, _, _) = tp.locate(secs);
+    if frame != sheet && frame != sheet + 1 { return; }
+    tx.animated();
+    crate::trickplay::want_sheet(s, secs);
+}
+
 /// Labs: fetches the item's media segments once, as playback starts.
 fn load_segments(s: &mut State, instance: u64, item_id: String) {
     let (Some(session), Some(h)) = (s.session.clone(), s.handle.clone()) else { return };
@@ -737,10 +790,11 @@ fn load_segments(s: &mut State, instance: u64, item_id: String) {
 }
 
 /// Fetches the item's favourite flag, chapters and trickplay, then the series' episodes.
-fn load_meta(s: &mut State, instance: u64, item_id: String, lab: bool) {
+fn load_meta(s: &mut State, instance: u64, item_id: String, lab: bool, local_path: Option<std::path::PathBuf>) {
     let (Some(session), Some(h)) = (s.session.clone(), s.handle.clone()) else { return };
     let p = prefs();
-    let extras = p.show_scrub_previews() || p.show_chapter_marks();
+    let show_previews = p.show_scrub_previews();
+    let extras = show_previews || p.show_chapter_marks();
     std::thread::spawn(move || {
         let meta = match papi::meta_with(&session, &item_id, extras) {
             Ok(m) => m,
@@ -748,10 +802,17 @@ fn load_meta(s: &mut State, instance: u64, item_id: String, lab: bool) {
         };
         let series = meta.series_id.clone();
         let meta_series = series.clone();
+        let meta_item = item_id.clone();
         h.update(move |s, _| {
             let Some(p) = s.playing.as_mut().filter(|p| p.instance == instance) else { return };
             p.favorite = meta.favorite;
             p.meta = Some(meta);
+            // A downloaded file uses its local thumbnails, never the server's sheets; the local
+            // generator and cache stay behind the scrub previews setting.
+            if show_previews && let Some(path) = local_path.as_ref() {
+                let local = crate::local_trickplay::cached_set(&meta_item, path);
+                if let Some(m) = &mut p.meta { m.trickplay = local; }
+            }
             p.prefs.resolve(meta_series);
             apply_show_prefs(p);
             crate::trickplay::want_chapters(s);
@@ -970,6 +1031,7 @@ fn report(s: &mut State, path: &'static str, event: Option<&str>) {
 /// Leaves the player: reports where it stopped and refreshes resume points.
 pub fn stop(s: &mut State, tx: Option<&mut Tx>) {
     let Some(mut p) = s.playing.take() else { return };
+    crate::local_trickplay::cancel();
     crate::now_playing::closed(s);
     for u in p.sheets.drain(..) { s.forget_image(&u); }
     if p.full_screen && let Some(tx) = tx { tx.set_full_screen(false); }
@@ -1024,12 +1086,37 @@ fn with(s: &mut State, f: impl FnOnce(&mut Playing)) {
 
 pub fn toggle_pause(s: &mut State) {
     with(s, |p| {
+        p.pending_click = None;
         p.snap.paused = !p.snap.paused;
         p.cmd(&["cycle", "pause"]);
         // Resuming after the sleep timer paused playback arms the same duration again.
         if !p.snap.paused { p.sleep.resume(Instant::now()); }
     });
     crate::now_playing::sync(s);
+}
+/// Defers the pause a single click asks for by [`pstate::CLICK_DELAY`].
+pub fn click_pause(s: &mut State, tx: &mut Tx) {
+    let delay = pstate::CLICK_DELAY;
+    let now = Instant::now();
+    let Some(p) = s.playing.as_mut() else { return };
+    p.active = now;
+    p.pending_click = Some(now + delay);
+    tx.wake_after_key(CLICK_WAKE, delay);
+    tx.instant();
+}
+
+/// A second click within the pending click's window: cancel the deferred pause and return true.
+/// Returns false when there is no pending click (a lone click, or one after the window elapsed).
+pub fn take_pending_click(s: &mut State, tx: &mut Tx) -> bool {
+    let now = Instant::now();
+    let Some(p) = s.playing.as_mut() else { return false };
+    if p.pending_click.is_some_and(|at| now <= at) {
+        p.pending_click = None;
+        tx.cancel_wake(CLICK_WAKE);
+        true
+    } else {
+        false
+    }
 }
 pub fn seek_by(s: &mut State, secs: f64) {
     with(s, |p| p.cmd(&["seek", &format!("{secs}"), "relative+exact"]));
@@ -1275,6 +1362,8 @@ pub fn poke(s: &mut State) {
 const SPEED_WAKE: WakeKey = WakeKey::new(0x7370_6c69_6365_7370);
 const SUB_WAKE: WakeKey = WakeKey::new(0x7375_6274_6974_6c65);
 const MODE_WAKE: WakeKey = WakeKey::new(0x6175_6469_6f6d_6f64);
+/// A single click's deferred pause, armed on press and cancelled by a second click.
+const CLICK_WAKE: WakeKey = WakeKey::new(0x636c_6963_6b70_6175);
 const TRANSCODE_WAKE: WakeKey = WakeKey::new(0x7472_616e_7363_6f64);
 const INFO_WAKE: WakeKey = WakeKey::new(0x696e_666f_6f766c79);
 /// The skip prompt's fade deadline and the next-episode countdown's redraw wake.
@@ -1406,7 +1495,16 @@ pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
     let mut info_wake = None;
     let mut info_due = false;
     let mut poll_now = false;
+    let mut pause_now = false;
     if let Some(p) = s.playing.as_mut() {
+        if let Some(at) = p.pending_click {
+            if now >= at {
+                p.pending_click = None;
+                pause_now = true;
+            } else {
+                tx.wake_after_key(CLICK_WAKE, at.saturating_duration_since(now));
+            }
+        }
         apply_audio_modes(p, &prefs());
         changed |= p.prefs.tick(tx);
         let (speed_left, speed_retired) = pstate::tick_notice(&mut p.speed_notice, pstate::SPEED_NOTICE, now);
@@ -1462,6 +1560,10 @@ pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
         }
     }
     if let Some(wake) = skip_wake { tx.wake_after_key(SKIP_WAKE, wake); }
+    if pause_now {
+        toggle_pause(s);
+        changed = true;
+    }
     if next && !sleep_end_of_episode_active(s) {
         play_next(s);
         changed = true;
