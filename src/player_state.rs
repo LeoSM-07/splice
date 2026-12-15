@@ -15,6 +15,10 @@ pub const SUB_NOTICE: Duration = Duration::from_millis(1200);
 pub const MODE_NOTICE: Duration = Duration::from_millis(1400);
 /// How often the open transcode card refreshes its live session data.
 pub const TRANSCODE_POLL: Duration = Duration::from_secs(1);
+/// How long a single click on the video or bottom-bar overlay waits for a second click before
+/// it pauses. The same window decides whether a second click is a double-click, so a double-click
+/// within it toggles full screen without pausing first.
+pub const CLICK_DELAY: Duration = Duration::from_millis(200);
 
 /// A transient top-left pill ("1.25×", "Subtitles: English", "Subtitles off", "No subtitles")
 /// and when it was raised.

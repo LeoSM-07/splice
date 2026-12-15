@@ -29,6 +29,8 @@ pub struct Playing {
     pub vol_scrub: Option<f64>,
     /// Last pointer move or key: the controls hide 3 s after it while playing.
     pub active: Instant,
+    /// A single click waiting out the double-click window before it pauses (None if cancelled).
+    pending_click: Option<Instant>,
     pub full_screen: bool,
     /// Favourite flag, chapters and trickplay, once fetched.
     pub meta: Option<Meta>,
@@ -292,7 +294,7 @@ fn start(
     s.playing = Some(Playing {
         instance, item_id: item_id.clone(), title, subtitle, resume, surface, player: None, pb: None,
         snap: Snapshot { paused: false, speed: 1.0, volume: 100.0, ..Default::default() },
-        error: None, scrub: None, vol_scrub: None, active: Instant::now(), full_screen: false,
+        error: None, scrub: None, vol_scrub: None, active: Instant::now(), pending_click: None, full_screen: false,
         meta: None, favorite: false, queue: Vec::new(), queue_open: false, chapters_open: false, hover: None, drag: None,
         speed_notice: None, sub_notice: None, mode_notice: None,
         transcode_state: TranscodeState::default(), audio_af: String::new(),
@@ -927,8 +929,32 @@ fn with(s: &mut State, f: impl FnOnce(&mut Playing)) {
 }
 
 pub fn toggle_pause(s: &mut State) {
-    with(s, |p| { p.snap.paused = !p.snap.paused; p.cmd(&["cycle", "pause"]) });
+    with(s, |p| { p.pending_click = None; p.snap.paused = !p.snap.paused; p.cmd(&["cycle", "pause"]) });
     crate::now_playing::sync(s);
+}
+/// Defers the pause a single click asks for by [`pstate::CLICK_DELAY`].
+pub fn click_pause(s: &mut State, tx: &mut Tx) {
+    let delay = pstate::CLICK_DELAY;
+    let now = Instant::now();
+    let Some(p) = s.playing.as_mut() else { return };
+    p.active = now;
+    p.pending_click = Some(now + delay);
+    tx.wake_after_key(CLICK_WAKE, delay);
+    tx.instant();
+}
+
+/// A second click within the pending click's window: cancel the deferred pause and return true.
+/// Returns false when there is no pending click (a lone click, or one after the window elapsed).
+pub fn take_pending_click(s: &mut State, tx: &mut Tx) -> bool {
+    let now = Instant::now();
+    let Some(p) = s.playing.as_mut() else { return false };
+    if p.pending_click.is_some_and(|at| now <= at) {
+        p.pending_click = None;
+        tx.cancel_wake(CLICK_WAKE);
+        true
+    } else {
+        false
+    }
 }
 pub fn seek_by(s: &mut State, secs: f64) {
     with(s, |p| p.cmd(&["seek", &format!("{secs}"), "relative+exact"]));
@@ -1106,6 +1132,8 @@ pub fn poke(s: &mut State) {
 const SPEED_WAKE: WakeKey = WakeKey::new(0x7370_6c69_6365_7370);
 const SUB_WAKE: WakeKey = WakeKey::new(0x7375_6274_6974_6c65);
 const MODE_WAKE: WakeKey = WakeKey::new(0x6175_6469_6f6d_6f64);
+/// A single click's deferred pause, armed on press and cancelled by a second click.
+const CLICK_WAKE: WakeKey = WakeKey::new(0x636c_6963_6b70_6175);
 const TRANSCODE_WAKE: WakeKey = WakeKey::new(0x7472_616e_7363_6f64);
 /// The skip prompt's fade deadline and the next-episode countdown's redraw wake.
 const SKIP_WAKE: WakeKey = WakeKey::new(0x736b_6970_7365_6773);
@@ -1124,7 +1152,16 @@ pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
     let mut next = false;
     let mut skip_wake = None;
     let mut poll_now = false;
+    let mut pause_now = false;
     if let Some(p) = s.playing.as_mut() {
+        if let Some(at) = p.pending_click {
+            if now >= at {
+                p.pending_click = None;
+                pause_now = true;
+            } else {
+                tx.wake_after_key(CLICK_WAKE, at.saturating_duration_since(now));
+            }
+        }
         apply_audio_modes(p, &prefs(), audio_lab);
         changed |= p.prefs.tick(tx);
         let (speed_left, speed_retired) = pstate::tick_notice(&mut p.speed_notice, pstate::SPEED_NOTICE, now);
@@ -1148,6 +1185,10 @@ pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
         }
     }
     if let Some(wake) = skip_wake { tx.wake_after_key(SKIP_WAKE, wake); }
+    if pause_now {
+        toggle_pause(s);
+        changed = true;
+    }
     if next {
         play_next(s);
         changed = true;
