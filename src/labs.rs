@@ -44,7 +44,7 @@ impl Lab {
 
     pub fn description(self) -> &'static str {
         match self {
-            Lab::UpNext => "When an episode reaches its credits, shrink the video into a corner and show an Up next card for the next episode.",
+            Lab::UpNext => "When an episode reaches its credits, show a small Up next card for the next episode.",
             Lab::SmartDownloads => "Keep the next few episodes of shows you're watching downloaded and remove watched ones. Includes a travel mode that fills a size you choose.",
             Lab::SkipRecaps => "Skip “Previously on…” recaps after a three-second countdown and offer a Skip button for end-of-episode previews. Cancel once to stop auto-skipping recaps for that show.",
             Lab::SubtitleSearch => "Search online subtitle providers from the player and add a subtitle without leaving playback.",
