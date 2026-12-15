@@ -34,6 +34,9 @@ pub struct Playing {
     /// A single click waiting out the double-click window before it pauses (None if cancelled).
     pending_click: Option<Instant>,
     pub full_screen: bool,
+    /// Labs Picture in Picture is showing the system PiP window; the player screen is hidden
+    /// and the library underneath is usable.
+    pub pip: bool,
     /// Favourite flag, chapters and trickplay, once fetched.
     pub meta: Option<Meta>,
     pub favorite: bool,
@@ -382,7 +385,7 @@ fn start(
     s.playing = Some(Playing {
         instance, item_id: item_id.clone(), title, subtitle, resume, surface, player: None, pb: None,
         snap: Snapshot { paused: false, speed: 1.0, volume: gp.volume, muted: gp.muted, ..Default::default() },
-        error: None, scrub: None, vol_scrub: None, active: Instant::now(), keyboard_focus: false, pending_click: None, full_screen: false,
+        error: None, scrub: None, vol_scrub: None, active: Instant::now(), keyboard_focus: false, pending_click: None, full_screen: false, pip: false,
         meta: None, favorite: false, queue: Vec::new(), queue_open: false, chapters_open: false, hover: None, drag: None,
         speed_notice: None, sub_notice: None, mode_notice: None,
         transcode_state: TranscodeState::default(), info: PlaybackInfoState::default(), audio_af: String::new(),
@@ -991,6 +994,7 @@ fn on_event(s: &mut State, instance: u64, ev: Event, tx: &mut Tx) {
         }
     }
     crate::now_playing::sync(s);
+    crate::pip::state_changed(s);
 }
 
 /// Sends a report in the background with the current position.
@@ -1028,6 +1032,7 @@ fn report(s: &mut State, path: &'static str, event: Option<&str>) {
 
 /// Leaves the player: reports where it stopped and refreshes resume points.
 pub fn stop(s: &mut State, tx: Option<&mut Tx>) {
+    crate::pip::shutdown();
     let Some(mut p) = s.playing.take() else { return };
     crate::local_trickplay::cancel();
     crate::now_playing::closed(s);
@@ -1523,11 +1528,11 @@ fn sample_playback_info(p: &Playing) -> PlaybackStats {
 /// live transcode session only while its card is open.
 pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
     crate::now_playing::tick(s, tx);
+    let mut changed = crate::pip::tick(s, tx);
     let sleep_on = prefs().sleep_timer;
     let lab = seg::enabled(s);
     let now = Instant::now();
     let info_on = s.playback_info;
-    let mut changed = false;
     let mut next = false;
     let mut skip_wake = None;
     let mut sleep_wake = None;
@@ -1693,6 +1698,19 @@ pub const SPEEDS: [f64; 6] = [0.5, 1.0, 1.5, 2.0, 2.5, 3.0];
 pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if api::env_os("SPLICE_DEBUG").is_some() { eprintln!("splice: key {:?}", ev.key); }
     if s.playing.is_none() || ev.mods.cmd || ev.mods.ctrl || tx.text_focused() { return false; }
+    // While system PiP is showing, the player screen is hidden and the library has the
+    // keyboard; the only player shortcut left is P to leave PiP back to the full player.
+    if s.playing.as_ref().is_some_and(|p| p.pip) {
+        if let Key::Text(t) = &ev.key
+            && !ev.mods.shift && t.eq_ignore_ascii_case("p")
+            && crate::pip::enabled(s)
+        {
+            crate::pip::toggle(s, tx);
+            tx.instant();
+            return true;
+        }
+        return false;
+    }
     let speed = s.playing.as_ref().map_or(1.0, |p| p.snap.speed);
     let volume = s.playing.as_ref().map_or(100.0, |p| p.snap.volume);
     let chapters = crate::trickplay::has_chapters(s);
@@ -1720,6 +1738,7 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             "d" => set_speed(s, speed + 0.5),
             "r" => set_speed(s, 1.0),
             "q" => toggle_queue(s, tx),
+            "p" if !ev.mods.shift && crate::pip::enabled(s) => crate::pip::toggle(s, tx),
             "n" if ev.mods.shift => play_next(s),
             "p" if ev.mods.shift => play_prev(s),
             _ => return false,

@@ -14,27 +14,30 @@ use crate::State;
 const KEY: &str = "labs";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Lab { SmartDownloads }
+pub enum Lab { SmartDownloads, PictureInPicture }
 
 impl Lab {
-    pub const ALL: [Lab; 1] = [Lab::SmartDownloads];
+    pub const ALL: [Lab; 2] = [Lab::SmartDownloads, Lab::PictureInPicture];
 
     /// Stable persisted key.
     pub fn id(self) -> &'static str {
         match self {
             Lab::SmartDownloads => "smart-downloads",
+            Lab::PictureInPicture => "picture-in-picture",
         }
     }
 
     pub fn title(self) -> &'static str {
         match self {
             Lab::SmartDownloads => "Smart downloads",
+            Lab::PictureInPicture => "Picture in Picture",
         }
     }
 
     pub fn description(self) -> &'static str {
         match self {
             Lab::SmartDownloads => "Keep the next few episodes of shows you're watching downloaded and remove watched ones. Includes a travel mode that fills a size you choose.",
+            Lab::PictureInPicture => "Pop the video into a floating Picture in Picture window and keep browsing or use other apps while it plays.",
         }
     }
 
@@ -43,6 +46,7 @@ impl Lab {
     pub fn hint(self) -> Option<&'static str> {
         match self {
             Lab::SmartDownloads => None,
+            Lab::PictureInPicture => None,
         }
     }
 
@@ -51,6 +55,7 @@ impl Lab {
         let native_desktop = !cfg!(any(target_arch = "wasm32", target_os = "ios"));
         match self {
             Lab::SmartDownloads => native_desktop,
+            Lab::PictureInPicture => cfg!(any(target_os = "macos", target_arch = "wasm32")),
         }
     }
 
@@ -156,6 +161,10 @@ pub fn enabled(s: &State, lab: Lab) -> bool {
 /// Turns a lab on or off and persists the change.
 pub fn set(s: &mut State, lab: Lab, on: bool) {
     s.labs.set(lab, on && lab.available());
+    #[cfg(not(target_os = "ios"))]
+    if lab == Lab::PictureInPicture && !on {
+        crate::pip::on_lab_disabled(s);
+    }
 }
 
 #[cfg(test)]

@@ -218,10 +218,19 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         Screen::Servers => el(),
     };
     // The player covers the window; what's under it stays mounted (scroll positions survive).
-    let mut root = el().w_full().h_full().fill(ui.t.bg).child(if s.playing.is_some() { page.inert() } else { page });
+    let player_visible = s.player_visible();
+    let mut root = el().w_full().h_full().fill(ui.t.bg).child(if player_visible { page.inert() } else { page });
     #[cfg(not(target_os = "ios"))]
-    if let Some(p) = &s.playing {
+    if let Some(p) = &s.playing
+        && player_visible
+    {
         root = root.child(crate::player_view::player(s, p, lead, &ui).transition(pop_transition(&ui)));
+    }
+    // Labs Picture in Picture's ⌘K palette over the player (only the PiP command is offered
+    // there), drawn above the player like the palette is above the page on the other screens.
+    #[cfg(not(target_os = "ios"))]
+    if s.palette.is_some() && player_visible && crate::pip::enabled(s) {
+        root = root.child(palette(s, &ui));
     }
     let mut layer = Vec::new();
     // The library filter bar's popover (scrim + anchored panel), built on the shared popover
@@ -246,6 +255,14 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     // should draw over it.
     crate::changelog::dialog(s, &ui, &mut layer);
     for e in layer { root = root.child(e); }
+    // Labs Picture in Picture: the 1×1 native host that keeps the AVSampleBufferDisplayLayer
+    // in the window hierarchy, mounted while something is playing (even in PiP, when the
+    // player screen above is hidden and the library is interactive). Kept last so no overlay
+    // occludes the host.
+    #[cfg(target_os = "macos")]
+    if crate::labs::enabled(s, crate::labs::Lab::PictureInPicture) {
+        root = root.child(crate::pip::host_el());
+    }
     root
 }
 
@@ -587,7 +604,7 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
     // The bottom-right notice sits over the page, under the palette, the search popover and
     // the account menu (each added below).
     shell = shell.child(crate::toast::layer(s, ui));
-    if s.palette.is_some() {
+    if s.palette.is_some() && !s.player_visible() {
         shell = shell.child(palette(s, ui));
     }
     // The titlebar search's results float under the field, over an invisible scrim that closes
@@ -1178,7 +1195,7 @@ fn detail(s: &State, ui: &Ui, d: &Detail) -> El {
     // Settings and the player are drawn over the detail page, which stays mounted underneath so
     // it returns intact. Only the visible page may claim Escape; otherwise it would close the
     // show behind Settings or the player instead of that surface.
-    let detail = if s.screen == Screen::Main && s.playing.is_none() {
+    let detail = if s.screen == Screen::Main && !s.player_visible() {
         detail.on_escape(|s: &mut State, _: &mut Tx| crate::close_detail(s))
     } else {
         detail.inert()

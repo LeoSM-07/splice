@@ -28,6 +28,12 @@ mod menu;
 mod mpv;
 mod notices;
 mod now_playing;
+// Labs Picture in Picture: shared toggling/state plus the macOS AVKit backend. The web build
+// uses the browser's native PiP on its <video>; iOS has no PiP here, so it compiles neither.
+#[cfg(not(target_os = "ios"))]
+mod pip;
+#[cfg(target_os = "macos")]
+mod pip_macos;
 // macOS plays through libmpv (`playback.rs`), iOS through AVKit (`playback_ios.rs`), the web
 // through the browser's `<video>` (`playback_web.rs`). The player screen is shared by macOS and
 // web; iOS has its own native chrome.
@@ -412,6 +418,15 @@ pub struct State {
 }
 
 impl State {
+    /// Whether the player screen is covering the app right now. While Labs Picture in Picture
+    /// is showing the library stays usable even though `playing` is still alive.
+    pub fn player_visible(&self) -> bool {
+        #[cfg(not(target_os = "ios"))]
+        { self.playing.as_ref().is_some_and(|p| !p.pip) }
+        #[cfg(target_os = "ios")]
+        { self.playing.is_some() }
+    }
+
     fn new(handle: Option<AppHandle<State>>) -> Self {
         let profiles = profiles::Profiles::load();
         let mut s = State {
@@ -904,7 +919,7 @@ pub fn open_tab(s: &mut State, tab: Tab) {
 /// up when the user bounces between pages quickly.
 pub fn refresh_home(s: &mut State) {
     if s.offline { return; }
-    if s.screen != Screen::Main || s.tab != Tab::Home || s.detail.is_some() || s.playing.is_some() { return; }
+    if s.screen != Screen::Main || s.tab != Tab::Home || s.detail.is_some() || s.player_visible() { return; }
     if s.session.is_none() || s.store.is_none() { return; }
     s.fresh.remove("home");
     load_home(s, true);
@@ -1361,7 +1376,9 @@ fn load_index(s: &mut State) {
 // ── Search: the ⌘K palette and the titlebar field ────────────────────────────────────
 
 pub fn toggle_palette(s: &mut State, tx: &mut rune::Tx) {
-    if s.screen != Screen::Main || s.playing.is_some() { return; }
+    // The player keeps the palette closed, except that the Labs Picture in Picture command
+    // is reachable over it (the palette then offers only that command).
+    if s.screen != Screen::Main || (s.player_visible() && !crate::pip::enabled(s)) { return; }
     if s.palette.take().is_none() {
         // Only one search is open at a time; the titlebar field keeps its query for later.
         s.nav_search.open = false;
@@ -1535,7 +1552,7 @@ fn poll(s: &mut State, _: f64, tx: &mut rune::Tx) -> bool {
     true
 }
 
-pub enum Pick { Tab(Tab), Item(Item), Refresh, ClearCache, PlaybackInfo, Developer, SignOut, Profile(String), CheckUpdates, WhatsNew, Settings }
+pub enum Pick { Tab(Tab), Item(Item), Refresh, ClearCache, PlaybackInfo, Developer, SignOut, Profile(String), CheckUpdates, WhatsNew, Settings, PictureInPicture }
 
 /// One row of the palette.
 pub struct Row { pub key: String, pub group: &'static str, pub label: String, pub info: String, pub image: Option<(String, String)>, pub hash: Option<String>, pub pick: Pick, pub enabled: bool, pub score: i32 }
@@ -2048,6 +2065,18 @@ pub fn palette_results(s: &State) -> Vec<Row> {
     let Some(p) = &s.palette else { return vec![] };
     let q = p.search.term().to_lowercase();
     if p.page == PalettePage::Developer { return developer_rows(&q, s.playback_info); }
+    // Over the player the only command is Labs Picture in Picture.
+    if s.player_visible() {
+        if crate::pip::enabled(s) && s.playing.is_some()
+            && (q.is_empty() || fuzzy_score("Picture in Picture", &q).is_some())
+        {
+            return vec![Row {
+                key: "cmd/Picture in Picture".into(), group: "Go to", label: "Picture in Picture".into(),
+                info: "Player".into(), image: None, hash: None, pick: Pick::PictureInPicture, enabled: true, score: 0,
+            }];
+        }
+        return vec![];
+    }
     let mut out: Vec<Row> = Vec::new();
     // Offline, only Downloads is a page (Refresh checks the server, Sign Out still works).
     let mut commands: Vec<(&'static str, Pick)> = Vec::new();
@@ -2066,6 +2095,15 @@ pub fn palette_results(s: &State) -> Vec<Row> {
         ("Settings…", Pick::Settings),
         ("Developer Tools", Pick::Developer),
     ]);
+    // Labs Picture in Picture: only offered while the lab is on and something is playing.
+    if crate::pip::enabled(s) && s.playing.is_some() {
+        let label = if s.playing.as_ref().is_some_and(|p| p.pip) {
+            "Exit Picture in Picture"
+        } else {
+            "Picture in Picture"
+        };
+        commands.push((label, Pick::PictureInPicture));
+    }
     // Dev builds have no updater at all, so they do not even offer the row.
     if !edition::DEV {
         commands.push(("Check for Updates…", Pick::CheckUpdates));
@@ -2099,6 +2137,7 @@ pub fn palette_results(s: &State) -> Vec<Row> {
             Pick::Settings => "Accounts".to_owned(),
             Pick::Developer => "Refresh, clear cache, playback info".to_owned(),
             Pick::Refresh | Pick::ClearCache | Pick::PlaybackInfo => "Developer Tools".to_owned(),
+            Pick::PictureInPicture => "Player".to_owned(),
             _ => "Command".to_owned(),
         };
         // The update row still says what it would do, dimmed, when no feed is configured.
@@ -2211,9 +2250,9 @@ fn choose(s: &mut State, pick: Pick, tx: &mut rune::Tx) {
         Pick::Profile(id) => profiles::switch(s, &id, Some(tx)),
         Pick::WhatsNew => changelog::open(s),
         Pick::Settings => settings::open_on(s, settings::Section::Accounts, Some(tx)),
+        Pick::PictureInPicture => crate::pip::toggle(s, tx),
         Pick::Developer | Pick::CheckUpdates => {}
     }
-    let _ = tx;
 }
 
 /// Flips the playback info overlay for this session. Turning it on refreshes the sample and the
@@ -2284,7 +2323,7 @@ fn on_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
     match ev.key {
         rune::Key::Command('k') => { toggle_palette(s, tx); return true; }
         // ⌘, opens Settings from anywhere in the signed-in app.
-        rune::Key::Command(',') if s.session.is_some() && s.playing.is_none() && s.whats_new.is_none() => {
+        rune::Key::Command(',') if s.session.is_some() && !s.player_visible() && s.whats_new.is_none() => {
             settings::open(s, Some(tx));
             return true;
         }
@@ -2298,11 +2337,11 @@ fn on_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
     if tx.text_focused() { return false; }
     // Tab in the player wakes the auto-hidden controls before focus navigation runs, so the
     // keyboard can always reach them while playing.
-    if s.playing.is_some() && matches!(ev.key, rune::Key::Tab) {
+    if s.player_visible() && matches!(ev.key, rune::Key::Tab) {
         playback::poke(s);
         tx.animated();
     }
-    match screen_back(s.playing.is_some(), s.screen, s.detail.is_some(), s.menu.is_some(),
+    match screen_back(s.player_visible(), s.screen, s.detail.is_some(), s.menu.is_some(),
         s.palette.is_some(), s.nav_search.open, &ev.key)
     {
         // Settings' Back: Escape and ⌘[ leave it, exactly as they leave a detail page. A focused
@@ -2325,9 +2364,9 @@ fn on_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
     }
     match ev.key {
         // ⌘[ goes back: out of the player, else off the detail page.
-        rune::Key::Command('[') if s.playing.is_some() => { playback::stop(s, Some(tx)); return true; }
+        rune::Key::Command('[') if s.player_visible() => { playback::stop(s, Some(tx)); return true; }
         rune::Key::Command('[') if s.detail.is_some() => { close_detail(s); return true; }
-        rune::Key::Command(c @ '1'..='4') if s.screen == Screen::Main && s.playing.is_none() => {
+        rune::Key::Command(c @ '1'..='4') if s.screen == Screen::Main && !s.player_visible() => {
             // The page shortcuts, in the nav's order. The web build has no Downloads page, so
             // its ⌘4 has nothing to open and falls through.
             if let Some(tab) = TAB_SHORTCUTS.get((c as u8 - b'1') as usize) { open_tab(s, *tab); return true; }
@@ -2716,6 +2755,7 @@ fn run_desktop() {
     });
     let handle = app.handle();
     now_playing::init(handle.clone());
+    pip::init(handle.clone());
     let ready = handle.clone();
     app.init(move || State::new(Some(handle)))
         // After the first frame: load (or revalidate) the current page, leaving open overlays be.
@@ -2734,7 +2774,7 @@ fn run_desktop() {
             if s.offline { tx.animated(); check_now(s); } else { refresh_home(s) }
         })
         // Releasing the display-sleep hold and clearing Now Playing before the process exits.
-        .on_quit(|s, _| now_playing::shutdown(s))
+        .on_quit(|s, _| { pip::shutdown(); now_playing::shutdown(s) })
         .run();
 }
 // ── Entry points ─────────────────────────────────────────────────────────────────────

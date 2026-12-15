@@ -60,6 +60,9 @@ pub struct Playing {
     /// A single click waiting out the double-click window before it pauses (None if cancelled).
     pending_click: Option<Instant>,
     pub full_screen: bool,
+    /// Labs Picture in Picture is showing the browser's PiP window; the player screen is hidden
+    /// and the library underneath is usable.
+    pub pip: bool,
     /// Favourite flag, chapters and trickplay, once fetched.
     pub meta: Option<Meta>,
     pub favorite: bool,
@@ -157,7 +160,7 @@ impl Playing {
 /// The JS side's handle on one detached `<video>`, its frame pump, and the Rune surface the
 /// frames land in.
 pub struct WebPlayer {
-    id: String,
+    pub(crate) id: String,
     /// Kept so dropping the player unregisters the surface with Rune's JS bridge.
     _surface: rune::web::WebSurfaceHandle,
 }
@@ -455,7 +458,7 @@ fn start(
     s.playing = Some(Playing {
         instance, item_id: item_id.clone(), title, subtitle, resume, surface: NativeSurface::new(), player: None,
         pb: None, snap: Snapshot { paused: false, speed: 1.0, volume: gp.volume, muted: gp.muted, ..Default::default() },
-        error: None, scrub: None, vol_scrub: None, active: Instant::now(), keyboard_focus: false, pending_click: None, full_screen: false,
+        error: None, scrub: None, vol_scrub: None, active: Instant::now(), keyboard_focus: false, pending_click: None, full_screen: false, pip: false,
         meta: None, favorite: false, queue: Vec::new(), queue_open: false, chapters_open: false, hover: None, drag: None,
         speed_notice: None, sub_notice: None, mode_notice: None,
         transcode_state: TranscodeState::default(), info: PlaybackInfoState::default(), audio_applied: (false, false),
@@ -887,6 +890,7 @@ fn report(s: &mut State, path: &'static str, event: Option<&str>) {
 
 /// Leaves the player: reports where it stopped and refreshes resume points.
 pub fn stop(s: &mut State, tx: Option<&mut Tx>) {
+    crate::pip::shutdown();
     let Some(mut p) = s.playing.take() else { return };
     crate::now_playing::closed(s);
     for u in p.sheets.drain(..) { s.forget_image(&u); }
@@ -1292,9 +1296,9 @@ const TRANSCODE_WAKE: WakeKey = WakeKey::new(0x7472_616e_7363_6f64);
 /// its card is open or the playback info overlay is visible.
 pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
     crate::now_playing::tick(s, tx);
+    let mut changed = crate::pip::tick(s, tx);
     let sleep_on = prefs().sleep_timer;
     let info_on = s.playback_info;
-    let mut changed = false;
     let now = Instant::now();
     let mut pause_now = false;
     if let Some(p) = s.playing.as_mut() {
@@ -1506,6 +1510,19 @@ pub const SPEEDS: [f64; 6] = [0.5, 1.0, 1.5, 2.0, 2.5, 3.0];
 /// text field holds focus.
 pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.playing.is_none() || ev.mods.cmd || ev.mods.ctrl || tx.text_focused() { return false; }
+    // While system PiP is showing, the player screen is hidden and the library has the
+    // keyboard; the only player shortcut left is P to leave PiP back to the full player.
+    if s.playing.as_ref().is_some_and(|p| p.pip) {
+        if let Key::Text(t) = &ev.key
+            && !ev.mods.shift && t.eq_ignore_ascii_case("p")
+            && crate::pip::enabled(s)
+        {
+            crate::pip::toggle(s, tx);
+            tx.instant();
+            return true;
+        }
+        return false;
+    }
     let speed = s.playing.as_ref().map_or(1.0, |p| p.snap.speed);
     let volume = s.playing.as_ref().map_or(100.0, |p| p.snap.volume);
     let chapters = crate::trickplay::has_chapters(s);
@@ -1533,6 +1550,7 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             "d" => set_speed(s, speed + 0.5),
             "r" => set_speed(s, 1.0),
             "q" => toggle_queue(s, tx),
+            "p" if !ev.mods.shift && crate::pip::enabled(s) => crate::pip::toggle(s, tx),
             "n" if ev.mods.shift => play_next(s),
             "p" if ev.mods.shift => play_prev(s),
             _ => return false,

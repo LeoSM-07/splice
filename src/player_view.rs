@@ -525,6 +525,10 @@ fn bottom_bar(s: &State, p: &Playing) -> El {
             .fill(if p.queue_open { white(0.16) } else { black(0.0) })
             .on_press(|s: &mut State, tx: &mut Tx| pb::toggle_queue(s, tx)));
     }
+    if crate::pip::enabled(s) {
+        right = right.child(round("player/pip", &ic::PICTURE_IN_PICTURE, "Picture in Picture (P)", 22.0)
+            .on_press(|s: &mut State, tx: &mut Tx| crate::pip::toggle(s, tx)));
+    }
     right = right
         .child(round("player/settings", &ic::SETTINGS, "Settings", 22.0).has_popup(HasPopup::Menu).expanded(settings_open).on_press(settings_menu))
         .child(if p.full_screen { round("player/full", &ic::MINIMIZE, "Exit Full Screen", 22.0) } else { round("player/full", &ic::MAXIMIZE, "Full Screen", 22.0) }
