@@ -84,36 +84,12 @@ pub fn detect_server_missing(session: &Session) -> Option<bool> {
 }
 
 /// Asks the server whether it offers intro/credits segments and updates the Settings hint
-/// (`Some(true)` means none detected). Cached per server.
+/// (`Some(true)` means none detected). Renders the persisted answer immediately, then
+/// revalidates in the background each time the page opens.
 pub fn refresh_server_hint(s: &mut crate::State) {
-    s.settings.skip_hint = None;
-    let Some(session) = s.session.clone() else { return };
-    let key = crate::settings::hint_key(&session);
-    if let Some(c) = s.settings.hints.get(&key) && c.skip_checked {
-        s.settings.skip_hint = c.skip_missing;
-        return;
-    }
-    let Some(h) = s.handle.clone().filter(|_| !s.sync) else {
-        let missing = detect_server_missing(&session);
-        let entry = s.settings.hints.entry(key).or_default();
-        entry.skip_checked = true;
-        entry.skip_missing = missing;
-        s.settings.skip_hint = missing;
-        return;
-    };
-    let generation = s.generation;
-    crate::task::spawn("skip-check", move || {
-        let missing = detect_server_missing(&session);
-        let _ = h.update(move |s, tx| {
-            if s.generation == generation {
-                let entry = s.settings.hints.entry(key).or_default();
-                entry.skip_checked = true;
-                entry.skip_missing = missing;
-                tx.instant();
-                s.settings.skip_hint = missing;
-            }
-        });
-    });
+    let Some(session) = s.session.clone() else { s.settings.skip_hint = None; return; };
+    crate::settings::refresh_bool_hint(s, crate::settings::BoolHint::Skip, "skip-check", session,
+        |session| detect_server_missing(session));
 }
 
 /// What kind of segment the server marked.

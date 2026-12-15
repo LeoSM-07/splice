@@ -23,7 +23,7 @@ use crate::view::{SMALL, Ui};
 use crate::State;
 use rune::time::Instant;
 use rune::tok::TextStyle;
-use rune::{Color, Cursor, El, Link, Span, Tx, col, el, rich, row, text};
+use rune::{Color, Cursor, El, GrowthSpec, Link, Span, Transition, Tx, col, el, rich, row, text};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -31,7 +31,7 @@ use std::collections::{HashMap, HashSet};
 const ROW: TextStyle = TextStyle::new(13.0, 400.0);
 const ACTION: TextStyle = TextStyle::new(13.0, 500.0);
 const GROUP: TextStyle = TextStyle::new(11.0, 600.0);
-const BIG: TextStyle = TextStyle::new(24.0, 600.0).tracking(-0.02);
+const BIG: TextStyle = TextStyle::new(24.0, 400.0).tracking(-0.02);
 const TINY: TextStyle = TextStyle::new(10.5, 400.0);
 fn accent() -> Color { Color::srgb(0x4392f7) }
 
@@ -416,8 +416,6 @@ struct RawData {
     metas: HashMap<String, MediaMeta>,
     plugin_events: Vec<RawEvent>,
     plugin_used: bool,
-    /// `Some(true)` when `/Plugins` was readable and Playback Reporting is not installed.
-    plugin_missing: Option<bool>,
     /// Admin-only core playback start/stop entries from `/System/ActivityLog/Entries`.
     activity_events: Vec<RawEvent>,
     local: Vec<PlayRecord>,
@@ -545,35 +543,23 @@ pub fn labs_hint_widget(ui: &Ui) -> El {
 }
 
 /// Asks the server whether Playback Reporting is missing and caches the answer per account.
+/// Renders the persisted answer immediately (no warning before the first-ever check), then
+/// revalidates in the background each time the page or Labs row opens.
 pub fn refresh_server_hint(s: &mut crate::State) {
-    s.settings.reporting_hint = None;
-    let Some(session) = s.session.clone() else { return };
-    let key = crate::settings::hint_key(&session);
-    if let Some(c) = s.settings.hints.get(&key) && c.reporting_checked {
-        s.settings.reporting_hint = c.reporting_missing;
-        return;
-    }
-    let Some(h) = s.handle.clone().filter(|_| !s.sync) else {
-        let missing = detect_server_missing(&session);
-        let entry = s.settings.hints.entry(key).or_default();
-        entry.reporting_checked = true;
-        entry.reporting_missing = missing;
-        s.settings.reporting_hint = missing;
-        return;
-    };
-    let generation = s.generation;
-    crate::task::spawn("reporting-check", move || {
-        let missing = detect_server_missing(&session);
-        let _ = h.update(move |s, tx| {
-            if s.generation == generation {
-                let entry = s.settings.hints.entry(key).or_default();
-                entry.reporting_checked = true;
-                entry.reporting_missing = missing;
-                tx.instant();
-                s.settings.reporting_hint = missing;
-            }
-        });
-    });
+    if !enabled(s) { s.settings.reporting_hint = None; return; }
+    let Some(session) = s.session.clone() else { s.settings.reporting_hint = None; return; };
+    crate::settings::refresh_bool_hint(s, crate::settings::BoolHint::Reporting, "reporting-check", session,
+        |session| detect_server_missing(session));
+}
+
+/// A background revalidation changed the Playback Reporting answer. If Watch stats is open,
+/// reload its data on the new source: installing the plugin switches from estimated history to
+/// the plugin's exact events (and removes the warning); losing it switches back.
+pub fn on_reporting_changed(s: &mut crate::State, old: Option<bool>, new: Option<bool>) {
+    if old == new || !enabled(s) { return; }
+    if s.screen != crate::Screen::Settings || s.settings.section != crate::settings::Section::WatchStats { return; }
+    let source_changed = old == Some(false) || new == Some(false);
+    if source_changed { refresh(s); }
 }
 
 /// Paired `VideoPlayback` / `VideoPlaybackStopped` entries from Jellyfin's activity log, for an
@@ -629,7 +615,7 @@ fn activity_events(session: &Session) -> Result<Vec<RawEvent>, String> {
     Ok(out)
 }
 
-fn fetch_data(session: &Session, offline: bool) -> Result<RawData, String> {
+fn fetch_data(session: &Session, offline: bool, plugin_missing: Option<bool>) -> Result<RawData, String> {
     let local = load_records(&session.server, &session.user_id);
     if offline {
         return Ok(RawData { local, offline: true, ..Default::default() });
@@ -650,8 +636,7 @@ fn fetch_data(session: &Session, offline: bool) -> Result<RawData, String> {
         Err(e) => raw.history_error = Some(e),
     }
 
-    let has_plugin = api::get(session, "/Plugins").ok().and_then(|v| plugins_have_reporting(&v));
-    raw.plugin_missing = has_plugin.map(|has| !has);
+    let has_plugin = plugin_missing.map(|missing| !missing);
     if has_plugin == Some(true) {
         match plugin_events(session) {
             Ok(evs) => {
@@ -1064,6 +1049,7 @@ impl WatchUi {
 pub fn on_open(s: &mut State) {
     if !enabled(s) { return; }
     s.watch_stats.cleared = false;
+    refresh_server_hint(s);
     refresh(s);
 }
 
@@ -1075,12 +1061,13 @@ pub fn refresh(s: &mut State) {
     let Some(session) = s.session.clone() else { return };
     let key = format!("{}|{}", session.server, session.user_id);
     let offline = s.offline;
+    let plugin_missing = s.settings.reporting_hint;
     let seq = s.watch_stats.seq.wrapping_add(1);
     s.watch_stats.seq = seq;
     s.watch_stats.key = key.clone();
     s.watch_stats.load = LoadState::Loading;
     let work = session.clone();
-    s.run(move || fetch_data(&work, offline), move |s, r| {
+    s.run(move || fetch_data(&work, offline, plugin_missing), move |s, r| {
         if s.watch_stats.seq != seq || s.watch_stats.key != key || !enabled(s) { return; }
         s.watch_stats.load = match r {
             Ok(data) => LoadState::Ready(Box::new(data)),
@@ -1125,7 +1112,7 @@ fn card(ui: &Ui, children: Vec<El>) -> El {
 }
 
 fn section(ui: &Ui, title: &str, body: El) -> El {
-    col().w_full().gap(8.0)
+    col().key(format!("stats/section/{title}")).w_full().gap(8.0)
         .child(text(title.to_owned()).key(format!("stats/heading/{title}")).font(GROUP).color(ui.t.text_secondary).px(2.0))
         .child(body)
 }
@@ -1275,6 +1262,7 @@ fn binge_card(s: &State, ui: &Ui, st: &Stats) -> El {
 fn loading_card(ui: &Ui) -> El {
     card(ui, vec![row().key("stats/loading").w_full().px(18.0).py(18.0)
         .child(text("Loading watch history…").font(SMALL).color(ui.t.text_secondary))])
+        .key("stats/loading-card").transition(Transition::opacity().springs(crate::view::springs()))
 }
 
 fn error_card(s: &State, ui: &Ui, error: &str) -> El {
@@ -1289,23 +1277,23 @@ fn error_card(s: &State, ui: &Ui, error: &str) -> El {
                 .child(text("Couldn't load watch history").font(ROW).color(t.text))
                 .child(text(error.to_owned()).font(SMALL).color(t.text_secondary).wrap()))
             .child(retry),
-    ])
+    ]).key("stats/error-card").transition(Transition::opacity().springs(crate::view::springs()))
 }
 
 pub fn page(s: &State, ui: &Ui) -> El {
     if !enabled(s) { return el(); }
     let t = &ui.t;
-    let show_hint = match &s.watch_stats.load {
-        LoadState::Ready(raw) => raw.plugin_missing == Some(true),
-        _ => s.settings.reporting_hint == Some(true),
-    };
-    let mut body = col().key("stats/page").w_full().gap(18.0);
+    let show_hint = s.settings.reporting_hint == Some(true);
+    // A growth stack owns every top-level block below the range picker. Each block has a stable
+    // key, so a warning or a stats section coming or going expands/collapses its own row and
+    // slides the rows below from where they were, instead of reusing a neighbour's rect.
+    let mut body = col().key("stats/page").w_full().gap(18.0).growth(GrowthSpec::default());
     if show_hint {
         body = body.child(card(ui, vec![
             row().key("stats/reporting-hint").w_full().px(18.0).py(14.0).items_center()
                 .child(col().w_full().grow(1.0).shrink().min_w(0.0)
                     .child(reporting_hint_widget(ui, ui.k.c.warning.fg))),
-        ]));
+        ]).key("stats/hint").transition(Transition::opacity().springs(crate::view::springs())));
     }
     body = body.child(range_bar(s, ui));
     match &s.watch_stats.load {
@@ -1430,6 +1418,6 @@ pub fn seed_demo(s: &mut State) {
     s.watch_stats.cleared = false;
     s.settings.reporting_hint = Some(true);
     s.watch_stats.load = LoadState::Ready(Box::new(RawData {
-        metas, plugin_used: false, plugin_missing: Some(true), local, ..Default::default()
+        metas, plugin_used: false, local, ..Default::default()
     }));
 }
