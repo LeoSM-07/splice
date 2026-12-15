@@ -559,7 +559,8 @@ fn toggle_row(
     title: &str, detail: &str, on: bool,
     toggle: impl Fn(&mut State, bool) + 'static,
 ) -> El {
-    let control = switch::switch(ui, toggle_key, on, title, toggle);
+    let mut control = switch::switch(ui, toggle_key, on, title, toggle);
+    if !detail.is_empty() { control = control.description(detail.to_owned()); }
     setting_row(ui, key, title, detail, Some(control))
 }
 
