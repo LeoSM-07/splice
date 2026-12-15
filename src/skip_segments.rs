@@ -20,9 +20,10 @@ pub const COUNTDOWN: f64 = 10.0;
 /// chrome (it returns when the pointer wakes the controls or the video pauses).
 pub const FADE: Duration = Duration::from_secs(5);
 
-/// Whether the Skip segments lab is on (Settings > Labs, or `SPLICE_LABS=skip-segments`/`all`).
-pub fn enabled(s: &crate::State) -> bool {
-    crate::labs::enabled(s, crate::labs::Lab::SkipSegments)
+/// Whether intro/recap/credits segments are active on this edition. The feature is a normal
+/// Playback setting now: on for desktop and web, off on iOS (which has no skip UI).
+pub fn enabled(_s: &crate::State) -> bool {
+    !cfg!(target_os = "ios")
 }
 
 /// Shown when no media segment provider or segments are detected, so the person knows how to
@@ -77,7 +78,7 @@ pub fn refresh_server_hint(s: &mut crate::State) {
         s.settings.skip_hint = c.skip_missing;
         return;
     }
-    let Some(h) = s.handle.clone() else {
+    let Some(h) = s.handle.clone().filter(|_| !s.sync) else {
         let missing = detect_server_missing(&session);
         let entry = s.settings.hints.entry(key).or_default();
         entry.skip_checked = true;

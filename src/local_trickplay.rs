@@ -1,6 +1,6 @@
 //! Locally generated scrub previews for downloaded videos.
 //!
-//! When the Trickplay lab is on and the player is using a downloaded file, a background thread
+//! When scrub previews are enabled in Settings and the player is using a downloaded file, a background thread
 //! drives a second, headless libmpv (`vo=null`, no audio) over the file: keyframe seek every 10 s,
 //! `screenshot-raw`, scale to 320 px wide with mpv's `vf`, and save one small PNG per thumbnail
 //! under `<support>/trickplay/<item>/<n>.png`. `index.json` records the source file's size, mtime,
@@ -150,7 +150,7 @@ pub fn cached_set(item: &str, path: &Path) -> Option<TrickplaySet> {
 /// Starts (or reuses) local trickplay for `item` playing from `path` at `start_secs`.
 /// Does nothing when the Trickplay lab is off.
 pub fn start(s: &mut State, instance: u64, item: &str, path: &Path, start_secs: f64) {
-    if !crate::labs::enabled(s, crate::labs::Lab::Trickplay) { return; }
+    if !crate::playback::prefs().show_scrub_previews() { return; }
     let Some(fp) = fingerprint(path) else { return };
     cancel_active();
     let existing = read_index(item).filter(|idx| idx.matches(fp));

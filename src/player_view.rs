@@ -528,7 +528,7 @@ fn seek_bar(s: &State, p: &Playing) -> El {
             pb::drag_seek(s, d.x, d.w, d.phase == Phase::Up, d.cancelled());
         });
     // Chapter marks.
-    if crate::labs::enabled(s, crate::labs::Lab::Trickplay) {
+    if crate::trickplay::chapters_enabled(s) {
         for x in crate::trickplay::chapter_marks(p) {
             bar = bar.child(el().absolute_frac(x, 0.5).w(2.0).h(thick).offset(-1.0, -thick / 2.0).fill(black(0.55)).inert());
         }
@@ -708,9 +708,9 @@ fn settings_menu(s: &mut State, tx: &mut Tx) {
     let speed = SPEEDS.iter().map(|v| item(format!("speed:{v}"), format!("{}×", trim(*v)), (v - p.snap.speed).abs() < 0.01)).collect();
     let mut audio: Vec<popover::Item> = p.snap.tracks.iter().filter(|t| t.kind == "audio")
         .map(|t| item(format!("aid:{}", t.id), t.label(), t.selected)).collect();
-    // Labs: dialogue boost and night mode, as a separated section beneath the audio tracks.
-    // Absent entirely while the lab is off (or the platform can't apply them).
-    if crate::labs::enabled(s, crate::labs::Lab::AudioModes) && pb::audio_modes_supported() {
+    // Audio modes: dialogue boost and night mode, as a separated section beneath the audio
+    // tracks. Absent on platforms that can't apply them.
+    if pb::audio_modes_supported() {
         audio.push(item("dialogue:1".into(), "Dialogue Boost".into(), prefs.dialogue_boost).group(1));
         audio.push(item("night:1".into(), "Night Mode".into(), prefs.night_mode).group(1));
     }

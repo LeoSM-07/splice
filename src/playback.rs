@@ -151,8 +151,19 @@ pub struct Prefs {
     /// Labs (skip segments): jump over intros / recaps on their own.
     pub auto_skip_intro: bool,
     pub auto_skip_recap: bool,
-    /// Labs: play the next episode when an episode's credits segment starts (after a countdown).
+    /// Play the next episode when an episode's credits segment starts (after a countdown).
     pub play_next_on_credits: bool,
+    /// Show trickplay thumbnails while scrubbing. `None` until saved, then falls back to the old
+    /// trickplay lab flag so an enabled lab carries over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scrub_previews: Option<bool>,
+    /// Show chapter marks on the timeline and the chapters list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chapter_marks: Option<bool>,
+    /// Remember audio, subtitle and speed choices per show. `None` falls back to the old
+    /// series-choices lab flag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remember_choices: Option<bool>,
     /// Playback volume (0–100), global across player sessions and restarts.
     pub volume: f64,
     /// Muted state, global across player sessions and restarts.
@@ -165,8 +176,32 @@ impl Default for Prefs {
             skip_back: 10, skip_forward: 30, sub_scale: 1.0, sub_pos: 100, quality: 0,
             dialogue_boost: false, night_mode: false,
             auto_skip_intro: false, auto_skip_recap: false, play_next_on_credits: true,
+            scrub_previews: None, chapter_marks: None, remember_choices: None,
             volume: 100.0, muted: false,
         }
+    }
+}
+
+impl Prefs {
+    pub fn show_scrub_previews(&self) -> bool { self.scrub_previews.unwrap_or(false) }
+    pub fn show_chapter_marks(&self) -> bool { self.chapter_marks.unwrap_or(false) }
+    pub fn remember_choices(&self) -> bool { self.remember_choices.unwrap_or(false) }
+    /// Whether any skip-segments behaviour is switched on (the server setup warning follows this).
+    pub fn skip_active(&self) -> bool {
+        self.auto_skip_intro || self.auto_skip_recap || self.play_next_on_credits
+    }
+}
+
+/// Fills preference fields that never had a saved value from the old Lab flags, so users who had
+/// a lab enabled keep it enabled after promotion.
+fn resolve_legacy(p: &mut Prefs) {
+    if p.scrub_previews.is_none() || p.chapter_marks.is_none() {
+        let on = crate::labs::legacy_on("trickplay");
+        if p.scrub_previews.is_none() { p.scrub_previews = Some(on); }
+        if p.chapter_marks.is_none() { p.chapter_marks = Some(on); }
+    }
+    if p.remember_choices.is_none() {
+        p.remember_choices = Some(crate::labs::legacy_on("series-choices"));
     }
 }
 
@@ -208,7 +243,8 @@ fn prefs_path() -> std::path::PathBuf { api::support_dir().join("player.json") }
 
 pub fn prefs() -> Prefs {
     *PREFS.get_or_init(|| {
-        let p = std::fs::read(prefs_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let mut p = std::fs::read(prefs_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        resolve_legacy(&mut p);
         std::sync::Mutex::new(p)
     }).lock().unwrap()
 }
@@ -220,8 +256,7 @@ pub fn set_prefs(s: &mut State, f: impl FnOnce(&mut Prefs)) {
         f(&mut g);
         *g
     };
-    let lab = crate::labs::enabled(s, crate::labs::Lab::AudioModes);
-    with(s, |pl| { apply_sub_prefs(pl, &p); apply_audio_modes(pl, &p, lab); });
+    with(s, |pl| { apply_sub_prefs(pl, &p); apply_audio_modes(pl, &p); });
     crate::now_playing::sync(s);
     save_prefs(&p);
 }
@@ -257,11 +292,11 @@ fn apply_sub_prefs(p: &Playing, prefs: &Prefs) {
     }
 }
 
-/// Rebuilds the mpv `af` chain from the Labs gate, the saved toggles and the source's channel
-/// layout; the `af` property changes live, without restarting playback. When the lab is off the
-/// chain is empty, which clears any filters a running player had.
-fn apply_audio_modes(p: &mut Playing, prefs: &Prefs, lab: bool) {
-    let modes = if lab { Modes { dialogue: prefs.dialogue_boost, night: prefs.night_mode } } else { Modes::default() };
+/// Rebuilds the mpv `af` chain from the saved toggles and the source's channel layout; the `af`
+/// property changes live, without restarting playback. With both toggles off the chain is empty,
+/// which clears any filters a running player had.
+fn apply_audio_modes(p: &mut Playing, prefs: &Prefs) {
+    let modes = Modes { dialogue: prefs.dialogue_boost, night: prefs.night_mode };
     let target = if !modes.any() {
         String::new()
     } else {
@@ -285,7 +320,6 @@ pub fn audio_modes_supported() -> bool { true }
 
 /// Flips one Labs audio toggle, persists it and applies it to the current playback live.
 pub fn toggle_audio_mode(s: &mut State, mode: Mode) {
-    if !crate::labs::enabled(s, crate::labs::Lab::AudioModes) { return; }
     let p = prefs();
     let on = match mode { Mode::Dialogue => !p.dialogue_boost, Mode::Night => !p.night_mode };
     set_prefs(s, |p| match mode { Mode::Dialogue => p.dialogue_boost = on, Mode::Night => p.night_mode = on });
@@ -336,8 +370,8 @@ fn start(
     let lab = seg::enabled(s);
     let seeded = seed.is_some();
     let skip = seed.map(seg::Skip::seeded).unwrap_or_default();
-    let choices = crate::labs::enabled(s, crate::labs::Lab::SeriesChoices);
-    let prefs = crate::series_prefs::Session::new(choices, &session, &item_id);
+    let choices = prefs().remember_choices();
+    let prefs = crate::series_prefs::Session::new(choices, &session, &item_id, &title);
     s.playing = Some(Playing {
         instance, item_id: item_id.clone(), title, subtitle, resume, surface, player: None, pb: None,
         snap: Snapshot { paused: false, speed: 1.0, volume: gp.volume, muted: gp.muted, ..Default::default() },
@@ -643,7 +677,6 @@ fn begin(s: &mut State, instance: u64, r: Result<Playback, String>, sub_files: V
     let Some(h) = s.handle.clone() else { return };
     // Couldn't reach the server for the stream: notice the outage behind the player too.
     if matches!(&r, Err(e) if api::unreachable(e)) { crate::downloads::set_offline(s, true); }
-    let lab = crate::labs::enabled(s, crate::labs::Lab::AudioModes);
     let Some(p) = s.playing.as_mut().filter(|p| p.instance == instance) else { return };
     match r {
         Err(e) => p.error = Some(e),
@@ -676,7 +709,7 @@ fn begin(s: &mut State, instance: u64, r: Result<Playback, String>, sub_files: V
                     p.pb = Some(pb);
                     let prefs = prefs();
                     apply_sub_prefs(p, &prefs);
-                    apply_audio_modes(p, &prefs, lab);
+                    apply_audio_modes(p, &prefs);
                     apply_show_prefs(p);
                 }
                 Err(e) => p.error = Some(e),
@@ -696,7 +729,7 @@ fn hover_secs(p: &Playing) -> Option<f64> {
 }
 
 fn local_trickplay_set(s: &mut State, instance: u64, item: &str, set: crate::trickplay::TrickplaySet) -> bool {
-    if !crate::labs::enabled(s, crate::labs::Lab::Trickplay) { return false; }
+    if !prefs().show_scrub_previews() { return false; }
     let Some(p) = s.playing.as_mut().filter(|p| p.instance == instance && p.item_id == item && p.local()) else {
         return false;
     };
@@ -719,7 +752,7 @@ pub(crate) fn local_trickplay_meta_ui(s: &mut State, tx: &mut Tx, instance: u64,
 
 /// A frame was written: if the pointer is over that frame (or the next prefetch), refresh it.
 pub(crate) fn local_trickplay_frame_ui(s: &mut State, tx: &mut Tx, instance: u64, item: &str, frame: u32) {
-    if !crate::labs::enabled(s, crate::labs::Lab::Trickplay) { return; }
+    if !prefs().show_scrub_previews() { return; }
     let Some(p) = s.playing.as_ref().filter(|p| p.instance == instance && p.item_id == item && p.local()) else { return };
     let Some(secs) = hover_secs(p) else { return };
     let Some(tp) = p.meta.as_ref().and_then(|m| m.trickplay.as_ref()).and_then(|set| set.best(crate::scale())) else { return };
@@ -746,7 +779,9 @@ fn load_segments(s: &mut State, instance: u64, item_id: String) {
 /// Fetches the item's favourite flag, chapters and trickplay, then the series' episodes.
 fn load_meta(s: &mut State, instance: u64, item_id: String, lab: bool, local_path: Option<std::path::PathBuf>) {
     let (Some(session), Some(h)) = (s.session.clone(), s.handle.clone()) else { return };
-    let extras = crate::labs::enabled(s, crate::labs::Lab::Trickplay);
+    let p = prefs();
+    let show_previews = p.show_scrub_previews();
+    let extras = show_previews || p.show_chapter_marks();
     std::thread::spawn(move || {
         let meta = match papi::meta_with(&session, &item_id, extras) {
             Ok(m) => m,
@@ -759,9 +794,10 @@ fn load_meta(s: &mut State, instance: u64, item_id: String, lab: bool, local_pat
             let Some(p) = s.playing.as_mut().filter(|p| p.instance == instance) else { return };
             p.favorite = meta.favorite;
             p.meta = Some(meta);
-            // A downloaded file always uses its local thumbnails, never the server's sheets.
-            if extras && local_path.is_some() {
-                let local = local_path.as_ref().and_then(|path| crate::local_trickplay::cached_set(&meta_item, path));
+            // A downloaded file uses its local thumbnails, never the server's sheets; the local
+            // generator and cache stay behind the scrub previews setting.
+            if show_previews && let Some(path) = local_path.as_ref() {
+                let local = crate::local_trickplay::cached_set(&meta_item, path);
                 if let Some(m) = &mut p.meta { m.trickplay = local; }
             }
             p.prefs.resolve(meta_series);
@@ -884,7 +920,6 @@ pub fn drag_seek(s: &mut State, x: f32, w: f32, up: bool, cancelled: bool) {
 }
 
 fn on_event(s: &mut State, instance: u64, ev: Event, tx: &mut Tx) {
-    let lab = crate::labs::enabled(s, crate::labs::Lab::AudioModes);
     let Some(p) = s.playing.as_mut().filter(|p| p.instance == instance) else { return };
     match ev {
         Event::Changed(snap) => {
@@ -893,7 +928,7 @@ fn on_event(s: &mut State, instance: u64, ev: Event, tx: &mut Tx) {
             }
             p.snap = snap;
             maybe_apply_subtitles(p);
-            apply_audio_modes(p, &prefs(), lab);
+            apply_audio_modes(p, &prefs());
             apply_show_prefs(p);
             let what = if !p.started && p.snap.loaded {
                 p.started = true;
@@ -911,7 +946,7 @@ fn on_event(s: &mut State, instance: u64, ev: Event, tx: &mut Tx) {
         Event::Seeked(snap) => {
             p.snap = snap;
             maybe_apply_subtitles(p);
-            apply_audio_modes(p, &prefs(), lab);
+            apply_audio_modes(p, &prefs());
             if p.started { report(s, "Playing/Progress", Some("timeupdate")); }
             skip_observe(s);
         }
@@ -1475,7 +1510,6 @@ fn sample_playback_info(p: &Playing) -> PlaybackStats {
 /// live transcode session only while its card is open.
 pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
     crate::now_playing::tick(s, tx);
-    let audio_lab = crate::labs::enabled(s, crate::labs::Lab::AudioModes);
     let sleep_lab = crate::labs::enabled(s, crate::labs::Lab::SleepTimer);
     let lab = seg::enabled(s);
     let now = Instant::now();
@@ -1497,7 +1531,7 @@ pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
                 tx.wake_after_key(CLICK_WAKE, at.saturating_duration_since(now));
             }
         }
-        apply_audio_modes(p, &prefs(), audio_lab);
+        apply_audio_modes(p, &prefs());
         let (speed_left, speed_retired) = pstate::tick_notice(&mut p.speed_notice, pstate::SPEED_NOTICE, now);
         if speed_retired { changed = true; } else if let Some(d) = speed_left { tx.wake_after_key(SPEED_WAKE, d); }
         let (sub_left, sub_retired) = pstate::tick_notice(&mut p.sub_notice, pstate::SUB_NOTICE, now);

@@ -2642,6 +2642,36 @@ fn run_desktop() {
                 scene_session(s);
                 settings::open_at(s, settings::Section::Labs);
             }),
+            ("settings-profile", |s| {
+                scene_session(s);
+                settings::open_at(s, settings::Section::Profile);
+            }),
+            ("settings-playback", |s| {
+                scene_session(s);
+                settings::open_at(s, settings::Section::Playback);
+                settings::seed_playback_demo(s);
+            }),
+            ("settings-playback-warnings", |s| {
+                scene_session(s);
+                settings::open_at(s, settings::Section::Playback);
+                settings::seed_playback_warnings(s);
+            }),
+            ("settings-subtitles", |s| {
+                scene_session(s);
+                settings::open_at(s, settings::Section::SubtitlesAudio);
+            }),
+            ("settings-downloads", |s| {
+                scene_session(s);
+                settings::open_at(s, settings::Section::Downloads);
+            }),
+            ("settings-storage", |s| {
+                scene_session(s);
+                settings::open_at(s, settings::Section::Storage);
+            }),
+            ("settings-updates", |s| {
+                scene_session(s);
+                settings::open_at(s, settings::Section::Updates);
+            }),
             ("settings-notices", |s| {
                 scene_session(s);
                 settings::open_at(s, settings::Section::About);
