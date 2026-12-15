@@ -149,6 +149,10 @@ pub struct Prefs {
     pub auto_skip_recap: bool,
     /// Labs: play the next episode when an episode's credits segment starts (after a countdown).
     pub play_next_on_credits: bool,
+    /// Playback volume (0–100), global across player sessions and restarts.
+    pub volume: f64,
+    /// Muted state, global across player sessions and restarts.
+    pub muted: bool,
 }
 
 impl Default for Prefs {
@@ -157,6 +161,7 @@ impl Default for Prefs {
             skip_back: 10, skip_forward: 30, sub_scale: 1.0, sub_pos: 100, quality: 0,
             dialogue_boost: false, night_mode: false,
             auto_skip_intro: false, auto_skip_recap: false, play_next_on_credits: true,
+            volume: 100.0, muted: false,
         }
     }
 }
@@ -214,10 +219,30 @@ pub fn set_prefs(s: &mut State, f: impl FnOnce(&mut Prefs)) {
     let lab = crate::labs::enabled(s, crate::labs::Lab::AudioModes);
     with(s, |pl| { apply_sub_prefs(pl, &p); apply_audio_modes(pl, &p, lab); });
     crate::now_playing::sync(s);
+    save_prefs(&p);
+}
+
+fn save_prefs(p: &Prefs) {
+    let p = *p;
+    std::thread::spawn(move || write_prefs(&p));
+}
+
+fn write_prefs(p: &Prefs) {
+    let path = prefs_path();
+    let _ = std::fs::create_dir_all(path.parent().unwrap());
+    let _ = std::fs::write(path, serde_json::to_vec_pretty(p).unwrap_or_default());
+}
+
+/// Coalesces rapid volume / mute changes (held arrow keys) into one write of the latest prefs.
+static VOLUME_SAVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn save_prefs_soon() {
+    let generation = VOLUME_SAVE.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
     std::thread::spawn(move || {
-        let path = prefs_path();
-        let _ = std::fs::create_dir_all(path.parent().unwrap());
-        let _ = std::fs::write(path, serde_json::to_vec_pretty(&p).unwrap_or_default());
+        std::thread::sleep(Duration::from_millis(200));
+        if VOLUME_SAVE.load(std::sync::atomic::Ordering::SeqCst) == generation {
+            write_prefs(&prefs());
+        }
     });
 }
 
@@ -293,7 +318,8 @@ fn start(
     let Some(session) = s.session.clone() else { return };
     let local = crate::downloads::local(s, &item_id);
     let resume = crate::downloads::resume_for(s, &item_id).unwrap_or(resume);
-    let cap = quality(prefs().quality);
+    let gp = prefs();
+    let cap = quality(gp.quality);
     let surface = NativeSurface::new();
     if let Some(w) = &s.waker { surface.set_waker(w.clone()); }
     let instance = INSTANCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -304,7 +330,7 @@ fn start(
     let prefs = crate::series_prefs::Session::new(choices, &session, &item_id, &title);
     s.playing = Some(Playing {
         instance, item_id: item_id.clone(), title, subtitle, resume, surface, player: None, pb: None,
-        snap: Snapshot { paused: false, speed: 1.0, volume: 100.0, ..Default::default() },
+        snap: Snapshot { paused: false, speed: 1.0, volume: gp.volume, muted: gp.muted, ..Default::default() },
         error: None, scrub: None, vol_scrub: None, active: Instant::now(), full_screen: false,
         meta: None, favorite: false, queue: Vec::new(), queue_open: false, chapters_open: false, hover: None, drag: None,
         speed_notice: None, sub_notice: None, mode_notice: None,
@@ -617,12 +643,15 @@ fn begin(s: &mut State, instance: u64, r: Result<Playback, String>, sub_files: V
     match r {
         Err(e) => p.error = Some(e),
         Ok(pb) => {
+            let gp = prefs();
             let opts = mpv::Options {
                 url: pb.url.clone(),
                 start: p.resume,
                 title: p.title.clone(),
                 silent: api::env_os("SPLICE_TEST_SILENT").is_some(),
                 sub_files,
+                volume: gp.volume,
+                muted: gp.muted,
             };
             let started = mpv::Player::start(opts, p.surface.clone(), move |ev| {
                 h.update(move |s, tx| on_event(s, instance, ev, tx));
@@ -962,6 +991,8 @@ pub fn jump_chapter(s: &mut State, at: f64) {
     with(s, |p| p.chapters_open = false);
     seek_to(s, at);
 }
+/// Applies `v` (0–100) to the current playback only; does not change the saved preference.
+/// Transient adjustments such as the sleep-timer fade must use this.
 pub fn set_volume(s: &mut State, v: f64) {
     with(s, |p| {
         let v = v.clamp(0.0, 100.0);
@@ -969,7 +1000,27 @@ pub fn set_volume(s: &mut State, v: f64) {
         if let Some(m) = &p.player { m.set("volume", &format!("{v:.0}")); if v > 0.0 { m.set("mute", "no"); } }
     })
 }
-pub fn toggle_mute(s: &mut State) { with(s, |p| { p.snap.muted = !p.snap.muted; p.cmd(&["cycle", "mute"]) }) }
+/// A user-initiated volume change: applies it live and persists it globally.
+pub fn set_volume_user(s: &mut State, v: f64) {
+    let v = v.clamp(0.0, 100.0);
+    set_volume(s, v);
+    if s.playing.is_none() { return; }
+    prefs();
+    {
+        let mut g = PREFS.get().unwrap().lock().unwrap();
+        g.volume = v;
+        if v > 0.0 { g.muted = false; }
+    }
+    save_prefs_soon();
+}
+pub fn toggle_mute(s: &mut State) {
+    let muted = s.playing.as_ref().map(|p| !p.snap.muted);
+    with(s, |p| { p.snap.muted = !p.snap.muted; p.cmd(&["cycle", "mute"]) });
+    let Some(muted) = muted.filter(|_| s.playing.is_some()) else { return };
+    prefs();
+    PREFS.get().unwrap().lock().unwrap().muted = muted;
+    save_prefs_soon();
+}
 pub fn set_speed(s: &mut State, v: f64) {
     with(s, |p| {
         let v = (v * 100.0).round() / 100.0;
@@ -1390,8 +1441,8 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::PageDown if chapters => { crate::trickplay::step_chapter(s, true); }
         Key::Left => seek_by(s, -(prefs().skip_back as f64)),
         Key::Right => seek_by(s, prefs().skip_forward as f64),
-        Key::Up => set_volume(s, volume + 5.0),
-        Key::Down => set_volume(s, volume - 5.0),
+        Key::Up => set_volume_user(s, volume + 5.0),
+        Key::Down => set_volume_user(s, volume - 5.0),
         Key::Escape if s.playing.as_ref().is_some_and(|p| p.queue_open) => toggle_queue(s, tx),
         Key::Escape if s.playing.as_ref().is_some_and(|p| p.chapters_open) => toggle_chapters(s, tx),
         Key::Escape => {
