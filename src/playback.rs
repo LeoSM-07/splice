@@ -75,7 +75,7 @@ pub struct Playing {
     pub skip: seg::Skip,
     /// Remembered per-series/per-movie audio, subtitle and speed choices (Labs).
     pub prefs: crate::series_prefs::Session,
-    /// Sleep timer (Labs): countdown, fade and restored volume for this player session.
+    /// Sleep timer: countdown, fade and restored volume for this player session.
     pub sleep: crate::sleep_timer::Timer,
 }
 
@@ -164,6 +164,9 @@ pub struct Prefs {
     /// series-choices lab flag.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remember_choices: Option<bool>,
+    /// Show the Sleep Timer in the player's settings menu. On by default; off hides it and
+    /// cancels any running timer.
+    pub sleep_timer: bool,
     /// Playback volume (0–100), global across player sessions and restarts.
     pub volume: f64,
     /// Muted state, global across player sessions and restarts.
@@ -177,7 +180,7 @@ impl Default for Prefs {
             dialogue_boost: false, night_mode: false,
             auto_skip_intro: false, auto_skip_recap: false, play_next_on_credits: true,
             scrub_previews: None, chapter_marks: None, remember_choices: None,
-            volume: 100.0, muted: false,
+            sleep_timer: true, volume: 100.0, muted: false,
         }
     }
 }
@@ -257,6 +260,7 @@ pub fn set_prefs(s: &mut State, f: impl FnOnce(&mut Prefs)) {
         *g
     };
     with(s, |pl| { apply_sub_prefs(pl, &p); apply_audio_modes(pl, &p); });
+    if !p.sleep_timer { clear_sleep(s); }
     crate::now_playing::sync(s);
     save_prefs(&p);
 }
@@ -952,16 +956,17 @@ fn on_event(s: &mut State, instance: u64, ev: Event, tx: &mut Tx) {
         }
         Event::Ended { eof: true, .. } => {
             if p.snap.duration > 0.0 { p.snap.time = p.snap.duration; }
-            // Labs: the sleep timer's End of episode choice parks paused at the last frame instead
-            // of rolling on; one that already fired also blocks autoplay.
-            let sleep_end = p.sleep.choice == crate::sleep_timer::Choice::EndOfEpisode && !p.sleep.fired();
+            // The sleep timer's End of episode choice parks paused at the last frame instead of
+            // rolling on; one that already fired also blocks autoplay.
+            let sleep_on = prefs().sleep_timer;
+            let sleep_end = sleep_on && p.sleep.choice == crate::sleep_timer::Choice::EndOfEpisode && !p.sleep.fired();
             if sleep_end {
                 if let Some(v) = p.sleep.mark_fired() { set_player_volume(p, v); }
                 p.snap.paused = true;
                 crate::now_playing::sync(s);
                 return;
             }
-            if p.sleep.fired() {
+            if sleep_on && p.sleep.fired() {
                 p.snap.paused = true;
                 crate::now_playing::sync(s);
                 return;
@@ -1145,7 +1150,7 @@ fn set_player_volume(p: &mut Playing, v: f64) {
 /// Picks a sleep-timer duration (or Off) from the player's settings menu, starting or cancelling
 /// the countdown. The choice is per playback session and not persisted.
 pub fn set_sleep(s: &mut State, choice: crate::sleep_timer::Choice) {
-    if !crate::labs::enabled(s, crate::labs::Lab::SleepTimer) { return; }
+    if !prefs().sleep_timer { return; }
     let now = Instant::now();
     let Some(p) = s.playing.as_mut() else { return };
     p.active = now;
@@ -1153,7 +1158,7 @@ pub fn set_sleep(s: &mut State, choice: crate::sleep_timer::Choice) {
     if choice != crate::sleep_timer::Choice::Off { p.sleep.select(choice, now); }
 }
 
-/// Turns the sleep timer off (the Labs switch was turned off) and restores a fade's volume.
+/// Turns the sleep timer off (the Sleep timer setting was switched off) and restores a fade's volume.
 pub fn clear_sleep(s: &mut State) {
     let Some(p) = s.playing.as_mut() else { return };
     if let Some(v) = p.sleep.cancel() { set_player_volume(p, v); }
@@ -1172,7 +1177,7 @@ fn end_of_episode_remaining(p: &Playing) -> Option<f64> {
 
 fn sleep_end_of_episode_active(s: &State) -> bool {
     s.playing.as_ref().is_some_and(|p| {
-        crate::labs::enabled(s, crate::labs::Lab::SleepTimer)
+        prefs().sleep_timer
             && p.sleep.choice == crate::sleep_timer::Choice::EndOfEpisode && p.sleep.active()
     })
 }
@@ -1510,7 +1515,7 @@ fn sample_playback_info(p: &Playing) -> PlaybackStats {
 /// live transcode session only while its card is open.
 pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
     crate::now_playing::tick(s, tx);
-    let sleep_lab = crate::labs::enabled(s, crate::labs::Lab::SleepTimer);
+    let sleep_on = prefs().sleep_timer;
     let lab = seg::enabled(s);
     let now = Instant::now();
     let info_on = s.playback_info;
@@ -1558,7 +1563,7 @@ pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
             next = t.next;
             skip_wake = t.wake;
         }
-        if sleep_lab {
+        if sleep_on {
             let end_remaining = end_of_episode_remaining(p);
             let cur_volume = p.snap.volume;
             let step = p.sleep.tick(now, cur_volume, end_remaining);

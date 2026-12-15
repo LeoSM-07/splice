@@ -119,12 +119,12 @@ impl Section {
         match self {
             Section::Profile => "profile account avatar name user sign out current",
             Section::Accounts => "servers profiles users jellyfin connection address url rename remove add switch sign out account",
-            Section::Playback => "player video quality streaming bitrate skip back forward segments intros recaps credits auto-skip next episode trickplay scrub previews thumbnails chapters chapter marks",
+            Section::Playback => "player video quality streaming bitrate skip back forward segments intros recaps credits auto-skip next episode trickplay scrub previews thumbnails chapters chapter marks sleep timer",
             Section::SubtitlesAudio => "subtitles captions audio size position dialogue boost night mode audio modes per-show choices remember choices series show forget",
             Section::Downloads => "offline storage files folder finder location downloads",
             Section::Storage => "storage cache clear image api cached data",
             Section::Updates => "version build commit updates check release what's new",
-            Section::Labs => "experimental labs features flags smart downloads travel sleep timer",
+            Section::Labs => "experimental labs features flags smart downloads travel",
             Section::About => "version build commit credits licence license updates what's new trademark",
         }
     }
@@ -705,6 +705,9 @@ fn playback_section(s: &State, ui: &Ui) -> El {
             "How far the left arrow key and skip button jump back.", Some(back_select)),
         setting_row(ui, "settings/playback/skip-forward", "Skip forward",
             "How far the right arrow key and skip button jump ahead.", Some(fwd_select)),
+        toggle_row(ui, "settings/playback/sleep-timer", "settings/playback/toggle/sleep-timer",
+            "Sleep timer", "Show a sleep timer in the player menu to pause playback after a set time.",
+            prefs.sleep_timer, |s, on| crate::playback::set_prefs(s, |p| p.sleep_timer = on)),
     ], None);
 
     let skip_rows = vec![
