@@ -87,10 +87,11 @@ pub(crate) fn theme(dark: bool) -> Theme {
     } else {
         (Color::srgb(0xebebeb), Color::srgb(0xf5f5f5))
     };
-    // The tokens below are authored for sRGB-space blending (as browsers and the headless
-    // scenes composite them). The HDR/wide-color window blends in linear light, which would
-    // otherwise turn a 5% white hairline into a bright ~#444 stroke; re-solve each translucent
-    // token over the surface it normally sits on so the UI looks the same in both spaces.
+    // The tokens below are authored for sRGB-space blending, as browsers, the headless scenes
+    // and Splice's `WideColorBlend::Srgb` window composite them. Re-solve each translucent token
+    // over the surface it normally sits on so it still matches if the wide-color surface falls
+    // back to linear-light blending (a driver exposing only ExtendedSrgbLinear, e.g. DX12):
+    // `for_blend` is a no-op whenever `theme::blends_srgb()` is true.
     let over_bg = |c: Color| rune::theme::for_blend(c, bg);
     let over_card = |c: Color| rune::theme::for_blend(c, card);
     Theme {

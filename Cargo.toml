@@ -71,6 +71,7 @@ web-sys = { version = "0.3.107", features = ["Window", "Request", "RequestInit",
 [patch."https://github.com/anomalyco/rune"]
 rune = { path = "third_party/rune/crates/rune" }
 rune-render = { path = "third_party/rune/crates/rune-render" }
+rune-media = { path = "third_party/rune/crates/rune-media" }
 
 # Cargo does not inherit [patch.crates-io] from dependencies; keep these on the same URL and rev as `rune`.
 [patch.crates-io]

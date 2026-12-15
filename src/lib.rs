@@ -2804,11 +2804,21 @@ fn run_desktop() {
     // of them through `Cx::chrome_insets`. `APPEARANCE` also pins the native appearance, so the
     // titlebar, traffic lights and native menus share the palette the view draws with.
     // Wide-color extended-range output (Rgba16Float + EDR layer on macOS) so HDR video reaches
-    // the display without tone-mapping to SDR; SDR UI colours are unchanged.
+    // the display without tone-mapping to SDR, composited in gamma-encoded extended sRGB like
+    // OpenCode's sRGB window (never linear light); see third_party/rune patches 0001 and 0002.
     // Tab always walks every control, including buttons, even when macOS "Keyboard navigation"
     // is off (AppKit's default); Option-Tab is also enabled in the view.
+    // Blend the wide-color surface in gamma-encoded extended sRGB rather than linear light,
+    // matching OpenCode's Rune desktop window (an 8-bit sRGB surface compositing in sRGB) and
+    // OpenCode's `menu-v2` / CoreText sRGB text. Linear-light blending made light-on-dark glyphs
+    // and thin light strokes heavier while washing out dark drop shadows.
+    // Text smoothing: OpenCode's default `TextRenderer::Default` draws CoreText without font
+    // smoothing on macOS (`FontSmoothing::Off`); elsewhere Rune's default. Rune's app default is
+    // `On` on macOS, whose outline dilation made Splice's text read bold and soft.
     let app = App::new(spec).color_scheme(APPEARANCE).titlebar(rune::Titlebar::new(view::BAR_H))
-        .wide_color(true).tab_visits_controls(true);
+        .wide_color(true).wide_color_blend(rune::WideColorBlend::Srgb)
+        .font_smoothing(if cfg!(target_os = "macos") { rune::FontSmoothing::Off } else { rune::FontSmoothing::default() })
+        .tab_visits_controls(true);
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
     let app = app.on_edr_headroom(|_, headroom, _| {
         crate::mpv::set_display_headroom(headroom);

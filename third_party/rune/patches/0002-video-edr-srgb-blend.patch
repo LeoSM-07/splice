@@ -1,0 +1,42 @@
+diff -ru a/third_party/rune/crates/rune-media/src/native_surface/pipeline/frame.rs b/third_party/rune/crates/rune-media/src/native_surface/pipeline/frame.rs
+--- a/third_party/rune/crates/rune-media/src/native_surface/pipeline/frame.rs	2026-12-15 10:57:42
++++ b/third_party/rune/crates/rune-media/src/native_surface/pipeline/frame.rs	2026-12-15 10:57:42
+@@ -272,7 +272,10 @@
+                 hdr: hdr::hdr_uniform(
+                     f.color.transfer,
+                     f.hdr_peak_nits,
+-                    if !self.srgb_blend && is_float_target(self.format) {
++                    // Floating-point targets keep the display's EDR headroom in both blend
++                    // modes: `video.wgsl` writes gamma-encoded HDR through the extended sRGB
++                    // transfer curve on `WideColorBlend::Srgb` surfaces, so > 1.0 stays EDR.
++                    if is_float_target(self.format) {
+                         self.edr_headroom
+                     } else {
+                         1.0
+diff -ru a/third_party/rune/crates/rune-media/src/native_surface/video.wgsl b/third_party/rune/crates/rune-media/src/native_surface/video.wgsl
+--- a/third_party/rune/crates/rune-media/src/native_surface/video.wgsl	2026-12-15 10:57:42
++++ b/third_party/rune/crates/rune-media/src/native_surface/video.wgsl	2026-12-15 10:57:42
+@@ -31,6 +31,14 @@
+     let v = clamp(x, vec3<f32>(0.0), vec3<f32>(1.0));
+     return select(1.055 * pow(max(v, vec3<f32>(0.0031308)), vec3<f32>(1.0 / 2.4)) - 0.055, v * 12.92, v <= vec3<f32>(0.0031308));
+ }
++// Sign-preserving IEC 61966-2-1 extended sRGB encode (rune_core::color::extended_srgb_encode):
++// no clamp, so EDR values above 1.0 (and out-of-sRGB negative channels) encode accurately on an
++// ExtendedSrgb wide-color target when blending in sRGB-encoded space.
++fn extended_srgb_encode(x: vec3<f32>) -> vec3<f32> {
++    let a = abs(x);
++    let enc = select(1.055 * pow(max(a, vec3<f32>(0.0031308)), vec3<f32>(1.0 / 2.4)) - 0.055, a * 12.92, a <= vec3<f32>(0.0031308));
++    return sign(x) * enc;
++}
+ // SMPTE ST 2084 (PQ) / ITU-R BT.2100 Table 4 constants.
+ const PQ_M1: f32 = 0.1593017578125;
+ const PQ_M2: f32 = 78.84375;
+@@ -158,7 +166,7 @@
+     }
+     lin = apply_gamut(lin, color_flags);
+     if mode == 2u || mode == 3u || mode == 5u || mode == 7u || mode == 9u {
+-        return srgb_encode(lin);
++        return extended_srgb_encode(lin);
+     }
+     return lin;
+ }
