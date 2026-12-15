@@ -106,11 +106,42 @@ fn click_bar(s: &mut State, tx: &mut Tx) {
 pub fn player(s: &State, p: &Playing, lead: f32, ui: &Ui) -> El {
     // A menu holding the subtitle or settings buttons keeps the bar up: its anchor must stay.
     let visible = p.controls_visible() || s.menu.is_some();
+    let upnext_on = crate::labs::enabled(s, crate::labs::Lab::UpNext);
+    let upnext = upnext_on && p.skip.up_next_active() && p.next().is_some();
+    // When the Up Next card is up, the video shrinks into the bottom-right corner and the card
+    // sits beside it in the remaining space. The layout spring on the player root animates the
+    // keyed video box between the full-size and corner frames.
+    let (video_w, video_h, card_w) = if upnext {
+        let stage_w = (ui.w - if p.queue_open { QUEUE_W } else { 0.0 }).max(0.0);
+        let avail = (stage_w - 48.0).max(0.0);
+        let vw = (avail * 0.40).clamp(200.0, 360.0).min((avail - 200.0).max(160.0));
+        let cw = (avail - vw).clamp(220.0, 420.0);
+        (vw, (vw * 9.0 / 16.0).round(), cw)
+    } else {
+        (0.0, 0.0, 0.0)
+    };
+    let mut video = el().key("player/video-box").w_full().h_full();
+    if upnext {
+        video = video.pin(None, None, Some(24.0), Some(118.0)).w(video_w).h(video_h)
+            .radius(10.0).clip_rounded(10.0).fill(black(1.0))
+            .border(1.0, white(0.22)).shadow(18.0, 36.0, black(0.55));
+    }
+    let video_label = if upnext { "Keep watching the episode" } else { "Play or pause the video" };
+    let video_tip = if upnext { "Return the video to full size and keep watching" } else { video_label };
+    let surface = el().key("player/video").role("button").label(video_label).help(video_tip)
+        .w_full().h_full().native_surface(&p.surface, SurfaceFit::Fit);
+    let surface = if upnext {
+        surface.on_press(|s: &mut State, tx: &mut Tx| {
+            tx.animated();
+            pb::keep_watching(s);
+            tx.focus_when_shown("player/play", false);
+        })
+    } else {
+        surface.on_press(click_video)
+    };
     let mut stage = el().key("player/stage").h_full().grow(1.0).min_w(0.0)
         .on_pointer_move(|s: &mut State, _| pb::poke(s))
-        .child(el().key("player/video").role("button").label("Play or pause the video")
-            .w_full().h_full().native_surface(&p.surface, SurfaceFit::Fit)
-            .on_press(click_video));
+        .child(video.child(surface));
     if !visible { stage = stage.cursor(Cursor::Hidden); }
 
     // Centre: errors, and loading/buffering.
@@ -123,11 +154,17 @@ pub fn player(s: &State, p: &Playing, lead: f32, ui: &Ui) -> El {
         stage = stage.child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().child(spinner()));
     }
     if visible { stage = stage.child(top_bar(p, lead)).child(bottom_bar(s, p)); }
-    // Labs: the Skip Intro / Recap / Credits button and the Next Episode countdown card.
-    if crate::skip_segments::enabled(s)
-        && let Some(card) = crate::skip_segments::overlay::build(s, &p.skip, p.next(), visible, ui)
-    {
-        stage = stage.child(card);
+    // Labs: the Skip Intro / Recap / Credits button and the Next Episode countdown card. With the
+    // Up Next lab on, the credits card replaces the old Next Episode card (the old behaviour
+    // stays exactly as it was when the lab is off).
+    if crate::skip_segments::enabled(s) {
+        if upnext {
+            if let Some(next) = p.next() {
+                stage = stage.child(crate::skip_segments::overlay::up_next_card(s, &p.skip, next, card_w, ui));
+            }
+        } else if let Some(card) = crate::skip_segments::overlay::build(s, &p.skip, p.next(), visible, ui) {
+            stage = stage.child(card);
+        }
     }
     // The speed, subtitles and audio-mode keys' pills stay up whatever the chrome is doing,
     // above the bars; several at once stack downward from the same corner.
@@ -161,7 +198,8 @@ pub fn player(s: &State, p: &Playing, lead: f32, ui: &Ui) -> El {
         // player opens, stays visible while focus is inside, and returns to the trigger on close.
         .on_mount(|s: &mut State, tx: &mut Tx| {
             let key = if s.playing.as_ref().is_some_and(|p| p.error.is_some()) { "player/error-back" } else { "player/play" };
-            tx.focus_when_shown(key, true);
+            let ring = tx.focus_visible();
+            tx.focus_when_shown(key, ring);
         })
         .on_focus_within_change(|s: &mut State, focused: bool, _: &mut Tx| {
             if let Some(p) = s.playing.as_mut() { p.keyboard_focus = focused; }

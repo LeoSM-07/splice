@@ -126,7 +126,7 @@ impl Section {
             Section::Downloads => "offline storage files folder finder location downloads",
             Section::Storage => "storage cache clear image api cached data",
             Section::Updates => "version build commit updates check release what's new",
-            Section::Labs => "experimental labs features flags smart downloads travel",
+            Section::Labs => "experimental labs features flags smart downloads travel skip recaps previews",
             Section::About => "version build commit credits licence license updates what's new trademark",
         }
     }
@@ -180,8 +180,8 @@ pub fn query_changed(s: &mut State) -> bool {
     if next == Section::Accounts { servers::refresh_reach(s); profiles::want_all_avatars(s); }
     if next == Section::Profile { profiles::want_avatars(s); }
     if next == Section::Playback { refresh_playback_hints(s); }
+    if next == Section::Labs { refresh_labs_hint(s); }
     if next == Section::SubtitlesAudio { refresh_saved_names(s); }
-    if next == Section::Labs { refresh_labs_hints(s); }
     true
 }
 
@@ -277,8 +277,8 @@ pub fn open_at(s: &mut State, section: Section) {
     match section {
         Section::Accounts => servers::refresh_reach(s),
         Section::Playback => refresh_playback_hints(s),
+        Section::Labs => refresh_labs_hint(s),
         Section::SubtitlesAudio => refresh_saved_names(s),
-        Section::Labs => refresh_labs_hints(s),
         _ => {}
     }
     if section == Section::Accounts { profiles::want_all_avatars(s); }
@@ -320,8 +320,15 @@ fn refresh_playback_hints(s: &mut State) {
     }
 }
 
-/// Asks about the Labs prerequisites (subtitle search) only while their lab is on.
-fn refresh_labs_hints(s: &mut State) {
+/// Asks the server about the Labs features that depend on it: the Skip recaps and previews
+/// segment-provider warning, and the Subtitle search provider/permission check.
+fn refresh_labs_hint(s: &mut State) {
+    #[cfg(not(target_os = "ios"))]
+    {
+        if labs::enabled(s, labs::Lab::SkipRecaps) {
+            crate::skip_segments::refresh_server_hint(s);
+        }
+    }
     if labs::enabled(s, labs::Lab::SubtitleSearch) {
         crate::subtitle_search::refresh_server_hint(s);
     } else {
@@ -370,8 +377,8 @@ fn select(s: &mut State, section: Section, tx: &mut Tx) {
     if section == Section::Accounts { servers::refresh_reach(s); profiles::want_all_avatars(s); }
     if section == Section::Profile { profiles::want_avatars(s); }
     if section == Section::Playback { refresh_playback_hints(s); }
+    if section == Section::Labs { refresh_labs_hint(s); }
     if section == Section::SubtitlesAudio { refresh_saved_names(s); }
-    if section == Section::Labs { refresh_labs_hints(s); }
     // A section is a different pane, not a variation of the last one: swap it in this frame,
     // with no layout spring and no shared node to morph through. The sidebar's selected fill
     // lands at once too.
@@ -831,7 +838,7 @@ fn skip_hint_widget(ui: &Ui, hint: &'static str, warning: Color) -> El {
     let start = hint.rfind(label).unwrap_or(hint.len());
     let span = Span::new(start, start + label.len()).color(ui.accent()).underline(ui.accent());
     rich(hint, vec![span]).font(SMALL).color(warning).wrap()
-        .focus_within_ring(1.5, 2.0, ui.accent())
+        .focus_visible_within_ring(1.5, 2.0, ui.accent())
         .link(Link::new(start..start + label.len(), url).href(url))
         .on_link(|_: &mut State, url: &str, tx: &mut Tx| { let _ = tx.open_url(url); })
 }
@@ -1076,11 +1083,21 @@ fn labs_section(s: &State, ui: &Ui) -> El {
             lab.title(), lab.description(), on,
             move |s: &mut State, on: bool| {
                 labs::set(s, lab, on);
+                if lab == labs::Lab::SkipRecaps {
+                    if on { crate::skip_segments::refresh_server_hint(s); }
+                    else if crate::playback::prefs().skip_active() { crate::skip_segments::refresh_server_hint(s); }
+                    else { s.settings.skip_hint = None; }
+                }
                 if lab == labs::Lab::SubtitleSearch {
                     if on { crate::subtitle_search::refresh_server_hint(s); }
                     else { s.settings.subtitle_hint = None; }
                 }
             }));
+        if lab == labs::Lab::SkipRecaps && on && s.settings.skip_hint == Some(true) {
+            let warning = ui.k.c.warning.fg;
+            rows.push(warning_row(ui, "labs/hint/skip-recaps",
+                skip_hint_widget(ui, crate::skip_segments::NO_RECAPS_HINT, warning)));
+        }
         if lab == labs::Lab::SubtitleSearch && on
             && let Some(hint) = s.settings.subtitle_hint.filter(|h| h.warns())
         {

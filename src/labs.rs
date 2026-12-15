@@ -14,29 +14,35 @@ use crate::State;
 const KEY: &str = "labs";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Lab { SmartDownloads, SubtitleSearch }
+pub enum Lab { UpNext, SmartDownloads, SkipRecaps, SubtitleSearch }
 
 impl Lab {
-    pub const ALL: [Lab; 2] = [Lab::SmartDownloads, Lab::SubtitleSearch];
+    pub const ALL: [Lab; 4] = [Lab::UpNext, Lab::SmartDownloads, Lab::SkipRecaps, Lab::SubtitleSearch];
 
     /// Stable persisted key.
     pub fn id(self) -> &'static str {
         match self {
+            Lab::UpNext => "up-next",
             Lab::SmartDownloads => "smart-downloads",
+            Lab::SkipRecaps => "skip-recaps-previews",
             Lab::SubtitleSearch => "subtitle-search",
         }
     }
 
     pub fn title(self) -> &'static str {
         match self {
+            Lab::UpNext => "Up Next card",
             Lab::SmartDownloads => "Smart downloads",
+            Lab::SkipRecaps => "Skip recaps and previews",
             Lab::SubtitleSearch => "Subtitle search",
         }
     }
 
     pub fn description(self) -> &'static str {
         match self {
+            Lab::UpNext => "When an episode reaches its credits, shrink the video into a corner and show an Up next card for the next episode.",
             Lab::SmartDownloads => "Keep the next few episodes of shows you're watching downloaded and remove watched ones. Includes a travel mode that fills a size you choose.",
+            Lab::SkipRecaps => "Skip “Previously on…” recaps after a three-second countdown and offer a Skip button for end-of-episode previews. Cancel once to stop auto-skipping recaps for that show.",
             Lab::SubtitleSearch => "Search online subtitle providers from the player and add a subtitle without leaving playback.",
         }
     }
@@ -45,16 +51,18 @@ impl Lab {
     #[allow(dead_code)]
     pub fn hint(self) -> Option<&'static str> {
         match self {
-            Lab::SmartDownloads | Lab::SubtitleSearch => None,
+            Lab::UpNext | Lab::SmartDownloads | Lab::SkipRecaps | Lab::SubtitleSearch => None,
         }
     }
 
     /// False where a lab can't work (platform); hidden in UI.
     pub fn available(self) -> bool {
         let native_desktop = !cfg!(any(target_arch = "wasm32", target_os = "ios"));
+        let has_web = cfg!(target_arch = "wasm32");
         match self {
+            Lab::UpNext => native_desktop || has_web,
             Lab::SmartDownloads => native_desktop,
-            Lab::SubtitleSearch => !cfg!(target_os = "ios"),
+            Lab::SkipRecaps | Lab::SubtitleSearch => !cfg!(target_os = "ios"),
         }
     }
 
