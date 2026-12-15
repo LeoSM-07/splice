@@ -474,7 +474,7 @@ fn subs_menu(s: &mut State, tx: &mut Tx) {
     crate::menu::open(s, menu, crate::menu::Action::Subs, tx);
 }
 
-/// Settings: quality, speed, audio track, skip lengths, subtitle size and position, as submenus.
+/// Settings: quality, speed, audio, subtitles (tracks and style), and other options, as submenus.
 fn settings_menu(s: &mut State, tx: &mut Tx) {
     let Some(p) = s.playing.as_ref() else { return };
     let prefs = pb::prefs();
@@ -488,46 +488,51 @@ fn settings_menu(s: &mut State, tx: &mut Tx) {
             .map(|q| item(format!("quality:{}", q.bits), q.name.to_string(), q.bits == prefs.quality)).collect())
     };
     let speed = SPEEDS.iter().map(|v| item(format!("speed:{v}"), format!("{}×", trim(*v)), (v - p.snap.speed).abs() < 0.01)).collect();
-    let audio: Vec<popover::Item> = p.snap.tracks.iter().filter(|t| t.kind == "audio")
+    let mut audio: Vec<popover::Item> = p.snap.tracks.iter().filter(|t| t.kind == "audio")
         .map(|t| item(format!("aid:{}", t.id), t.label(), t.selected)).collect();
+    // Labs: dialogue boost and night mode, as a separated section beneath the audio tracks.
+    // Absent entirely while the lab is off (or the platform can't apply them).
+    if crate::labs::enabled(s, crate::labs::Lab::AudioModes) && pb::audio_modes_supported() {
+        audio.push(item("dialogue:1".into(), "Dialogue Boost".into(), prefs.dialogue_boost).group(1));
+        audio.push(item("night:1".into(), "Night Mode".into(), prefs.night_mode).group(1));
+    }
     let back = SKIPS.iter().map(|n| item(format!("back:{n}"), format!("{n} seconds"), *n == prefs.skip_back)).collect();
     let fwd = SKIPS.iter().map(|n| item(format!("fwd:{n}"), format!("{n} seconds"), *n == prefs.skip_forward)).collect();
+    // Subtitles: the track picker, then the style options nested under their own rows.
     // The browser burns subtitles into the transcode, so mpv's size and position don't apply.
+    let has_subs = p.snap.tracks.iter().any(|t| t.kind == "sub");
+    let mut subtitles: Vec<popover::Item> = Vec::new();
+    if cfg!(not(target_arch = "wasm32")) || has_subs {
+        subtitles.push(item("sid:no".into(), "Off".into(), !p.snap.tracks.iter().any(|t| t.kind == "sub" && t.selected)));
+        for t in p.snap.tracks.iter().filter(|t| t.kind == "sub") {
+            subtitles.push(item(format!("sid:{}", t.id), t.label(), t.selected));
+        }
+    }
     #[cfg(not(target_arch = "wasm32"))]
-    let size = {
+    {
         let sizes = [(0.75, "Small"), (1.0, "Normal"), (1.25, "Large"), (1.5, "Extra Large")];
-        sizes.iter().map(|(v, n)| item(format!("subscale:{v}"), n.to_string(), (v - prefs.sub_scale).abs() < 0.01)).collect::<Vec<_>>()
-    };
-    #[cfg(not(target_arch = "wasm32"))]
-    let place = {
+        let size = sizes.iter().map(|(v, n)| item(format!("subscale:{v}"), n.to_string(), (v - prefs.sub_scale).abs() < 0.01)).collect::<Vec<_>>();
         let places = [(100, "Bottom"), (92, "Raised"), (84, "Higher")];
-        places.iter().map(|(v, n)| item(format!("subpos:{v}"), n.to_string(), *v == prefs.sub_pos)).collect::<Vec<_>>()
-    };
+        let place = places.iter().map(|(v, n)| item(format!("subpos:{v}"), n.to_string(), *v == prefs.sub_pos)).collect::<Vec<_>>();
+        subtitles.push(popover::Item::new("sub:size", "Size").group(1).submenu(size));
+        subtitles.push(popover::Item::new("sub:place", "Position").group(1).submenu(place));
+    }
+    let mut other = vec![
+        popover::Item::new("sub:back", format!("Skip Back: {} s", prefs.skip_back)).submenu(back),
+        popover::Item::new("sub:fwd", format!("Skip Forward: {} s", prefs.skip_forward)).submenu(fwd),
+    ];
+    if p.prefs.can_forget() {
+        let label = if p.prefs.series_id().is_some() { "Reset settings for this show" } else { "Reset settings for this movie" };
+        other.push(popover::Item::new("forget", label).group(1));
+    }
 
     let mut rows = vec![
         popover::Item::new("sub:quality", format!("Quality: {quality_name}")).submenu(qualities),
         popover::Item::new("sub:speed", format!("Speed: {}×", trim(p.snap.speed))).submenu(speed),
     ];
     if !audio.is_empty() { rows.push(popover::Item::new("sub:audio", "Audio").submenu(audio)); }
-    // Labs: dialogue boost and night mode, as two toggles in the audio group. Absent entirely
-    // while the lab is off (or the platform can't apply them).
-    if crate::labs::enabled(s, crate::labs::Lab::AudioModes) && pb::audio_modes_supported() {
-        rows.push(popover::Item::new("dialogue:1", "Dialogue Boost").checked(prefs.dialogue_boost));
-        rows.push(popover::Item::new("night:1", "Night Mode").checked(prefs.night_mode));
-    }
-    rows.extend([
-        popover::Item::new("sub:back", format!("Skip Back: {} s", prefs.skip_back)).group(1).submenu(back),
-        popover::Item::new("sub:fwd", format!("Skip Forward: {} s", prefs.skip_forward)).group(1).submenu(fwd),
-    ]);
-    #[cfg(not(target_arch = "wasm32"))]
-    rows.extend([
-        popover::Item::new("sub:size", "Subtitle Size").group(2).submenu(size),
-        popover::Item::new("sub:place", "Subtitle Position").group(2).submenu(place),
-    ]);
-    if p.prefs.can_forget() {
-        let label = if p.prefs.series_id().is_some() { "Forget settings for this show" } else { "Forget settings for this movie" };
-        rows.push(popover::Item::new("forget", label).group(3));
-    }
+    if !subtitles.is_empty() { rows.push(popover::Item::new("sub:subs", "Subtitles").submenu(subtitles)); }
+    rows.push(popover::Item::new("sub:other", "Other").group(1).submenu(other));
     let menu = popover::Menu::new("Settings", 260.0,
         popover::Anchor::Element { key: "player/settings".into(), side: Side::Top, align: Align::End }, rows).instant();
     crate::menu::open(s, menu, crate::menu::Action::Settings, tx);
@@ -541,6 +546,7 @@ pub fn settings_pick(s: &mut State, id: &str) {
         "speed" => if let Ok(v) = v.parse() { pb::set_speed(s, v) },
         "quality" => if let Ok(n) = v.parse() { pb::set_quality(s, n) },
         "aid" => pb::set_track(s, "aid", v),
+        "sid" => pb::set_track(s, "sid", v),
         "back" => if let Ok(n) = v.parse() { pb::set_prefs(s, |p| p.skip_back = n) },
         "fwd" => if let Ok(n) = v.parse() { pb::set_prefs(s, |p| p.skip_forward = n) },
         "subscale" => if let Ok(x) = v.parse() { pb::set_prefs(s, |p| p.sub_scale = x) },
