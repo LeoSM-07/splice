@@ -7,7 +7,7 @@
 //! manual downloads of other shows are never touched. Automatic sync can wait for AC power.
 //! Settings live in `smart.json` beside the profile's downloads index, so they're per profile.
 //!
-//! Travel mode ("Fill for travel…") builds a download plan from the server in priority order —
+//! Travel mode ("Download for a trip…") builds a download plan from the server in priority order —
 //! Continue Watching, next episodes of in-progress shows, favourites, recent additions — and
 //! queues the items that fit the chosen budget through the existing download queue/worker.
 //! Sizes are the server-reported MediaSource `Size`, or bitrate × runtime for transcoded
@@ -16,10 +16,11 @@
 use crate::api::{self, Episode, Info, Item};
 use crate::downloads::{self as dl, Entry, Status};
 use crate::labs::{self, Lab};
-use crate::view::{BODY, SMALL, STRONG, Ui};
+use crate::popover;
+use crate::view::{BODY, SMALL, Ui};
 use crate::State;
 use rune::tok::TextStyle;
-use rune::{Cursor, El, Side, Tx, col, el, icon, row, text};
+use rune::{Align, Color, Cursor, El, ScrollSpec, Side, Tx, col, el, icon, row, text};
 use rune_kit_core::{Button, ButtonVariant, Dialog};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -134,7 +135,7 @@ pub enum Stage {
     Failed(String),
 }
 
-/// The open "Fill for travel…" dialog.
+/// The open "Download for a trip…" dialog.
 pub struct Travel {
     pub budget_gb: u32,
     pub quality: Quality,
@@ -149,11 +150,13 @@ pub struct Smart {
     pub last_tick: Option<Instant>,
     pub message: Option<String>,
     pub travel: Option<Travel>,
+    /// Whether the header button's Smart Downloads popover is open.
+    pub panel_open: bool,
 }
 
 impl Default for Smart {
     fn default() -> Self {
-        Smart { settings: Settings::default(), syncing: false, last_sync: None, last_tick: None, message: None, travel: None }
+        Smart { settings: Settings::default(), syncing: false, last_sync: None, last_tick: None, message: None, travel: None, panel_open: false }
     }
 }
 
@@ -304,28 +307,41 @@ pub fn toggle_show(s: &mut State, series_id: &str, title: &str) {
     set_show(s, series_id, title, on);
 }
 
-/// Picks a row from the Smart Downloads settings menu (global or a show's).
+/// Global default: smart-download the shows currently being watched (until turned off per show).
+pub fn set_default(s: &mut State, on: bool) {
+    if s.smart.settings.default_on == on { return; }
+    s.smart.settings.default_on = on;
+    save_settings(s);
+    if on {
+        request_sync(s, true);
+    } else {
+        // Shows that were only on through the default stop being managed.
+        let implicit: Vec<(String, String)> = enabled_shows(s).into_iter()
+            .filter(|(id, _)| s.smart.settings.shows.get(id).is_none_or(|r| !r.enabled))
+            .collect();
+        for (id, title) in implicit { set_show(s, &id, &title, false); }
+        s.smart.message = None;
+    }
+}
+
+pub fn set_only_power(s: &mut State, on: bool) {
+    if s.smart.settings.only_power == on { return; }
+    s.smart.settings.only_power = on;
+    save_settings(s);
+    request_sync(s, true);
+}
+
+pub fn set_keep(s: &mut State, n: u32) {
+    let n = n.clamp(1, 5);
+    if s.smart.settings.keep == n { return; }
+    s.smart.settings.keep = n;
+    save_settings(s);
+    request_sync(s, true);
+}
+
+/// Picks a row from a show's Smart Downloads menu.
 pub fn pick_menu(s: &mut State, series: Option<&str>, id: &str) {
     match id {
-        "default" => {
-            s.smart.settings.default_on = !s.smart.settings.default_on;
-            save_settings(s);
-            if s.smart.settings.default_on {
-                request_sync(s, true);
-            } else {
-                // Shows that were only on through the default stop being managed.
-                let implicit: Vec<(String, String)> = enabled_shows(s).into_iter()
-                    .filter(|(id, _)| s.smart.settings.shows.get(id).is_none_or(|r| !r.enabled))
-                    .collect();
-                for (id, title) in implicit { set_show(s, &id, &title, false); }
-                s.smart.message = None;
-            }
-        }
-        "power" => {
-            s.smart.settings.only_power = !s.smart.settings.only_power;
-            save_settings(s);
-            request_sync(s, true);
-        }
         "show-on" | "show-off" => if let Some(sid) = series {
             let title = s.smart.settings.shows.get(sid).map(|r| r.title.clone()).unwrap_or_default();
             let title = if title.is_empty() {
@@ -333,13 +349,6 @@ pub fn pick_menu(s: &mut State, series: Option<&str>, id: &str) {
             } else { title };
             set_show(s, sid, &title, id == "show-on");
         },
-        x if x.starts_with("keep-") => {
-            if let Ok(n) = x.trim_start_matches("keep-").parse::<u32>() {
-                s.smart.settings.keep = n.clamp(1, 5);
-                save_settings(s);
-                request_sync(s, true);
-            }
-        }
         _ => {}
     }
 }
@@ -488,6 +497,7 @@ fn sync_work(session: &api::Session, settings: &Settings, have: &[Have]) -> Resu
 
 pub fn open_travel(s: &mut State) {
     if !lab_on(s) { return; }
+    s.smart.panel_open = false;
     s.smart.travel = Some(Travel { budget_gb: 10, quality: Quality::Original, stage: Stage::Config, plan: None });
 }
 
@@ -689,29 +699,20 @@ fn build_plan(session: &api::Session, budget_gb: u32, quality: Quality, have: &H
     Ok(Plan { items, total, budget, budget_gb, candidates, truncated, quality })
 }
 
-// ── UI: Downloads page smart section, menus and travel dialog ─────────────────────────
+// ── UI: Downloads page smart popover, menus and travel dialog ─────────────────────────
 
-const PILL: TextStyle = TextStyle::new(10.5, 600.0);
+const PILL: TextStyle = TextStyle::new(10.5, 400.0);
 const HINT: TextStyle = TextStyle::new(12.0, 400.0);
+const ROW_TEXT: TextStyle = TextStyle::new(13.0, 400.0);
+/// The trigger button's key, and the first control the popover focuses when it opens.
+const TRIGGER: &str = "downloads/smart-global";
+const PANEL: &str = "smartdl/panel";
+const FIRST_CONTROL: &str = "smartdl/default";
 
 /// A small "Smart" pill, shown on smart-downloaded entries and smart-managed shows.
 pub fn smart_pill(ui: &Ui) -> El {
     row().h(18.0).px(6.0).items_center().radius(9.0).fill(ui.t.control_track).a11y_hidden()
         .child(text("Smart").font(PILL).color(ui.accent()))
-}
-
-/// The global Smart Downloads settings popover rows.
-pub fn global_menu_rows(s: &State) -> Vec<crate::popover::Item> {
-    let st = &s.smart.settings;
-    let mut rows = vec![
-        crate::popover::Item::new("default", "Shows I'm watching").checked(st.default_on).group(0),
-        crate::popover::Item::new("power", "Only sync on power").checked(st.only_power).group(1),
-    ];
-    let keeps: Vec<crate::popover::Item> = (1..=5u32)
-        .map(|n| crate::popover::Item::new(format!("keep-{n}"), format!("{n} {}", if n == 1 { "episode" } else { "episodes" })).checked(st.keep == n))
-        .collect();
-    rows.push(crate::popover::Item::new("keep", format!("Keep next {}", st.keep_count()),).group(2).submenu(keeps));
-    rows
 }
 
 pub fn show_menu_rows(s: &State, series_id: &str) -> Vec<crate::popover::Item> {
@@ -722,117 +723,208 @@ pub fn show_menu_rows(s: &State, series_id: &str) -> Vec<crate::popover::Item> {
     ]
 }
 
-/// Opens the global Smart Downloads menu anchored to the Downloads page's header button.
-pub fn open_global_menu(s: &mut State, tx: &mut Tx, anchor: &str) {
-    let menu = crate::popover::Menu::new("Smart Downloads", 250.0,
-        crate::popover::Anchor::Element { key: anchor.to_owned(), side: Side::Bottom, align: rune::Align::End },
-        global_menu_rows(s)).instant();
-    crate::menu::open(s, menu, crate::menu::Action::Smart { series: None }, tx);
+/// Opens (or closes) the global Smart Downloads popover anchored to the Downloads page's header
+/// button. Focus lands on its first control; Escape or a press outside closes it and returns focus
+/// to the button.
+pub fn toggle_global(s: &mut State, tx: &mut Tx) {
+    if s.smart.panel_open {
+        close_global(s, tx);
+        return;
+    }
+    if !lab_on(s) || s.offline { return; }
+    s.smart.panel_open = true;
+    popover::opening(tx);
+    let ring = tx.focus_visible();
+    tx.focus_when_shown(FIRST_CONTROL, ring);
+}
+
+pub fn close_global(s: &mut State, tx: &mut Tx) {
+    if !s.smart.panel_open { return; }
+    s.smart.panel_open = false;
+    popover::closing(tx);
+    let ring = tx.focus_visible();
+    tx.return_focus(TRIGGER, ring);
 }
 
 /// Opens a show's Smart Downloads menu anchored to its header control on the Downloads page.
 pub fn open_show_menu(s: &mut State, tx: &mut Tx, anchor: &str, series_id: &str) {
     let rows = show_menu_rows(s, series_id);
     let menu = crate::popover::Menu::new("Smart Downloads", 240.0,
-        crate::popover::Anchor::Element { key: anchor.to_owned(), side: Side::Bottom, align: rune::Align::Start },
+        crate::popover::Anchor::Element { key: anchor.to_owned(), side: Side::Bottom, align: Align::Start },
         rows).instant();
     crate::menu::open(s, menu, crate::menu::Action::Smart { series: Some(series_id.to_string()) }, tx);
 }
 
-/// The Small "Smart Downloads" summary and managed-shows section on the Downloads page.
-pub fn page_section(s: &State, ui: &Ui) -> El {
+fn setting_row(ui: &Ui, key: &str, title: &str, detail: &str, control: El) -> El {
+    let t = &ui.t;
+    row().key(key.to_owned()).w_full().px(popover::ROW_PX).py(10.0).gap(14.0).items_center()
+        .child(col().gap(3.0).grow(1.0).shrink().min_w(0.0)
+            .child(text(title.to_owned()).font(ROW_TEXT).color(popover::menu_text(t)).wrap())
+            .child(text(detail.to_owned()).font(ROW_TEXT).color(t.text_secondary).wrap()))
+        .child(control)
+}
+
+/// The 1–5 episode count as a compact segmented picker beside its setting row.
+fn keep_control(ui: &Ui, current: u32) -> El {
+    let t = &ui.t;
+    let mut seg = row().key("smartdl/keep").gap(2.0).padding(2.0).radius(8.0).fill(t.control_track).items_center();
+    for n in 1..=5u32 {
+        let selected = current == n;
+        let label = format!("{n} {}", if n == 1 { "episode" } else { "episodes" });
+        let b = el().key(format!("smartdl/keep/{n}")).role("radio").label(label).checked(selected).focusable(true)
+            .size(25.0, 25.0).center().radius(6.0).cursor(Cursor::Pointer)
+            .fill(if selected { popover::menu_text(t) } else { Color::TRANSPARENT })
+            .hover_fill(if selected { popover::menu_text(t).alpha(0.9) } else { popover::hover_bg(t) })
+            .on_press(move |s: &mut State, tx: &mut Tx| { set_keep(s, n); tx.animated(); })
+            .child(text(n.to_string()).font(TextStyle::new(12.8, 400.0))
+                .color(if selected { popover::menu_bg(t) } else { t.text_secondary }));
+        seg = seg.child(b);
+    }
+    seg
+}
+
+fn status_text(s: &State, shows: &[(String, String)]) -> String {
+    let status = if s.smart.syncing {
+        "Syncing…".to_string()
+    } else if let Some(m) = &s.smart.message {
+        if m.starts_with("Up to date") { "Up to date".to_string() } else { m.clone() }
+    } else if shows.is_empty() {
+        "Off".to_string()
+    } else {
+        "Up to date".to_string()
+    };
+    if shows.is_empty() { status }
+    else { format!("{status} · {} {}", shows.len(), if shows.len() == 1 { "show" } else { "shows" }) }
+}
+
+/// The Downloads page's Smart Downloads popover: a short explanation and status, then every
+/// setting as a row, then the shows currently managed.
+pub fn overlay(s: &State, ui: &Ui, layer: &mut Vec<El>) {
+    if !s.smart.panel_open || !lab_on(s) { return; }
     let t = &ui.t;
     let st = &s.smart.settings;
     let shows = enabled_shows(s);
-    let head = row().w_full().gap(10.0).items_center()
-        .child(text("Smart Downloads").font(crate::view::H2).color(t.text));
-    let mut sub = format!("Keeps the next {} unwatched {} · {}", st.keep_count(),
-        if st.keep_count() == 1 { "episode" } else { "episodes" },
-        if st.only_power { "syncs on power" } else { "syncs whenever online" });
-    if let Some(m) = &s.smart.message { sub.push_str(&format!(" · {m}")); }
-    if st.default_on { sub.push_str(" · on for shows you're watching"); }
-    let mut body = col().w_full().gap(8.0).padding(14.0).radius(10.0).fill(t.control_track)
-        .child(head.child(el().grow(1.0))
-            .child(row().gap(6.0).items_center()
-                .child(if s.smart.syncing { text("Syncing…").font(HINT).color(t.text_secondary) } else { el() })
-                .child(pill_button(ui, "downloads/smart-global", "Manage", false, |s, tx| {
-                    open_global_menu(s, tx, "downloads/smart-global");
-                }))))
-        .child(text(sub).font(SMALL).color(t.text_secondary).wrap());
+
+    let keep = st.keep_count();
+    let prose = format!("Keeps the next {keep} unwatched {} of shows you follow downloaded, so they're ready offline. It syncs at launch, every 15 minutes and after you finish an episode (waiting for AC power when “Only sync on power” is on) and removes episodes you've watched. Downloads you added by hand for other shows are never touched.", if keep == 1 { "episode" } else { "episodes" });
+    let status = status_text(s, &shows);
+    let failed = s.smart.message.as_deref().is_some_and(|m| m.starts_with("Couldn't"));
+    let mut body = col().w_full()
+        .child(col().w_full().mx(popover::INSET).px(popover::ROW_PX).pt(10.0).pb(9.0).gap(5.0)
+            .child(text("Smart Downloads").font(popover::LABEL).color(popover::menu_text(t)).wrap())
+            .child(text(prose).font(popover::LABEL).color(t.text_secondary).wrap())
+            .child(text(status).font(popover::LABEL).color(if failed { ui.danger() } else { t.text_secondary }).wrap()))
+        .child(popover::divider(t));
+
+    let watch_switch = crate::switch::switch(ui, FIRST_CONTROL, st.default_on, "Shows I'm watching",
+        |s: &mut State, on| set_default(s, on));
+    let power_switch = crate::switch::switch(ui, "smartdl/power", st.only_power, "Only sync on power",
+        |s: &mut State, on| set_only_power(s, on));
+    let settings = col().w_full().mx(popover::INSET)
+        .child(setting_row(ui, "smartdl/row/default", "Shows I'm watching",
+            "Keep up with every show in Continue Watching and Next Up", watch_switch))
+        .child(setting_row(ui, "smartdl/row/keep", "Episodes to keep",
+            "Upcoming unwatched episodes for each show", keep_control(ui, st.keep)))
+        .child(setting_row(ui, "smartdl/row/power", "Only sync on power",
+            "Wait for AC power before fetching new episodes", power_switch));
+    body = body.child(settings);
+
     if shows.is_empty() {
-        body = body.child(text("Turn it on for a show from its page, or turn on “Shows I'm watching” to keep up with everything you're watching.")
-            .font(HINT).color(t.text_secondary).wrap());
+        body = body.child(col().w_full().mx(popover::INSET).px(popover::ROW_PX).pb(10.0)
+            .child(text("Turn Smart Downloads on for a show from its page, or turn on “Shows I'm watching” to keep up with everything you're watching.")
+                .font(popover::LABEL).color(t.text_secondary).wrap()));
     } else {
-        for (id, title) in shows {
+        let mut list = col().w_full();
+        for (id, title) in &shows {
             let (sid, name) = (id.clone(), title.clone());
-            body = body.child(row().key(format!("downloads/smart-show/{id}")).w_full().gap(8.0).items_center()
+            let key = format!("smartdl/show/{sid}/off");
+            let button = {
+                let t = &ui.t;
+                let (sid2, name2) = (sid.clone(), name.clone());
+                el().key(key).role("button").label(format!("Turn off Smart Downloads for {name}")).focusable(true)
+                    .px(7.0).py(4.0).radius(6.0).cursor(Cursor::Pointer)
+                    .hover_fill(popover::hover_bg(t))
+                    .on_press(move |s: &mut State, tx: &mut Tx| {
+                        set_show(s, &sid2, &name2, false);
+                        let ring = tx.focus_visible();
+                        tx.focus_when_shown(FIRST_CONTROL, ring);
+                        tx.animated();
+                    })
+                    .child(text("Turn off").font(TextStyle::new(12.5, 500.0)).color(t.text_secondary))
+            };
+            list = list.child(row().key(format!("smartdl/show/{id}")).w_full().px(popover::ROW_PX).py(7.0).gap(8.0).items_center()
                 .child(smart_pill(ui))
-                .child(text(title).font(BODY).color(t.text).truncate().grow(1.0).shrink().min_w(0.0))
-                .child(pill_button(ui, &format!("downloads/smart-show/{id}/off"), "Turn off", false, move |s, _| {
-                    set_show(s, &sid, &name, false);
-                })));
+                .child(text(title.clone()).font(ROW_TEXT).color(popover::menu_text(t)).truncate().grow(1.0).shrink().min_w(0.0))
+                .child(button));
         }
+        body = body.child(popover::divider(t)).child(col().w_full().mx(popover::INSET).pt(6.0).pb(4.0)
+            .child(text("Shows").font(TextStyle::new(11.0, 600.0)).color(t.text_secondary).px(popover::ROW_PX).pb(4.0))
+            .child(col().key("smartdl/shows").w_full().max_h(176.0).scroll(ScrollSpec::default()).child(list)));
     }
-    body
+
+    let panel = popover::surface::<State>(&ui.k, t, PANEL, "Smart Downloads", 384.0)
+        .role("dialog").focusable(true)
+        .modal_tx(true, close_global)
+        .on_escape(close_global)
+        .max_h((ui.h - 96.0).max(260.0)).scroll(ScrollSpec::default())
+        .child(body);
+    let placed = if ui.reduced {
+        panel.anchored_fit(TRIGGER.to_owned(), Side::Bottom, Align::End, 7.0).anchored_round()
+    } else {
+        popover::place(panel, TRIGGER, Side::Bottom, Align::End, 7.0)
+    };
+    layer.push(placed);
 }
 
-/// A compact pill-shaped action button used in the Downloads page's smart surfaces.
-pub fn pill_button(ui: &Ui, key: &str, label: &str, primary: bool, press: impl Fn(&mut State, &mut Tx) + 'static) -> El {
-    let t = &ui.t;
-    let (fill, ink) = if primary { (t.text, t.bg) } else { (t.control_off, t.text) };
-    el().key(key.to_owned()).role("button").label(label.to_owned()).help(label.to_owned()).focusable(true)
-        .h(28.0).px(11.0).center().radius(8.0).fill(fill).hover_fill(if primary { t.text.alpha(0.85) } else { t.hover })
-        .cursor(Cursor::Pointer)
-        .child(text(label.to_owned()).font(TextStyle::new(12.5, if primary { 600.0 } else { 500.0 })).color(ink))
-        .on_press(press)
-}
+/// The detail page's Auto-download button: narrower than Download Season (200) so the pair reads
+/// as a clear toggle beside the action, with the same height, padding, radius and type.
+const AUTO_BUTTON_W: f32 = 190.0;
 
 /// The Smart Downloads opt-in control on a show's detail page.
 pub fn detail_button(s: &State, ui: &Ui, info: &Info) -> El {
     let on = show_on(s, &info.id);
-    let label = if on { format!("Smart · Next {}", s.smart.settings.keep_count()) } else { "Smart Downloads".to_string() };
+    let label = if on { "Auto-downloading" } else { "Auto-download" };
     let help = if on {
-        "Smart Downloads is on for this show: watched episodes are removed and the next unwatched one downloaded"
+        "Auto-downloading: keeping the next episodes of this show downloaded automatically"
     } else {
-        "Keep the next unwatched episodes downloaded and remove them after you watch them"
+        "Keep the next episodes of this show downloaded automatically"
     };
     let (id, title) = (info.id.clone(), info.title.clone());
-    let t = &ui.t;
-    el().key("detail/smart").role("button").label(label.clone()).help(help).focusable(true)
-        .h(32.0).px(14.0).gap(7.0).items_center().center().radius(8.0)
-        .fill(if on { t.control_track } else { t.control_off })
-        .hover_fill(if on { t.hover } else { t.control_track }).cursor(Cursor::Pointer)
-        .child(icon(if on { &crate::icons::CHECK } else { &crate::icons::DOWNLOAD }, 13.0).color(if on { ui.accent() } else { t.text_secondary }).a11y_hidden())
-        .child(text(label).font(STRONG).color(if on { t.text } else { t.text_secondary }))
-        .on_press(move |s: &mut State| toggle_show(s, &id, &title))
+    // Same component as Download Season (`view::button_icon_tinted`), a touch narrower so the
+    // pair never shifts or outgrows its neighbour between the two states.
+    crate::view::button_icon_tinted(ui, "detail/smart",
+        Some(if on { &crate::icons::CHECK } else { &crate::icons::REFRESH }),
+        label, false, on.then(|| ui.accent()))
+        .w(AUTO_BUTTON_W).h(32.0).px(14.0).help(help).checked(on)
+        .on_press(move |s: &mut State, tx: &mut Tx| { toggle_show(s, &id, &title); tx.animated(); })
 }
 
 fn choice_pill(ui: &Ui, key: String, label: &str, selected: bool, press: impl Fn(&mut State) + 'static) -> El {
     let t = &ui.t;
-    el().key(key).role("button").label(label.to_owned()).focusable(true)
+    el().key(key).role("button").label(label.to_owned()).checked(selected).focusable(true)
         .h(32.0).px(13.0).center().radius(8.0)
         .fill(if selected { t.text } else { t.control_off })
         .hover_fill(if selected { t.text.alpha(0.9) } else { t.hover })
         .cursor(Cursor::Pointer)
-        .child(text(label.to_owned()).font(TextStyle::new(13.0, if selected { 600.0 } else { 450.0 }))
+        .child(text(label.to_owned()).font(TextStyle::new(13.0, 400.0))
             .color(if selected { t.bg } else { t.text }))
         .on_press(move |s: &mut State, _: &mut Tx| press(s))
 }
 
-/// The "Fill for travel…" dialog: budget/quality picker, then the computed plan with a confirm.
+/// The "Download for a trip…" dialog: budget/quality picker, then the computed plan with a confirm.
 pub fn dialog(s: &State, ui: &Ui, layer: &mut Vec<El>) {
     let Some(travel) = &s.smart.travel else { return };
     let t = &ui.t;
-    let mut d = Dialog::new("travel/dialog", "Fill for travel")
+    let mut d = Dialog::new("travel/dialog", "Download for a trip")
         .width(520.0).fit().open(true).body_padded(true)
         .on_close(|s: &mut State| close_travel(s));
     let footer;
     match &travel.stage {
         Stage::Config => {
             let mut body = col().w_full().gap(14.0);
-            body = body.child(text("Queues downloads in priority order — Continue Watching, next episodes of shows in progress, favourites, then recent additions — until the size budget is reached.")
+            body = body.child(text("Builds a download plan for being offline. It picks Continue Watching first, then next episodes of shows in progress, favourites and recent additions, in that order, and queues what fits in the size budget you choose. Titles already downloaded are skipped.")
                 .font(SMALL).color(t.text_secondary).wrap());
-            body = body.child(text("Size budget").font(TextStyle::new(12.5, 600.0)).color(t.text));
+            body = body.child(text("Size budget").font(TextStyle::new(12.5, 400.0)).color(t.text));
             let mut budgets = row().w_full().gap(8.0);
             for gb in BUDGETS {
                 budgets = budgets.child(choice_pill(ui, format!("travel/budget/{gb}"), &format!("{gb} GB"), travel.budget_gb == gb, move |s| {
@@ -840,7 +932,7 @@ pub fn dialog(s: &State, ui: &Ui, layer: &mut Vec<El>) {
                 }));
             }
             body = body.child(budgets);
-            body = body.child(text("Quality").font(TextStyle::new(12.5, 600.0)).color(t.text));
+            body = body.child(text("Quality").font(TextStyle::new(12.5, 400.0)).color(t.text));
             let mut qualities = row().w_full().gap(8.0);
             for q in Quality::ALL {
                 qualities = qualities.child(choice_pill(ui, format!("travel/quality/{}", q.label()), q.label(), travel.quality == q, move |s| {
@@ -885,13 +977,13 @@ pub fn dialog(s: &State, ui: &Ui, layer: &mut Vec<El>) {
             };
             let mut body = col().w_full().gap(12.0);
             body = body.child(text(plan.summary())
-                .font(TextStyle::new(20.0, 650.0)).color(t.text));
+                .font(TextStyle::new(20.0, 600.0)).color(t.text));
             body = body.child(text(format!("{} budget · {} of {} candidates fit{}", format!("{} GB", plan.budget_gb),
                 plan.items.len(), plan.candidates, if plan.truncated { " · budget reached" } else { "" }))
                 .font(SMALL).color(t.text_secondary).wrap());
             for (group, count, bytes) in plan.groups() {
                 body = body.child(row().w_full().gap(8.0).items_center()
-                    .child(text(group).font(TextStyle::new(12.5, 550.0)).color(t.text).grow(1.0))
+                    .child(text(group).font(TextStyle::new(12.5, 600.0)).color(t.text).grow(1.0))
                     .child(text(format!("{count} · {}", dl::size(bytes))).font(HINT).color(t.text_secondary)));
             }
             if plan.quality.height().is_some() {

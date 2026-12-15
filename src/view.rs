@@ -11,7 +11,7 @@ use crate::icons;
 use crate::popover;
 use crate::{Detail, Grid, Load, Screen, State, Tab};
 use rune::tok::{self, TextStyle, Theme};
-use rune::{Align, Color, Cx, El, Icon, IntersectionSpec, PixelsWrap, ScrollSpec, Side, Span, Spring, SpringPair, SurfaceFit, Transition, Tx, col, el, icon, row, text, text_input};
+use rune::{Align, Anim, AutoComplete, Color, Cx, El, HasPopup, Icon, IntersectionSpec, PixelsWrap, ScrollSpec, Side, Span, Spring, SpringPair, SurfaceFit, Transition, Tx, col, el, icon, row, text, text_input};
 use rune_kit_core::{IconButton, Kit, Palette, ScrollBar, ScrollBarStyle, SegmentedControl, SegmentedMetrics};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,11 +19,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub(crate) const BODY: TextStyle = TextStyle::new(14.0, 400.0);
 pub(crate) const SMALL: TextStyle = TextStyle::new(12.5, 400.0);
 pub(crate) const STRONG: TextStyle = TextStyle::new(14.0, 600.0);
+/// Button labels: the one place medium (500) is used, matching the kit's own buttons.
+pub(crate) const BUTTON: TextStyle = TextStyle::new(14.0, 500.0);
 pub(crate) const H1: TextStyle = TextStyle::new(26.0, 700.0);
 /// A page's title (Movies, Shows, Downloads, a Settings section): H1 scaled down a quarter.
 pub(crate) const PAGE_TITLE: TextStyle = TextStyle::new(19.5, 700.0);
-pub(crate) const H2: TextStyle = TextStyle::new(18.0, 650.0);
-const HERO: TextStyle = TextStyle::new(38.0, 750.0);
+pub(crate) const H2: TextStyle = TextStyle::new(18.0, 600.0);
+const HERO: TextStyle = TextStyle::new(38.0, 700.0);
 
 pub const BAR_H: f32 = 52.0;
 /// The titlebar's Back control. The detail page and Settings share this key: only one of them is
@@ -51,13 +53,21 @@ const FLY: Spring = Spring::new(0.3, 0.0);
 /// A page enters by lifting a few points and fading. Deliberately scale-free: a scale needs an
 /// anchor, and when a keyed page is replaced that anchor can belong to the element that just
 /// left — it then appears to grow out of that element's corner instead of its own centre.
-fn page_transition() -> Transition { Transition::opacity().combined(Transition::offset(0.0, 6.0)).springs(springs()) }
+fn page_transition(ui: &Ui) -> Transition {
+    if ui.reduced { Transition::opacity().springs(springs()) }
+    else { Transition::opacity().combined(Transition::offset(0.0, 6.0)).springs(springs()) }
+}
 /// The detail sheet enters as a plain crossfade. It used to lift in from the right, but its big
 /// hero image is then carried by that transform while its blurs and backdrops fade in underneath
 /// it; a crossfade keeps the hero perfectly still (the page's no-movement-while-loading rule).
 fn sheet_transition() -> Transition { Transition::opacity().springs(springs()) }
 /// The entrance for in-app popups: a crossfade and a small scale, on the shared spring.
-pub(crate) fn pop_transition() -> Transition { Transition::opacity().combined(Transition::scale(0.98)).springs(springs()) }
+pub(crate) fn pop_transition(ui: &Ui) -> Transition {
+    if ui.reduced { Transition::opacity().springs(springs()) }
+    else { Transition::opacity().combined(Transition::scale(0.98)).springs(springs()) }
+}
+/// Layout springs jump when the system asks to reduce motion.
+fn move_spring(ui: &Ui) -> Spring { if ui.reduced { Spring::NONE } else { MOVE } }
 
 /// Rune's `tok::theme` is a blue-grey (chroma 0.004–0.008). Keep every lightness and alpha but
 /// drop the chroma, so the app reads as the neutral gray of the OpenCode / Crypt theme instead.
@@ -81,7 +91,10 @@ pub(crate) fn theme(dark: bool) -> Theme {
         bg, card, card_border: neutral(t.card_border),
         text: neutral(t.text), text_secondary: neutral(t.text_secondary),
         separator: neutral(t.separator), control_track: neutral(t.control_track),
-        control_off: neutral(t.control_off), indicator: neutral(t.indicator),
+        control_off: neutral(t.control_off),
+        // The segmented control's selected pill: an explicit opaque OpenCode grey step
+        // (#242424), clearly above the #161616 card fill.
+        indicator: if dark { Color::srgb(0x242424) } else { Color::srgb(0xf5f5f5) },
         knob: neutral(t.knob), hover: neutral(t.hover), press: neutral(t.press),
         // These are already achromatic; just carry them over.
         shadow: t.shadow, shadow_soft: t.shadow_soft, edge: t.edge, knob_shadow: t.knob_shadow,
@@ -103,7 +116,9 @@ fn kit(dark: bool, t: &Theme) -> Kit {
         text_strong, text_weak, text_invert_strong, icon_weaker,
         std_border, std_icon, std_icon_invert, std_icon_strong, std_text, .. } = &mut k.c;
     *page = t.bg;
-    *bg_base = t.card;
+    // The kit's segmented indicator paints `bg_base`; use the dedicated pill token rather than
+    // the content card so the selected segment reads clearly on the titlebar and recessed tracks.
+    *bg_base = t.indicator;
     *bg_deep = t.bg;
     *layer_01 = t.bg;
     *layer_02 = t.control_track;
@@ -115,12 +130,13 @@ fn kit(dark: bool, t: &Theme) -> Kit {
     *bg_icon_button_contrast = t.text;
     *text_base = t.text;
     *text_muted = t.text_secondary;
-    *text_faint = t.text_secondary.alpha(0.8);
+    // Faint text still clears WCAG AA (4.5:1) on every dark card; 0.8 over #242424 was 4.49.
+    *text_faint = t.text_secondary.alpha(0.85);
     *text_inverse = t.card;
     *text_contrast = t.card;
     *icon_base = t.text;
     *icon_muted = t.text_secondary;
-    *icon_faint = t.text_secondary.alpha(0.7);
+    *icon_faint = t.text_secondary.alpha(0.75);
     *icon_inverse = t.card;
     *icon_contrast = t.card;
     *border_muted = t.separator;
@@ -156,6 +172,12 @@ pub(crate) struct Ui { pub t: Theme, pub k: Kit, pub dark: bool, pub w: f32, pub
 impl Ui {
     pub fn danger(&self) -> Color { if self.dark { Color::srgb(0xff6b6b) } else { Color::srgb(0xd92d20) } }
     pub fn accent(&self) -> Color { tok::accent(0, self.dark) }
+    /// A soft top-lit rim for the app's inset content panels: a faint highlight along the top
+    /// edge that fades down the sides into the panel fill, so the bottom edge nearly vanishes.
+    pub fn panel_rim(&self, e: El) -> El {
+        let top = if self.dark { Color::srgb(0x2f2f2f) } else { Color::srgb(0xffffff) };
+        e.border_gradient(1.0, top, self.t.card)
+    }
 }
 
 /// The gold of a rating star (#F2B01D), the same ink in both themes.
@@ -167,7 +189,20 @@ pub(crate) fn heart_red() -> Color { Color::srgb(0xE5484D) }
 pub(crate) fn online_green() -> Color { Color::srgb(0x6AD586) }
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+    crate::mpv::set_display_headroom(cx.edr_headroom());
     crate::images::begin_view();
+    // Keyboard conventions across the piece: Return activates the focused control as Space does,
+    // Tab moves into popovers with `focus_return`, Option-Tab always walks every control on
+    // macOS, and Tab into a scrolled view starts at its first visible stop. On the web edition
+    // focus behaves like a page's: pressable controls are Tab stops and take focus on click.
+    cx.press_on_return();
+    cx.focus_into_popovers();
+    cx.tab_into_view();
+    #[cfg(target_os = "macos")]
+    cx.option_tab();
+    #[cfg(target_arch = "wasm32")]
+    cx.web_focus();
     // `APPEARANCE` forces dark for now (see `main::forced_dark`); everything below still has
     // both palettes, so returning `None` here restores system matching.
     let dark = crate::forced_dark().unwrap_or_else(|| cx.system_dark());
@@ -196,18 +231,33 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         Screen::Servers => el(),
     };
     // The player covers the window; what's under it stays mounted (scroll positions survive).
-    let mut root = el().w_full().h_full().fill(ui.t.bg).child(if s.playing.is_some() { page.inert() } else { page });
+    let player_visible = s.player_visible();
+    let mut root = el().w_full().h_full().fill(ui.t.bg).child(if player_visible { page.inert() } else { page });
     #[cfg(not(target_os = "ios"))]
-    if let Some(p) = &s.playing {
-        root = root.child(crate::player_view::player(s, p, lead, &ui).transition(pop_transition()));
+    if let Some(p) = &s.playing
+        && player_visible
+    {
+        root = root.child(crate::player_view::player(s, p, lead, &ui).transition(pop_transition(&ui)));
+    }
+    // Labs Picture in Picture's ⌘K palette over the player (only the PiP command is offered
+    // there), drawn above the player like the palette is above the page on the other screens.
+    #[cfg(not(target_os = "ios"))]
+    if s.palette.is_some() && player_visible && crate::pip::enabled(s) {
+        root = root.child(palette(s, &ui));
     }
     let mut layer = Vec::new();
     // The library filter bar's popover (scrim + anchored panel), built on the shared popover
     // surface like the menus below it.
     layer.extend(crate::filters::overlay(s, &ui));
+    // The Downloads page's Smart Downloads settings popover.
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+    crate::smart_downloads::overlay(s, &ui, &mut layer);
     // Every context menu (cards, downloads, the player's) is one in-app popover, not a native
     // one: its scrim and surface sit above the page, below any confirmation it asks for.
     crate::menu::render(s, &ui, &mut layer);
+    // The Labs subtitle-search sub-panel nests beside the player's Subtitles submenu.
+    #[cfg(not(target_os = "ios"))]
+    layer.extend(crate::subtitle_search::overlay(s, &ui));
     // The server picker on "Who's watching?" (the Servers page itself is a screen, not a layer).
     layer.extend(crate::servers::menu(s, &ui));
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
@@ -237,20 +287,34 @@ pub(crate) fn labelled(glyph: Option<&'static Icon>, label: &str, font: TextStyl
 /// The titlebar's Back: the same control the detail page uses, so Settings leaves exactly the
 /// way a detail page does (same place, same hit target, same ⌘[ / Esc help).
 pub(crate) fn titlebar_back(ui: &Ui, on: impl Fn(&mut State, &mut Tx) + 'static) -> El {
+    let enter = if ui.reduced { Transition::opacity().springs(springs()) }
+        else { Transition::opacity().combined(Transition::offset(-6.0, 0.0)).springs(springs()) };
     IconButton::new(&icons::CHEVRON_LEFT).label("Back").help("Back (⌘[)")
         .on_press(on).build(&ui.k).key(TITLEBAR_BACK)
-        .transition(Transition::opacity().combined(Transition::offset(-6.0, 0.0)).springs(springs()))
+        .transition(enter)
 }
 
 fn button(ui: &Ui, key: &str, label: &str, primary: bool) -> El { button_icon(ui, key, None, label, primary) }
 
 pub(crate) fn button_icon(ui: &Ui, key: &str, glyph: Option<&'static Icon>, label: &str, primary: bool) -> El {
+    button_icon_tinted(ui, key, glyph, label, primary, None)
+}
+
+/// `button_icon` with the glyph in `glyph_color` (defaults to the label's ink), for toggled
+/// buttons that mark their on state with a subtly accented icon.
+pub(crate) fn button_icon_tinted(ui: &Ui, key: &str, glyph: Option<&'static Icon>, label: &str, primary: bool, glyph_color: Option<Color>) -> El {
     let t = &ui.t;
+    let ink = if primary { t.bg } else { t.text };
+    let mut words = row().gap(7.0).items_center();
+    if let Some(g) = glyph {
+        words = words.child(icon(g, 14.0).color(glyph_color.unwrap_or(ink)).a11y_hidden());
+    }
+    words = words.child(text(label).font(BUTTON).color(ink));
     el().key(key).role("button").label(label).focusable(true).h(38.0).px(18.0).center().radius(8.0)
         .fill(if primary { t.text } else { t.control_off })
         .hover_fill(if primary { t.text.alpha(0.85) } else { t.control_track })
         .cursor(rune::Cursor::Pointer)
-        .child(labelled(glyph, label, STRONG, if primary { t.bg } else { t.text }))
+        .child(words)
 }
 
 fn chip(ui: &Ui, key: String, label: &str, on: bool) -> El {
@@ -395,7 +459,7 @@ fn setup(s: &State, ui: &Ui) -> El {
         }
     }
     if let Some(e) = &s.error {
-        card = card.child(text(e.as_str()).key("error").font(SMALL).color(ui.danger()).wrap());
+        card = card.child(text(e.as_str()).key("error").role("alert").font(SMALL).color(ui.danger()).wrap());
     }
     // The whole backdrop moves the window; the card's controls keep their presses. Keyed as its
     // own screen: signing in replaces it with Main's shell, and two unkeyed full-window columns
@@ -476,6 +540,8 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
         Some(crate::view::titlebar_back(ui, |s: &mut State, tx: &mut Tx| {
             crate::settings::close(s);
             tx.animated();
+            let ring = tx.focus_visible();
+            tx.focus_when_shown("titlebar/account", ring);
         }))
     } else if s.detail.is_some() {
         Some(crate::view::titlebar_back(ui, |s: &mut State, _: &mut Tx| crate::close_detail(s)))
@@ -496,7 +562,7 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
             // as a child, and the column's layout spring glides the change.
             .child(col().key("titlebar/title").gap(1.0).shrink().min_w(0.0).max_w(title_room)
                 .justify_center()
-                .motion(Spring::new(0.22, 0.0))
+                .motion(if ui.reduced { Spring::NONE } else { Spring::new(0.22, 0.0) })
                 .child_exit(Transition::opacity().springs(springs()))
                 .child(text(crate::edition::DISPLAY_NAME).key("titlebar/app").font(STRONG).color(t.text))
                 .children(has_context.then(|| el().key("titlebar/context").w_full().h(16.0)
@@ -539,9 +605,9 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
     // A new key makes the old page leave and the new Home play its transition again. `page_transition`
     // is scale-free (a fade and a 6 pt lift), so nothing here pivots on an element's corner.
     let page = el().key(format!("page/{:?}/{}", s.tab, s.session.as_ref().map(|x| x.user_id.as_str()).unwrap_or_default()))
-        .w_full().h_full().transition(page_transition()).enter_in_instant().child(browse);
-    let mut panel = el().key("panel").grow(1.0).min_h(0.0).mx(INSET).mb(INSET).radius(PANEL_R).clip_rounded(PANEL_R)
-        .fill(t.card).border(1.0, t.card_border)
+        .w_full().h_full().transition(page_transition(ui)).enter_in_instant().child(browse);
+    let mut panel = ui.panel_rim(el().key("panel").grow(1.0).min_h(0.0).mx(INSET).mb(INSET).radius(PANEL_R).clip_rounded(PANEL_R)
+        .fill(t.card))
         .child(page);
     if let Some(d) = &s.detail {
         panel = panel.child(crate::images::with_boost(0, || crate::images::with_root("detail/scroll", || detail(s, ui, d))));
@@ -562,7 +628,7 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
     // The bottom-right notice sits over the page, under the palette, the search popover and
     // the account menu (each added below).
     shell = shell.child(crate::toast::layer(s, ui));
-    if s.palette.is_some() {
+    if s.palette.is_some() && !s.player_visible() {
         shell = shell.child(palette(s, ui));
     }
     // The titlebar search's results float under the field, over an invisible scrim that closes
@@ -588,21 +654,25 @@ fn nav_search(s: &State, ui: &Ui) -> El {
             .on_press(|s: &mut State, tx: &mut Tx| crate::focus_nav_search(s, tx, false))
             .build(&ui.k).key(crate::NAV_INPUT);
     }
-    row().key(crate::NAV_FIELD).w(176.0).h(28.0).pl(9.0).pr(5.0).gap(6.0).items_center().radius(7.0)
+    let selected = s.nav_search.open.then(|| crate::nav_results(s)).and_then(|rows| rows.get(s.nav_search.sel).map(|r| format!("nav-search/row/{}", r.key)));
+    let mut field = text_input(&s.nav_search.search.query, SMALL).key(crate::NAV_INPUT).label("Search")
+        .role("combobox").has_popup(HasPopup::Listbox).auto_complete(AutoComplete::List).expanded(s.nav_search.open)
+        .placeholder("Search", t.text_secondary).color(t.text)
+        .single_line().grow(1.0).shrink().min_w(0.0).h(26.0).align_y(rune::Align::Center)
+        .select_all_on_focus(true)
+        .on_edit(|s: &mut State| &mut s.nav_search.search.query)
+        // Typing lands at once in Rune unless asked; the rows it adds and drops should move.
+        .on_input_change(|s: &mut State, tx: &mut Tx| { tx.animated(); crate::nav_query_changed(s) })
+        .on_input_key(|s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx| crate::nav_on_input_key(s, ev, tx))
+        .on_focus_change(|s: &mut State, focused: bool, _: &mut Tx| crate::nav_focus_changed(s, focused));
+    if let Some(key) = selected { field = field.active_descendant(key); }
+    row().key(crate::NAV_FIELD).role("search").w(176.0).h(28.0).pl(9.0).pr(5.0).gap(6.0).items_center().radius(7.0)
         .fill(t.control_track).border(1.0, t.card_border).hover_fill(t.control_off)
         .child(icon(&icons::SEARCH, 13.0).color(t.text_secondary).a11y_hidden())
-        .child(text_input(&s.nav_search.search.query, SMALL).key(crate::NAV_INPUT).label("Search")
-            .placeholder("Search", t.text_secondary).color(t.text)
-            .single_line().grow(1.0).shrink().min_w(0.0).h(26.0).align_y(rune::Align::Center)
-            .select_all_on_focus(true)
-            .on_edit(|s: &mut State| &mut s.nav_search.search.query)
-            // Typing lands at once in Rune unless asked; the rows it adds and drops should move.
-            .on_input_change(|s: &mut State, tx: &mut Tx| { tx.animated(); crate::nav_query_changed(s) })
-            .on_input_key(|s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx| crate::nav_on_input_key(s, ev, tx))
-            .on_focus_change(|s: &mut State, focused: bool, _: &mut Tx| crate::nav_focus_changed(s, focused)))
+        .child(field)
         .child(el().px(5.0).h(18.0).center().radius(4.0).fill(t.control_off)
-            .child(text("⌘F").font(TextStyle::new(11.0, 500.0)).color(t.text_secondary).a11y_hidden()))
-        .on_press(|s: &mut State, tx: &mut Tx| crate::focus_nav_search(s, tx, false))
+            .child(text("⌘F").font(TextStyle::new(11.0, 400.0)).color(t.text_secondary).a11y_hidden()))
+        .on_background_press(|s: &mut State, tx: &mut Tx| crate::focus_nav_search(s, tx, false))
 }
 
 /// The titlebar search's results: a raised surface anchored under the field (or its glyph), at
@@ -625,18 +695,22 @@ fn nav_search_popover(s: &State, ui: &Ui) -> El {
     // left inset (6 + 10), and later group headers sit 6 pt further down to keep the same gap.
     let rows = result_rows(s, ui, &results, n.sel, "nav-search", crate::nav_hover, crate::nav_pick, dim, note, 4.0, 6.0);
 
+    let selected = results.get(n.sel).map(|r| format!("nav-search/row/{}", r.key));
     let field = nav_narrow().then(|| {
+        let mut input = text_input(&n.search.query, BODY).key(crate::NAV_POPOVER_INPUT).label("Search")
+            .role("combobox").has_popup(HasPopup::Listbox).auto_complete(AutoComplete::List).expanded(true)
+            .placeholder(if crate::DOWNLOADS && s.offline { "Search your downloads…" } else { "Search movies and shows…" }, t.text_secondary).color(t.text)
+            .single_line().grow(1.0).h(28.0).align_y(rune::Align::Center)
+            .select_all_on_focus(true)
+            .on_edit(|s: &mut State| &mut s.nav_search.search.query)
+            .on_input_change(|s: &mut State, tx: &mut Tx| { tx.animated(); crate::nav_query_changed(s) })
+            .on_input_key(|s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx| crate::nav_on_input_key(s, ev, tx))
+            .on_focus_change(|s: &mut State, focused: bool, _: &mut Tx| crate::nav_focus_changed(s, focused));
+        if let Some(key) = selected.clone() { input = input.active_descendant(key); }
         row().key("nav-search/field").w_full().px(10.0).py(8.0).gap(8.0).items_center()
             .border_sides([0.0, 0.0, 1.0, 0.0], t.separator)
             .child(icon(&icons::SEARCH, 14.0).color(t.text_secondary).a11y_hidden())
-            .child(text_input(&n.search.query, BODY).key(crate::NAV_POPOVER_INPUT).label("Search")
-                .placeholder(if crate::DOWNLOADS && s.offline { "Search your downloads…" } else { "Search movies and shows…" }, t.text_secondary).color(t.text)
-                .single_line().grow(1.0).h(28.0).align_y(rune::Align::Center)
-                .select_all_on_focus(true)
-                .on_edit(|s: &mut State| &mut s.nav_search.search.query)
-                .on_input_change(|s: &mut State, tx: &mut Tx| { tx.animated(); crate::nav_query_changed(s) })
-                .on_input_key(|s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx| crate::nav_on_input_key(s, ev, tx))
-                .on_focus_change(|s: &mut State, focused: bool, _: &mut Tx| crate::nav_focus_changed(s, focused)))
+            .child(input)
     });
 
     let body = col().w_full().px(6.0).pt(0.0).pb(6.0).max_h(ui.h * 0.55).scroll(ScrollSpec::default()).child(rows);
@@ -644,7 +718,7 @@ fn nav_search_popover(s: &State, ui: &Ui) -> El {
     // reaches its release (`on_press`) instead of blurring the field and unmounting the popover
     // first. The scrim under it still takes presses outside.
     let card = popover::surface::<State>(&ui.k, t, "nav-search/card", "Search results", 440.0)
-        .preserve_focus_on_press(true);
+        .role("dialog").preserve_focus_on_press(true);
     let card = match field {
         Some(field) => card.child(field).child(el().w_full().h(1.0).fill(t.separator)).child(body),
         None => card.child(body),
@@ -682,7 +756,8 @@ fn search_note(ui: &Ui, q: &crate::Search, has_items: bool, term: &str, prefix: 
 }
 
 /// The result list shared by both searches: headers where the group changes, rows keyed by what
-/// they show so the ones that stay slide to their new places, and the highlight where `sel` is.
+/// they show so the ones that stay slide to their new places, and the highlight where `sel` is
+/// (with instant frame motion, so moving the selection never slides it between rows).
 /// `hover` and `pick` are the owner's (palette or popover) handlers.
 #[allow(clippy::too_many_arguments)]
 fn result_rows(
@@ -691,7 +766,7 @@ fn result_rows(
     dim: bool, note: Option<El>, top_pad: f32, group_gap: f32,
 ) -> El {
     let t = &ui.t;
-    let mut list = col().key(format!("{prefix}/list")).w_full();
+    let mut list = col().key(format!("{prefix}/list")).role("listbox").label("Results").w_full();
     let (mut y, mut hl_y, mut group) = (0.0f32, None, "");
     for (i, r) in results.iter().enumerate() {
         if r.group != group {
@@ -710,10 +785,12 @@ fn result_rows(
             crate::Pick::Profile(id) => s.profiles.get(id).map_or_else(|| el().size(26.0, 26.0),
                 |p| crate::profiles::avatar(s, ui, p, 26.0)),
             crate::Pick::Settings => el().size(26.0, 26.0).center().child(icon(&icons::GEAR, 15.0).color(t.text_secondary)),
+            crate::Pick::WatchStats => el().size(26.0, 26.0).center().child(icon(&icons::CHART, 15.0).color(t.text_secondary)),
             crate::Pick::WhatsNew => el().size(26.0, 26.0).center().child(icon(&icons::SPARKLES, 15.0).color(t.text_secondary)),
             crate::Pick::SignOut => el().size(26.0, 26.0).center().child(icon(&icons::SIGN_OUT, 15.0).color(t.text_secondary)),
             crate::Pick::Developer => el().size(26.0, 26.0).center().child(icon(&icons::WRENCH, 15.0).color(t.text_secondary)),
             crate::Pick::ClearCache => el().size(26.0, 26.0).center().child(icon(&icons::TRASH, 15.0).color(t.text_secondary)),
+            crate::Pick::PlaybackInfo => el().size(26.0, 26.0).center().child(icon(&icons::INFO, 15.0).color(t.text_secondary)),
             _ => el().size(26.0, 26.0).center().child(icon(&icons::REFRESH, 15.0).color(t.text_secondary)),
         };
         let mut row_el = row().role("option").label(r.label.as_str()).checked(i == sel)
@@ -729,7 +806,7 @@ fn result_rows(
                 .on_hover(move |s: &mut State| hover(s, i))
                 .on_press(move |s: &mut State, tx: &mut Tx| pick(s, i, tx));
         } else {
-            row_el = row_el.opacity(0.45);
+            row_el = row_el.opacity(0.45).aria_disabled(true);
         }
         list = list.child(swap(format!("{prefix}/row/{}", r.key), row_el));
         y += PALETTE_ROW_H;
@@ -738,7 +815,9 @@ fn result_rows(
     if dim { list = list.opacity(0.5); }
     let mut rows = el().w_full().pt(top_pad).pb(6.0);
     if let Some(y) = hl_y {
-        rows = rows.child(el().key(format!("{prefix}/highlight")).absolute(0.0, y + top_pad).w_full().h(PALETTE_ROW_H).radius(8.0).fill(t.control_track));
+        // The highlight snaps straight to the selected row: its own frame motion is instant, so
+        // arrow keys and hover never slide it across the rows between.
+        rows = rows.child(el().key(format!("{prefix}/highlight")).absolute(0.0, y + top_pad).w_full().h(PALETTE_ROW_H).radius(8.0).fill(t.control_track).frame_motion(Anim::INSTANT));
     }
     rows.child(col().w_full().child(list).children(note))
 }
@@ -749,15 +828,17 @@ const PALETTE_HEAD_H: f32 = 26.0;
 /// The ⌘K palette: the field, then rows grouped Go to / Movies / Shows. Rows are keyed by what
 /// they show, so as results change the ones that stay slide to their new places, new ones fade
 /// in and gone ones fade out; the card's height follows on the same spring, and the highlight
-/// glides between rows. While a search is on its way the last results stay, dimmed.
+/// lands immediately on the chosen row. While a search is on its way the last results stay, dimmed.
 fn palette(s: &State, ui: &Ui) -> El {
     let t = &ui.t;
     let Some(p) = &s.palette else { return el() };
     let dev = p.page == crate::PalettePage::Developer;
     let results = crate::palette_results(s);
     let term = p.search.term();
-    let field = text_input(&p.search.query, BODY).key("palette/input")
+    let selected = results.get(p.sel).map(|r| format!("palette/row/{}", r.key));
+    let mut field_el = text_input(&p.search.query, BODY).key("palette/input")
         .label(if dev { "Search developer tools" } else { "Search" })
+        .role("combobox").has_popup(HasPopup::Listbox).auto_complete(AutoComplete::List).expanded(true)
         .placeholder(if dev {
             "Refresh or clear cache…"
         } else if crate::DOWNLOADS && s.offline {
@@ -783,6 +864,7 @@ fn palette(s: &State, ui: &Ui) -> El {
             let sel = s.palette.as_ref().map_or(0, |p| p.sel);
             crate::palette_pick(s, sel, tx)
         });
+    if let Some(key) = selected { field_el = field_el.active_descendant(key); }
 
     // Local matches show at once; only a stale server answer with nothing local dims.
     // Profiles count as matches: a name that only hits a profile must not also read "No results".
@@ -798,24 +880,27 @@ fn palette(s: &State, ui: &Ui) -> El {
     let mut head = row().w_full().px(14.0).gap(10.0).items_center().border_sides([0.0, 0.0, 1.0, 0.0], t.separator);
     head = if dev {
         head.child(back)
-            .child(text("Developer Tools").font(TextStyle::new(13.0, 550.0)).color(t.text).shrink())
+            .child(text("Developer Tools").font(TextStyle::new(13.0, 600.0)).color(t.text).shrink())
     } else {
         head.child(icon(&icons::SEARCH, 16.0).color(t.text_secondary))
     };
-    head = head.child(field)
-        .child(el().px(6.0).h(20.0).center().radius(5.0).fill(t.control_off).child(text("esc").font(TextStyle::new(11.0, 500.0)).color(t.text_secondary)));
+    head = head.child(field_el)
+        .child(el().px(6.0).h(20.0).center().radius(5.0).fill(t.control_off).child(text("esc").font(TextStyle::new(11.0, 400.0)).color(t.text_secondary)));
 
-    let card = col().key("palette/card").w(560.0).radius(14.0).fill(t.card).border(1.0, t.card_border)
+    // The card is a modal dialog anchored at the top: it traps Tab, makes the page under it
+    // inert to keyboard and assistive technology, and a press outside or Escape goes back a
+    // palette level (closing the root); closing hands focus back to where it was.
+    let card = col().key("palette/card").role("dialog").label(if dev { "Developer Tools" } else { "Search" })
+        .modal_tx(true, |s: &mut State, tx: &mut Tx| crate::palette_back(s, tx))
+        .w(560.0).radius(14.0).fill(t.card).border(1.0, t.card_border)
         .shadow(18.0, 48.0, t.shadow).clip_rounded(14.0)
         .child(head)
         .child(col().w_full().px(6.0).max_h(ui.h * 0.6).scroll(ScrollSpec::default()).child(rows));
-    // A press outside closes it; Escape goes back a palette level (and closes the root).
-    el().key("palette").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(Color::srgb(0).alpha(if ui.dark { 0.35 } else { 0.12 }))
-        .transition(pop_transition())
-        .on_press(|s: &mut State| s.palette = None)
-        .on_escape(|s: &mut State, tx: &mut Tx| crate::palette_back(s, tx))
+    el().key("palette").role("presentation").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .fill(Color::srgb(0).alpha(if ui.dark { 0.35 } else { 0.12 }))
+        .transition(pop_transition(ui))
         // Top-aligned, so the card is as tall as its rows and grows and shrinks with them.
-        .child(row().w_full().pt(BAR_H + 30.0).justify_center().items_start().child(card.on_press(|_: &mut State| {})))
+        .child(row().w_full().pt(BAR_H + 30.0).justify_center().items_start().child(card))
 }
 
 /// A failed load; offline, a quiet note instead of an error.
@@ -824,7 +909,7 @@ pub(crate) fn failed(s: &State, ui: &Ui, e: &str, retry: fn(&mut State)) -> El {
 }
 
 pub(crate) fn status(ui: &Ui, msg: &str, error: bool, retry: fn(&mut State)) -> El {
-    let mut c = col().w_full().py(60.0).gap(14.0).center()
+    let mut c = col().role("status").w_full().py(60.0).gap(14.0).center()
         .child(text(msg).font(BODY).color(if error { ui.danger() } else { ui.t.text_secondary }).wrap());
     if error {
         c = c.child(button(ui, "retry", "Try again", false).on_press(move |s: &mut State| retry(s)));
@@ -833,13 +918,16 @@ pub(crate) fn status(ui: &Ui, msg: &str, error: bool, retry: fn(&mut State)) -> 
 }
 
 fn home(s: &State, ui: &Ui) -> El {
+    // The loading/empty note and the rows are separate keyed nodes: an unkeyed note in the same
+    // slot as the rows would lend its centred rect to the first row, which would then slide in
+    // from the middle of the page.
     let rows = match &s.home {
-        None | Some(Load::Loading) => return status(ui, "Loading…", false, crate::retry),
-        Some(Load::Failed(e)) => return failed(s, ui, e, crate::retry),
+        None | Some(Load::Loading) => return status(ui, "Loading…", false, crate::retry).key("home/status").transition(Transition::none()),
+        Some(Load::Failed(e)) => return failed(s, ui, e, crate::retry).key("home/status").transition(Transition::none()),
         Some(Load::Ready(rows)) => rows,
     };
     if rows.iter().all(|r| r.1.is_empty()) {
-        return status(ui, "Nothing here yet.", false, crate::retry);
+        return status(ui, "Nothing here yet.", false, crate::retry).key("home/status").transition(Transition::none());
     }
     // Shared-element ids carry the signed-in user. Within one user's Home a revalidated row can
     // then still fly a card to its new place, but a *profile switch* replaces the whole page: the
@@ -847,7 +935,8 @@ fn home(s: &State, ui: &Ui) -> El {
     // Home does not assemble itself out of the old profile's card positions (which read as the
     // page streaming in from wherever those cards sat — often the bottom right).
     let who = s.session.as_ref().map(|x| x.user_id.as_str()).unwrap_or_default();
-    let mut c = col().gap(32.0).motion(MOVE);
+    let motion = move_spring(ui);
+    let mut c = col().key("home/rows").gap(32.0).motion(motion);
     // Each row is its own page scope for the poster↔detail handover (`poster`), so an item in two
     // rows is two ids and the one pressed is the one that flies.
     for (title, items) in rows.iter().filter(|r| !r.1.is_empty()) {
@@ -857,7 +946,7 @@ fn home(s: &State, ui: &Ui) -> El {
         // Full-bleed like the detail page's shelves: the viewport spans the panel edge to edge
         // and the strip carries the page inset itself, so the first card lines up with the row
         // title at rest and the row scrolls out under both edges instead of clipping inside it.
-        c = c.child(col().key(format!("rowcol/{title}")).w_full().gap(12.0).motion(MOVE)
+        c = c.child(col().key(format!("rowcol/{title}")).w_full().gap(12.0).motion(motion)
             .child(text(title.as_str()).font(H2).color(ui.t.text).px(PAD))
             .child(el().key(format!("row/{title}")).w_full().scroll_x().child(strip.px(PAD))));
     }
@@ -881,14 +970,17 @@ fn library(s: &State, ui: &Ui) -> El {
         .child(body.w_full().padding(PAD));
     let kind = crate::kind(s.tab);
     match &s.libs {
-        None | Some(Load::Loading) => return shell(format!("scroll/{kind}"), status(ui, "Loading…", false, crate::retry)),
-        Some(Load::Failed(e)) => return shell(format!("scroll/{kind}"), failed(s, ui, e, crate::retry)),
+        None | Some(Load::Loading) => return shell(format!("scroll/{kind}"),
+            status(ui, "Loading…", false, crate::retry).key("library/status").transition(Transition::none())),
+        Some(Load::Failed(e)) => return shell(format!("scroll/{kind}"),
+            failed(s, ui, e, crate::retry).key("library/status").transition(Transition::none())),
         Some(Load::Ready(_)) => {}
     }
     let libs = crate::libraries_for(s, s.tab);
     let Some(current) = crate::current_library(s) else {
         let msg = if s.tab == Tab::Movies { "No movie libraries." } else { "No TV libraries." };
-        return shell(format!("scroll/{kind}"), status(ui, msg, false, crate::retry));
+        return shell(format!("scroll/{kind}"),
+            status(ui, msg, false, crate::retry).key("library/status").transition(Transition::none()));
     };
     let mut c = col().gap(18.0);
     if libs.len() > 1 {
@@ -898,15 +990,44 @@ fn library(s: &State, ui: &Ui) -> El {
                 .on_press(move |s: &mut State| crate::pick_library(s, id.clone())))
         }));
     }
-    let body = match s.grids.get(&current.id) {
-        None | Some(Load::Loading) => c.child(status(ui, "Loading…", false, crate::retry)),
-        Some(Load::Failed(e)) => c.child(failed(s, ui, e, crate::retry)),
-        Some(Load::Ready(g)) => c.child(grid(s, ui, &current, g)),
+    // The page header (title + count + filter bar) is one stable keyed node outside the
+    // loading/failed/grid branch. If it sat inside the branch, Rune would reuse the centred
+    // "Loading…" column's node for the grid and spring the header from that rect to the top-left.
+    let lf = s.filters.for_lib(&current.id);
+    let active = lf.is_active();
+    let count = match s.grids.get(&current.id) {
+        Some(Load::Ready(g)) => {
+            let all_total = s.filters.base_total(&current.id).unwrap_or(g.total).max(g.total);
+            if active {
+                format!("{} of {} {}", g.total, all_total, if all_total == 1 { "title" } else { "titles" })
+            } else {
+                format!("{} {}", g.total, if g.total == 1 { "title" } else { "titles" })
+            }
+        }
+        // Keep the count line's height reserved until the grid lands, so the header and filter
+        // bar never move when the number arrives.
+        _ => "\u{00a0}".to_string(),
     };
+    let head = col().gap(3.0)
+        .child(text(current.name.as_str()).font(PAGE_TITLE).color(ui.t.text))
+        .child(swap(format!("grid/count/{}/{}", current.id, count), text(count.as_str()).font(SMALL).color(ui.t.text_secondary)));
+    let header = col().key(format!("grid/header/{}", current.id)).w_full().gap(15.0)
+        .transition(Transition::none())
+        .child(head)
+        .child(crate::filters::bar(s, ui, &current));
+    // Each state below the header is its own keyed node, so a status never lends its layout to
+    // the grid that replaces it.
+    let body = match s.grids.get(&current.id) {
+        None | Some(Load::Loading) => status(ui, "Loading…", false, crate::retry)
+            .key(format!("grid/loading/{}", current.id)).transition(Transition::none()),
+        Some(Load::Failed(e)) => failed(s, ui, e, crate::retry).key(format!("grid/failed/{}", current.id)),
+        Some(Load::Ready(g)) => grid(s, ui, &current, g),
+    };
+    c = c.child(col().key(format!("grid/{}", current.id)).w_full().gap(20.0).child(header).child(body));
     // One viewport per library, so each reports its own distance from the end. Within ~1.5
     // screens of it, the next page loads.
     let id = current.id.clone();
-    page_scroll(ui, shell(format!("scroll/{}", current.id), body)
+    page_scroll(ui, shell(format!("scroll/{}", current.id), c)
         .on_scroll_tail_gap(ui.h * 1.5, move |s: &mut State, far| crate::near_end(s, id.clone(), !far)))
 }
 
@@ -933,33 +1054,19 @@ fn grid(s: &State, ui: &Ui, lib: &crate::api::Library, g: &Grid) -> El {
             r.child(card)
         },
     );
-    // The same page header as the Downloads page: a large title over a small count. Only the
-    // count is keyed, so loading another page never re-creates (or moves) the title. With
-    // filters active the count reads "214 of 1487 titles" (filtered of whole library).
-    let lf = s.filters.for_lib(&lib.id);
-    let active = lf.is_active();
-    let all_total = s.filters.base_total(&lib.id).unwrap_or(g.total).max(g.total);
-    let count = if active {
-        format!("{} of {} {}", g.total, all_total, if all_total == 1 { "title" } else { "titles" })
-    } else {
-        format!("{} {}", g.total, if g.total == 1 { "title" } else { "titles" })
-    };
-    let head = col().gap(3.0)
-        .child(text(lib.name.as_str()).font(PAGE_TITLE).color(ui.t.text))        .child(swap(format!("grid/count/{}/{}", lib.id, count), text(count).font(SMALL).color(ui.t.text_secondary)));
-    let bar = crate::filters::bar(s, ui, lib);
-    let mut c = col().w_full().gap(20.0)
-        .child(col().w_full().gap(15.0).child(head).child(bar));
+    let active = s.filters.for_lib(&lib.id).is_active();
+    let mut c = col().key(format!("grid/results/{}", lib.id)).w_full().gap(20.0);
     // Keep the grid row mounted when a filter leaves nothing, so departing cards play their
     // exit while the empty note fades in. The previous results stay visible (dimmed) while a
     // debounced query is on its way.
     let dim = s.filters.is_dim_loading(&lib.id);
-    let body = el().w_full().opacity(if dim { 0.55 } else { 1.0 })
+    let body = el().key(format!("grid/body/{}", lib.id)).w_full().opacity(if dim { 0.55 } else { 1.0 })
         .transition(Transition::opacity().springs(springs()))
         .child(posters);
     if g.items.is_empty() {
         c = c.child(body);
-        return c.child(if active { crate::filters::empty(s, ui, lib) } else {
-            status(ui, "This library is empty.", false, crate::retry)
+        return c.child(if active { crate::filters::empty(s, ui, lib).key(format!("grid/empty/{}", lib.id)) } else {
+            status(ui, "This library is empty.", false, crate::retry).key(format!("grid/empty/{}", lib.id))
         });
     }
     c = c.child(body);
@@ -970,7 +1077,7 @@ fn grid(s: &State, ui: &Ui, lib: &crate::api::Library, g: &Grid) -> El {
                 .child(button(ui, "more-retry", "Retry", false).h(30.0).on_press(|s: &mut State| crate::retry_more(s))),
             _ => row().child(text("Loading…").font(SMALL).color(ui.t.text_secondary)),
         };
-        c = c.child(tail.key("grid-tail").self_center().py(12.0));
+        c = c.child(tail.key(format!("grid-tail/{}", lib.id)).self_center().py(12.0));
     }
     c
 }
@@ -1015,14 +1122,14 @@ fn poster(s: &State, ui: &Ui, scope: &str, it: &Item, w: f32, page: Option<&str>
             // Rune takes a flight's curve from the element that *arrives*: closing, that is this
             // picture, so it names the same spring the page's poster does. On the default reflow
             // spring the return is slower and stays lifted longer (`PLAQUE_SETTLE`).
-            .matched_motion(FLY);
+            .matched_motion(if ui.reduced { Spring::NONE } else { FLY });
         match plaque { Some(id) => pic.matched(id), None => pic }
     };
     let source = page.map(|page| crate::CardSource { page: page.to_string(), card: it.id.clone() });
     // Keyed by item id (never by row), so the same episode keeps one identity when it moves from
     // Next Up to Continue Watching. `home` adds the matching id that flies it between rows.
-    col().key(format!("poster/{}", it.id)).motion(MOVE)
-        .role("button").label(it.title.as_str()).focusable(true)
+    col().key(format!("poster/{}", it.id)).motion(move_spring(ui))
+        .role("button").label(it.title.trim()).focusable(true)
         .w(w).gap(6.0)
         .child(marks(ui, art, w, it.played, it.progress))
         .child(text(it.title.as_str()).font(BODY).color(ui.t.text).truncate())
@@ -1039,7 +1146,7 @@ fn marks(ui: &Ui, mut pic: El, w: f32, played: bool, progress: Option<f64>) -> E
     if let Some(p) = progress.filter(|_| !played) {
         pic = pic
             .child(el().pin(Some(0.0), None, Some(0.0), Some(0.0)).h(4.0).fill(ui.t.edge))
-            .child(el().pin(Some(0.0), None, None, Some(0.0)).h(4.0).w(w * p as f32).motion(MOVE).fill(ui.accent()));
+            .child(el().pin(Some(0.0), None, None, Some(0.0)).h(4.0).w(w * p as f32).motion(move_spring(ui)).fill(ui.accent()));
     }
     if played {
         pic = pic.child(el().absolute(w - 30.0, 8.0).size(22.0, 22.0).radius(11.0).fill(ui.accent()).center()
@@ -1088,23 +1195,35 @@ fn swap(key: String, e: El) -> El {
 fn bar(ui: &Ui, w: f32, h: f32) -> El { el().w(w).h(h).radius(h / 2.0).fill(ui.t.control_track) }
 
 fn detail(s: &State, ui: &Ui, d: &Detail) -> El {
+    // The loading note and the detail body are separate keyed nodes, so the status's centred
+    // rect is never reused for the page's top-aligned hero.
     let body = match &d.info {
-        Load::Loading => status(ui, "Loading…", false, crate::retry_detail),
-        Load::Failed(e) => failed(s, ui, e, crate::retry_detail),
+        Load::Loading => status(ui, "Loading…", false, crate::retry_detail)
+            .key("detail/status").transition(Transition::none()),
+        Load::Failed(e) => failed(s, ui, e, crate::retry_detail)
+            .key("detail/failed").transition(Transition::none()),
         Load::Ready(info) => {
-            let mut c = col().w_full().child(hero(s, ui, d, info));
+            let mut c = col().key(format!("detail/body/{}", d.id)).w_full().child(hero(s, ui, d, info));
             if info.kind == "Series" {
                 c = c.child(seasons(s, ui, d, info));
             }
             c.child(recommendations(s, ui, d)).child(cast(s, ui, info))
         }
     };
-    let detail = el().key(format!("detail/{}", d.id)).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(ui.t.card)
+    let detail_label = match &d.info { Load::Ready(i) => i.title.clone(), _ => "Details".to_string() };
+    let mut detail = el().key(format!("detail/{}", d.id)).role("region").label(detail_label)
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(ui.t.card)
+        // Focusable only for programmatic focus (Tab skips it), so opening a card announces the
+        // page; closing returns focus to the card it was opened from.
+        .focusable(true).tab_index(-1).no_focus_ring()
         .transition(sheet_transition());
+    if let Some(from) = &d.from {
+        detail = detail.focus_return(format!("poster/{}", from.card));
+    }
     // Settings and the player are drawn over the detail page, which stays mounted underneath so
     // it returns intact. Only the visible page may claim Escape; otherwise it would close the
     // show behind Settings or the player instead of that surface.
-    let detail = if s.screen == Screen::Main && s.playing.is_none() {
+    let detail = if s.screen == Screen::Main && !s.player_visible() {
         detail.on_escape(|s: &mut State, _: &mut Tx| crate::close_detail(s))
     } else {
         detail.inert()
@@ -1287,7 +1406,7 @@ fn hero(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
         // starting a flight from the poster's off-screen rect is what sent the card in from
         // above the window. A partly visible poster still intersects, so it still flies.
         .on_intersection(IntersectionSpec::new(), |s: &mut State, e, _| s.plaque_onscreen = e.is_intersecting);
-    let poster = if s.plaque_onscreen { poster.matched(plaque).matched_motion(FLY) } else { poster };
+    let poster = if s.plaque_onscreen { poster.matched(plaque).matched_motion(if ui.reduced { Spring::NONE } else { FLY }) } else { poster };
     let block = col().gap(10.0).shrink().grow(1.0).min_w(0.0).child(title_box).child(meta_line).child(genre_line);
     let over = row().key("hero/over").pin(Some(32.0), None, Some(32.0), Some(24.0)).gap(24.0).items_end().child(poster).child(block);
 
@@ -1363,7 +1482,7 @@ fn play_button(_s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
         None => "Play".into(),
     };
     let enabled = matches!(&target, Some(t) if !t.5);
-    let words = swap(format!("play/{label}"), labelled(Some(&icons::PLAY), &label, STRONG, t.bg).max_w(PLAY_W - 28.0));
+    let words = swap(format!("play/{label}"), labelled(Some(&icons::PLAY), &label, BUTTON, t.bg).max_w(PLAY_W - 28.0));
     let b = el().key("play").role("button").label(label.as_str()).focusable(enabled)
         .w(PLAY_W).h(PLAY_H).center().radius(8.0)
         .fill(if enabled { t.text } else { t.text.alpha(0.35) })
@@ -1444,16 +1563,10 @@ fn season_picker_offset(inset: f32, seg_w: f32, gap: f32, content_w: f32, n: usi
     (chip_mid - viewport_w * 0.5).clamp(0.0, max)
 }
 
-/// The picked season's pill, in the Download Season button's fill: that button's translucent
-/// `control_off` resolved over the page's `card`, then kept opaque. On the button it sits on the
-/// page; on the segmented control it sits on the darker track, where the same token alone would
-/// read as barely more than the track — this is the grey the button actually shows.
-fn season_pill_fill(t: &Theme) -> Color {
-    let (top, behind) = (t.control_off, t.card);
-    let a = top.a;
-    let ch = |x: f32, y: f32| rune::color::extended_srgb_decode(
-        rune::color::extended_srgb_encode(x) * a + rune::color::extended_srgb_encode(y) * (1.0 - a));
-    Color { r: ch(top.r, behind.r), g: ch(top.g, behind.g), b: ch(top.b, behind.b), a: 1.0 }
+/// The picked season's pill on the recessed #080808 track: one clear but quiet step above the
+/// titlebar pill, opaque so its grey renders as authored.
+fn season_pill_fill(dark: bool) -> Color {
+    if dark { Color::srgb(0x2c2c2c) } else { Color::srgb(0xbfbfbf) }
 }
 
 fn seasons(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
@@ -1493,9 +1606,10 @@ fn seasons(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
             // The layout callback below corrects this from the real rect on first layout/resize.
             let viewport_est = (ui.w - 2.0 * (INSET + 32.0 + SEASON_TRACK_PAD)).max(0.0);
             // The kit paints the picked segment's raised pill in `bg_base`; point just this
-            // control's copy at the Download Season grey, leaving the rest of the page's kit be.
+            // control's copy at the season pill grey on the recessed track, leaving the rest of
+            // the page's kit on the titlebar pill token.
             let mut pill_kit = ui.k.clone();
-            pill_kit.c.bg_base = season_pill_fill(t);
+            pill_kit.c.bg_base = season_pill_fill(ui.dark);
             let control = SegmentedControl::new(&names, at).label("Seasons").fit().scrolls(true)
                 .on_pick(move |s: &mut State, i: usize, _: &mut Tx| {
                     if let Some(id) = ids.get(i) {
@@ -1650,14 +1764,14 @@ fn episode(s: &State, ui: &Ui, e: &Episode, info: &Info, season_id: Option<Strin
     else if let Some(p) = e.progress { meta = format!("{meta} · {}% watched", (p * 100.0).round()); }
     let (id, series, name, resume) = (e.id.clone(), series.to_string(), e.title.clone(), if e.played { 0.0 } else { e.resume });
     let target = crate::card_menu::Target::episode(e, info, season_id.clone());
-    row().key(format!("episode/{}", e.id)).role("button").label(e.title.as_str()).focusable(true).w_full().h(EP_ROW_H).gap(16.0)
+    row().key(format!("episode/{}", e.id)).role("button").label(title.as_str()).focusable(true).w_full().h(EP_ROW_H).gap(16.0)
         .padding(6.0).radius(10.0).hover_fill(t.hover)
         .cursor(rune::Cursor::Pointer)
         .on_press(move |s: &mut State| crate::playback::play(s, id.clone(), series.clone(), name.clone(), resume))
         .on_secondary_press(move |s: &mut State, press: rune::PointerPress, tx: &mut Tx| crate::card_menu::open(s, target.clone(), crate::card_menu::Place::Episode, press, tx))
         .child(still)
         .child(col().gap(4.0).grow(1.0).shrink().min_w(0.0)
-            .child(text(title).font(STRONG).color(t.text).truncate())
+            .child(text(title).font(BODY).color(t.text).truncate())
             .child(text(meta).font(SMALL).color(t.text_secondary))
             .child(text(e.overview.as_str()).font(SMALL.lh(18.0)).color(t.text_secondary).wrap().max_lines(3)))
         .children(episode_download(s, ui, info, season_id, e))

@@ -4,12 +4,13 @@
 
 use rune::Icon;
 
-pub use rune_kit_core::glyphs::{CHECK, CHEVRON_LEFT, SEARCH};
+pub use rune_kit_core::glyphs::{CHECK, CHEVRON_LEFT, CHEVRON_UP, SEARCH};
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 pub use rune_kit_core::glyphs::CLOSE;
 
 macro_rules! icon {
     ($id:ident, $name:literal, $body:expr) => {
+        #[allow(dead_code)]
         pub static $id: Icon = Icon { name: $name, view: 16.0, body: $body };
     };
 }
@@ -44,4 +45,8 @@ icon!(GEAR, "splice-gear", r#"<g transform="scale(0.6667)" stroke="currentColor"
 icon!(SPARKLES, "splice-sparkles", r#"<path d="M6 2.5L7.1 5.4L10 6.5L7.1 7.6L6 10.5L4.9 7.6L2 6.5L4.9 5.4Z" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linejoin="round"/><path d="M11.75 9.25L12.5 11.25L14.5 12L12.5 12.75L11.75 14.75L11 12.75L9 12L11 11.25Z" stroke="currentColor" stroke-width="1.1" fill="none" stroke-linejoin="round"/><path d="M12.25 2.25V4M13.15 3.15H11.35" stroke="currentColor" stroke-width="1.1" fill="none" stroke-linecap="round"/>"#);
 icon!(SIGN_OUT, "splice-sign-out", r#"<path d="M9.25 2.75H3.75C3.06 2.75 2.5 3.31 2.5 4V12C2.5 12.69 3.06 13.25 3.75 13.25H9.25" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/><path d="M7 8H14M11.5 5.5L14 8L11.5 10.5" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#);
 icon!(WRENCH, "splice-wrench", r#"<path d="M9.7 3.1C10.9 2.2 12.6 2.3 13.7 3.4C14.8 4.5 14.9 6.2 14 7.4L11.9 5.3L9.7 3.1Z" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linejoin="round"/><path d="M10.8 6.4L3.2 14L2 12.8L9.6 5.2" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#);
+icon!(PLAY_OUTLINE, "splice-play-outline", r#"<path d="M5 3.6L12.4 8L5 12.4V3.6Z" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linejoin="round"/>"#);
+icon!(CAPTIONS, "splice-captions", r#"<rect x="2" y="4" width="12" height="8" rx="1.6" stroke="currentColor" stroke-width="1.25" fill="none"/><path d="M4.5 8H7.5M5.8 6.6V9.4M10 7H11.6M10 9H11.6" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/>"#);
+icon!(STORAGE, "splice-storage", r#"<ellipse cx="8" cy="4" rx="4.4" ry="1.8" stroke="currentColor" stroke-width="1.25" fill="none"/><path d="M3.6 4V12C3.6 13 5.6 13.8 8 13.8C10.4 13.8 12.4 13 12.4 12V4M3.6 8C3.6 9 5.6 9.8 8 9.8C10.4 9.8 12.4 9 12.4 8" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/>"#);
+icon!(CHART, "splice-chart", r#"<path d="M2.75 13.25H13.25" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/><rect x="3.5" y="8.5" width="2.1" height="4.75" rx="0.5" stroke="currentColor" stroke-width="1.1" fill="none"/><rect x="6.95" y="5.5" width="2.1" height="7.75" rx="0.5" stroke="currentColor" stroke-width="1.1" fill="none"/><rect x="10.4" y="3" width="2.1" height="10.25" rx="0.5" stroke="currentColor" stroke-width="1.1" fill="none"/>"#);
 icon!(FLASK, "splice-flask", r#"<path d="M6.25 2.25H9.75M7 2.5V6.1L3.2 12.1C2.8 12.8 3.3 13.75 4.2 13.75H11.8C12.7 13.75 13.2 12.8 12.8 12.1L9 6.1V2.5" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round" stroke-linejoin="round"/><path d="M4.5 9.75H11.5" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/>"#);

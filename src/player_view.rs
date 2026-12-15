@@ -10,14 +10,17 @@ use crate::view::Ui;
 use crate::playback::{self as pb, Playing, SKIPS, SPEEDS, clock};
 use rune::tok::TextStyle;
 use crate::popover;
-use rune::{Align, Color, Cursor, Cycle, DotCycle, DotCycleDot, Drag, El, GrowthSpec, Icon, Phase, ScrollSpec, Side, Spring, SpringPair, SurfaceFit, Transition, Tx, col, el, icon, row, text};
+use rune::{Align, Color, Cursor, Cycle, DotCycle, DotCycleDot, Drag, El, GrowthSpec, HasPopup, Icon, Key, KeyEvent, Mods, Phase, ScrollSpec, Side, Spring, SpringPair, SurfaceFit, Transition, Tx, col, el, icon, row, text};
 use std::rc::Rc;
 
-const LABEL: TextStyle = TextStyle::new(13.0, 600.0);
-const SMALL: TextStyle = TextStyle::new(12.5, 500.0);
-const TINY: TextStyle = TextStyle::new(11.5, 600.0);
-const TITLE: TextStyle = TextStyle::new(16.0, 650.0);
-const TIME: TextStyle = TextStyle::new(12.5, 600.0);
+const LABEL: TextStyle = TextStyle::new(13.0, 400.0);
+const CONTROL: TextStyle = TextStyle::new(13.0, 500.0);
+const SMALL: TextStyle = TextStyle::new(12.5, 400.0);
+const TINY: TextStyle = TextStyle::new(11.5, 400.0);
+const TITLE: TextStyle = TextStyle::new(16.0, 600.0);
+const TIME: TextStyle = TextStyle::new(12.5, 400.0);
+const INFO: TextStyle = TextStyle::new(10.5, 400.0);
+const INFO_KEY: TextStyle = TextStyle::new(10.5, 400.0);
 
 /// The queue panel's width.
 const QUEUE_W: f32 = 360.0;
@@ -59,7 +62,7 @@ fn tool(key: &str, glyph: Option<&'static Icon>, label: &str, words: Option<&str
         .items_center().radius(7.0).cursor(Cursor::Pointer)
         .hover_fill(white(0.14)).press_fill(white(0.22));
     if let Some(g) = glyph { r = r.child(icon(g, 16.0).color(white(1.0)).a11y_hidden()); }
-    if let Some(w) = words { r = r.child(text(w).font(LABEL).color(white(1.0)).a11y_hidden()); }
+    if let Some(w) = words { r = r.child(text(w).font(CONTROL).color(white(1.0)).a11y_hidden()); }
     r
 }
 
@@ -75,13 +78,47 @@ fn round_ink(key: &str, glyph: &'static Icon, label: &str, size: f32, ink: Color
 
 fn dimmed(e: El) -> El { e.disabled(true).opacity(0.35).cursor(Cursor::Default).hover_fill(black(0.0)).press_fill(black(0.0)) }
 
+/// A click on the video: the first click waits briefly for a possible second click before
+/// pausing (see `playback::click_pause`). A second click inside that same window cancels the
+/// pending pause and toggles full screen, so a double-click never pauses first. Keyboard or
+/// assistive activation can't pair with a second click, so it pauses at once.
+fn click_video(s: &mut State, tx: &mut Tx) {
+    if tx.press_clicks() == 0 {
+        tx.instant();
+        pb::toggle_pause(s);
+    } else if pb::take_pending_click(s, tx) {
+        pb::toggle_full_screen(s, tx);
+    } else {
+        pb::click_pause(s, tx);
+    }
+}
+
+/// A click on the bottom bar's empty overlay: the same deferred single-click pause as the video,
+/// but a double-click there is swallowed (neither pause nor full screen).
+fn click_bar(s: &mut State, tx: &mut Tx) {
+    if tx.press_clicks() == 0 {
+        tx.instant();
+        pb::toggle_pause(s);
+    } else if !pb::take_pending_click(s, tx) {
+        pb::click_pause(s, tx);
+    }
+}
+
 pub fn player(s: &State, p: &Playing, lead: f32, ui: &Ui) -> El {
     // A menu holding the subtitle or settings buttons keeps the bar up: its anchor must stay.
     let visible = p.controls_visible() || s.menu.is_some();
+    let upnext_on = crate::labs::enabled(s, crate::labs::Lab::UpNext);
+    let upnext = upnext_on && p.skip.up_next_active() && p.next().is_some();
+    let video = el().key("player/video-box").w_full().h_full();
+    // The video is named for assistive technology, but has no hover tooltip: the pointer rests
+    // on the picture while the controls auto-hide, and a tooltip there would be noise. Rune's
+    // `help` is a visible tooltip; `label`/`description` are the accessible name and description.
+    let surface = el().key("player/video").role("button").label("Play or pause the video")
+        .w_full().h_full().native_surface(&p.surface, SurfaceFit::Fit)
+        .on_press(click_video);
     let mut stage = el().key("player/stage").h_full().grow(1.0).min_w(0.0)
         .on_pointer_move(|s: &mut State, _| pb::poke(s))
-        .child(el().key("player/video").w_full().h_full().native_surface(&p.surface, SurfaceFit::Fit)
-            .on_press(|s: &mut State, tx: &mut Tx| { tx.instant(); pb::toggle_pause(s) }));
+        .child(video.child(surface));
     if !visible { stage = stage.cursor(Cursor::Hidden); }
 
     // Centre: errors, and loading/buffering.
@@ -94,11 +131,17 @@ pub fn player(s: &State, p: &Playing, lead: f32, ui: &Ui) -> El {
         stage = stage.child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().child(spinner()));
     }
     if visible { stage = stage.child(top_bar(p, lead)).child(bottom_bar(s, p)); }
-    // Labs: the Skip Intro / Recap / Credits button and the Next Episode countdown card.
-    if crate::skip_segments::enabled(s)
-        && let Some(card) = crate::skip_segments::overlay::build(s, &p.skip, p.next(), visible, ui)
-    {
-        stage = stage.child(card);
+    // Labs: the Skip Intro / Recap / Credits button and the Next Episode countdown card. With the
+    // Up Next lab on, the credits card replaces the old Next Episode card (the old behaviour
+    // stays exactly as it was when the lab is off).
+    if crate::skip_segments::enabled(s) {
+        if upnext {
+            if let Some(next) = p.next() {
+                stage = stage.child(crate::skip_segments::overlay::up_next_card(s, &p.skip, next, ui));
+            }
+        } else if let Some(card) = crate::skip_segments::overlay::build(s, &p.skip, p.next(), visible, ui) {
+            stage = stage.child(card);
+        }
     }
     // The speed, subtitles and audio-mode keys' pills stay up whatever the chrome is doing,
     // above the bars; several at once stack downward from the same corner.
@@ -115,8 +158,9 @@ pub fn player(s: &State, p: &Playing, lead: f32, ui: &Ui) -> El {
     if let Some(notice) = &p.mode_notice {
         stage = stage.child(mode_pill(notice.value, pill_top));
     }
-    if let Some(msg) = p.prefs.pill() {
-        stage = stage.child(pref_pill(msg, pill_top));
+    // Developer Tools: the live playback info overlay (corner panel, pointer-transparent).
+    if s.playback_info && (p.player.is_some() || p.snap.loaded) {
+        stage = stage.child(playback_info_overlay(p));
     }
     // The transcode badge's info card: mounted while the badge is hovered, polled only then.
     if visible && p.transcode_state.open && let Some(details) = p.transcode_details() {
@@ -126,10 +170,51 @@ pub fn player(s: &State, p: &Playing, lead: f32, ui: &Ui) -> El {
     // The queue: always mounted while there is one, so opening and closing spring its width
     // (the video and the control bar give way beside it).
     let mut root = row().key("player").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(black(1.0))
-        .motion(Spring::new(0.3, 0.0)).child(stage);
+        .motion(if ui.reduced { Spring::NONE } else { Spring::new(0.3, 0.0) }).child(stage)
+        // Focus starts on the main transport control (or the error's Back button) when the
+        // player opens, stays visible while focus is inside, and returns to the trigger on close.
+        .on_mount(|s: &mut State, tx: &mut Tx| {
+            let key = if s.playing.as_ref().is_some_and(|p| p.error.is_some()) { "player/error-back" } else { "player/play" };
+            let ring = tx.focus_visible();
+            tx.focus_when_shown(key, ring);
+        })
+        .on_focus_within_change(|s: &mut State, focused: bool, _: &mut Tx| {
+            if let Some(p) = s.playing.as_mut() { p.keyboard_focus = focused; }
+        })
+        // Return belongs to the skip prompt/Up Next card until keyboard navigation has moved
+        // focus to another control; the programmatic play/pause focus must not capture it.
+        .on_key(|s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
+            if ev.key != Key::Enter || ev.mods != Mods::default() || !return_owns_player(tx) { return false; }
+            if crate::skip_segments::enabled(s) && pb::activate_prompt(s) { tx.instant(); }
+            true
+        })
+        .focus_return(player_return_key(s, p));
     if !p.queue.is_empty() { root = root.child(queue_panel(p, ui.accent())); }
     if crate::trickplay::has_chapters(s) { root = root.child(crate::trickplay::chapters_panel(s, p, ui.accent())); }
     root
+}
+
+/// Whether plain Return/Enter belongs to the player's own prompt (Skip / Cancel / Play now)
+/// instead of the focused control. Only keyboard-driven focus (`:focus-visible` modality) on a
+/// control other than the programmatically focused play/pause button keeps Return for that
+/// control; pointer-modality focus and the initial play/pause focus let it through to the player.
+pub(crate) fn return_owns_player(tx: &Tx) -> bool {
+    !(tx.focus_visible() && tx.focused().is_some_and(|key| key != "player/play"))
+}
+
+/// Where focus goes when the player closes: the episode row that played it, the detail page's
+/// Play button, the Downloads row's Play button, or the card on the current page.
+fn player_return_key(s: &State, p: &Playing) -> String {
+    if s.detail.is_some() {
+        let in_episodes = s.detail.as_ref().is_some_and(|d| d.episodes.values().any(|list| {
+            matches!(list, crate::Load::Ready(eps) if eps.iter().any(|e| e.id == p.item_id))
+        }));
+        if in_episodes { format!("episode/{}", p.item_id) } else { "play".to_string() }
+    } else if crate::DOWNLOADS && s.tab == crate::Tab::Downloads {
+        format!("downloads/{}/play", p.item_id)
+    } else {
+        format!("poster/{}", p.item_id)
+    }
 }
 
 fn top_bar(p: &Playing, lead: f32) -> El {
@@ -167,10 +252,189 @@ fn mode_pill(label: &str, top: f32) -> El {
     notice_pill("player/mode", label, label, top)
 }
 
-/// The remembered-settings pill ("Using your Modern Family settings: English · Subtitles off ·
-/// 1.25×"): shown once per playback when the series choices lab applies saved choices.
-fn pref_pill(msg: &str, top: f32) -> El {
-    notice_pill("player/choices", msg, msg, top)
+fn codec_name(raw: &str) -> String {
+    let l = raw.trim().to_ascii_lowercase();
+    if l.is_empty() { return String::new(); }
+    if l.contains("e-ac-3") || l.contains("eac3") { "E-AC-3".into() }
+    else if l.contains("h.264") || l.contains("h264") || l.contains("avc") { "H.264".into() }
+    else if l.contains("h.265") || l.contains("h265") || l.contains("hevc") { "HEVC".into() }
+    else if l.contains("av1") { "AV1".into() }
+    else if l.contains("vp9") { "VP9".into() }
+    else if l.contains("vp8") { "VP8".into() }
+    else if l.contains("mpeg-2") || l.contains("mpeg2") { "MPEG-2".into() }
+    else if l.contains("mpeg-4") || l.contains("mpeg4") { "MPEG-4".into() }
+    else if l.contains("vc-1") || l.contains("vc1") { "VC-1".into() }
+    else if l.contains("truehd") { "TrueHD".into() }
+    else if l.contains("ac-3") || l == "ac3" { "AC-3".into() }
+    else if l.contains("aac") { "AAC".into() }
+    else if l.contains("dts") { "DTS".into() }
+    else if l.contains("flac") { "FLAC".into() }
+    else if l.contains("alac") { "ALAC".into() }
+    else if l.contains("opus") { "Opus".into() }
+    else if l.contains("vorbis") { "Vorbis".into() }
+    else if l.contains("mp3") { "MP3".into() }
+    else { raw.trim().to_ascii_uppercase() }
+}
+
+fn channels_name(n: Option<u32>, layout: &str) -> String {
+    if !layout.is_empty() { return layout.to_string(); }
+    match n {
+        Some(1) => "mono".into(),
+        Some(2) => "stereo".into(),
+        Some(3) => "2.1".into(),
+        Some(6) => "5.1".into(),
+        Some(7) => "6.1".into(),
+        Some(8) => "7.1".into(),
+        Some(n) => format!("{n}ch"),
+        None => String::new(),
+    }
+}
+
+fn info_container(raw: &str) -> String {
+    let s = raw.split(',').next().unwrap_or("").trim();
+    let l = s.to_ascii_lowercase();
+    if l.is_empty() { "—".into() }
+    else if l.contains("matroska") || l == "mkv" { "MKV".into() }
+    else if l.contains("webm") { "WebM".into() }
+    else if l.contains("mpeg-ts") || l.contains("mpegts") || l.contains("mpeg ts") || l == "ts" { "MPEG-TS".into() }
+    else if l.contains("mp4") || l.contains("mov") || l == "m4v" { "MP4".into() }
+    else if l.contains("avi") { "AVI".into() }
+    else { s.to_ascii_uppercase() }
+}
+
+fn info_bitrate(bps: f64) -> String {
+    if bps >= 1_000_000.0 { format!("{:.2} Mbps", bps / 1_000_000.0) }
+    else if bps >= 1_000.0 { format!("{:.0} kbps", bps / 1_000.0) }
+    else { format!("{:.0} bps", bps) }
+}
+
+fn info_fps(fps: f64) -> String {
+    if fps <= 0.0 { return String::new(); }
+    if (fps - fps.round()).abs() < 0.01 { format!("{:.0} fps", fps) }
+    else { format!("{:.2} fps", fps) }
+}
+
+fn join_info(parts: &[String]) -> String {
+    let joined = parts.iter().filter(|p| !p.is_empty()).cloned().collect::<Vec<_>>().join(" · ");
+    if joined.is_empty() { "—".into() } else { joined }
+}
+
+/// A track's title when it reads like a name, not a URL mpv used for an external subtitle.
+fn track_title(t: &crate::player_state::Track) -> Option<String> {
+    let title = t.title.as_deref()?.trim();
+    let lower = title.to_ascii_lowercase();
+    (!title.is_empty() && !title.contains("://") && !title.contains('?') && !lower.starts_with("stream."))
+        .then(|| title.to_string())
+}
+
+fn subtitle_label(t: &crate::player_state::Track) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(title) = track_title(t) { parts.push(title); }
+    if let Some(lang) = t.lang.as_deref().filter(|l| !l.is_empty()) { parts.push(lang.to_uppercase()); }
+    if let Some(codec) = t.codec.as_deref().filter(|c| !c.is_empty()) { parts.push(codec.to_uppercase()); }
+    if t.external { parts.push("external".into()); }
+    if parts.is_empty() { format!("Track {}", t.id) } else { parts.join(" · ") }
+}
+
+/// "VideoCodecNotSupported" → "Video codec not supported", keeping acronyms like HDR uppercase.
+fn reason_label(raw: &str) -> String {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut words: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for (i, &c) in chars.iter().enumerate() {
+        let start_word = i > 0 && c.is_uppercase() && (
+            chars[i - 1].is_lowercase()
+                || (chars[i - 1].is_uppercase() && chars.get(i + 1).is_some_and(|n| n.is_lowercase()))
+        );
+        if start_word && !cur.is_empty() {
+            words.push(std::mem::take(&mut cur));
+        }
+        cur.push(c);
+    }
+    if !cur.is_empty() { words.push(cur); }
+    let mut out = String::new();
+    for (i, w) in words.iter().enumerate() {
+        if i > 0 { out.push(' '); }
+        let acronym = w.chars().count() > 1 && w.chars().all(|c| c.is_uppercase());
+        let text = if i == 0 {
+            let mut cs = w.chars();
+            match cs.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), cs.as_str()),
+                None => String::new(),
+            }
+        } else if acronym { w.clone() }
+        else { w.to_ascii_lowercase() };
+        out.push_str(&text);
+    }
+    out
+}
+
+fn info_line(label: &'static str, value: String) -> El {
+    row().gap(8.0).items_start()
+        .child(text(label).font(INFO_KEY).color(white(0.55)).min_w(68.0))
+        .child(text(value).font(INFO).color(white(0.92)).wrap().max_w(208.0))
+}
+
+/// The developer playback info overlay: a small translucent panel in the video's top-right
+/// corner, pointer-transparent so it never blocks the player controls or clicks.
+fn playback_info_overlay(p: &Playing) -> El {
+    let st = &p.info.stats;
+    let method = match p.play_method() {
+        crate::api::PlayMethod::DirectPlay => "Direct Play",
+        crate::api::PlayMethod::DirectStream => "Direct Stream",
+        crate::api::PlayMethod::Transcode => "Transcode",
+    };
+    let reasons = p.transcode_reasons();
+    let mut mode = method.to_string();
+    if !reasons.is_empty() {
+        mode = format!("{mode} · {}", reasons.iter().map(|r| reason_label(r)).collect::<Vec<_>>().join(", "));
+    }
+    let codec = codec_name(&st.video_codec);
+    let video_title = join_info(&[
+        if st.video_profile.is_empty() { codec } else if codec.is_empty() { st.video_profile.clone() } else { format!("{codec} {}", st.video_profile) },
+        if st.width > 0 && st.height > 0 { format!("{}×{}", st.width, st.height) } else { String::new() },
+        info_fps(st.fps),
+        st.bit_depth.map(|d| format!("{d}-bit")).unwrap_or_default(),
+        if st.hdr {
+            if st.hdr_kind.is_empty() { "HDR".into() } else { st.hdr_kind.clone() }
+        } else { "SDR".into() },
+    ]);
+    let audio_track = p.snap.tracks.iter().find(|t| t.kind == "audio" && t.selected);
+    let lang = audio_track.and_then(|t| t.lang.clone().filter(|l| !l.is_empty()).or_else(|| track_title(t))).unwrap_or_default();
+    let audio = join_info(&[
+        codec_name(&st.audio_codec),
+        channels_name(st.audio_channels, &st.audio_layout),
+        if lang.is_empty() { String::new() } else { lang.to_uppercase() },
+    ]);
+    let sub_track = p.snap.tracks.iter().find(|t| t.kind == "sub" && t.selected);
+    let has_subs = p.snap.tracks.iter().any(|t| t.kind == "sub");
+    let subtitle = match sub_track {
+        Some(t) => subtitle_label(t),
+        None if has_subs => "Off".into(),
+        None => "None".into(),
+    };
+    let hwdec = if st.hwdec.is_empty() { "—".to_string() } else { st.hwdec.clone() };
+    let decode = if st.renderer.is_empty() { hwdec } else { format!("{hwdec} · {}", st.renderer) };
+    let frames = format!("{} dropped · {} dec · {} delayed", st.frame_drops, st.decoder_drops, st.delayed_frames);
+    let buffer = format!("{:.1} s cache · {:.1} s buffered", st.cache_secs, p.snap.buffered);
+    let current_bps = st.current_bitrate.or_else(|| p.transcode_state.live.as_ref().and_then(|l| l.bitrate).map(|b| b as f64));
+    let video_bps = st.video_bitrate.map(info_bitrate).unwrap_or_else(|| "—".into());
+    let current = current_bps.map(info_bitrate).unwrap_or_else(|| "—".into());
+    col().key("player/info").pin(None, Some(16.0), Some(16.0), None).w(312.0)
+        .gap(3.0).px(10.0).py(8.0).radius(8.0)
+        .fill(black(0.62)).border(1.0, white(0.12)).inert()
+        .child(text("Playback info").font(TextStyle::new(10.0, 600.0)).color(white(0.55)))
+        .child(info_line("Playback", mode))
+        .child(info_line("Container", info_container(&st.container)))
+        .child(info_line("Video", video_title))
+        .child(info_line("Output", if st.output.is_empty() { "—".into() } else { st.output.clone() }))
+        .child(info_line("Video rate", video_bps))
+        .child(info_line("Audio", audio))
+        .child(info_line("Subtitle", subtitle))
+        .child(info_line("Decode", decode))
+        .child(info_line("Frames", frames))
+        .child(info_line("Buffer", buffer))
+        .child(info_line("Bitrate", current))
 }
 
 /// The transcode badge's hover card: the menu rows' exact type (regular weight throughout; the
@@ -222,9 +486,16 @@ fn bottom_bar(s: &State, p: &Playing) -> El {
         .child(round("player/skip-forward", ic::skip(false, fwd), &format!("Forward {fwd} seconds"), 24.0)
             .on_press(move |s: &mut State| pb::seek_by(s, fwd as f64)))
         .child(next);
-    if dur > 0.0 && p.snap.loaded {
-        let left_secs = (dur - pos).max(0.0) / p.snap.speed.max(0.1);
-        left = left.child(text(format!("Ends at {}", pb::ends_at(left_secs))).font(SMALL).color(white(0.8)).ml(10.0));
+    let ends_secs = (dur > 0.0 && p.snap.loaded).then(|| (dur - pos).max(0.0) / p.snap.speed.max(0.1));
+    let sleep_secs = prefs.sleep_timer.then(|| pb::sleep_remaining(p)).flatten();
+    if ends_secs.is_some() || sleep_secs.is_some() {
+        let mut line = String::new();
+        if let Some(secs) = ends_secs { line.push_str(&format!("Ends at {}", pb::ends_at(secs))); }
+        if let Some(secs) = sleep_secs {
+            if !line.is_empty() { line.push_str(" · "); }
+            line.push_str(&format!("Sleep at {}", pb::ends_at(secs)));
+        }
+        left = left.child(text(line).font(SMALL).color(white(0.8)).ml(10.0));
     }
     if p.snap.hdr {
         left = left.child(el().ml(10.0).px(6.0).py(2.0).radius(4.0).fill(white(0.14))
@@ -243,14 +514,26 @@ fn bottom_bar(s: &State, p: &Playing) -> El {
     // Right: favourite, subtitles, volume, queue, settings, full screen.
     let has_subs = p.snap.tracks.iter().any(|t| t.kind == "sub");
     let subs_on = p.snap.tracks.iter().any(|t| t.kind == "sub" && t.selected);
-    let cc = round("player/subs", if subs_on { &ic::CC_ON } else { &ic::CC }, "Subtitles (C)", 24.0);
+    let menu_open = |want: fn(&crate::menu::Action) -> bool| s.menu.as_ref().is_some_and(|m| want(&m.action));
+    let subs_open = menu_open(|a| matches!(a, crate::menu::Action::Subs));
+    let settings_open = menu_open(|a| matches!(a, crate::menu::Action::Settings));
+    let cc = round("player/subs", if subs_on { &ic::CC_ON } else { &ic::CC }, "Subtitles (C)", 24.0)
+        .has_popup(HasPopup::Menu).expanded(subs_open);
     let cc = if has_subs { cc.on_press(|s: &mut State, tx: &mut Tx| subs_menu(s, tx)) } else { dimmed(cc) };
     let vol = if p.snap.muted { 0.0 } else { p.vol_scrub.unwrap_or(p.snap.volume) };
     let vol_icon = if vol <= 0.0 { &ic::VOLUME_OFF } else if vol < 50.0 { &ic::VOLUME_LOW } else { &ic::VOLUME_HIGH };
     let volume = el().key("player/volume").w(84.0).h(22.0).items_center().cursor(Cursor::Pointer)
-        .role("slider").label("Volume")
+        .role("slider").label("Volume").focusable(true)
+        .a11y_value(if p.snap.muted { "Muted".to_string() } else { format!("{vol:.0}%") })
+        .range_value(vol, 0.0, 100.0).range_step(5.0)
         .child(el().w_full().h(4.0).radius(2.0).fill(white(0.25))
             .child(el().h_full().w_frac((vol / 100.0).clamp(0.0, 1.0) as f32).radius(2.0).fill(white(0.9))))
+        .on_step(|s: &mut State, delta: i32, _: &mut Tx| {
+            let cur = s.playing.as_ref().map(|p| p.snap.volume).unwrap_or(0.0);
+            pb::set_volume_user(s, cur + f64::from(delta) * 5.0);
+        })
+        .on_step_limit(|s: &mut State, end: bool, _: &mut Tx| { pb::set_volume_user(s, if end { 100.0 } else { 0.0 }); })
+        .on_set_value(|s: &mut State, v: f64, _: &mut Tx| pb::set_volume_user(s, v))
         .on_drag(|s: &mut State, d: &mut Drag, tx: &mut Tx| scrub_volume(s, d, tx));
     let mut right = row().gap(2.0).items_center()
         .child(if p.favorite { round_ink("player/favorite", &ic::HEART_FILLED, "Remove from Favorites", 22.0, crate::view::heart_red()) }
@@ -262,21 +545,30 @@ fn bottom_bar(s: &State, p: &Playing) -> El {
         .child(volume.mr(6.0));
     if crate::trickplay::has_chapters(s) {
         right = right.child(round("player/chapters", &ic::CHAPTERS, if p.chapters_open { "Hide Chapters" } else { "Chapters" }, 22.0)
+            .expanded(p.chapters_open)
             .fill(if p.chapters_open { white(0.16) } else { black(0.0) })
             .on_press(|s: &mut State, tx: &mut Tx| pb::toggle_chapters(s, tx)));
     }
     if !p.queue.is_empty() {
         right = right.child(round("player/queue", &ic::QUEUE, if p.queue_open { "Hide Queue" } else { "Queue" }, 22.0)
+            .expanded(p.queue_open)
             .fill(if p.queue_open { white(0.16) } else { black(0.0) })
             .on_press(|s: &mut State, tx: &mut Tx| pb::toggle_queue(s, tx)));
     }
+    if crate::pip::enabled(s) {
+        right = right.child(round("player/pip", &ic::PICTURE_IN_PICTURE, "Picture in Picture (P)", 22.0)
+            .on_press(|s: &mut State, tx: &mut Tx| crate::pip::toggle(s, tx)));
+    }
     right = right
-        .child(round("player/settings", &ic::SETTINGS, "Settings", 22.0).on_press(settings_menu))
+        .child(round("player/settings", &ic::SETTINGS, "Settings", 22.0).has_popup(HasPopup::Menu).expanded(settings_open).on_press(settings_menu))
         .child(if p.full_screen { round("player/full", &ic::MINIMIZE, "Exit Full Screen", 22.0) } else { round("player/full", &ic::MAXIMIZE, "Full Screen", 22.0) }
             .on_press(|s: &mut State, tx: &mut Tx| pb::toggle_full_screen(s, tx)));
 
+    // The bar is an overlay: clicks on its empty space still toggle pause like the video, but a
+    // double-click there must not fall through to the video's fullscreen toggle.
     col().key("player/bottom").pin(Some(0.0), None, Some(0.0), Some(0.0)).px(20.0).pt(48.0).pb(12.0).gap(4.0)
         .linear_gradient(std::f32::consts::PI, [(0.0, black(0.0)), (1.0, black(0.8))])
+        .on_background_press(click_bar)
         .child(timeline)
         .child(row().w_full().items_center().child(left).child(el().grow(1.0)).child(right))
 }
@@ -297,9 +589,26 @@ fn seek_bar(s: &State, p: &Playing) -> El {
         track = track.child(el().absolute_frac(frac, 0.0).w_frac(buffered).h_full().fill(white(0.42)).inert());
     }
     track = track.child(el().h_full().w_frac(frac).radius(thick / 2.0).fill(white(0.95)));
+    let pos = p.position();
     let mut bar = el().key("player/seek").grow(1.0).min_w(0.0).h(22.0).items_center().cursor(Cursor::Pointer)
-        .role("slider").label("Seek")
+        .role("slider").label("Seek").focusable(true)
+        .a11y_value(format!("{} of {}", clock(pos), clock(dur)))
+        .range_value(pos, 0.0, dur.max(0.0)).range_step(5.0)
         .child(track)
+        .on_step(|s: &mut State, delta: i32, _: &mut Tx| {
+            let dur = s.playing.as_ref().map(|p| p.snap.duration).unwrap_or(0.0);
+            if dur <= 0.0 { return; }
+            let pos = s.playing.as_ref().map(|p| p.position()).unwrap_or(0.0);
+            pb::seek_to(s, (pos + f64::from(delta) * 5.0).clamp(0.0, dur));
+        })
+        .on_step_limit(|s: &mut State, end: bool, _: &mut Tx| {
+            let dur = s.playing.as_ref().map(|p| p.snap.duration).unwrap_or(0.0);
+            if dur > 0.0 { pb::seek_to(s, if end { dur } else { 0.0 }); }
+        })
+        .on_set_value(|s: &mut State, v: f64, _: &mut Tx| {
+            let dur = s.playing.as_ref().map(|p| p.snap.duration).unwrap_or(0.0);
+            if dur > 0.0 { pb::seek_to(s, v.clamp(0.0, dur)); }
+        })
         .on_pointer_move_local(|s: &mut State, ev: rune::PointerEvent, tx: &mut Tx| {
             tx.instant();
             pb::hover_seek(s, Some((ev.x, ev.w)));
@@ -310,7 +619,7 @@ fn seek_bar(s: &State, p: &Playing) -> El {
             pb::drag_seek(s, d.x, d.w, d.phase == Phase::Up, d.cancelled());
         });
     // Chapter marks.
-    if crate::labs::enabled(s, crate::labs::Lab::Trickplay) {
+    if crate::trickplay::chapters_enabled(s) {
         for x in crate::trickplay::chapter_marks(p) {
             bar = bar.child(el().absolute_frac(x, 0.5).w(2.0).h(thick).offset(-1.0, -thick / 2.0).fill(black(0.55)).inert());
         }
@@ -455,7 +764,7 @@ fn scrub_volume(s: &mut State, d: &mut Drag, tx: &mut Tx) {
     tx.instant();
     if d.phase == Phase::Up {
         p.vol_scrub = None;
-        if !d.cancelled() { pb::set_volume(s, v); }
+        if !d.cancelled() { pb::set_volume_user(s, v); }
     } else {
         p.vol_scrub = Some(v);
         pb::poke(s);
@@ -474,9 +783,14 @@ fn subs_menu(s: &mut State, tx: &mut Tx) {
     crate::menu::open(s, menu, crate::menu::Action::Subs, tx);
 }
 
-/// Settings: quality, speed, audio track, skip lengths, subtitle size and position, as submenus.
+/// Settings: quality, speed, audio, subtitles (tracks and style), and other options, as submenus.
 fn settings_menu(s: &mut State, tx: &mut Tx) {
-    let Some(p) = s.playing.as_ref() else { return };
+    let Some(menu) = settings_menu_model(s) else { return };
+    crate::menu::open(s, menu, crate::menu::Action::Settings, tx);
+}
+
+fn settings_menu_model(s: &State) -> Option<popover::Menu> {
+    let p = s.playing.as_ref()?;
     let prefs = pb::prefs();
     let item = |id: String, title: String, on: bool| popover::Item::new(id, title).checked(on);
     let quality = pb::quality(prefs.quality);
@@ -488,49 +802,72 @@ fn settings_menu(s: &mut State, tx: &mut Tx) {
             .map(|q| item(format!("quality:{}", q.bits), q.name.to_string(), q.bits == prefs.quality)).collect())
     };
     let speed = SPEEDS.iter().map(|v| item(format!("speed:{v}"), format!("{}×", trim(*v)), (v - p.snap.speed).abs() < 0.01)).collect();
-    let audio: Vec<popover::Item> = p.snap.tracks.iter().filter(|t| t.kind == "audio")
+    let mut audio: Vec<popover::Item> = p.snap.tracks.iter().filter(|t| t.kind == "audio")
         .map(|t| item(format!("aid:{}", t.id), t.label(), t.selected)).collect();
+    // Audio modes: dialogue boost and night mode, as a separated section beneath the audio
+    // tracks. Absent on platforms that can't apply them.
+    if pb::audio_modes_supported() {
+        audio.push(item("dialogue:1".into(), "Dialogue Boost".into(), prefs.dialogue_boost).group(1));
+        audio.push(item("night:1".into(), "Night Mode".into(), prefs.night_mode).group(1));
+    }
     let back = SKIPS.iter().map(|n| item(format!("back:{n}"), format!("{n} seconds"), *n == prefs.skip_back)).collect();
     let fwd = SKIPS.iter().map(|n| item(format!("fwd:{n}"), format!("{n} seconds"), *n == prefs.skip_forward)).collect();
+    // Subtitles: the track picker, then the style options nested under their own rows.
     // The browser burns subtitles into the transcode, so mpv's size and position don't apply.
+    let has_subs = p.snap.tracks.iter().any(|t| t.kind == "sub");
+    let mut subtitles: Vec<popover::Item> = Vec::new();
+    if cfg!(not(target_arch = "wasm32")) || has_subs {
+        subtitles.push(item("sid:no".into(), "Off".into(), !p.snap.tracks.iter().any(|t| t.kind == "sub" && t.selected)));
+        for t in p.snap.tracks.iter().filter(|t| t.kind == "sub") {
+            subtitles.push(item(format!("sid:{}", t.id), t.label(), t.selected));
+        }
+    }
+    if crate::labs::enabled(s, crate::labs::Lab::SubtitleSearch) {
+        subtitles.push(popover::Item::new("sub:search", "Search online…").group(1));
+    }
     #[cfg(not(target_arch = "wasm32"))]
-    let size = {
+    {
         let sizes = [(0.75, "Small"), (1.0, "Normal"), (1.25, "Large"), (1.5, "Extra Large")];
-        sizes.iter().map(|(v, n)| item(format!("subscale:{v}"), n.to_string(), (v - prefs.sub_scale).abs() < 0.01)).collect::<Vec<_>>()
-    };
-    #[cfg(not(target_arch = "wasm32"))]
-    let place = {
+        let size = sizes.iter().map(|(v, n)| item(format!("subscale:{v}"), n.to_string(), (v - prefs.sub_scale).abs() < 0.01)).collect::<Vec<_>>();
         let places = [(100, "Bottom"), (92, "Raised"), (84, "Higher")];
-        places.iter().map(|(v, n)| item(format!("subpos:{v}"), n.to_string(), *v == prefs.sub_pos)).collect::<Vec<_>>()
-    };
+        let place = places.iter().map(|(v, n)| item(format!("subpos:{v}"), n.to_string(), *v == prefs.sub_pos)).collect::<Vec<_>>();
+        subtitles.push(popover::Item::new("sub:size", "Size").group(2).submenu(size));
+        subtitles.push(popover::Item::new("sub:place", "Position").group(2).submenu(place));
+    }
+    let mut other = vec![
+        popover::Item::new("sub:back", format!("Skip Back: {} s", prefs.skip_back)).submenu(back),
+        popover::Item::new("sub:fwd", format!("Skip Forward: {} s", prefs.skip_forward)).submenu(fwd),
+    ];
+    if p.prefs.can_forget() {
+        let label = if p.prefs.series_id().is_some() { "Reset settings for this show" } else { "Reset settings for this movie" };
+        other.push(popover::Item::new("forget", label).group(1));
+    }
 
     let mut rows = vec![
         popover::Item::new("sub:quality", format!("Quality: {quality_name}")).submenu(qualities),
         popover::Item::new("sub:speed", format!("Speed: {}×", trim(p.snap.speed))).submenu(speed),
     ];
+    if prefs.sleep_timer {
+        let current = p.sleep.choice;
+        let options = crate::sleep_timer::Choice::ALL.into_iter()
+            .map(|c| item(format!("sleep:{}", c.id()), c.label().into(), c == current))
+            .collect();
+        rows.push(popover::Item::new("sub:sleep", format!("Sleep Timer: {}", current.label())).submenu(options));
+    }
     if !audio.is_empty() { rows.push(popover::Item::new("sub:audio", "Audio").submenu(audio)); }
-    // Labs: dialogue boost and night mode, as two toggles in the audio group. Absent entirely
-    // while the lab is off (or the platform can't apply them).
-    if crate::labs::enabled(s, crate::labs::Lab::AudioModes) && pb::audio_modes_supported() {
-        rows.push(popover::Item::new("dialogue:1", "Dialogue Boost").checked(prefs.dialogue_boost));
-        rows.push(popover::Item::new("night:1", "Night Mode").checked(prefs.night_mode));
-    }
-    rows.extend([
-        popover::Item::new("sub:back", format!("Skip Back: {} s", prefs.skip_back)).group(1).submenu(back),
-        popover::Item::new("sub:fwd", format!("Skip Forward: {} s", prefs.skip_forward)).group(1).submenu(fwd),
-    ]);
-    #[cfg(not(target_arch = "wasm32"))]
-    rows.extend([
-        popover::Item::new("sub:size", "Subtitle Size").group(2).submenu(size),
-        popover::Item::new("sub:place", "Subtitle Position").group(2).submenu(place),
-    ]);
-    if p.prefs.can_forget() {
-        let label = if p.prefs.series_id().is_some() { "Forget settings for this show" } else { "Forget settings for this movie" };
-        rows.push(popover::Item::new("forget", label).group(3));
-    }
-    let menu = popover::Menu::new("Settings", 260.0,
-        popover::Anchor::Element { key: "player/settings".into(), side: Side::Top, align: Align::End }, rows).instant();
-    crate::menu::open(s, menu, crate::menu::Action::Settings, tx);
+    if !subtitles.is_empty() { rows.push(popover::Item::new("sub:subs", "Subtitles").submenu(subtitles)); }
+    rows.push(popover::Item::new("sub:other", "Other").group(1).submenu(other));
+    Some(popover::Menu::new("Settings", 260.0,
+        popover::Anchor::Element { key: "player/settings".into(), side: Side::Top, align: Align::End }, rows).instant())
+}
+
+/// Opens the player's Settings menu (with the Subtitles submenu expanded) and seeds the Labs
+/// subtitle-search sub-panel with sample results, for the headless screenshot scene.
+pub(crate) fn open_subtitle_search_scene(s: &mut State) {
+    let Some(mut menu) = settings_menu_model(s) else { return };
+    if let Some(idx) = menu.rows.iter().position(|r| r.id == "sub:subs") { menu.path.push(idx); }
+    s.menu = Some(crate::menu::Open { menu, action: crate::menu::Action::Settings });
+    crate::subtitle_search::seed_scene(s);
 }
 
 /// A settings row (`speed:1.5`, `aid:<id>`, `back:30`, …) applied to the player.
@@ -541,12 +878,14 @@ pub fn settings_pick(s: &mut State, id: &str) {
         "speed" => if let Ok(v) = v.parse() { pb::set_speed(s, v) },
         "quality" => if let Ok(n) = v.parse() { pb::set_quality(s, n) },
         "aid" => pb::set_track(s, "aid", v),
+        "sid" => pb::set_track(s, "sid", v),
         "back" => if let Ok(n) = v.parse() { pb::set_prefs(s, |p| p.skip_back = n) },
         "fwd" => if let Ok(n) = v.parse() { pb::set_prefs(s, |p| p.skip_forward = n) },
         "subscale" => if let Ok(x) = v.parse() { pb::set_prefs(s, |p| p.sub_scale = x) },
         "subpos" => if let Ok(n) = v.parse() { pb::set_prefs(s, |p| p.sub_pos = n) },
         "dialogue" => pb::toggle_audio_mode(s, crate::audio_modes::Mode::Dialogue),
         "night" => pb::toggle_audio_mode(s, crate::audio_modes::Mode::Night),
+        "sleep" => if let Some(c) = crate::sleep_timer::Choice::from_id(v) { pb::set_sleep(s, c) },
         _ => {}
     }
 }

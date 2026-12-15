@@ -15,6 +15,9 @@ pub struct Trickplay {
     pub rows: u32,
     pub count: u32,
     pub interval: f64,
+    /// Locally generated thumbnails for a download: one `cols=1, rows=1` frame per sheet, read
+    /// from disk instead of fetched from the server.
+    pub local: bool,
 }
 
 impl Trickplay {
@@ -62,6 +65,7 @@ impl TrickplaySet {
                 rows: n("TileHeight"),
                 count: n("ThumbnailCount"),
                 interval: info["Interval"].as_f64().unwrap_or(10_000.0) / 1000.0,
+                local: false,
             };
             if t.width == 0 || t.height == 0 || t.cols == 0 || t.rows == 0 || t.count == 0 || t.interval <= 0.0 {
                 continue;
@@ -109,7 +113,51 @@ pub fn parse_chapters(v: &Value) -> Vec<Chapter> {
     }).collect()
 }
 
+
+/// Whether scrub previews are enabled (desktop/web preference; never on iOS).
+#[cfg(not(target_os = "ios"))]
+pub fn previews_enabled(_s: &crate::State) -> bool { crate::playback::prefs().show_scrub_previews() }
+#[cfg(target_os = "ios")]
+pub fn previews_enabled(_s: &crate::State) -> bool { false }
+
+/// Whether chapter marks and the chapters list are enabled.
+#[cfg(not(target_os = "ios"))]
+pub fn chapters_enabled(_s: &crate::State) -> bool { crate::playback::prefs().show_chapter_marks() }
+#[cfg(target_os = "ios")]
+pub fn chapters_enabled(_s: &crate::State) -> bool { false }
+
+/// Shown when the server has no trickplay data for an item (or no library has extraction on),
+/// so the person knows to turn it on in Jellyfin rather than blame the lab.
+pub const NO_TRICKPLAY_HINT: &str = "Trickplay isn't enabled on your Jellyfin server. Turn on trickplay image extraction for a library, then run Generate Trickplay Images in Scheduled Tasks.";
+
+/// Whether at least one library has trickplay extraction on, from `/Library/VirtualFolders`.
+/// `None` when the user can't read library options (non-admin, offline) or no libraries exist.
+pub fn parse_library_trickplay(v: &Value) -> Option<bool> {
+    let folders = v.as_array()?;
+    if folders.is_empty() { return None; }
+    Some(folders.iter().any(|f| f["LibraryOptions"]["EnableTrickplayImageExtraction"].as_bool().unwrap_or(false)))
+}
+
+/// Asks the server (when the signed-in user is an admin) whether any library extracts
+/// trickplay, and updates the Settings hint: `Some(true)` means none do. Renders the persisted
+/// answer immediately, then revalidates in the background each time the page opens.
+pub fn refresh_server_hint(s: &mut crate::State) {
+    let Some(session) = s.session.clone() else { s.settings.trickplay_hint = None; return; };
+    crate::settings::refresh_bool_hint(s, crate::settings::BoolHint::Trickplay, "trickplay-check", session,
+        |session| crate::api::get(session, "/Library/VirtualFolders").ok()
+            .and_then(|v| parse_library_trickplay(&v)).map(|on| !on));
+}
+
+/// The URL scheme local trickplay frames use; the image fetch worker resolves it from disk.
+pub const LOCAL_SCHEME: &str = "splice-trickplay://";
+
+/// The URL for one locally generated thumbnail frame.
+pub fn local_sheet_url(item: &str, sheet: u32) -> String {
+    format!("{LOCAL_SCHEME}{item}/{sheet}.png")
+}
+
 pub fn trickplay_url(s: &Session, item: &str, t: &Trickplay, sheet: u32) -> String {
+    if t.local { return local_sheet_url(item, sheet); }
     format!("{}/Videos/{item}/Trickplay/{}/{sheet}.jpg?MediaSourceId={}&api_key={}",
         s.server, t.width, t.source, s.token.as_deref().unwrap_or_default())
 }
@@ -161,10 +209,10 @@ mod ui {
     use rune::tok::TextStyle;
     use rune::{Color, Cursor, GrowthSpec, Icon, ScrollSpec, SurfaceFit, el, icon, row, text};
 
-    const TINY: TextStyle = TextStyle::new(11.5, 600.0);
-    const TIME: TextStyle = TextStyle::new(12.5, 600.0);
-    const LABEL: TextStyle = TextStyle::new(13.0, 600.0);
-    const TITLE: TextStyle = TextStyle::new(16.0, 650.0);
+    const TINY: TextStyle = TextStyle::new(11.5, 400.0);
+    const TIME: TextStyle = TextStyle::new(12.5, 400.0);
+    const LABEL: TextStyle = TextStyle::new(13.0, 400.0);
+    const TITLE: TextStyle = TextStyle::new(16.0, 600.0);
 
     /// The chapters drawer's width.
     pub const CHAPTERS_W: f32 = 360.0;
@@ -174,9 +222,8 @@ mod ui {
     fn white(a: f32) -> Color { Color::srgb(0xffffff).alpha(a) }
     fn black(a: f32) -> Color { Color::srgb(0x000000).alpha(a) }
 
-    fn on(s: &State) -> bool {
-        crate::labs::enabled(s, crate::labs::Lab::Trickplay)
-    }
+    fn previews_on(_s: &State) -> bool { crate::playback::prefs().show_scrub_previews() }
+    fn chapters_on(_s: &State) -> bool { crate::playback::prefs().show_chapter_marks() }
 
     fn round(key: &str, glyph: &'static Icon, label: &str, size: f32) -> rune::El {
         row().key(key).role("button").label(label).help(label).help_above().focusable(true).w(40.0).h(40.0).center()
@@ -191,11 +238,14 @@ mod ui {
 
     #[cfg(not(target_os = "ios"))]
     fn sheet_urls(s: &State, p: &Playing, secs: f64) -> Option<(String, Option<String>)> {
-        let session = s.session.as_ref()?;
         let tp = active(p)?;
         let (sheet, _, _) = tp.locate(secs);
-        let current = trickplay_url(session, &p.item_id, tp, sheet);
-        let next = (sheet + 1 < tp.sheets()).then(|| trickplay_url(session, &p.item_id, tp, sheet + 1));
+        let url = |sheet: u32| -> Option<String> {
+            if tp.local { Some(local_sheet_url(&p.item_id, sheet)) }
+            else { Some(trickplay_url(s.session.as_ref()?, &p.item_id, tp, sheet)) }
+        };
+        let current = url(sheet)?;
+        let next = if sheet + 1 < tp.sheets() { url(sheet + 1) } else { None };
         Some((current, next))
     }
 
@@ -208,7 +258,7 @@ mod ui {
     /// Asks for the sheet under `secs` and prefetches the next one; keeps the most recently used
     /// sheets decoded in memory and the image pool caches their bytes on disk.
     pub fn want_sheet(s: &mut State, secs: f64) {
-        if !on(s) { return; }
+        if !previews_on(s) { return; }
         let Some((current, next)) = s.playing.as_ref().and_then(|p| sheet_urls(s, p, secs)) else { return };
         let mut order = vec![current];
         if let Some(n) = next { order.push(n); }
@@ -221,6 +271,15 @@ mod ui {
             if p.sheets.len() > MAX_SHEETS { p.sheets.drain(..p.sheets.len() - MAX_SHEETS).collect() } else { Vec::new() }
         };
         for url in old { s.forget_image(&url); }
+        // A local frame that wasn't generated yet when it was first asked for is retried now.
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+        for url in &order {
+            if crate::local_trickplay::is_local(url)
+                && matches!(s.image_states.get(url), Some(crate::images::ImgState::Failed))
+            {
+                s.forget_image(url);
+            }
+        }
         for (i, url) in order.into_iter().enumerate() {
             #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
             let tier = if i == 0 { crate::images::TIER_URGENT } else { crate::images::TIER_BACKGROUND };
@@ -232,7 +291,7 @@ mod ui {
 
     /// Prefetches the chapter thumbnails (and keeps them for the tooltip fallback and the list).
     pub fn want_chapters(s: &mut State) {
-        if !on(s) { return; }
+        if !(previews_on(s) || chapters_on(s)) { return; }
         let Some(session) = s.session.clone() else { return };
         let Some(p) = s.playing.as_ref() else { return };
         let Some(meta) = p.meta.as_ref() else { return };
@@ -248,7 +307,7 @@ mod ui {
 
     /// Where the chapter keys jump from the playing position.
     pub fn step_chapter(s: &mut State, forward: bool) -> bool {
-        if !on(s) { return false; }
+        if !chapters_on(s) { return false; }
         let Some(p) = s.playing.as_ref() else { return false };
         let Some(meta) = p.meta.as_ref() else { return false };
         let Some(at) = chapter_target(&meta.chapters, p.position(), forward) else { return false };
@@ -257,7 +316,7 @@ mod ui {
     }
 
     pub fn has_chapters(s: &State) -> bool {
-        on(s) && s.playing.as_ref().and_then(|p| p.meta.as_ref()).is_some_and(|m| !m.chapters.is_empty())
+        chapters_on(s) && s.playing.as_ref().and_then(|p| p.meta.as_ref()).is_some_and(|m| !m.chapters.is_empty())
     }
 
     /// Chapter mark positions (0..1 along the seek bar), excluding the start.
@@ -299,7 +358,7 @@ mod ui {
     /// name underneath.
     pub fn scrub_tip(s: &State, p: &Playing, x: f32, w: f32) -> rune::El {
         let secs = (x / w.max(1.0)).clamp(0.0, 1.0) as f64 * p.snap.duration;
-        let enabled = on(s);
+        let enabled = previews_on(s);
         let tw = 176.0;
         let mut tip = rune::col().items_center().gap(6.0);
         let mut width = 120.0;
@@ -388,7 +447,7 @@ mod tests {
     fn variant(width: u32) -> Trickplay {
         Trickplay {
             source: "src".into(), width, height: width * 9 / 16,
-            cols: 5, rows: 3, count: 30, interval: 10.0,
+            cols: 5, rows: 3, count: 30, interval: 10.0, local: false,
         }
     }
 

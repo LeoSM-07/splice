@@ -167,6 +167,7 @@ impl Downloads {
     /// a file that vanished from the folder behind the app's back.
     fn forget(&mut self, id: &str) {
         self.stop(id);
+        crate::local_trickplay::remove(id);
         let Some(pos) = self.entries.iter().position(|e| e.id == id) else { return };
         let e = self.entries.remove(pos);
         if let Some(dir) = &self.dir {
@@ -187,6 +188,9 @@ fn write_atomic(path: &std::path::Path, bytes: &[u8]) {
 fn now() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) }
 
 fn root() -> PathBuf { api::support_dir().join("downloads") }
+
+/// The downloads folder shown in Settings (and opened by "Open in Finder").
+pub fn folder() -> PathBuf { root() }
 
 /// Shows the downloads folder in Finder, creating it first so there's always something to show.
 pub fn reveal_in_finder() {

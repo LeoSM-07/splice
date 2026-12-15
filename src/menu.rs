@@ -42,6 +42,8 @@ pub enum Action {
     Smart { series: Option<String> },
     /// A server card's "…" menu on the Servers page (Rename / Remove).
     Server { url: String },
+    /// A select control on the Settings screen (quality, skip lengths, subtitle style).
+    SettingsPick,
 }
 
 /// The open menu: its model and what its rows act on.
@@ -67,6 +69,7 @@ fn return_focus(tx: &mut Tx, anchor: &Anchor) {
 pub fn close(s: &mut State, tx: &mut Tx) {
     let anchor = s.menu.as_ref().map(|m| m.menu.anchor.clone());
     s.menu = None;
+    crate::subtitle_search::close(s);
     popover::closing(tx);
     if let Some(anchor) = anchor { return_focus(tx, &anchor); }
 }
@@ -170,6 +173,24 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 /// so the menu never lingers; an action that also moves something on the page re-asks for an
 /// animated commit from inside `pick`, which wins as the handler's last word.
 fn choose(s: &mut State, id: &str, tx: &mut Tx) {
+    // "Search online…" opens the Labs subtitle-search sub-panel beside its menu row instead of
+    // closing the menu.
+    if id == "sub:search"
+        && let Some(open) = &s.menu
+        && matches!(open.action, Action::Settings)
+    {
+        #[cfg(not(target_os = "ios"))]
+        {
+            if crate::labs::enabled(s, crate::labs::Lab::SubtitleSearch) {
+                crate::subtitle_search::open(s, tx);
+            } else {
+                close(s, tx);
+            }
+        }
+        #[cfg(target_os = "ios")]
+        close(s, tx);
+        return;
+    }
     let Some(open) = s.menu.take() else { return };
     popover::closing(tx);
     return_focus(tx, &open.menu.anchor);
@@ -201,6 +222,7 @@ fn choose(s: &mut State, id: &str, tx: &mut Tx) {
         #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
         Action::Smart { series } => crate::smart_downloads::pick_menu(s, series.as_deref(), id),
         Action::Server { url } => crate::servers::pick_menu(s, &url, id, tx),
+        Action::SettingsPick => crate::settings::pick_menu(s, id, tx),
     }
 }
 
@@ -261,6 +283,7 @@ pub fn render(s: &State, ui: &Ui, layer: &mut Vec<El>) {
                         choose(s, &id, tx);
                     }
                 });
+            if has_sub { row = row.expanded(menu.path.get(p) == Some(&i)); }
             // A submenu opens as soon as the pointer is on its row: one commit, no hover-intent
             // wait, so the row lights and the panel appears together.
             if has_sub || folds || menu.lit.is_some() {
@@ -306,7 +329,11 @@ pub fn render(s: &State, ui: &Ui, layer: &mut Vec<El>) {
             else { surface.anchored_fit(key.to_owned(), side, align, gap).anchored_round() }
         };
         let width = if p == 0 { root_w } else { popover::fit_width(rows, menu.width) };
-        let surface = popover::surface::<State>(&ui.k, t, &format!("menu/{p}"), &menu.label, width).child(body);
+        let mut surface = popover::surface::<State>(&ui.k, t, &format!("menu/{p}"), &menu.label, width).child(body);
+        if p == 0 && let Some(i) = menu.lit && i < rows.len() {
+            // The menu surface holds keyboard focus; point assistive technology at the lit row.
+            surface = surface.active_descendant(format!("menu/{depth}/row/{i}"));
+        }
         // An instant menu carries no presence motion, so it is gone in the frame it closes even
         // when a pick animates the page behind it (a card leaving a Home row, say) in the same
         // commit; the default 0.24 s fade would otherwise leave it hanging over that motion.
@@ -316,7 +343,7 @@ pub fn render(s: &State, ui: &Ui, layer: &mut Vec<El>) {
             match (&menu.anchor, point) {
                 (Anchor::Element { key, side, align }, _) => anchored(surface, key, *side, *align, 6.0),
                 (_, Some(at)) if !animate => surface.absolute(at.x, at.y),
-                (_, Some(at)) => surface.absolute(at.x, at.y).transition(crate::view::pop_transition()),
+                (_, Some(at)) => surface.absolute(at.x, at.y).transition(crate::view::pop_transition(ui)),
                 _ => surface,
             }
         } else {

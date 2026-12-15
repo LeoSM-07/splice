@@ -106,7 +106,7 @@ pub fn icon_button(u: &Frame, key: &str, glyph: &'static Icon, label: &str) -> E
     el().key(key).size(HIT, HIT).radius(10.0).center()
         .role("button").label(label).help(label).focusable(true)
         .hover_fill(u.t.hover)
-        .child(icon(glyph, 23.0).color(u.t.text))
+        .child(icon(glyph, 23.0).color(u.t.text).a11y_hidden())
 }
 
 /// A 44 pt square with a text glyph, for "•••" and other non-vector affordances.
@@ -114,7 +114,7 @@ pub fn glyph_button(u: &Frame, key: &str, glyph: &str, label: &str) -> El {
     el().key(key).size(HIT, HIT).radius(10.0).center()
         .role("button").label(label).help(label).focusable(true)
         .hover_fill(u.t.hover)
-        .child(text(glyph).font(TextStyle::new(17.0, 700.0)).color(u.t.text))
+        .child(text(glyph).font(TextStyle::new(17.0, 700.0)).color(u.t.text).a11y_hidden())
 }
 
 /// A filled, full-width primary action: the tint colour of this platform, white ink.
@@ -138,7 +138,7 @@ pub fn list_row(u: &Frame, key: &str, label: &str, detail: Option<&str>, danger:
         .role("button").label(label).focusable(true)
         .hover_fill(u.t.hover)
         .child(text(label).font(BODY).color(if danger { u.danger() } else { u.t.text }).grow(1.0).truncate())
-        .children(detail.map(|d| text(d).font(SMALL).color(u.t.text_secondary)))
+        .children(detail.map(|d| text(d).font(SMALL).color(u.t.text_secondary).a11y_hidden()))
 }
 
 pub fn separator(u: &Frame) -> El { el().w_full().h(1.0).fill(u.t.separator) }
@@ -163,7 +163,7 @@ pub fn chip(u: &Frame, key: String, label: &str, on: bool) -> El {
 }
 
 pub fn status(u: &Frame, message: &str, error: bool, retry: Option<fn(&mut State)>) -> El {
-    let mut c = col().w_full().py(56.0).px(MARGIN).gap(16.0).center()
+    let mut c = col().role(if error { "alert" } else { "status" }).w_full().py(56.0).px(MARGIN).gap(16.0).center()
         .child(text(message).font(BODY).color(if error { u.danger() } else { u.t.text_secondary }).wrap().center());
     if let Some(retry) = retry {
         c = c.child(el().h(44.0).px(20.0).center().radius(12.0).fill(u.t.control_track)

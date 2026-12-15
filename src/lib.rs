@@ -16,6 +16,8 @@ mod downloads;
 mod downloads_view;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 mod smart_downloads;
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+mod local_trickplay;
 #[cfg_attr(target_arch = "wasm32", path = "http_web.rs")]
 mod http;
 mod icons;
@@ -26,6 +28,12 @@ mod menu;
 mod mpv;
 mod notices;
 mod now_playing;
+// Labs Picture in Picture: shared toggling/state plus the macOS AVKit backend. The web build
+// uses the browser's native PiP on its <video>; iOS has no PiP here, so it compiles neither.
+#[cfg(not(target_os = "ios"))]
+mod pip;
+#[cfg(target_os = "macos")]
+mod pip_macos;
 // macOS plays through libmpv (`playback.rs`), iOS through AVKit (`playback_ios.rs`), the web
 // through the browser's `<video>` (`playback_web.rs`). The player screen is shared by macOS and
 // web; iOS has its own native chrome.
@@ -44,7 +52,10 @@ mod series_prefs;
 mod servers;
 mod settings;
 mod skip_segments;
+#[cfg(not(target_os = "ios"))]
+mod sleep_timer;
 mod store;
+mod subtitle_search;
 mod switch;
 mod task;
 mod toast;
@@ -52,6 +63,7 @@ mod trickplay;
 #[cfg_attr(any(target_arch = "wasm32", target_os = "ios"), path = "update_web.rs")]
 mod update;
 mod view;
+mod watch_stats;
 // The iOS edition's native UI (bottom tabs, push navigation, sheets). Desktop and web keep
 // `view.rs`; this module only exists when building for iOS.
 #[cfg(target_os = "ios")]
@@ -328,6 +340,8 @@ pub struct State {
     /// no flight to hand back and closes plainly instead of flying in from off screen.
     pub(crate) plaque_onscreen: bool,
     pub playing: Option<playback::Playing>,
+    /// Developer Tools: show the live playback info overlay over the player (this session).
+    pub playback_info: bool,
     pub palette: Option<Palette>,
     /// The titlebar search: its query stays when the popover closes.
     pub nav_search: NavSearch,
@@ -339,6 +353,8 @@ pub struct State {
     pub confirm_delete: Option<card_menu::Target>,
     /// The one open in-app overlay menu (cards, downloads, player), a themed popover.
     pub menu: Option<menu::Open>,
+    /// The player's Labs subtitle-search sub-panel state.
+    pub subsearch: subtitle_search::Panel,
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
     pub dl: downloads::Downloads,
     /// Smart Downloads / Travel mode (behind the Smart Downloads lab), per profile.
@@ -387,6 +403,8 @@ pub struct State {
     pub servers: servers::Servers,
     /// The Settings screen's section, search and notices.
     pub settings: settings::Settings,
+    /// Watch stats (Labs): selected range and loaded history for the current profile.
+    pub watch_stats: watch_stats::WatchUi,
     /// The About page's app icon, decoded once after the image cache exists.
     pub app_icon: Option<Image>,
     /// The account popover, when open.
@@ -406,6 +424,15 @@ pub struct State {
 }
 
 impl State {
+    /// Whether the player screen is covering the app right now. While Labs Picture in Picture
+    /// is showing the library stays usable even though `playing` is still alive.
+    pub fn player_visible(&self) -> bool {
+        #[cfg(not(target_os = "ios"))]
+        { self.playing.as_ref().is_some_and(|p| !p.pip) }
+        #[cfg(target_os = "ios")]
+        { self.playing.is_some() }
+    }
+
     fn new(handle: Option<AppHandle<State>>) -> Self {
         let profiles = profiles::Profiles::load();
         let mut s = State {
@@ -433,12 +460,14 @@ impl State {
             plaque: None,
             plaque_onscreen: false,
             playing: None,
+            playback_info: false,
             palette: None,
             nav_search: NavSearch::default(),
             index: Vec::new(),
             search: rune::Latest::default().debounce(Duration::from_millis(200)),
             confirm_delete: None,
             menu: None,
+            subsearch: subtitle_search::Panel::default(),
             #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
             dl: downloads::Downloads::default(),
             #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
@@ -469,6 +498,7 @@ impl State {
             profiles,
             servers: servers::Servers::default(),
             settings: settings::Settings::default(),
+            watch_stats: watch_stats::WatchUi::default(),
             app_icon: None,
             account: None,
             adding: false,
@@ -687,11 +717,15 @@ impl State {
         if !self.sync { return; }
         for url in urls {
             if self.images.contains_key(&url) || self.image_states.contains_key(&url) { continue; }
-            let bytes = cache::image_get(&url).or_else(|| downloaded_art(&url)).or_else(|| {
-                let b = api::bytes(&url).ok()?;
-                cache::image_put(&url, &b);
-                Some(b)
-            });
+            let bytes = if is_local_trickplay_url(&url) {
+                local_trickplay_image(&url)
+            } else {
+                cache::image_get(&url).or_else(|| downloaded_art(&url)).or_else(|| {
+                    let b = api::bytes(&url).ok()?;
+                    cache::image_put(&url, &b);
+                    Some(b)
+                })
+            };
             if let Some(b) = bytes {
                 let img = self.image_cache(None).load(b);
                 let _ = img.wait();
@@ -756,6 +790,13 @@ fn check_now(_s: &mut State) {}
 fn downloaded_art(url: &str) -> Option<Vec<u8>> { downloads::art_get(url) }
 #[cfg(target_os = "ios")]
 fn downloaded_art(_url: &str) -> Option<Vec<u8>> { None }
+
+/// Locally generated trickplay frames (desktop downloads): read from disk, never fetched.
+fn is_local_trickplay_url(url: &str) -> bool { url.starts_with(trickplay::LOCAL_SCHEME) }
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+pub(crate) fn local_trickplay_image(url: &str) -> Option<Vec<u8>> { local_trickplay::image_get(url) }
+#[cfg(any(target_arch = "wasm32", target_os = "ios"))]
+pub(crate) fn local_trickplay_image(_url: &str) -> Option<Vec<u8>> { None }
 
 /// `SPLICE_DEBUG`: counts image loads from disk vs. network.
 fn debug_count(disk: bool) {
@@ -837,6 +878,10 @@ pub(crate) fn clear(s: &mut State) {
     s.account = None;
     s.adding_back = None;
     s.settings.notices = false;
+    s.settings.saved_open = false;
+    s.settings.confirm_forget_all = false;
+    s.settings.saved_names_loading = false;
+    s.watch_stats.reset();
     s.servers.menu = None;
     s.servers.add_open = false;
     s.servers.confirm_remove = None;
@@ -883,7 +928,7 @@ pub fn open_tab(s: &mut State, tab: Tab) {
 /// up when the user bounces between pages quickly.
 pub fn refresh_home(s: &mut State) {
     if s.offline { return; }
-    if s.screen != Screen::Main || s.tab != Tab::Home || s.detail.is_some() || s.playing.is_some() { return; }
+    if s.screen != Screen::Main || s.tab != Tab::Home || s.detail.is_some() || s.player_visible() { return; }
     if s.session.is_none() || s.store.is_none() { return; }
     s.fresh.remove("home");
     load_home(s, true);
@@ -1084,11 +1129,11 @@ pub fn open_item(s: &mut State, it: &Item, tx: Option<&mut rune::Tx>) { open_fro
 /// page opened inside that tail lands it first (`tx.settle` ends every running screen path in
 /// this commit, and `landing` also skips matching) and opens without a handover. Otherwise the
 /// old poster would be left flying — and, once landed, sitting — over the page just opened.
-pub fn open_from(s: &mut State, it: &Item, from: Option<CardSource>, tx: Option<&mut rune::Tx>) {
+pub fn open_from(s: &mut State, it: &Item, from: Option<CardSource>, mut tx: Option<&mut rune::Tx>) {
     let busy = plaque_busy(s);
     let from = from.filter(|_| !busy);
     s.plaque = from.as_ref().map(|_| Instant::now());
-    if busy && let Some(tx) = tx { tx.settle(); }
+    if busy && let Some(tx) = tx.as_deref_mut() { tx.settle(); }
     // A page opens at the top, where its poster is on screen; the view's intersection observer
     // corrects this if the window is small enough that it isn't.
     s.plaque_onscreen = true;
@@ -1118,6 +1163,12 @@ pub fn open_from(s: &mut State, it: &Item, from: Option<CardSource>, tx: Option<
     s.detail = Some(Detail { id: id.clone(), info: Load::Ready(info), partial, seasons: None, season: None, prev_season: None, overview_open: false, season_dir: 1.0, season_scroll_animate: false, season_scroll_w: None, want_season, episodes: HashMap::new(), similar: Load::Loading, from });
     if series { load_seasons(s, false); }
     load_similar(s, false);
+    // Keyboard focus moves with the page: the detail sheet itself takes focus (announcing its
+    // title), and Tab then reaches its actions and episodes in order.
+    if let Some(tx) = tx {
+        let ring = tx.focus_visible();
+        tx.focus_when_shown(format!("detail/{id}"), ring);
+    }
     let fetch = id.clone();
     s.revalidate(key, false, move |ss| api::info(ss, &fetch), move |s, r| {
         if let Ok(i) = &r { s.infos.insert(id.clone(), i.clone()); want_hero(s, i); }
@@ -1337,7 +1388,9 @@ fn load_index(s: &mut State) {
 // ── Search: the ⌘K palette and the titlebar field ────────────────────────────────────
 
 pub fn toggle_palette(s: &mut State, tx: &mut rune::Tx) {
-    if s.screen != Screen::Main || s.playing.is_some() { return; }
+    // The player keeps the palette closed, except that the Labs Picture in Picture command
+    // is reachable over it (the palette then offers only that command).
+    if s.screen != Screen::Main || (s.player_visible() && !crate::pip::enabled(s)) { return; }
     if s.palette.take().is_none() {
         // Only one search is open at a time; the titlebar field keeps its query for later.
         s.nav_search.open = false;
@@ -1511,7 +1564,7 @@ fn poll(s: &mut State, _: f64, tx: &mut rune::Tx) -> bool {
     true
 }
 
-pub enum Pick { Tab(Tab), Item(Item), Refresh, ClearCache, Developer, SignOut, Profile(String), CheckUpdates, WhatsNew, Settings }
+pub enum Pick { Tab(Tab), Item(Item), Refresh, ClearCache, PlaybackInfo, Developer, SignOut, Profile(String), CheckUpdates, WhatsNew, Settings, WatchStats, PictureInPicture }
 
 /// One row of the palette.
 pub struct Row { pub key: String, pub group: &'static str, pub label: String, pub info: String, pub image: Option<(String, String)>, pub hash: Option<String>, pub pick: Pick, pub enabled: bool, pub score: i32 }
@@ -2023,7 +2076,19 @@ pub(crate) fn default_selection(rows: &[Row]) -> usize {
 pub fn palette_results(s: &State) -> Vec<Row> {
     let Some(p) = &s.palette else { return vec![] };
     let q = p.search.term().to_lowercase();
-    if p.page == PalettePage::Developer { return developer_rows(&q); }
+    if p.page == PalettePage::Developer { return developer_rows(&q, s.playback_info); }
+    // Over the player the only command is Labs Picture in Picture.
+    if s.player_visible() {
+        if crate::pip::enabled(s) && s.playing.is_some()
+            && (q.is_empty() || fuzzy_score("Picture in Picture", &q).is_some())
+        {
+            return vec![Row {
+                key: "cmd/Picture in Picture".into(), group: "Go to", label: "Picture in Picture".into(),
+                info: "Player".into(), image: None, hash: None, pick: Pick::PictureInPicture, enabled: true, score: 0,
+            }];
+        }
+        return vec![];
+    }
     let mut out: Vec<Row> = Vec::new();
     // Offline, only Downloads is a page (Refresh checks the server, Sign Out still works).
     let mut commands: Vec<(&'static str, Pick)> = Vec::new();
@@ -2042,6 +2107,18 @@ pub fn palette_results(s: &State) -> Vec<Row> {
         ("Settings…", Pick::Settings),
         ("Developer Tools", Pick::Developer),
     ]);
+    // Labs Picture in Picture: only offered while the lab is on and something is playing.
+    if crate::pip::enabled(s) && s.playing.is_some() {
+        let label = if s.playing.as_ref().is_some_and(|p| p.pip) {
+            "Exit Picture in Picture"
+        } else {
+            "Picture in Picture"
+        };
+        commands.push((label, Pick::PictureInPicture));
+    }
+    if crate::labs::enabled(s, crate::labs::Lab::WatchStats) {
+        commands.push(("Watch stats", Pick::WatchStats));
+    }
     // Dev builds have no updater at all, so they do not even offer the row.
     if !edition::DEV {
         commands.push(("Check for Updates…", Pick::CheckUpdates));
@@ -2058,7 +2135,8 @@ pub fn palette_results(s: &State) -> Vec<Row> {
     // The Developer Tools page's actions stay reachable from the root by name, with a subtitle
     // naming where they live. They are not part of the empty root list.
     if !q.is_empty() {
-        for (label, pick) in [("Refresh", Pick::Refresh), ("Clear Cache", Pick::ClearCache)] {
+        let info_label = playback_info_label(s.playback_info);
+        for (label, pick) in [("Refresh", Pick::Refresh), ("Clear Cache", Pick::ClearCache), (info_label, Pick::PlaybackInfo)] {
             if let Some(score) = fuzzy_score(label, &q) { ranked.push((score, label, pick)); }
         }
     }
@@ -2072,8 +2150,10 @@ pub fn palette_results(s: &State) -> Vec<Row> {
             Pick::CheckUpdates => "No update feed".to_owned(),
             Pick::WhatsNew => "Release notes".to_owned(),
             Pick::Settings => "Accounts".to_owned(),
-            Pick::Developer => "Refresh, clear cache".to_owned(),
-            Pick::Refresh | Pick::ClearCache => "Developer Tools".to_owned(),
+            Pick::WatchStats => "Watch history".to_owned(),
+            Pick::Developer => "Refresh, clear cache, playback info".to_owned(),
+            Pick::Refresh | Pick::ClearCache | Pick::PlaybackInfo => "Developer Tools".to_owned(),
+            Pick::PictureInPicture => "Player".to_owned(),
             _ => "Command".to_owned(),
         };
         // The update row still says what it would do, dimmed, when no feed is configured.
@@ -2107,12 +2187,18 @@ pub fn palette_results(s: &State) -> Vec<Row> {
     out
 }
 
-/// The Developer Tools page's rows: Refresh and Clear Cache, filtered by the query while the
-/// palette sits on that page.
-fn developer_rows(q: &str) -> Vec<Row> {
+/// The playback info toggle's row label, reflecting the current state.
+fn playback_info_label(on: bool) -> &'static str {
+    if on { "Hide playback info" } else { "Show playback info" }
+}
+
+/// The Developer Tools page's rows: Refresh, Clear Cache and the playback info toggle, filtered
+/// by the query while the palette sits on that page.
+fn developer_rows(q: &str, info_on: bool) -> Vec<Row> {
     let rows = [
         ("Refresh", "Refetch this page", "dev/refresh", Pick::Refresh),
         ("Clear Cache", "Image and API caches", "dev/clear-cache", Pick::ClearCache),
+        (playback_info_label(info_on), "Player stats overlay", "dev/playback-info", Pick::PlaybackInfo),
     ];
     rows.into_iter()
         .filter_map(|(label, info, key, pick)| {
@@ -2174,14 +2260,30 @@ fn choose(s: &mut State, pick: Pick, tx: &mut rune::Tx) {
         Pick::Item(it) => open_item(s, &it, Some(tx)),
         Pick::Refresh => refresh(s),
         Pick::ClearCache => clear_caches(s),
+        Pick::PlaybackInfo => toggle_playback_info(s),
         Pick::SignOut => sign_out(s),
         // The same path the account menu takes, so the palette closes over a normal switch.
         Pick::Profile(id) => profiles::switch(s, &id, Some(tx)),
         Pick::WhatsNew => changelog::open(s),
         Pick::Settings => settings::open_on(s, settings::Section::Accounts, Some(tx)),
+        Pick::WatchStats => settings::open_on(s, settings::Section::WatchStats, Some(tx)),
+        Pick::PictureInPicture => crate::pip::toggle(s, tx),
         Pick::Developer | Pick::CheckUpdates => {}
     }
-    let _ = tx;
+}
+
+/// Flips the playback info overlay for this session. Turning it on refreshes the sample and the
+/// live session as soon as the player ticks; turning it off stops all info polling.
+fn toggle_playback_info(s: &mut State) {
+    s.playback_info = !s.playback_info;
+    if let Some(p) = s.playing.as_mut() {
+        if s.playback_info {
+            p.info.polled = None;
+            p.transcode_state.info_polled = None;
+        } else {
+            p.transcode_state.info_wanted = false;
+        }
+    }
 }
 
 pub fn palette_pick(s: &mut State, index: usize, tx: &mut rune::Tx) {
@@ -2238,7 +2340,7 @@ fn on_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
     match ev.key {
         rune::Key::Command('k') => { toggle_palette(s, tx); return true; }
         // ⌘, opens Settings from anywhere in the signed-in app.
-        rune::Key::Command(',') if s.session.is_some() && s.playing.is_none() && s.whats_new.is_none() => {
+        rune::Key::Command(',') if s.session.is_some() && !s.player_visible() && s.whats_new.is_none() => {
             settings::open(s, Some(tx));
             return true;
         }
@@ -2250,7 +2352,13 @@ fn on_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
         _ => {}
     }
     if tx.text_focused() { return false; }
-    match screen_back(s.playing.is_some(), s.screen, s.detail.is_some(), s.menu.is_some(),
+    // Tab in the player wakes the auto-hidden controls before focus navigation runs, so the
+    // keyboard can always reach them while playing.
+    if s.player_visible() && matches!(ev.key, rune::Key::Tab) {
+        playback::poke(s);
+        tx.animated();
+    }
+    match screen_back(s.player_visible(), s.screen, s.detail.is_some(), s.menu.is_some(),
         s.palette.is_some(), s.nav_search.open, &ev.key)
     {
         // Settings' Back: Escape and ⌘[ leave it, exactly as they leave a detail page. A focused
@@ -2259,6 +2367,8 @@ fn on_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
         Some(ScreenBack::Settings) => {
             settings::close(s);
             tx.animated();
+            let ring = tx.focus_visible();
+            tx.focus_when_shown("titlebar/account", ring);
             return true;
         }
         // Escape leaves a detail page, as the titlebar's Back does (Settings owns it above, and
@@ -2272,9 +2382,9 @@ fn on_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
     }
     match ev.key {
         // ⌘[ goes back: out of the player, else off the detail page.
-        rune::Key::Command('[') if s.playing.is_some() => { playback::stop(s, Some(tx)); return true; }
+        rune::Key::Command('[') if s.player_visible() => { playback::stop(s, Some(tx)); return true; }
         rune::Key::Command('[') if s.detail.is_some() => { close_detail(s); return true; }
-        rune::Key::Command(c @ '1'..='4') if s.screen == Screen::Main && s.playing.is_none() => {
+        rune::Key::Command(c @ '1'..='4') if s.screen == Screen::Main && !s.player_visible() => {
             // The page shortcuts, in the nav's order. The web build has no Downloads page, so
             // its ⌘4 has nothing to open and falls through.
             if let Some(tab) = TAB_SHORTCUTS.get((c as u8 - b'1') as usize) { open_tab(s, *tab); return true; }
@@ -2477,6 +2587,8 @@ fn run_desktop() {
             ("play", |s| {
                 scene_session(s);
                 s.sync = false;
+                // SPLICE_TEST_INFO turns on the Developer Tools playback info overlay.
+                if api::env_os("SPLICE_TEST_INFO").is_some() { s.playback_info = true; }
                 // SPLICE_TEST_ITEM / SPLICE_TEST_START pick the item and start point.
                 let first = match &s.home { Some(Load::Ready(rows)) => rows.iter().find_map(|r| r.1.first().cloned()), _ => None };
                 let id = api::env_var("SPLICE_TEST_ITEM").or(first.map(|i| i.id));
@@ -2502,6 +2614,14 @@ fn run_desktop() {
                         h.update(move |s, _| { playback::set_track(s, "sid", &track); playback::poke(s); });
                     });
                 }
+            }),
+            // The Labs subtitle-search sub-panel over the player's Settings › Subtitles menu, with
+            // sample provider results (run with SPLICE_LABS=all).
+            ("player-subtitle-search", |s| {
+                scene_session(s);
+                s.sync = false;
+                playback::play(s, "m13".into(), "Subtitle Test".into(), "2024".into(), 0.0);
+                crate::player_view::open_subtitle_search_scene(s);
             }),
             // Downloads SPLICE_TEST_ITEM (a movie or an episode): run with --realtime and SPLICE_DEBUG=1.
             #[cfg(not(target_arch = "wasm32"))]
@@ -2549,6 +2669,36 @@ fn run_desktop() {
                     }
                 }
                 s.tab = Tab::Downloads;
+            }),
+            // The Downloads page with the Smart Downloads settings popover open.
+            #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+            ("smart-downloads-popover", |s| {
+                scene_session(s);
+                s.sync = true;
+                if let Some(session) = s.session.clone() {
+                    crate::smart_downloads::set_show(s, "s1", "Severance", true);
+                    if let Ok(info) = api::info(&session, "m1") {
+                        downloads::add(s, vec![downloads::movie(&info)]);
+                    }
+                }
+                for e in &mut s.dl.entries {
+                    if e.status != downloads::Status::Done {
+                        e.status = downloads::Status::Done;
+                        let mb = if e.smart { 734_003_200 } else { 1_468_006_400 };
+                        e.total = mb;
+                        e.done = mb;
+                    }
+                }
+                s.tab = Tab::Downloads;
+                s.smart.panel_open = true;
+            }),
+            // The "Download for a trip…" options sheet, before planning.
+            #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+            ("travel-config", |s| {
+                scene_session(s);
+                s.sync = true;
+                open_tab(s, Tab::Downloads);
+                crate::smart_downloads::open_travel(s);
             }),
             // The travel-mode plan dialog, computed against the test server.
             #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
@@ -2600,6 +2750,41 @@ fn run_desktop() {
                 scene_session(s);
                 settings::open_at(s, settings::Section::Labs);
             }),
+            ("watch-stats", |s| {
+                scene_session(s);
+                settings::open_at(s, settings::Section::WatchStats);
+                crate::watch_stats::seed_demo(s);
+            }),
+            ("settings-profile", |s| {
+                scene_session(s);
+                settings::open_at(s, settings::Section::Profile);
+            }),
+            ("settings-playback", |s| {
+                scene_session(s);
+                settings::open_at(s, settings::Section::Playback);
+                settings::seed_playback_demo(s);
+            }),
+            ("settings-playback-warnings", |s| {
+                scene_session(s);
+                settings::open_at(s, settings::Section::Playback);
+                settings::seed_playback_warnings(s);
+            }),
+            ("settings-subtitles", |s| {
+                scene_session(s);
+                settings::open_at(s, settings::Section::SubtitlesAudio);
+            }),
+            ("settings-downloads", |s| {
+                scene_session(s);
+                settings::open_at(s, settings::Section::Downloads);
+            }),
+            ("settings-storage", |s| {
+                scene_session(s);
+                settings::open_at(s, settings::Section::Storage);
+            }),
+            ("settings-updates", |s| {
+                scene_session(s);
+                settings::open_at(s, settings::Section::Updates);
+            }),
             ("settings-notices", |s| {
                 scene_session(s);
                 settings::open_at(s, settings::Section::About);
@@ -2618,9 +2803,30 @@ fn run_desktop() {
     // Draw the top nav as the titlebar: the traffic lights sit over it and the nav keeps clear
     // of them through `Cx::chrome_insets`. `APPEARANCE` also pins the native appearance, so the
     // titlebar, traffic lights and native menus share the palette the view draws with.
-    let app = App::new(spec).color_scheme(APPEARANCE).titlebar(rune::Titlebar::new(view::BAR_H));
+    // Wide-color extended-range output (Rgba16Float + EDR layer on macOS) so HDR video reaches
+    // the display without tone-mapping to SDR, composited in gamma-encoded extended sRGB like
+    // OpenCode's sRGB window (never linear light); see third_party/rune patches 0001 and 0002.
+    // Tab always walks every control, including buttons, even when macOS "Keyboard navigation"
+    // is off (AppKit's default); Option-Tab is also enabled in the view.
+    // Blend the wide-color surface in gamma-encoded extended sRGB rather than linear light,
+    // matching OpenCode's Rune desktop window (an 8-bit sRGB surface compositing in sRGB) and
+    // OpenCode's `menu-v2` / CoreText sRGB text. Linear-light blending made light-on-dark glyphs
+    // and thin light strokes heavier while washing out dark drop shadows.
+    // Text smoothing: OpenCode's default `TextRenderer::Default` draws CoreText without font
+    // smoothing on macOS (`FontSmoothing::Off`); elsewhere Rune's default. Rune's app default is
+    // `On` on macOS, whose outline dilation made Splice's text read bold and soft.
+    let app = App::new(spec).color_scheme(APPEARANCE).titlebar(rune::Titlebar::new(view::BAR_H))
+        .wide_color(true).wide_color_blend(rune::WideColorBlend::Srgb)
+        .font_smoothing(if cfg!(target_os = "macos") { rune::FontSmoothing::Off } else { rune::FontSmoothing::default() })
+        .tab_visits_controls(true);
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+    let app = app.on_edr_headroom(|_, headroom, _| {
+        crate::mpv::set_display_headroom(headroom);
+        false
+    });
     let handle = app.handle();
     now_playing::init(handle.clone());
+    pip::init(handle.clone());
     let ready = handle.clone();
     app.init(move || State::new(Some(handle)))
         // After the first frame: load (or revalidate) the current page, leaving open overlays be.
@@ -2639,7 +2845,7 @@ fn run_desktop() {
             if s.offline { tx.animated(); check_now(s); } else { refresh_home(s) }
         })
         // Releasing the display-sleep hold and clearing Now Playing before the process exits.
-        .on_quit(|s, _| now_playing::shutdown(s))
+        .on_quit(|s, _| { pip::shutdown(); now_playing::shutdown(s) })
         .run();
 }
 // ── Entry points ─────────────────────────────────────────────────────────────────────

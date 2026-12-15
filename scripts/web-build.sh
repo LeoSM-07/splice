@@ -96,10 +96,14 @@ wasm-bindgen --target web --out-dir "$out" --out-name app --no-typescript \
     --remove-name-section --remove-producers-section "$wasm"
 
 # Rune's embedded fonts are a Latin/Greek/Cyrillic subset; the full faces beside app.js are
-# fetched after the first frame for anything else. Without them the app still draws.
-rune_assets=$(find "${CARGO_HOME:-$HOME/.cargo}/git/checkouts" -path '*/d81a070/crates/rune/assets/web/Inter-*.ttf' 2>/dev/null | head -1)
-if [[ -n $rune_assets ]]; then
-    cp "${rune_assets%/*}"/Inter-*.ttf "$out"/
+# fetched after the first frame for anything else. Without them the app still draws. Prefer the
+# vendored Rune crate (third_party/rune) and fall back to Cargo's pinned git checkout.
+rune_assets_dir="$root/third_party/rune/crates/rune/assets/web"
+if [[ ! -d $rune_assets_dir ]]; then
+    rune_assets_dir=$(find "${CARGO_HOME:-$HOME/.cargo}/git/checkouts" -path '*/d81a070/crates/rune/assets/web' -type d 2>/dev/null | head -1)
+fi
+if [[ -n $rune_assets_dir && -d $rune_assets_dir ]]; then
+    cp "$rune_assets_dir"/Inter-*.ttf "$out"/
 fi
 
 # hls.js: vendored beside the app, so playback has no runtime CDN dependency and a strict CSP

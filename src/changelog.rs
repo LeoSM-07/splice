@@ -15,7 +15,8 @@ use rune::{El, Tx, col, el, row, text};
 use rune_kit_core::{Button, ButtonVariant};
 
 /// The changelog, embedded at build time. The parser understands exactly what this file does:
-/// `## X.Y.Z` headings (a date after the version is shown, no date is fine) and `- ` bullets.
+/// `## X.Y.Z` headings (a date after the version is shown, no date is fine), optional `###` group
+/// headings within a release, and `- ` bullets (nested ones included).
 const SOURCE: &str = include_str!("../CHANGELOG.md");
 
 /// Where the last version that opened Splice is stored, next to `profiles.json`.
@@ -24,13 +25,25 @@ const KEY: &str = "whats-new";
 /// The running build's version, which is what the sheet records when it closes.
 pub fn current() -> &'static str { env!("CARGO_PKG_VERSION") }
 
+/// One entry in a release, in the order the changelog lists it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Block {
+    /// A `###` group heading within the release (e.g. "New features").
+    Heading(String),
+    /// A bullet, with its indentation level in the source (`0` for a top-level bullet).
+    Bullet { text: String, depth: usize },
+}
+
 /// One release's section of the changelog.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Section {
     pub version: String,
     /// Whatever followed the version on its heading (`2026-12-13`), shown beside it.
     pub date: Option<String>,
+    /// Every bullet's text, flattened, in source order.
     pub items: Vec<String>,
+    /// Group headings and bullets in source order, for rendering.
+    pub blocks: Vec<Block>,
 }
 
 /// The open sheet: the releases it shows, newest first.
@@ -78,11 +91,24 @@ pub fn sections() -> Vec<Section> {
                 version: ver.to_owned(),
                 date: (!date.is_empty()).then(|| date.to_owned()),
                 items: Vec::new(),
+                blocks: Vec::new(),
             });
-        } else if let Some(section) = out.last_mut()
-            && let Some(item) = line.trim_start().strip_prefix("- ").or_else(|| line.trim_start().strip_prefix("* "))
-        {
-            section.items.push(item.trim().to_owned());
+        } else if let Some(section) = out.last_mut() {
+            if let Some(heading) = line.strip_prefix("### ") {
+                let heading = heading.trim();
+                if !heading.is_empty() {
+                    section.blocks.push(Block::Heading(heading.to_owned()));
+                }
+            } else {
+                let trimmed = line.trim_start();
+                if let Some(item) = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* ")) {
+                    let text = item.trim().to_owned();
+                    let indent: usize = line.chars().take_while(|c| c.is_whitespace())
+                        .map(|c| if c == '\t' { 4 } else { 1 }).sum();
+                    section.items.push(text.clone());
+                    section.blocks.push(Block::Bullet { text, depth: indent / 2 });
+                }
+            }
         }
     }
     out
@@ -161,11 +187,20 @@ pub fn dialog(s: &State, ui: &Ui, layer: &mut Vec<El>) {
             head = head.child(text(date.as_str()).font(DATE).color(t.text_secondary));
         }
         content = content.child(head);
-        for item in &section.items {
-            content = content.child(row().w_full().gap(9.0).items_start().mb(6.0)
-                .child(text("•").font(BULLET).color(t.text_secondary))
-                .child(text(item.as_str()).font(BULLET).color(t.text).wrap().grow(1.0).shrink().min_w(0.0)
-                    .selectable(true).selection_color(t.text.alpha(0.22))));
+        for block in &section.blocks {
+            match block {
+                Block::Heading(title) => {
+                    content = content.child(text(title.as_str()).font(GROUP).color(t.text)
+                        .w_full().mt(10.0).mb(6.0));
+                }
+                Block::Bullet { text: item, depth } => {
+                    content = content.child(row().w_full().gap(9.0).items_start().mb(6.0)
+                        .pl(18.0 * *depth as f32)
+                        .child(text("•").font(BULLET).color(t.text_secondary))
+                        .child(text(item.as_str()).font(BULLET).color(t.text).wrap().grow(1.0).shrink().min_w(0.0)
+                            .selectable(true).selection_color(t.text.alpha(0.22))));
+                }
+            }
         }
     }
     let action = Button::new("Continue").variant(ButtonVariant::Submit)
@@ -185,7 +220,8 @@ pub fn dialog(s: &State, ui: &Ui, layer: &mut Vec<El>) {
     }));
 }
 
-const HEADING: TextStyle = TextStyle::new(14.0, 500.0);
+const HEADING: TextStyle = TextStyle::new(14.0, 600.0);
+const GROUP: TextStyle = TextStyle::new(13.0, 600.0);
 const DATE: TextStyle = TextStyle::new(12.0, 400.0);
 const BULLET: TextStyle = TextStyle::new(13.0, 400.0);
 

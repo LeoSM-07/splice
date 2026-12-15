@@ -1,4 +1,4 @@
-# Third-Party Notices — Splice 0.5.0 (Web / wasm32 edition)
+# Third-Party Notices — Splice 0.6.0 (Web / wasm32 edition)
 
 This document lists the third-party software and assets distributed with this edition of Splice,
 with the licence, copyright notice and source for each component; the full licence texts follow
@@ -20,9 +20,9 @@ Contents:
 
 # Splice
 
-Splice 0.5.0 — MIT
+Splice 0.6.0 — MIT
   Copyright: Copyright (c) 2026 Léo Mindlin
-  Source: https://github.com/LeoSM-07/splice (tag v0.5.0)
+  Source: https://github.com/LeoSM-07/splice (tag v0.6.0)
   Note: Splice's own source code and assets are released under the MIT License (LICENSE in the repository and bundled with the app).
 
 # Web playback
@@ -39,7 +39,7 @@ Rune git d81a070 (d81a070ccbb97d4352779c2a7dce3fdb587ee5d2) — MIT
   Copyright: Copyright (c) 2026 Anomaly
   Source: https://github.com/anomalyco/rune/tree/d81a070ccbb97d4352779c2a7dce3fdb587ee5d2
   Crates (20): procwatch, rune, rune-core, rune-edit, rune-gpu, rune-headless, rune-image, rune-justify, rune-kit-core, rune-media, rune-motion, rune-paint, rune-present, rune-preview, rune-render, rune-spell, rune-staging, rune-taffy, rune-text, rune-transfer
-  Note: Rust-native UI framework and runtime. Crates compiled into this edition: procwatch, rune, rune-core, rune-edit, rune-gpu, rune-headless, rune-image, rune-justify, rune-kit-core, rune-media, rune-motion, rune-paint, rune-present, rune-preview, rune-render, rune-spell, rune-staging, rune-taffy, rune-text, rune-transfer. Rune's embedded font assets are listed under UI & fonts. No spell-check wasm module or Hunspell dictionaries are bundled by Splice (macOS uses the system NSSpellChecker; the web build does not copy Rune's spell.wasm or spell/*.aff/.dic). Rune's math typesetting assets (KaTeX fonts and RaTeX) are not enabled in Splice's feature set.
+  Note: Rust-native UI framework and runtime. Crates compiled into this edition: procwatch, rune, rune-core, rune-edit, rune-gpu, rune-headless, rune-image, rune-justify, rune-kit-core, rune-media, rune-motion, rune-paint, rune-present, rune-preview, rune-render, rune-spell, rune-staging, rune-taffy, rune-text, rune-transfer. Rune's embedded font assets are listed under UI & fonts. No spell-check wasm module or Hunspell dictionaries are bundled by Splice (macOS uses the system NSSpellChecker; the web build does not copy Rune's spell.wasm or spell/*.aff/.dic). Rune's math typesetting assets (KaTeX fonts and RaTeX) are not enabled in Splice's feature set. Splice builds the rune and rune-render crates from a local copy in third_party/rune/ carrying Splice's macOS EDR headroom patch (third_party/rune/PATCHES.md); it is not upstreamed.
 
 Chromium Windows cursor bitmaps (embedded in Rune) (Rune d81a070) — BSD-3-Clause
   Copyright/Notice: Copyright 2015 The Chromium Authors

@@ -20,18 +20,20 @@ fn sheet_transition(u: &ui::Frame) -> Transition {
 /// tab bar. The card itself slides up on the shared spring when it appears.
 pub fn layer(s: &State, u: &ui::Frame) -> El {
     let Some(sheet) = s.ios.sheet.clone() else { return el() };
-    let mut root = el().key("ios/sheets").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0));
-    let scrim = el().key("ios/sheet/scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+    let mut root = el().key("ios/sheets").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .role("presentation")
+        .on_escape(|s: &mut State, _: &mut rune::Tx| s.ios.sheet = None);
+    let scrim = el().key("ios/sheet/scrim").role("presentation").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .fill(rune::Color::srgb(0).alpha(if u.dark { 0.5 } else { 0.25 }))
         .transition(ui::fade())
-        .on_press(|s: &mut State| s.ios.sheet = None);
+        .on_background_press(|s: &mut State, _: &mut rune::Tx| s.ios.sheet = None);
     let card = sheet_card(s, u, sheet);
     root = root.child(scrim).child(
         el().pin(Some(8.0 + u.left), None, Some(8.0 + u.right), Some(8.0 + u.bottom.max(u.keyboard)))
             .child(card.w_full().radius(16.0).clip_rounded(16.0).fill(u.t.card)
                 .border(1.0, u.t.card_border)
                 .shadow(24.0, 40.0, u.t.shadow)
-                .on_press(|_: &mut State| {})
+                .on_background_press(|_: &mut State, _: &mut rune::Tx| {})
                 .transition(sheet_transition(u)))
     );
     root

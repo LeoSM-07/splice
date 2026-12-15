@@ -256,6 +256,14 @@ export function videoCreate(surfaceId) {
     });
     video.addEventListener('ended', () => pushFrame(p));
     video.addEventListener('error', () => { p.error = describeMediaError(p); });
+    // Labs Picture in Picture: report enter/leave (including the browser's own close button)
+    // back to Rust so the player screen and state stay in step.
+    video.addEventListener('enterpictureinpicture', () => notifyPip(p.id, true));
+    video.addEventListener('leavepictureinpicture', () => notifyPip(p.id, false));
+    video.addEventListener('webkitpresentationmodechanged', () => {
+        if (video.webkitPresentationMode === 'picture-in-picture') notifyPip(p.id, true);
+        else notifyPip(p.id, false);
+    });
     players.set(id, p);
     // Test hooks only: the automation mirror has no handle on a detached <video>, so an
     // automated browser can still read the element it is exercising.
@@ -351,6 +359,71 @@ export function videoSnapshot(id) {
     };
 }
 
+// Cheap live stats for the developer playback info overlay, sampled at most ~1/s while visible.
+// Returns what the browser exposes: decoded frame size, measured fps, dropped frames, buffered
+// seconds ahead, and a bitrate estimate from hls.js or Safari's decoded-byte counter.
+export function videoInfo(id) {
+    const p = players.get(id);
+    if (!p) return null;
+    const v = p.video;
+    const now = performance.now();
+    const prev = p.infoPrev;
+    let dropped = 0;
+    let total = 0;
+    try {
+        if (typeof v.getVideoPlaybackQuality === 'function') {
+            const q = v.getVideoPlaybackQuality();
+            dropped = q.droppedVideoFrames || 0;
+            total = q.totalVideoFrames || 0;
+        }
+    } catch (e) {}
+    let fps = p.infoFps || null;
+    if (prev && now > prev.t) {
+        const seconds = (now - prev.t) / 1000;
+        if (seconds > 0.05 && total > prev.total) {
+            fps = (total - prev.total) / seconds;
+            p.infoFps = fps;
+        }
+    }
+    let bitrate = null;
+    if (p.hls) {
+        try {
+            const h = p.hls;
+            const level = h.currentLevel >= 0 ? h.currentLevel : h.nextLoadLevel;
+            const lvl = level >= 0 && h.levels ? h.levels[level] : null;
+            if (lvl && lvl.bitrate > 0) bitrate = lvl.bitrate;
+            else if (Number.isFinite(h.bandwidthEstimate) && h.bandwidthEstimate > 0) bitrate = h.bandwidthEstimate;
+        } catch (e) {}
+    } else if (Number.isFinite(v.webkitVideoDecodedByteCount) && prev && now > prev.t) {
+        const seconds = (now - prev.t) / 1000;
+        const delta = v.webkitVideoDecodedByteCount - prev.bytes;
+        if (seconds > 0.05 && delta > 0) bitrate = (delta * 8) / seconds;
+    }
+    let buffered = 0;
+    try {
+        for (let i = 0; i < v.buffered.length; i++) {
+            const start = v.buffered.start(i);
+            const end = v.buffered.end(i);
+            if (start <= v.currentTime + 0.5 && end >= v.currentTime) {
+                buffered = Math.max(buffered, end - v.currentTime);
+            }
+        }
+    } catch (e) {}
+    p.infoPrev = {
+        t: now,
+        total,
+        bytes: Number.isFinite(v.webkitVideoDecodedByteCount) ? v.webkitVideoDecodedByteCount : 0,
+    };
+    return {
+        width: v.videoWidth || 0,
+        height: v.videoHeight || 0,
+        fps,
+        bitrate,
+        dropped,
+        buffered,
+    };
+}
+
 export function videoCommand(id, name, value) {
     const p = players.get(id);
     if (!p) return 'The player went away.';
@@ -388,6 +461,29 @@ export function videoCommand(id, name, value) {
                 break;
             }
             case 'mute': v.muted = value === '1' || value === 'true'; break;
+            case 'pip': {
+                const want = value === '1' || value === 'true' || value === 'enter';
+                if (want) {
+                    if (typeof v.requestPictureInPicture === 'function') {
+                        const promise = v.requestPictureInPicture();
+                        if (promise && typeof promise.catch === 'function') {
+                            promise.catch((err) => {
+                                console.warn('splice: picture in picture failed', err);
+                            });
+                        }
+                    } else if (typeof v.webkitSetPresentationMode === 'function') {
+                        v.webkitSetPresentationMode('picture-in-picture');
+                    } else {
+                        return 'Picture in Picture is not available in this browser.';
+                    }
+                } else if (document.pictureInPictureElement === v && typeof document.exitPictureInPicture === 'function') {
+                    const promise = document.exitPictureInPicture();
+                    if (promise && typeof promise.catch === 'function') promise.catch(() => {});
+                } else if (typeof v.webkitSetPresentationMode === 'function') {
+                    try { v.webkitSetPresentationMode('inline'); } catch (e) {}
+                }
+                break;
+            }
             case 'audiomodes': {
                 const parts = String(value).split(':');
                 const night = parts[0] === '1' || parts[0] === 'true';
@@ -409,6 +505,12 @@ export function videoDispose(id) {
     if (!p) return;
     p.disposed = true;
     players.delete(id);
+    if (document.pictureInPictureElement === p.video && typeof document.exitPictureInPicture === 'function') {
+        try {
+            const promise = document.exitPictureInPicture();
+            if (promise && typeof promise.catch === 'function') promise.catch(() => {});
+        } catch (e) {}
+    }
     if (p.rvfc) {
         try {
             if (typeof p.video.cancelVideoFrameCallback === 'function') p.video.cancelVideoFrameCallback(p.rvfc);
@@ -460,6 +562,16 @@ export function videoCaps() {
 
 let mediaState = null;
 let mediaCommandHook = null;
+let pipEventHook = null;
+
+export function pipSetHook(cb) {
+    pipEventHook = cb;
+}
+
+function notifyPip(id, active) {
+    if (typeof pipEventHook !== 'function') return;
+    try { pipEventHook(id, !!active); } catch (e) {}
+}
 let wakeLock = null;
 let wakeWanted = false;
 let wakePending = false;

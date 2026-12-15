@@ -16,7 +16,6 @@
 use crate::api::{MediaStream, Session as ApiSession};
 use crate::player_state::Track;
 use crate::store;
-use rune::Tx;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -24,9 +23,6 @@ use std::time::Duration;
 
 const FILE: &str = "series_prefs.json";
 const SAVE_DELAY: Duration = Duration::from_millis(500);
-/// How long the "Using your … settings" pill stays up.
-const PILL_MS: f64 = 4500.0;
-const PILL_WAKE: rune::WakeKey = rune::WakeKey::new(0x7365_7269_6573_7072);
 
 // ── Data model ───────────────────────────────────────────────────────────────────────
 
@@ -68,10 +64,24 @@ pub struct Pref {
     pub subtitle: Option<SubPref>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speed: Option<f64>,
+    /// The show's (or movie's) title for the Settings list; older entries resolve it from the
+    /// server and fall back to a generic label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Whether the entry is a "show" or a "movie", for the Settings list and its fallback label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// Whether recaps and previews may auto-skip for this show (`false` once the person cancels
+    /// the auto-skip countdown; unset means the first time auto-skips with a countdown).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_skip_recaps: Option<bool>,
 }
 
 impl Pref {
-    fn has_any(&self) -> bool { self.audio.is_some() || self.subtitle.is_some() || self.speed.is_some() }
+    fn has_any(&self) -> bool {
+        self.audio.is_some() || self.subtitle.is_some() || self.speed.is_some()
+            || self.auto_skip_recaps.is_some()
+    }
 }
 
 /// What an audio/subtitle pref resolves to among an item's tracks or streams.
@@ -377,6 +387,117 @@ fn profile_key(session: &ApiSession) -> String {
     format!("{}|{}", session.server.trim_end_matches('/'), session.user_id)
 }
 
+/// A remembered show or movie, for the Per-show choices list in Settings.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Remembered {
+    pub key: String,
+    pub title: String,
+    pub summary: String,
+    /// Whether this entry already has a stored display name.
+    pub named: bool,
+}
+
+fn fallback_title(pref: &Pref) -> String {
+    if pref.kind.as_deref() == Some("movie") { "Unknown movie".into() } else { "Unknown show".into() }
+}
+
+/// Every remembered choice for the signed-in profile, sorted by title. Entries without a stored
+/// title show a generic fallback rather than their raw Jellyfin id.
+pub fn list(session: &ApiSession) -> Vec<Remembered> {
+    let profile = profile_key(session);
+    with_db(|st| {
+        let Some(map) = st.db.profiles.get(&profile) else { return Vec::new() };
+        let mut out: Vec<Remembered> = map.iter().filter_map(|(key, pref)| {
+            let summary = summary(pref);
+            if summary.is_empty() { return None; }
+            let stored = pref.title.clone().filter(|t| !t.trim().is_empty());
+            let named = stored.is_some();
+            let title = stored.unwrap_or_else(|| fallback_title(pref));
+            Some(Remembered { key: key.clone(), title, summary, named })
+        }).collect();
+        out.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()).then_with(|| a.key.cmp(&b.key)));
+        out
+    })
+}
+
+/// Keys of remembered entries that still have no display name, sorted.
+pub fn missing_names(session: &ApiSession) -> Vec<String> {
+    let profile = profile_key(session);
+    with_db(|st| {
+        let Some(map) = st.db.profiles.get(&profile) else { return Vec::new() };
+        let mut out: Vec<String> = map.iter().filter_map(|(key, pref)| {
+            let summary = summary(pref);
+            let named = pref.title.as_deref().is_some_and(|t| !t.trim().is_empty());
+            if summary.is_empty() || named { None } else { Some(key.clone()) }
+        }).collect();
+        out.sort();
+        out
+    })
+}
+
+/// Stores resolved display names and kinds for remembered entries that lacked them, writing the
+/// prefs file back so the resolution is cached for offline launches too.
+pub fn set_titles(session: &ApiSession, names: &[(String, String, String)]) -> bool {
+    let profile = profile_key(session);
+    let (changed, rev) = with_db(|st| {
+        let mut changed = false;
+        let mut rev = st.rev;
+        if let Some(map) = st.db.profiles.get_mut(&profile) {
+            for (key, name, kind) in names {
+                let name = name.trim();
+                if name.is_empty() { continue; }
+                let Some(pref) = map.get_mut(key) else { continue };
+                let mut touched = false;
+                if pref.title.as_deref().map_or(true, |t| t.trim().is_empty()) {
+                    pref.title = Some(name.to_string());
+                    touched = true;
+                }
+                if pref.kind.is_none() {
+                    pref.kind = Some(if kind == "Movie" { "movie" } else { "show" }.into());
+                    touched = true;
+                }
+                changed |= touched;
+            }
+            if changed {
+                st.rev += 1;
+                rev = st.rev;
+            }
+        }
+        (changed, rev)
+    });
+    if changed { schedule_save(rev); }
+    changed
+}
+
+/// Forgets one remembered show or movie for the signed-in profile.
+pub fn forget(session: &ApiSession, key: &str) -> bool {
+    remove_pref(&profile_key(session), key)
+}
+
+/// Forgets every remembered show or movie for the signed-in profile.
+pub fn forget_all(session: &ApiSession) -> bool {
+    let profile = profile_key(session);
+    let (existed, rev) = with_db(|st| {
+        let existed = st.db.profiles.remove(&profile).is_some();
+        if existed { st.rev += 1; }
+        (existed, st.rev)
+    });
+    if existed { schedule_save(rev); }
+    existed
+}
+
+/// Whether per-show choices are enabled, read from `player.json` for editions that don't keep
+/// the desktop/web preference cache in memory (iOS). Falls back to the old lab flag.
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+pub fn remembered_choices_from_disk() -> bool {
+    #[derive(Deserialize)]
+    struct Saved { remember_choices: Option<bool> }
+    crate::store::read("player.json")
+        .and_then(|b| serde_json::from_slice::<Saved>(&b).ok())
+        .and_then(|s| s.remember_choices)
+        .unwrap_or_else(|| crate::labs::legacy_on("series-choices"))
+}
+
 fn load_pref(profile: &str, key: &str) -> Option<Pref> {
     with_db(|st| st.db.profiles.get(profile)?.get(key).cloned())
 }
@@ -433,39 +554,32 @@ fn schedule_save(rev: u64) {
 
 // ── Per-playback session ─────────────────────────────────────────────────────────────
 
-fn now_ms() -> f64 {
-    #[cfg(target_arch = "wasm32")]
-    { js_sys::Date::now() }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default().as_secs_f64() * 1000.0
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct Session {
     enabled: bool,
     profile: String,
     item_id: String,
+    /// The show's (or movie's) title, stored with a remembered choice for the Settings list.
     title: String,
+    /// Whether this playback remembers into a show or a movie bucket ("show"/"movie").
+    kind: Option<String>,
     resolved: bool,
     series_id: Option<String>,
     key: Option<String>,
     pref: Option<Pref>,
     tracks_applied: bool,
     speed_applied: bool,
-    pill_shown: bool,
-    pill: Option<String>,
-    pill_until: f64,
+    /// A recap choice made before the series key resolved; applied on resolve.
+    pending_recap_auto: Option<bool>,
 }
 
 impl Session {
     pub fn new(enabled: bool, session: &ApiSession, item_id: &str, title: &str) -> Self {
         Session {
-            enabled, profile: profile_key(session), item_id: item_id.to_string(), title: title.to_string(),
+            enabled, profile: profile_key(session), item_id: item_id.to_string(),
+            title: title.to_string(), kind: None,
             resolved: false, series_id: None, key: None, pref: None,
-            tracks_applied: false, speed_applied: false, pill_shown: false, pill: None, pill_until: 0.0,
+            tracks_applied: false, speed_applied: false, pending_recap_auto: None,
         }
     }
 
@@ -477,8 +591,9 @@ impl Session {
     /// series for an episode, the item for a movie) and load what was saved. Returns true when a
     /// remembered pref exists.
     pub fn resolve(&mut self, series_id: Option<String>) -> bool {
-        if !self.enabled || self.resolved { return self.pref.is_some(); }
+        if self.resolved { return self.pref.is_some(); }
         self.resolved = true;
+        self.kind = Some(if series_id.is_some() { "show" } else { "movie" }.into());
         self.series_id = series_id;
         let key = self.series_id.clone().unwrap_or_else(|| self.item_id.clone());
         self.key = Some(key.clone());
@@ -489,6 +604,9 @@ impl Session {
         self.tracks_applied = pref.as_ref().is_none_or(|p| p.audio.is_none() && p.subtitle.is_none());
         self.speed_applied = pref.as_ref().is_none_or(|p| p.speed.is_none());
         self.pref = pref;
+        if let Some(auto) = self.pending_recap_auto.take() {
+            self.write_recap_auto(auto);
+        }
         self.pref.is_some()
     }
 
@@ -514,43 +632,6 @@ impl Session {
         if tracks { self.tracks_applied = false; }
     }
 
-    /// Show the "Using your … settings" pill, once per playback, when something was applied.
-    pub fn maybe_pill(&mut self, applied: bool) {
-        if !applied || !self.enabled || self.pill_shown { return; }
-        let Some(pref) = &self.pref else { return };
-        let body = summary(pref);
-        if body.is_empty() { return; }
-        let title = self.title.trim();
-        let text = if title.is_empty() {
-            format!("Using your settings: {body}")
-        } else {
-            format!("Using your {title} settings: {body}")
-        };
-        self.pill_shown = true;
-        self.pill = Some(text);
-        self.pill_until = now_ms() + PILL_MS;
-    }
-
-    pub fn pill(&self) -> Option<&str> {
-        if !self.enabled { return None; }
-        self.pill.as_deref()
-    }
-
-    /// Retirement on the app clock: clears the pill when its time is up, and asks for a wake at
-    /// the deadline while it is still up.
-    pub fn tick(&mut self, tx: &mut Tx) -> bool {
-        if self.pill.is_none() { return false; }
-        let now = now_ms();
-        if now >= self.pill_until {
-            self.pill = None;
-            tx.animated();
-            return true;
-        }
-        let remain = (self.pill_until - now).max(1.0);
-        tx.wake_after_key(PILL_WAKE, Duration::from_millis(remain.ceil() as u64));
-        false
-    }
-
     pub fn can_forget(&self) -> bool {
         self.enabled && self.resolved && self.pref.as_ref().is_some_and(Pref::has_any)
     }
@@ -565,10 +646,9 @@ impl Session {
             eprintln!("splice: forgot settings for {key}");
         }
         self.pref = None;
+        self.pending_recap_auto = None;
         self.tracks_applied = true;
         self.speed_applied = true;
-        self.pill = None;
-        self.pill_shown = true;
         existed
     }
 
@@ -577,16 +657,47 @@ impl Session {
         let Some(key) = self.key.clone() else { return };
         let mut pref = self.pref.clone().unwrap_or_default();
         f(&mut pref);
+        let title = self.title.trim();
+        if !title.is_empty() { pref.title = Some(title.to_string()); }
+        if let Some(kind) = &self.kind { pref.kind = Some(kind.clone()); }
         if pref.has_any() {
             store_pref(&self.profile, &key, pref.clone());
             if std::env::var_os("SPLICE_DEBUG").is_some() {
                 eprintln!("splice: remember {key}: {}", summary(&pref));
             }
-            // A choice made by hand in this playback is remembered for the next episode, not
-            // re-announced as an automatic application if the stream restarts here.
-            self.pill_shown = true;
             self.pref = Some(pref);
         }
+    }
+
+    /// Whether recaps/previews auto-skip for this show (the first time is automatic).
+    pub fn auto_skip_recaps(&self) -> bool {
+        self.pref.as_ref().and_then(|p| p.auto_skip_recaps).unwrap_or(true)
+    }
+
+    fn write_recap_auto(&mut self, auto: bool) {
+        if !self.resolved {
+            self.pending_recap_auto = Some(auto);
+            return;
+        }
+        let Some(key) = self.key.clone() else { return };
+        let mut pref = self.pref.clone().unwrap_or_default();
+        pref.auto_skip_recaps = Some(auto);
+        let title = self.title.trim();
+        if !title.is_empty() { pref.title = Some(title.to_string()); }
+        if let Some(kind) = &self.kind { pref.kind = Some(kind.clone()); }
+        if pref.has_any() {
+            store_pref(&self.profile, &key, pref.clone());
+            if std::env::var_os("SPLICE_DEBUG").is_some() {
+                eprintln!("splice: remember {key}: auto-skip recaps = {auto}");
+            }
+            self.pref = Some(pref);
+        }
+    }
+
+    /// Remembers "don't auto-skip recaps for this show"; the manual Skip button is offered
+    /// thereafter. Independent of the per-show audio/subtitle "Remember choices" setting.
+    pub fn record_recap_manual(&mut self) {
+        self.write_recap_auto(false);
     }
 
     pub fn record_speed(&mut self, v: f64) {
@@ -628,6 +739,7 @@ mod tests {
             index, kind: kind.into(), language: Some(lang.into()), title: Some(title.into()),
             codec: Some("srt".into()), text: true, delivery: None, forced: false, hearing_impaired: false,
             width: None, height: None, channels: None, profile: None, video_range: None, delivery_url: None,
+            dv_profile: None, dv_level: None, hdr10_plus: false, color_transfer: None,
         }
     }
 
@@ -690,6 +802,7 @@ mod tests {
             audio: Some(AudioPref { lang: Some("en".into()), title: None }),
             subtitle: Some(SubPref::Off),
             speed: Some(1.25),
+            ..Default::default()
         };
         assert_eq!(summary(&pref), "English · Subtitles off · 1.25×");
     }

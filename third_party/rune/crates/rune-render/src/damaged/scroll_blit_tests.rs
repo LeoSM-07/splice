@@ -1,0 +1,258 @@
+//! Unit tests for [`ScrollBlit`] validation, complement-strip viewport partitioning, and dirty
+//! strip skip logic.
+
+#![forbid(unsafe_code)]
+
+use super::*;
+
+#[test]
+fn scroll_blit_validation_rejects_empty_zero_delta_overflow_and_oob() {
+    let size = (1920, 1080);
+
+    // Valid vertical scroll up (dy = -24) and horizontal slide left (dx = -12).
+    let v = ScrollBlit { src_x: 240, src_y: 64, dst_x: 240, dst_y: 40, width: 1660, height: 1000 };
+    assert!(v.is_valid_for(size));
+    assert_eq!(v.delta(), (0, -24));
+    assert_eq!(v.src_xywh(), [240, 64, 1660, 1000]);
+    assert_eq!(v.dst_xywh(), [240, 40, 1660, 1000]);
+    assert_eq!(v.src_rect_i32(), [240, 64, 1900, 1064]);
+    assert_eq!(v.dst_rect_i32(), [240, 40, 1900, 1040]);
+
+    let h = ScrollBlit { src_x: 264, src_y: 40, dst_x: 252, dst_y: 40, width: 1636, height: 1020 };
+    assert!(h.is_valid_for(size));
+    assert_eq!(h.delta(), (-12, 0));
+
+    // Zero delta rejected.
+    assert!(!ScrollBlit { src_x: 10, src_y: 10, dst_x: 10, dst_y: 10, width: 100, height: 100 }.is_valid_for(size));
+    // Zero width or height rejected.
+    assert!(!ScrollBlit { src_x: 10, src_y: 20, dst_x: 10, dst_y: 10, width: 0, height: 100 }.is_valid_for(size));
+    assert!(!ScrollBlit { src_x: 10, src_y: 20, dst_x: 10, dst_y: 10, width: 100, height: 0 }.is_valid_for(size));
+    // Out-of-bounds src or dst rejected.
+    assert!(!ScrollBlit { src_x: 1900, src_y: 20, dst_x: 1890, dst_y: 20, width: 21, height: 100 }.is_valid_for(size));
+    assert!(!ScrollBlit { src_x: 10, src_y: 10, dst_x: 10, dst_y: 1000, width: 100, height: 81 }.is_valid_for(size));
+    // Arithmetic overflow rejected.
+    assert!(!ScrollBlit { src_x: u32::MAX, src_y: 0, dst_x: 0, dst_y: 0, width: 1, height: 1 }.is_valid_for(size));
+    assert!(!ScrollBlit { src_x: 0, src_y: 0, dst_x: 0, dst_y: u32::MAX, width: 1, height: 1 }.is_valid_for(size));
+}
+
+#[test]
+fn complement_strips_partition_viewport_exactly_with_zero_overlap_and_zero_gaps() {
+    let cases = [
+        // Interior pane with margins on all 4 sides -> 4 strips.
+        ((64u32, 48u32), ScrollBlit { src_x: 12, src_y: 14, dst_x: 10, dst_y: 8, width: 40, height: 30 }, 4usize),
+        // Full-width top-aligned pane -> bottom strip only (1 strip).
+        ((64, 48), ScrollBlit { src_x: 0, src_y: 8, dst_x: 0, dst_y: 0, width: 64, height: 40 }, 1),
+        // Full-height left-aligned pane -> right strip only (1 strip).
+        ((64, 48), ScrollBlit { src_x: 8, src_y: 0, dst_x: 0, dst_y: 0, width: 56, height: 48 }, 1),
+        // Full-height right-aligned pane -> left strip only (1 strip).
+        ((64, 48), ScrollBlit { src_x: 0, src_y: 0, dst_x: 8, dst_y: 0, width: 56, height: 48 }, 1),
+        // Bottom-right pane -> top and left strips (2 strips).
+        ((64, 48), ScrollBlit { src_x: 6, src_y: 12, dst_x: 10, dst_y: 12, width: 54, height: 36 }, 2),
+    ];
+
+    for (size, blit, expected_strips) in cases {
+        let (strips, count) = blit.complement_strips(size);
+        assert_eq!(count, expected_strips, "unexpected strip count for {blit:?}");
+
+        // Paint coverage count per pixel across the whole viewport: every pixel must be hit once.
+        let (w, h) = (size.0 as usize, size.1 as usize);
+        let mut hits = vec![0u8; w * h];
+        let mut mark = |[x, y, rw, rh]: [u32; 4]| {
+            for py in y..y + rh {
+                for px in x..x + rw {
+                    hits[py as usize * w + px as usize] += 1;
+                }
+            }
+        };
+        mark(blit.dst_xywh());
+        for &strip in &strips[..count] {
+            mark(strip);
+        }
+        assert!(
+            hits.iter().all(|&c| c == 1),
+            "viewport partition failed for {blit:?}: zero_hits={}, multi_hits={}",
+            hits.iter().filter(|&&c| c == 0).count(),
+            hits.iter().filter(|&&c| c > 1).count(),
+        );
+    }
+
+    // Invalid blit emits zero strips.
+    let invalid = ScrollBlit { src_x: 0, src_y: 0, dst_x: 0, dst_y: 0, width: 10, height: 10 };
+    assert_eq!(invalid.complement_strips((64, 48)).1, 0);
+}
+
+#[test]
+fn strip_covered_by_dirty_skips_only_fully_contained_strips() {
+    let dirty = [[0, 40, 64, 8], [56, 0, 8, 48]];
+    assert!(strip_covered_by_dirty([0, 40, 64, 8], &dirty));
+    assert!(strip_covered_by_dirty([4, 42, 32, 4], &dirty));
+    assert!(strip_covered_by_dirty([56, 8, 8, 30], &dirty));
+    // Partially covered strip must NOT be skipped.
+    assert!(!strip_covered_by_dirty([0, 38, 64, 10], &dirty));
+    assert!(!strip_covered_by_dirty([0, 0, 10, 40], &dirty));
+}
+
+#[test]
+fn scroll_back_idle_grace_exceeds_short_burst_pauses() {
+    assert!(
+        SCROLL_BACK_IDLE_FRAMES >= 300,
+        "ScrollBack idle grace must cover >= 300 frames to avoid 165 Hz mid-scroll churn",
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn scroll_back_survives_catch_up_whole_draw_and_35_non_blit_frames_then_releases_on_lifecycle() {
+    use super::super::hazards::RetainedHazards;
+    use super::super::retained::{
+        Retained, RetainedDamagePolicy, RetainedEffect, RetainedEvent, RetainedSpec, RetainedState,
+    };
+
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok();
+    let Some((device, queue)) = adapter.and_then(|a| {
+        pollster::block_on(a.request_device(&wgpu::DeviceDescriptor::default())).ok()
+    }) else {
+        return;
+    };
+
+    let size = (64u32, 64u32);
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let policy = RetainedDamagePolicy::Standard;
+
+    let make_retained = |sz: (u32, u32)| -> Retained {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("scroll-back-lifecycle-kept"),
+            size: wgpu::Extent3d { width: sz.0, height: sz.1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&Default::default());
+        Retained {
+            texture: texture.into(),
+            view,
+            view_format: format,
+            blit_bind: None,
+            hazards: RetainedHazards::default(),
+            scroll_back: Some(ScrollBack::allocate(&device, sz, format, format)),
+        }
+    };
+
+    // 1. State-machine + ScrollBack lifecycle: survives a catch-up whole draw and 35 non-blit
+    //    frames, then releases on explicit Release and on resize.
+    let mut st = RetainedState::Cold;
+    st.install(make_retained(size));
+    assert!(st.as_allocated().unwrap().scroll_back.is_some());
+    // Catch-up whole draw (`partial: false`) ticks idle once without dropping ScrollBack.
+    assert!(st.tick_scroll_back_idle().is_none());
+    st.step_with_policy(RetainedEvent::FinishDraw { partial: false }, policy);
+    assert!(st.is_current());
+    assert!(st.as_allocated().unwrap().scroll_back.is_some());
+    for _ in 0..35 {
+        assert!(st.tick_scroll_back_idle().is_none());
+    }
+    assert!(
+        st.as_allocated().unwrap().scroll_back.is_some(),
+        "ScrollBack must survive catch-up whole draw + 35 non-blit frames",
+    );
+    // Explicit Release drops Retained together with ScrollBack.
+    let (_, retired) = st.step_with_policy(RetainedEvent::Release, policy);
+    assert!(retired.is_some_and(|r| r.scroll_back.is_some()));
+    assert!(st.as_allocated().is_none());
+
+    // Resize releases the old Retained + ScrollBack cleanly.
+    st.install(make_retained(size));
+    st.step_with_policy(RetainedEvent::FinishDraw { partial: false }, policy);
+    let resized = RetainedSpec { size: (96, 64), format, view_format: format, needs_blit: false };
+    let (eff, retired_resize) = st.step_with_policy(RetainedEvent::ArmScroll { spec: resized }, policy);
+    assert_eq!(eff, RetainedEffect::PrimeDirect);
+    assert!(retired_resize.is_some_and(|r| r.scroll_back.is_some()));
+
+    // 2. End-to-end Renderer::draw_armed: catch-up whole draw + 35 non-blit partial draws keep
+    //    ScrollBack resident (2x DamageCopy) without reallocating, then release_damage_retained drops it.
+    let mut renderer = crate::Renderer::new(&device, format);
+    let mut atlas = rune_text::Atlas::new();
+    let target = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("scroll-back-dst"),
+        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let target_view = target.create_view(&Default::default());
+    let clear = [0.1, 0.1, 0.12, 1.0];
+    let blit = ScrollBlit { src_x: 0, src_y: 8, dst_x: 0, dst_y: 0, width: 64, height: 56 };
+    let strip = [[0u32, 56, 64, 8]];
+    let insts: Vec<crate::Instance> = vec![crate::Instance {
+        rect: [0.0, 0.0, 64.0, 64.0],
+        fill: clear,
+        params: [0.0, crate::KIND_RECT, 0.0, 1.0],
+        clip: crate::NO_CLIP,
+        ..bytemuck::Zeroable::zeroed()
+    }];
+    let one_tex_bytes = u64::from(size.0) * u64::from(size.1) * 4;
+
+    // Prime (frame 0), allocate & catch up (frame 1), then live ScrollBlit allocating ScrollBack (frame 2).
+    for step in 0..3 {
+        assert!(renderer.arm_damage_scroll_culled(&device, &queue, &insts, blit, &strip, clear, size, format, true));
+        renderer.prepare_ui(&device, &queue, &mut atlas, &insts, size);
+        let mut enc = device.create_command_encoder(&Default::default());
+        renderer.draw(&mut enc, &target_view, clear);
+        let want = if step < 2 { crate::KeptDraw::Whole } else { crate::KeptDraw::Partial };
+        assert_eq!(renderer.damage_drawn(), Ok(want));
+        renderer.submit(&queue, enc);
+    }
+    assert_eq!(renderer.retained_damage_residency(), Some((one_tex_bytes * 2, true)));
+
+    // One ordinary unarmed whole frame transitions Current -> Behind via damaged.rs while
+    // preserving ScrollBack, followed by a catch-up whole armed draw via draw_armed.rs.
+    renderer.prepare_ui(&device, &queue, &mut atlas, &insts, size);
+    let mut enc = device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc, &target_view, clear);
+    let drawn_unarmed = renderer.damage_drawn();
+    renderer.submit(&queue, enc);
+    assert_eq!(drawn_unarmed, Err("not armed"));
+    assert_eq!(
+        renderer.retained_damage_residency(),
+        Some((one_tex_bytes * 2, false)),
+        "ordinary unarmed whole frame must keep ScrollBack resident while Behind",
+    );
+
+    renderer.arm_damage_culled(&device, &queue, &insts, &strip, clear, size, format, true);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &insts, size);
+    let mut enc = device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc, &target_view, clear);
+    let drawn_catchup = renderer.damage_drawn();
+    renderer.submit(&queue, enc);
+    assert_eq!(drawn_catchup, Ok(crate::KeptDraw::Whole));
+    assert_eq!(
+        renderer.retained_damage_residency(),
+        Some((one_tex_bytes * 2, true)),
+        "catch-up whole draw must keep ScrollBack allocated",
+    );
+
+    // 35 consecutive non-blit partial draws must keep ScrollBack allocated.
+    for _ in 0..35 {
+        renderer.arm_damage_culled(&device, &queue, &insts, &strip, clear, size, format, true);
+        renderer.prepare_ui(&device, &queue, &mut atlas, &insts, size);
+        let mut enc = device.create_command_encoder(&Default::default());
+        renderer.draw(&mut enc, &target_view, clear);
+        let drawn = renderer.damage_drawn();
+        renderer.submit(&queue, enc);
+        assert_eq!(drawn, Ok(crate::KeptDraw::Partial));
+    }
+    assert_eq!(renderer.retained_damage_residency(), Some((one_tex_bytes * 2, true)));
+
+    // Explicit release drops both Retained and ScrollBack.
+    assert!(renderer.release_damage_retained());
+    assert_eq!(renderer.retained_damage_residency(), None);
+}

@@ -550,13 +550,21 @@ impl FetchPool {
                         guard.recv()
                     };
                     let Ok(FetchJob { generation, url }) = job else { break };
-                    // Disk first; the network only for what was never fetched.
-                    let result = match crate::cache::image_get(&url).or_else(|| crate::downloaded_art(&url)) {
-                        Some(b) => { crate::debug_count(true); Ok(b) }
-                        None => match crate::api::bytes(&url) {
-                            Ok(b) => { crate::debug_count(false); crate::cache::image_put(&url, &b); Ok(b) }
-                            Err(e) => Err(e),
-                        },
+                    // Disk first; the network only for what was never fetched. Local trickplay
+                    // frames are always disk-only: never a network request if not generated yet.
+                    let result = if crate::is_local_trickplay_url(&url) {
+                        match crate::local_trickplay_image(&url) {
+                            Some(b) => { crate::debug_count(true); Ok(b) }
+                            None => Err("Thumbnail not ready yet.".into()),
+                        }
+                    } else {
+                        match crate::cache::image_get(&url).or_else(|| crate::downloaded_art(&url)) {
+                            Some(b) => { crate::debug_count(true); Ok(b) }
+                            None => match crate::api::bytes(&url) {
+                                Ok(b) => { crate::debug_count(false); crate::cache::image_put(&url, &b); Ok(b) }
+                                Err(e) => Err(e),
+                            },
+                        }
                     };
                     let u = url.clone();
                     h.update(move |s, tx| s.image_job_done(generation, u, result, tx));

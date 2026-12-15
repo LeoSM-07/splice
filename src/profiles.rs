@@ -16,7 +16,7 @@ use crate::popover::{self, Nav};
 use crate::view::Ui;
 use crate::{Load, Screen, State, open_tab};
 use rune::tok::TextStyle;
-use rune::{Align, Color, Drag, El, Icon, KeyEvent, Phase, Side, Spring, SpringPair, SurfaceFit, TextEdit, Transition, Tx, col, el, row, text};
+use rune::{Align, Color, Drag, El, HasPopup, Icon, KeyEvent, Phase, Side, Spring, SpringPair, SurfaceFit, TextEdit, Transition, Tx, col, el, row, text};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 #[cfg(not(target_arch = "wasm32"))]
@@ -51,6 +51,7 @@ impl Server {
         Some(Session {
             server: self.url.clone(), server_name: self.name.clone(), device_id: p.device_id.clone(),
             token: Some(p.token.clone()), user_id: p.user_id.clone(), user_name: p.name.clone(),
+            auto_play: true,
         })
     }
 
@@ -292,7 +293,7 @@ pub fn avatar_for(s: &State, ui: &Ui, p: &Profile, server: &str, d: f32) -> El {
         .radius(d / 2.0).clip_rounded(d / 2.0).fill(ui.t.control_track).center();
     match img {
         Some(img) => body = body.pixels_fit(img.pixels(), SurfaceFit::Fill),
-        None => body = body.child(text(initials(&p.name)).font(TextStyle::new((d * 0.38).round(), 600.0)).color(ui.t.text_secondary)),
+        None => body = body.child(text(initials(&p.name)).font(TextStyle::new((d * 0.38).round(), 500.0)).color(ui.t.text_secondary)),
     }
     if let Some(url) = url {
         body = crate::images::attach_watch(body, &format!("avatar/{}/{}", p.user_id, d.round() as u32), &[url], ui.w, ui.h);
@@ -640,7 +641,7 @@ pub fn trigger(s: &State, ui: &Ui) -> El {
         image_tag: None, token: String::new(), device_id: String::new(),
     });
     let open = s.account.is_some();
-    el().key(TRIGGER).role("button").label(format!("Account: {}", p.name)).expanded(open).focusable(true)
+    el().key(TRIGGER).role("button").label(format!("Account: {}", p.name)).expanded(open).has_popup(HasPopup::Menu).focusable(true)
         .size(32.0, 32.0).radius(16.0).center().cursor(rune::Cursor::Pointer)
         .fill(if open { ui.t.control_track } else { Color::TRANSPARENT }).hover_fill(ui.t.control_track)
         .on_press(|s: &mut State, tx: &mut Tx| toggle(s, tx))
@@ -665,7 +666,7 @@ pub fn menu(s: &State, ui: &Ui) -> Vec<El> {
 
     let others = list.iter().filter(|e| matches!(e, Entry::Switch(_))).count();
     if others > 0 {
-        body = body.child(text("Switch to").font(TextStyle::new(11.5, 500.0)).color(muted).px(8.0).pt(4.0).pb(4.0));
+        body = body.child(text("Switch to").font(TextStyle::new(11.5, 600.0)).color(muted).px(8.0).pt(4.0).pb(4.0));
     }
     for (i, e) in list.iter().enumerate() {
         // One group of profiles, then a divider and "Manage profiles" / "Settings…" on their own.
@@ -697,13 +698,21 @@ pub fn menu(s: &State, ui: &Ui) -> Vec<El> {
         body = body.child(row);
     }
 
-    let surface = popover::surface::<State>(&ui.k, t, MENU, "Account", 272.0).focusable(true)
+    let mut surface = popover::surface::<State>(&ui.k, t, MENU, "Account", 272.0).focusable(true)
         .on_key(on_key)
         .on_escape(|s: &mut State, tx: &mut Tx| close(s, tx))
         .child(body);
+    if let Some(i) = m.lit.filter(|i| *i < list.len()) {
+        surface = surface.active_descendant(format!("account/row/{i}"));
+    }
+    let surface = if ui.reduced {
+        surface.anchored_fit(TRIGGER.to_owned(), Side::Bottom, Align::End, 6.0).anchored_round()
+    } else {
+        popover::place(surface, TRIGGER, Side::Bottom, Align::End, 6.0)
+    };
     vec![
         popover::scrim("account/scrim", |s: &mut State, _: &mut Tx| s.account = None),
-        popover::place(surface, TRIGGER, Side::Bottom, Align::End, 6.0),
+        surface,
     ]
 }
 
@@ -713,12 +722,18 @@ pub fn menu(s: &State, ui: &Ui) -> Vec<El> {
 /// keyed node can still carry the one belonging to the element it replaced, which is what made it
 /// appear to grow out of a corner. A fade and a straight vertical offset need no anchor.
 fn springs() -> SpringPair { SpringPair::new(Spring::new(0.22, 0.0), Spring::new(0.17, 0.0)) }
-fn who_transition() -> Transition { Transition::opacity().combined(Transition::offset(0.0, 6.0)).springs(springs()) }
+fn who_transition(ui: &Ui) -> Transition {
+    if ui.reduced { Transition::opacity().springs(springs()) }
+    else { Transition::opacity().combined(Transition::offset(0.0, 6.0)).springs(springs()) }
+}
 
 /// A tile leaving: it fades while sinking 12 pt, and does not scale. Its *parent* must not move
 /// either — the grid keeps a fixed width below, so removing a tile never re-centres the row and
 /// drags the departing tile sideways (that read as a slide to the bottom-right).
-fn tile_exit() -> Transition { Transition::opacity().combined(Transition::offset(0.0, 12.0)).springs(springs()) }
+fn tile_exit(ui: &Ui) -> Transition {
+    if ui.reduced { Transition::opacity().springs(springs()) }
+    else { Transition::opacity().combined(Transition::offset(0.0, 12.0)).springs(springs()) }
+}
 
 // ── Dragging tiles into a new order ──────────────────────────────────────────────────
 
@@ -782,7 +797,7 @@ pub fn who(s: &State, ui: &Ui) -> El {
         .w(132.0).gap(12.0).items_center().padding(10.0).radius(16.0)
         .hover_fill(t.control_off).cursor(rune::Cursor::Pointer)
         .child(face)
-        .child(text(label).font(TextStyle::new(14.5, 550.0)).color(t.text).truncate().max_w(112.0));
+        .child(text(label).font(TextStyle::new(14.5, 400.0)).color(t.text).truncate().max_w(112.0));
     // A fixed width keeps the row's own box — and so the origin its children ride — still when a
     // tile comes or goes. Without it the row re-centres on every add/remove and every child,
     // including the one on its way out, slides sideways mid-fade.
@@ -822,7 +837,7 @@ pub fn who(s: &State, ui: &Ui) -> El {
             if !ui.reduced { t2 = t2.scale(1.03).shadow(16.0, 28.0, t.shadow); }
             t2 = t2.offset((from as f32 - to as f32) * PITCH + dx, 0.0);
         }
-        grid = grid.child(t2.transition(tile_exit()));
+        grid = grid.child(t2.transition(tile_exit(ui)));
     }
     let plus = el().size(96.0, 96.0).radius(48.0).border(1.5, t.card_border).center()
         .child(rune::icon(&PLUS, 30.0).color(t.text_secondary));
@@ -839,7 +854,7 @@ pub fn who(s: &State, ui: &Ui) -> El {
             .on_press(|s: &mut State| { s.who_manage = false; s.screen = Screen::Main; }));
     }
     col().key("screen/who").w_full().h_full().center().window_drag()
-        .transition(who_transition())
+        .transition(who_transition(ui))
         .child(c)
 }
 

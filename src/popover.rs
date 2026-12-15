@@ -12,7 +12,7 @@
 //! module only draws and maps keys.
 
 use rune::tok::{TextStyle, Theme};
-use rune::{Align, Color, El, Icon, Key, KeyEvent, Shadow, Side, Spring, SpringPair, Transition, Tx, Vec2, col, el, icon, row, text};
+use rune::{Align, Color, El, HasPopup, Icon, Key, KeyEvent, Shadow, Side, Spring, SpringPair, Transition, Tx, Vec2, col, el, icon, row, text};
 use rune_kit_core::Kit;
 use rune_kit_core::glyphs::{CHECK, CHEVRON_RIGHT};
 
@@ -36,43 +36,50 @@ const CHECK_W: f32 = 16.0;
 const CHEVRON_W: f32 = 16.0;
 /// The widest a menu grows to fit its longest row before labels truncate.
 const MAX_W: f32 = 360.0;
-/// OpenCode's row type: 13 pt Inter on a 16 pt line with slight negative tracking. Splice's
-/// static Inter faces only offer 400/500/600, so 440 selects Medium and reads heavier; Regular
-/// at 12.8 matches OpenCode's sampled cap height (19 px at 2x) and advance widths (e.g. "Rename"
-/// 95 px) closely.
-pub const LABEL: TextStyle = TextStyle::new(12.8, 400.0).lh(16.0).tracking(-0.04);
+/// OpenCode's row type (`opencode-ui/src/style.rs:17`, `UI`): 13 pt Inter on a 16 pt line with
+/// -0.04 tracking. Splice keeps its app-wide Regular (400) menu row weight (`agent/text-weights`
+/// rule: menus are 400; OpenCode's variable Inter asks for 440); the size is OpenCode's 13 pt.
+pub const LABEL: TextStyle = TextStyle::new(13.0, 400.0).lh(16.0).tracking(-0.04);
 
 fn is_dark(t: &Theme) -> bool { t.bg.to_oklab()[0] < 0.5 }
 
-/// opencode's menu palette: a #242424 panel in dark, white in light, with its text, hover and
-/// separator tokens. Kept local to the menus so the rest of the app's theme is free.
-pub fn menu_bg(t: &Theme) -> Color { if is_dark(t) { Color::srgb(0x242424) } else { Color::srgb(0xffffff) } }
+/// OpenCode's `menu-v2` surface palette (`opencode-ui/src/palette.rs:514-536` resolving
+/// `apps/desktop/assets/theme.json`): panel fill `background-bg-layer-01` (dark `grey-1000`
+/// #242424, light `grey-100` #fafafa), text `text-text-base` (dark `grey-100` #fafafa, light
+/// `grey-1100` #161616), hover `row_active` (dark `alpha-light-10`, light
+/// `overlay-simple-overlay-hover` = `alpha-dark-4`) and separator `border-border-muted` (dark
+/// `alpha-light-8`, light `alpha-dark-8`). Kept local to the menus so the rest of the app's
+/// theme is free.
+pub fn menu_bg(t: &Theme) -> Color { if is_dark(t) { Color::srgb(0x242424) } else { Color::srgb(0xfafafa) } }
 pub fn menu_text(t: &Theme) -> Color { if is_dark(t) { Color::srgb(0xfafafa) } else { Color::srgb(0x161616) } }
 pub fn hover_bg(t: &Theme) -> Color {
-    if is_dark(t) { Color::WHITE.alpha(0.10) } else { Color::BLACK.alpha(0.04) }
+    if is_dark(t) { Color::srgba(0xffffff1a) } else { Color::srgba(0x0000000a) }
 }
 pub fn sep_color(t: &Theme) -> Color {
-    if is_dark(t) { Color::WHITE.alpha(0.08) } else { Color::BLACK.alpha(0.08) }
+    if is_dark(t) { Color::srgba(0xffffff14) } else { Color::srgba(0x00000014) }
 }
 
-/// The menu surface's floating elevation, OpenCode's `--v2-elevation-floating` tokens: two soft
-/// dark drops (far lift and near drop), a half-point ring and, in dark only, a half-point top
-/// highlight. No full border: the ring is sub-pixel and reads as a faint top edge, sides barely
-/// there, and the drops drawing after it dim the sides and bottom further, as in OpenCode.
+/// The menu surface's floating elevation, OpenCode's `--v2-elevation-floating` tokens
+/// (`opencode-ui/src/palette.rs:590-611`, `elevation(&c, dark, 8.0)`): two soft dark drops (far
+/// 8/16 lift and near 4/8 drop), a half-point ring and, in dark only, a half-point top highlight
+/// at y = -0.5. Colors are the exact theme tokens: dark `alpha-dark-30`, `alpha-light-16`,
+/// `alpha-light-6`; light `alpha-dark-4`, `alpha-dark-8`, `alpha-dark-12`. No full border: the
+/// ring is sub-pixel and reads as a faint top edge, sides barely there, and the drops drawing
+/// after it dim the sides and bottom further, as in OpenCode.
 pub fn menu_elevation(t: &Theme) -> [Shadow; 4] {
     let drop = |y: f32, blur: f32, color: Color| Shadow { y, blur, color, ..Shadow::default() };
     if is_dark(t) {
         [
-            drop(8.0, 16.0, Color::BLACK.alpha(0.30)),
-            drop(4.0, 8.0, Color::BLACK.alpha(0.30)),
-            Shadow { spread: 0.5, color: Color::WHITE.alpha(0.16), ..Shadow::default() },
-            Shadow { y: -0.5, color: Color::WHITE.alpha(0.06), ..Shadow::default() },
+            drop(8.0, 16.0, Color::srgba(0x0000004d)),
+            drop(4.0, 8.0, Color::srgba(0x0000004d)),
+            Shadow { spread: 0.5, color: Color::srgba(0xffffff29), ..Shadow::default() },
+            Shadow { y: -0.5, color: Color::srgba(0xffffff0f), ..Shadow::default() },
         ]
     } else {
         [
-            drop(8.0, 16.0, Color::BLACK.alpha(0.04)),
-            drop(4.0, 8.0, Color::BLACK.alpha(0.08)),
-            Shadow { spread: 0.5, color: Color::BLACK.alpha(0.12), ..Shadow::default() },
+            drop(8.0, 16.0, Color::srgba(0x0000000a)),
+            drop(4.0, 8.0, Color::srgba(0x00000014)),
+            Shadow { spread: 0.5, color: Color::srgba(0x0000001f), ..Shadow::default() },
             Shadow::default(),
         ]
     }
@@ -130,9 +137,11 @@ pub fn place(surface: El, anchor: &str, side: Side, align: Align, gap: f32) -> E
 /// It carries no transition, so it is gone the frame its popover closes however that commit runs
 /// (`Transition::none`, not the default 0.24 s fade a bare scrim would leave over the page).
 pub fn scrim<S: 'static>(key: &str, close: impl Fn(&mut S, &mut Tx) + 'static) -> El {
-    el().key(key.to_owned()).absolute(0.0, 0.0).w_full().h_full().focusable(false)
+    el().key(key.to_owned()).role("presentation").absolute(0.0, 0.0).w_full().h_full().focusable(false)
         .transition(Transition::none())
-        .on_press(move |s: &mut S, tx: &mut Tx| { tx.instant(); close(s, tx); })
+        // A press on the scrim dismisses; it is not a control of its own (no unnamed button in
+        // the accessibility tree, no web-focus Tab stop).
+        .on_background_press(move |s: &mut S, tx: &mut Tx| { tx.instant(); close(s, tx); })
 }
 
 /// A commit that opens a popover: it plays its entrance, but colours (the trigger's pressed
@@ -211,8 +220,8 @@ pub fn line<S: 'static>(
         .children(line.lead)
         .child(text(line.label.to_owned()).font(LABEL).color(ink).grow(1.0).shrink().min_w(0.0).truncate());
     if let Some(spring) = line.hover_spring { r = r.hover_motion(spring, spring); }
-    if line.checked { r = r.child(icon(&CHECK, CHECK_W).color(if lit { t.text } else { t.text_secondary }).a11y_hidden()); }
-    if line.submenu { r = r.child(icon(&CHEVRON_RIGHT, CHEVRON_W).color(t.text_secondary).a11y_hidden()); }
+    if line.checked { r = r.checked(true).child(icon(&CHECK, CHECK_W).color(if lit { t.text } else { t.text_secondary }).a11y_hidden()); }
+    if line.submenu { r = r.has_popup(HasPopup::Menu).child(icon(&CHEVRON_RIGHT, CHEVRON_W).color(t.text_secondary).a11y_hidden()); }
     r
 }
 
@@ -281,7 +290,11 @@ impl Menu {
     pub fn instant(mut self) -> Self { self.animate = false; self }
 }
 
-/// A full-width hairline between groups, with 4 pt of room above and below.
+/// A full-width single-device-pixel hairline between groups, with 4 pt of room above and below.
+/// Matches OpenCode's `menu-v2` separator (`opencode-ui/src/popup/view.rs`: `rune::hairline`
+/// in `border-border-muted`, the menu's 1 pt rule box) now that menus composite in sRGB like
+/// OpenCode: the translucent 8% token resolves to the authored hairline instead of being
+/// amplified by linear-light blending.
 pub fn divider(t: &Theme) -> El {
     el().w_full().py(4.0).child(rune::hairline(sep_color(t)).w_full())
 }

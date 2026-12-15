@@ -11,8 +11,9 @@ use crate::icons;
 use crate::labs::{self, Lab};
 use crate::popover;
 use crate::smart_downloads;
-use crate::view::{BODY, H2, PAGE_TITLE, SMALL, STRONG, Ui, button_icon, picture, status};use crate::State;
-use rune::{Align, Cursor, El, Icon, Side, Tx, col, el, icon, row, text};
+use crate::view::{BODY, BUTTON, H2, PAGE_TITLE, SMALL, Ui, button_icon, picture, status};
+use crate::State;
+use rune::{Align, Cursor, El, HasPopup, Icon, Side, Tx, col, el, icon, row, text};
 use rune_kit_core::{Button, ButtonVariant, Dialog, ProgressCircle};
 
 /// "42% · 1.2 of 2.8 GB · 3.1 MB/s", "Paused · 42%", "Downloaded · 2.8 GB"…
@@ -100,7 +101,7 @@ pub fn movie_button(s: &State, ui: &Ui, info: &Info, enabled: bool) -> El {
     let (entry, name) = (e.clone(), info.title.clone());
     let b = el().key(key).role("button").label(format!("Download: {label}")).help(state_text(s, e))
         .focusable(enabled).w(MOVIE_BUTTON_W).h(40.0).px(18.0).center().radius(8.0).fill(ui.t.control_off)
-        .child(row().gap(8.0).items_center().child(lead).child(text(label).font(STRONG).color(ui.t.text)));
+        .child(row().gap(8.0).items_center().child(lead).child(text(label).font(BUTTON).color(ui.t.text)));
     if enabled {
         b.hover_fill(ui.t.control_track).cursor(Cursor::Pointer)
             .on_press(move |s: &mut State, tx: &mut Tx| menu(s, tx, key, &entry, name.clone()))
@@ -242,26 +243,24 @@ pub fn page(s: &State, ui: &Ui) -> El {
     let mut title = col().gap(3.0).child(text("Downloads").font(PAGE_TITLE).color(t.text));
     if !summary.is_empty() { title = title.child(text(summary).font(SMALL).color(t.text_secondary)); }
     let smart_lab = labs::enabled(s, Lab::SmartDownloads);
-    let mut head = row().w_full().items_center().gap(10.0).child(title.grow(1.0));
-    // Smart Downloads lab: travel mode and the global Smart Downloads settings menu.
+    let mut head = row().w_full().items_center().gap(8.0).child(title.grow(1.0));
+    // Smart Downloads lab: the settings popover and travel mode.
     if smart_lab && !s.offline {
         head = head.child(button_icon(ui, "downloads/smart-global", Some(&icons::CHECK), "Smart Downloads", false)
-            .h(34.0).px(14.0).help("Smart Downloads settings")
-            .on_press(|s: &mut State, tx: &mut Tx| smart_downloads::open_global_menu(s, tx, "downloads/smart-global")));
-        head = head.child(button_icon(ui, "downloads/travel", Some(&icons::DOWNLOAD), "Fill for travel…", false)
-            .h(34.0).px(14.0).help("Queue downloads for a trip within a size budget")
+            .h(34.0).px(14.0).has_popup(HasPopup::Dialog).expanded(s.smart.panel_open)
+            .help("Smart Downloads settings")
+            .on_press(|s: &mut State, tx: &mut Tx| smart_downloads::toggle_global(s, tx)));
+        head = head.child(button_icon(ui, "downloads/travel", Some(&icons::DOWNLOAD), "Download for a trip…", false)
+            .h(34.0).px(14.0).help("Queue downloads for being offline within a size budget")
             .on_press(|s: &mut State| smart_downloads::open_travel(s)));
     }
     // Where the files are, for dragging them elsewhere or opening them by hand.
     if !entries.is_empty() {
         head = head.child(button_icon(ui, "downloads/finder", Some(&icons::FOLDER), "Open in Finder", false)
-            .help("Show downloads in Finder")
+            .h(34.0).px(14.0).help("Show downloads in Finder")
             .on_press(|_: &mut State| dl::reveal_in_finder()));
     }
     let mut c = col().gap(28.0).child(head);
-    if smart_lab && !s.offline {
-        c = c.child(smart_downloads::page_section(s, ui));
-    }
     if s.offline {
         c = c.child(row().key("downloads/offline").gap(8.0).items_center()
             .child(icon(&icons::OFFLINE, 13.0).color(t.text_secondary))
@@ -269,12 +268,13 @@ pub fn page(s: &State, ui: &Ui) -> El {
             .child(refresh_button(ui, "downloads/offline/refresh", s.dl.checking)));
     }
     if entries.is_empty() {
-        return c.child(status(ui, "Nothing downloaded yet. Movies and episodes you download play here without the server.", false, crate::retry));
+        return c.child(status(ui, "Nothing downloaded yet. Movies and episodes you download play here without the server.", false, crate::retry)
+            .key("downloads/empty").transition(rune::Transition::none()));
     }
     let mut movies: Vec<&Entry> = entries.iter().filter(|e| e.kind != "Episode").collect();
     movies.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
     if !movies.is_empty() {
-        c = c.child(movies.iter().fold(col().w_full().gap(6.0).child(text("Movies").font(H2).color(t.text).pb(6.0)),
+        c = c.child(movies.iter().fold(col().key("downloads/movies").w_full().gap(6.0).child(text("Movies").font(H2).color(t.text).pb(6.0)),
             |col, e| col.child(entry_row(s, ui, e))));
     }
     let mut shows: Vec<(String, String)> = Vec::new();
@@ -306,7 +306,7 @@ pub fn page(s: &State, ui: &Ui) -> El {
             header = header.child(action(ui, anchor.clone(), &icons::MORE, if show_smart { "Smart Downloads options" } else { "Smart Downloads" })
                 .on_press(move |s: &mut State, tx: &mut Tx| smart_downloads::open_show_menu(s, tx, &anchor, &sid)));
         }
-        header = header.on_press(move |s: &mut State, tx: &mut rune::Tx| crate::open_item(s, &item, Some(tx)));        c = c.child(eps.iter().fold(col().w_full().gap(6.0).child(header), |col, e| col.child(entry_row(s, ui, e))));
+        header = header.on_press(move |s: &mut State, tx: &mut rune::Tx| crate::open_item(s, &item, Some(tx)));        c = c.child(eps.iter().fold(col().key(format!("downloads/showcol/{series_id}")).w_full().gap(6.0).child(header), |col, e| col.child(entry_row(s, ui, e))));
     }
     c
 }

@@ -234,7 +234,7 @@ pub fn run() {
         scenes: &[],
         ..AppSpec::new(crate::APP_NAME, (393.0, 852.0), || unreachable!(), view)
     };
-    let app = App::new(spec).color_scheme(ColorScheme::System);
+    let app = App::new(spec).color_scheme(ColorScheme::System).tab_visits_controls(true);
     let handle = app.handle();
     tab_bar::set_app_handle(handle.clone());
     let ready = handle.clone();
@@ -353,6 +353,9 @@ fn debug_start(s: &mut State) {
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     crate::images::begin_view();
+    cx.press_on_return();
+    cx.focus_into_popovers();
+    cx.tab_into_view();
     let dark = cx.system_dark();
     let (w, h) = cx.window_size();
     crate::images::set_viewport(w, h);
@@ -437,7 +440,7 @@ fn toast(s: &State, u: &ui::Frame) -> Option<El> {
         crate::toast::Kind::Online => u.online(),
         _ => u.t.text_secondary,
     };
-    Some(el().key(format!("ios/toast/{}", t.kind.label()))
+    Some(el().key(format!("ios/toast/{}", t.kind.label())).role("status").label(t.kind.label())
         .pin(None, None, Some(16.0 + u.right), Some(u.bottom + 10.0))
         .min_h(44.0).max_w(u.w - 32.0).px(16.0).py(10.0).radius(22.0).center()
         .fill(u.t.card).border(1.0, u.t.card_border)

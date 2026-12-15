@@ -92,7 +92,7 @@ fn debug() -> bool { api::env_os("SPLICE_DEBUG").is_some() }
 pub fn play(s: &mut State, item_id: String, title: String, subtitle: String, resume: f64) {
     let (Some(session), Some(handle)) = (s.session.clone(), s.handle.clone()) else { return };
     let lab = seg::enabled(s);
-    let choices = crate::labs::enabled(s, crate::labs::Lab::SeriesChoices);
+    let choices = crate::series_prefs::remembered_choices_from_disk();
     if !start(session, handle, item_id.clone(), title, subtitle, resume, lab, choices, None) {
         crate::toast::play_failed(s);
         return;
@@ -267,14 +267,12 @@ fn pick_tracks(p: &mut Active, pb: &Playback) {
     let stream = |i: Option<i64>| i.and_then(|i| pb.streams.iter().find(|s| s.index == i));
     let remember = p.prefs.enabled() && p.prefs.is_resolved();
     let pref = p.prefs.pref_snapshot().cloned().unwrap_or_default();
-    let mut applied = false;
     let mut audio_done = false;
     if remember && let Some(ap) = &pref.audio {
         if let Some(i) = crate::series_prefs::pick_audio_stream(&pb.streams, ap) {
             if let Some(a) = stream(Some(i)) {
                 let ok = player::select(player::Media::Audio, a.language.as_deref(), a.title.as_deref());
                 if debug() { eprintln!("splice: audio (remembered) {:?} {:?}: {ok}", a.language, a.title); }
-                applied |= ok;
                 audio_done = ok;
             }
         }
@@ -290,7 +288,6 @@ fn pick_tracks(p: &mut Active, pb: &Playback) {
             crate::series_prefs::SubPick::Off => {
                 let ok = player::deselect(player::Media::Subtitles);
                 if debug() { eprintln!("splice: subtitles off: {ok}"); }
-                applied |= ok;
                 sub_done = true;
             }
             crate::series_prefs::SubPick::Track(i) => {
@@ -299,7 +296,6 @@ fn pick_tracks(p: &mut Active, pb: &Playback) {
                 {
                     let ok = player::select(player::Media::Subtitles, s.language.as_deref(), s.title.as_deref());
                     if debug() { eprintln!("splice: subtitles (remembered) {:?} {:?}: {ok}", s.language, s.title); }
-                    applied |= ok;
                     sub_done = ok;
                 }
             }
@@ -314,7 +310,6 @@ fn pick_tracks(p: &mut Active, pb: &Playback) {
     }
     if remember && p.prefs.needs_tracks() {
         p.prefs.mark_tracks();
-        p.prefs.maybe_pill(applied);
     }
 }
 
@@ -339,6 +334,7 @@ fn debug_drive(duration: f64) {
 /// The item played to its end: the next episode in the same player, or close it.
 fn play_on(instance: u64) {
     let next = with(instance, |p| {
+        if !p.session.auto_play { return None; }
         let next = p.next().cloned()?;
         let seed = p.skip.take_prefetched(&next.id);
         Some((next, p.session.clone(), p.handle.clone(), p.title.clone(), p.queue.clone(), p.lab, p.prefs.enabled(), seed))

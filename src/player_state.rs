@@ -15,6 +15,14 @@ pub const SUB_NOTICE: Duration = Duration::from_millis(1200);
 pub const MODE_NOTICE: Duration = Duration::from_millis(1400);
 /// How often the open transcode card refreshes its live session data.
 pub const TRANSCODE_POLL: Duration = Duration::from_secs(1);
+/// How long a single click on the video or bottom-bar overlay waits for a second click before
+/// it pauses. The same window decides whether a second click is a double-click, so a double-click
+/// within it toggles full screen without pausing first.
+pub const CLICK_DELAY: Duration = Duration::from_millis(125);
+/// How often the playback info overlay refreshes its decoder stats (only while visible).
+pub const PLAYBACK_INFO_POLL: Duration = Duration::from_millis(800);
+/// How often the playback info overlay refreshes the live session while transcoding.
+pub const PLAYBACK_INFO_SESSION_POLL: Duration = Duration::from_secs(5);
 
 /// A transient top-left pill ("1.25×", "Subtitles: English", "Subtitles off", "No subtitles")
 /// and when it was raised.
@@ -55,6 +63,11 @@ pub struct TranscodeState {
     pub in_flight: bool,
     /// Bumped when the card opens or closes, so an answer for a previous open is dropped.
     pub generation: u32,
+    /// The playback info overlay is visible and playing a non-direct stream: keep the live
+    /// session fresh for reasons/bitrate, at most once every few seconds.
+    pub info_wanted: bool,
+    /// When the overlay last requested a live session poll.
+    pub info_polled: Option<Instant>,
 }
 
 impl TranscodeState {
@@ -92,6 +105,148 @@ impl TranscodeState {
     /// Whether the open card is due for a live session poll.
     pub fn poll_due(&self, now: Instant) -> bool {
         self.open && !self.in_flight && self.polled.is_none_or(|t| now >= t + TRANSCODE_POLL)
+    }
+
+    /// Whether the visible playback info overlay is due for its occasional session poll.
+    pub fn info_poll_due(&self, now: Instant) -> bool {
+        self.info_wanted && !self.open && !self.in_flight
+            && self.info_polled.is_none_or(|t| now >= t + PLAYBACK_INFO_SESSION_POLL)
+    }
+}
+
+/// Decoder-side statistics for the playback info overlay. The desktop fills these from cheap
+/// mpv properties, the web from the browser's `<video>`/hls.js stats; both only while visible.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PlaybackStats {
+    pub container: String,
+    pub video_codec: String,
+    pub video_profile: String,
+    pub width: u32,
+    pub height: u32,
+    pub fps: f64,
+    pub vf_fps: Option<f64>,
+    pub bit_depth: Option<u32>,
+    pub hdr: bool,
+    /// Source HDR format, e.g. "Dolby Vision P8.1 · HDR10+" or "SDR".
+    pub hdr_kind: String,
+    /// What the renderer actually presents, e.g. "SDR (tone-mapped)" or "HDR (PQ, EDR)".
+    pub output: String,
+    pub video_bitrate: Option<f64>,
+    pub audio_codec: String,
+    pub audio_channels: Option<u32>,
+    pub audio_layout: String,
+    pub hwdec: String,
+    pub renderer: String,
+    pub frame_drops: u64,
+    pub decoder_drops: u64,
+    pub delayed_frames: u64,
+    pub cache_secs: f64,
+    pub current_bitrate: Option<f64>,
+}
+
+/// Labels the source video's dynamic range from Jellyfin's stream metadata (`VideoRangeType`,
+/// `DvProfile`/`DvLevel`, `Hdr10PlusPresentFlag`, `ColorTransfer`) combined with what mpv's
+/// decoded `video-params` reports (`gamma`, `primaries`, peak luma metadata). Returns
+/// `(is_hdr, label)`.
+pub fn source_hdr_label(
+    video_range: &str,
+    dv_profile: Option<u32>,
+    _dv_level: Option<u32>,
+    hdr10_plus: bool,
+    color_transfer: Option<&str>,
+    mpv_gamma: &str,
+    mpv_primaries: &str,
+    mpv_peak_hdr: bool,
+) -> (bool, String) {
+    let range = video_range.trim().to_ascii_uppercase();
+    let transfer = color_transfer.unwrap_or("").trim().to_ascii_lowercase();
+    let gamma = mpv_gamma.trim().to_ascii_lowercase();
+    let prim = mpv_primaries.trim().to_ascii_lowercase();
+    let gamma_pq = matches!(gamma.as_str(), "pq" | "smpte2084" | "bt.2100-pq");
+    let gamma_hlg = matches!(gamma.as_str(), "hlg" | "arib-std-b67" | "bt.2100-hlg");
+    let transfer_pq = matches!(transfer.as_str(), "pq" | "smpte2084" | "bt.2100-pq");
+    let transfer_hlg = matches!(transfer.as_str(), "hlg" | "arib-std-b67" | "bt.2100-hlg");
+    let range_dv = range.contains("DOVI") || range.contains("DOLBY") || range.starts_with("DV");
+    let is_dovi = range_dv || dv_profile.is_some();
+    let range_hlg = range.contains("HLG");
+    let range_sdr = range == "SDR" || range.ends_with("WITHSDR") || range == "DOVIWITHSDR";
+    let range_hdr10_plus = range.contains("HDR10PLUS") || range.contains("HDR10+");
+    let range_hdr = range.contains("HDR") || range.contains("PQ") || range_hlg || range_dv;
+    let mpv_hdr = gamma_pq || gamma_hlg || mpv_peak_hdr || prim.starts_with("bt.2020");
+    let hdr = is_dovi || range_hdr || transfer_pq || transfer_hlg || mpv_hdr;
+    if !hdr || (!is_dovi && range_sdr && !mpv_hdr && !transfer_pq && !transfer_hlg && !hdr10_plus) {
+        return (false, "SDR".into());
+    }
+    let plus = hdr10_plus || range_hdr10_plus;
+    let base_pq = gamma_pq || transfer_pq || range.contains("HDR10") || range.contains("PQ");
+    let base_hlg = gamma_hlg || transfer_hlg || range_hlg;
+    if is_dovi {
+        let profile = dv_profile.unwrap_or(0);
+        let p_label = match profile {
+            0 => String::new(),
+            8 if base_hlg && !base_pq => "P8.4".into(),
+            8 if range_sdr => "P8.2".into(),
+            8 => "P8.1".into(),
+            other => format!("P{other}"),
+        };
+        let mut label = if p_label.is_empty() { "Dolby Vision".to_string() } else { format!("Dolby Vision {p_label}") };
+        let base = if plus {
+            "HDR10+"
+        } else if base_hlg && !base_pq {
+            "HLG"
+        } else if base_pq || profile == 8 {
+            "HDR10"
+        } else if range_sdr {
+            "SDR"
+        } else {
+            ""
+        };
+        if !base.is_empty() { label.push_str(&format!(" · {base}")); }
+        // Profile 8 is a single-layer HDR10/HLG base stream with DV RPU metadata; mpv renders the
+        // base layer and does not apply the DV enhancement data.
+        if profile == 8 {
+            let layer = if base_hlg && !base_pq {
+                "HLG base layer"
+            } else if range_sdr && !base_pq && !base_hlg {
+                "SDR base layer"
+            } else {
+                "HDR10 base layer"
+            };
+            label.push_str(&format!(" ({layer})"));
+        }
+        return (true, label);
+    }
+    let label = if plus {
+        "HDR10+"
+    } else if base_hlg {
+        "HLG"
+    } else if base_pq {
+        "HDR10"
+    } else {
+        "HDR"
+    };
+    (true, label.into())
+}
+
+/// The playback info overlay's cached sample and its poll clock.
+#[derive(Clone, Debug, Default)]
+pub struct PlaybackInfoState {
+    pub stats: PlaybackStats,
+    pub polled: Option<Instant>,
+}
+
+impl PlaybackInfoState {
+    pub fn due(&self, now: Instant) -> bool {
+        self.polled.is_none_or(|t| now >= t + PLAYBACK_INFO_POLL)
+    }
+
+    /// Stores a fresh sample and returns whether it changed.
+    pub fn mark(&mut self, now: Instant, stats: PlaybackStats) -> bool {
+        self.polled = Some(now);
+        if self.stats == stats { false } else {
+            self.stats = stats;
+            true
+        }
     }
 }
 
@@ -150,7 +305,7 @@ pub struct Snapshot {
     pub buffered: f64,
     pub tracks: Vec<Track>,
     pub loaded: bool,
-    /// The current video carries HDR10/HLG metadata (mpv tone-maps it into the SDR surface; the
-    /// browser's SDR capture reports false).
+    /// The current video source carries HDR metadata (PQ/HLG/BT.2020 or Jellyfin HDR/DV); the
+    /// output may still be tone-mapped SDR.
     pub hdr: bool,
 }

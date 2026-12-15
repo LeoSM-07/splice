@@ -15,7 +15,7 @@ use crate::profiles;
 use crate::view::{BODY, SMALL, STRONG, Ui, button_icon};
 use crate::{Screen, State};
 use rune::tok::TextStyle;
-use rune::{Align, Color, El, KeyEvent, Side, Spring, TextEdit, Transition, Tx, col, el, icon, row, text, text_input};
+use rune::{Align, Color, El, HasPopup, KeyEvent, Side, Spring, TextEdit, Transition, Tx, col, el, icon, row, text, text_input};
 use rune_kit_core::{Button, ButtonVariant};
 use std::collections::HashMap;
 use rune::time::Instant;
@@ -88,7 +88,13 @@ pub fn dot(ui: &Ui, reach: Reach) -> El {
         Reach::Offline => ui.danger(),
         Reach::Checking | Reach::Unknown => ui.t.text_secondary.alpha(0.55),
     };
-    el().size(8.0, 8.0).radius(4.0).fill(c).a11y_hidden()
+    let status = match reach {
+        Reach::Online => "Online",
+        Reach::Offline => "Offline",
+        Reach::Checking => "Checking connection",
+        Reach::Unknown => "Connection unknown",
+    };
+    el().size(8.0, 8.0).radius(4.0).fill(c).role("img").label(status)
 }
 
 /// The dot in a slot exactly one text line tall, so it centres on a row's first line rather than
@@ -117,11 +123,11 @@ pub fn server_header(s: &State, ui: &Ui, i: usize, v: &profiles::Server) -> El {
     let menu_url = url.clone();
     // One line holds the dot, name, badge and "…" so all four centre on the same axis; the URL
     // sits below, indented past the dot column.
-    col().key(format!("server/header/{url}")).w_full().px(16.0).py(14.0).gap(3.0)
+    col().key(format!("server/header/{url}")).w_full().px(18.0).py(16.0).gap(3.0)
         .child(row().w_full().gap(11.0).items_center()
             .child(dot(ui, reach(s, &url)))
-            .child(text(v.name.as_str()).font(STRONG).color(t.text).grow(1.0).shrink().min_w(0.0).truncate())
-            .children(current.then(|| current_badge(ui)))
+            .child(text(v.name.as_str()).font(BODY).color(t.text).grow(1.0).shrink().min_w(0.0).truncate())
+            .children(current.then(|| current_badge(ui).key(format!("server/current/{url}"))))
             .child(more(ui, format!("servers/{i}/more"), &name)
                 .on_press(move |s: &mut State, tx: &mut Tx| open_card_menu(s, tx, i, &menu_url, &name))))
         .child(text(url.as_str()).font(SMALL).color(t.text_secondary).pl(19.0).truncate())
@@ -130,7 +136,7 @@ pub fn server_header(s: &State, ui: &Ui, i: usize, v: &profiles::Server) -> El {
 /// The one "Current" badge both panes use.
 pub fn current_badge(ui: &Ui) -> El {
     el().h(20.0).px(8.0).center().radius(10.0).fill(ui.t.control_off)
-        .child(text("Current").font(TextStyle::new(11.25, 500.0)).color(ui.t.text_secondary))
+        .child(text("Current").font(TextStyle::new(11.25, 400.0)).color(ui.t.text_secondary))
 }
 
 fn subtitle(s: &State, url: &str) -> Option<&'static str> {
@@ -175,7 +181,8 @@ pub fn trigger(s: &State, ui: &Ui) -> El {
     let name = s.profiles.server_name();
     let open = s.servers.menu.is_some();
     let reach = if s.offline { Reach::Offline } else { Reach::Online };
-    row().key(TRIGGER).role("button").label(format!("Server: {name}")).expanded(open).focusable(true)
+    let reach_text = match reach { Reach::Offline => "Offline", _ => "Online" };
+    row().key(TRIGGER).role("button").label(format!("Server: {name}")).description(format!("{name} is {reach_text}")).expanded(open).has_popup(HasPopup::Menu).focusable(true)
         .h(28.0).px(9.0).gap(7.0).items_center().radius(7.0).cursor(rune::Cursor::Pointer)
         .fill(if open { ui.t.control_track } else { Color::TRANSPARENT })
         .hover_fill(ui.t.control_track)
@@ -285,11 +292,14 @@ pub fn menu(s: &State, ui: &Ui) -> Vec<El> {
     }
     body = body.child(manage);
 
-    let surface = popover::surface::<State>(&ui.k, t, MENU, "Servers", 280.0).focusable(true)
+    let mut surface = popover::surface::<State>(&ui.k, t, MENU, "Servers", 280.0).focusable(true)
         .on_key(on_key)
         .on_escape(close)
         .transition(Transition::none())
         .child(body);
+    if let Some(i) = m.lit.filter(|i| *i <= n) {
+        surface = surface.active_descendant(format!("server/row/{i}"));
+    }
     vec![
         popover::scrim(SCRIM, close),
         surface.anchored_fit(TRIGGER.to_owned(), Side::Bottom, Align::Center, 8.0).anchored_round(),
@@ -306,7 +316,7 @@ fn server_row(ui: &Ui, key: String, i: usize, name: &str, sub: Option<&str>, rea
     if let Some(sub) = sub {
         ink = ink.child(text(sub.to_owned()).font(TextStyle::new(11.5, 400.0)).color(ui.danger()).truncate());
     }
-    let mut r = row().key(key).role("menuitem").label(format!("Server {name}")).h(if sub.is_some() { ROW_H_SUB } else { ROW_H })
+    let mut r = row().key(key).role("menuitemradio").label(format!("Server {name}")).checked(current).h(if sub.is_some() { ROW_H_SUB } else { ROW_H })
         .mx(popover::INSET).pl(popover::ROW_PX).pr(popover::ROW_PR).gap(8.0).items_start().radius(popover::ROW_R)
         .fill(if lit { popover::hover_bg(t) } else { Color::TRANSPARENT })
         .hover_fill(popover::hover_bg(t))
@@ -513,17 +523,27 @@ fn field(ui: &Ui, key: &str, edit: &TextEdit, placeholder: &str) -> El {
         .single_line().h(36.0).px(10.0).align_y(rune::Align::Center).radius(8.0).fill(ui.t.control_off)
 }
 
-/// The add form opens under the header on the page's own spring, fading in place.
+/// The add form opens above the server list: a slight expand with a fade and a short slide down
+/// from above, on the page's own spring. On Cancel or success the reverse plays while the list
+/// slides back up; `hold_layout` collapses the form's height in lockstep with the list so the
+/// exiting fields never overlap the heading moving up underneath.
 fn form_transition() -> Transition {
-    Transition::opacity().springs(crate::view::springs())
+    Transition::opacity()
+        .combined(Transition::scale(0.98))
+        .combined(Transition::offset(0.0, -6.0))
+        .springs(crate::view::springs())
+        .hold_layout()
 }
 
 /// The page's "Add server": a form row in place, not a dialog. It asks the address for its name,
 /// then the ordinary sign-in screen takes over.
 pub fn add_form(s: &State, ui: &Ui) -> El {
     let t = &ui.t;
-    let mut panel = col().key("servers/add-panel").w_full().gap(10.0).padding(16.0).radius(12.0)
-        .fill(popover::menu_bg(t)).border(1.0, t.card_border).transition(form_transition())
+    // A brief delay lets the list below start sliding down first, so the form fades in above it
+    // rather than having the heading slide through its fields.
+    let mut panel = col().key("settings/accounts/add").w_full().gap(10.0).padding(16.0).radius(12.0)
+        .clip_rounded(12.0).fill(popover::menu_bg(t)).border(1.0, t.card_border)
+        .transition(form_transition()).enter_delay(0.06)
         .child(text("Add a server").font(STRONG).color(t.text))
         .child(row().w_full().gap(8.0).items_center()
             .child(field(ui, "servers/add", &s.servers.add, "http://192.168.1.10:8096").grow(1.0)
@@ -539,7 +559,7 @@ pub fn add_form(s: &State, ui: &Ui) -> El {
                     tx.focus_when_shown("servers/add-open", false);
                 }).build(&ui.k).key("servers/add/cancel")));
     if let Some(e) = &s.servers.error {
-        panel = panel.child(text(e.as_str()).key("servers/error").font(SMALL).color(ui.danger()).wrap());
+        panel = panel.child(text(e.as_str()).key("servers/error").role("alert").font(SMALL).color(ui.danger()).wrap());
     }
     panel
 }
@@ -618,7 +638,6 @@ pub fn server_card(s: &State, ui: &Ui, i: usize, v: &profiles::Server) -> El {
             "Its profiles are forgotten here."
         };
         return row().key(format!("servers/confirm/{url}")).w_full().gap(12.0).items_center().padding(16.0)
-            .radius(12.0).fill(popover::menu_bg(t)).border(1.0, t.card_border)
             .child(col().grow(1.0).shrink().min_w(0.0).gap(3.0)
                 .child(text(format!("Remove “{}”?", v.name)).font(BODY).color(t.text).truncate())
                 .child(text(removal_note).font(SMALL).color(t.text_secondary).wrap()))
@@ -632,7 +651,6 @@ pub fn server_card(s: &State, ui: &Ui, i: usize, v: &profiles::Server) -> El {
 
     if s.servers.renaming.as_deref() == Some(url.as_str()) {
         return row().key(format!("servers/rename-row/{url}")).w_full().gap(10.0).items_center().padding(16.0)
-            .radius(12.0).fill(popover::menu_bg(t)).border(1.0, t.card_border)
             .child(dot_slot(ui, reach(s, &url)))
             .child(field(ui, &format!("servers/rename/{i}"), &s.servers.rename_in, "Server name").grow(1.0)
                 .on_edit(|s: &mut State| &mut s.servers.rename_in)
@@ -651,7 +669,6 @@ pub fn server_card(s: &State, ui: &Ui, i: usize, v: &profiles::Server) -> El {
 
     if s.servers.editing_url.as_deref() == Some(url.as_str()) {
         let mut edit = row().key(format!("servers/url-row/{url}")).w_full().gap(10.0).items_center().padding(16.0)
-            .radius(12.0).fill(popover::menu_bg(t)).border(1.0, t.card_border)
             .child(dot_slot(ui, reach(s, &url)))
             .child(field(ui, &format!("servers/url/{i}"), &s.servers.url_in, "http://192.168.1.10:8096").grow(1.0)
                 .on_edit(|s: &mut State| &mut s.servers.url_in)
@@ -670,7 +687,7 @@ pub fn server_card(s: &State, ui: &Ui, i: usize, v: &profiles::Server) -> El {
         if s.servers.edit_error.is_some() { edit = edit.border(1.0, ui.danger()); }
         let mut panel = col().w_full().gap(6.0).child(edit);
         if let Some(e) = &s.servers.edit_error {
-            panel = panel.child(text(e.as_str()).key(format!("servers/url/{i}/error")).font(SMALL).color(ui.danger()).wrap());
+            panel = panel.child(text(e.as_str()).key(format!("servers/url/{i}/error")).role("alert").font(SMALL).color(ui.danger()).wrap());
         }
         return panel;
     }
