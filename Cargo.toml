@@ -62,6 +62,13 @@ wasm-bindgen-futures = "0.4.80"
 js-sys = "0.3.107"
 web-sys = { version = "0.3.107", features = ["Window", "Request", "RequestInit", "Response", "Headers", "Storage"] }
 
+# Local patches to Rune (pinned git checkout d81a070): only the crates Splice modifies live in
+# third_party/rune; every other Rune crate still comes from the pinned git rev. See
+# third_party/rune/PATCHES.md. Nothing here is upstreamed.
+[patch."https://github.com/anomalyco/rune"]
+rune = { path = "third_party/rune/crates/rune" }
+rune-render = { path = "third_party/rune/crates/rune-render" }
+
 # Cargo does not inherit [patch.crates-io] from dependencies; keep these on the same URL and rev as `rune`.
 [patch.crates-io]
 wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "d81a070ccbb97d4352779c2a7dce3fdb587ee5d2" }

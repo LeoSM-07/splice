@@ -101,11 +101,13 @@ if [ "$EDITION" = dev ]; then
   plutil -lint "$INFO_PLIST" >/dev/null
 fi
 
-# Rune's bundler lives next to the pinned dependency, not in this repository. Find the checkout
-# through Cargo's metadata so the path follows Cargo's cache and the pinned rev.
+# Rune's bundler lives next to the pinned dependency, not in this repository. Find the git
+# checkout through Cargo's metadata for an unpatched Rune crate (`rune-kit-core` is a direct
+# dependency and still resolves to the pinned git rev; `rune`/`rune-render` are local path
+# patches under third_party/rune/ and have no scripts/ios-app).
 RUNE_MANIFEST="$(
   cargo metadata --format-version 1 --manifest-path "$TREE/Cargo.toml" 2>/dev/null |
-    /usr/bin/python3 -c 'import json,sys; m=json.load(sys.stdin); print(next(p["manifest_path"] for p in m["packages"] if p["name"] == "rune"))'
+    /usr/bin/python3 -c 'import json,sys; m=json.load(sys.stdin); print(next(p["manifest_path"] for p in m["packages"] if p["name"] == "rune-kit-core"))'
 )"
 RUNE_ROOT="$(cd "$(dirname "$RUNE_MANIFEST")/../.." && pwd)"
 IOS_APP="$RUNE_ROOT/scripts/ios-app"

@@ -326,9 +326,23 @@ def target_packages(triple: str, meta: dict) -> list[dict]:
     return result
 
 
+RUNE_VENDOR_DIR = (ROOT / "third_party" / "rune").resolve()
+
+
+def is_vendored_rune_path(pkg: dict) -> bool:
+    """True for the local path packages vendored under third_party/rune/ (Cargo `[patch]`)."""
+    if pkg.get("source"):
+        return False
+    try:
+        Path(pkg["manifest_path"]).resolve().relative_to(RUNE_VENDOR_DIR)
+    except (OSError, ValueError):
+        return False
+    return True
+
+
 def is_rune_git(pkg: dict) -> bool:
     src = pkg.get("source") or ""
-    return src.startswith("git+https://github.com/anomalyco/rune")
+    return src.startswith("git+https://github.com/anomalyco/rune") or is_vendored_rune_path(pkg)
 
 
 def is_rune_workspace_crate(pkg: dict) -> bool:
@@ -395,8 +409,8 @@ def crate_entries(meta: dict, pkgs: list[dict], lock: dict, edition: str) -> tup
         src = pkg.get("source") or ""
         if repo:
             source = repo
-        elif src.startswith("git+"):
-            # Rune git checkout (vendored packages) with no upstream repository metadata.
+        elif src.startswith("git+") or is_rune_git(pkg):
+            # Rune git checkout (vendored packages) or local third_party/rune path copy.
             source = f"{RUNE_URL}/tree/{RUNE_REV}"
         elif src.startswith("registry+"):
             source = f"https://crates.io/crates/{name}/{version}"
@@ -500,7 +514,9 @@ def common_entries(edition: str, rune_names: list[str], rune_copyright: str, car
                 "Rune's embedded font assets are listed under UI & fonts. "
                 "No spell-check wasm module or Hunspell dictionaries are bundled by Splice "
                 "(macOS uses the system NSSpellChecker; the web build does not copy Rune's spell.wasm or spell/*.aff/.dic). "
-                "Rune's math typesetting assets (KaTeX fonts and RaTeX) are not enabled in Splice's feature set."
+                "Rune's math typesetting assets (KaTeX fonts and RaTeX) are not enabled in Splice's feature set. "
+                "Splice builds the rune and rune-render crates from a local copy in third_party/rune/ "
+                "carrying Splice's macOS EDR headroom patch (third_party/rune/PATCHES.md); it is not upstreamed."
             ),
         },
         {

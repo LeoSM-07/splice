@@ -3040,7 +3040,6 @@ dependencies = [
 [[package]]
 name = "rune"
 version = "0.0.1"
-source = "git+https://github.com/anomalyco/rune?rev=d81a070ccbb97d4352779c2a7dce3fdb587ee5d2#d81a070ccbb97d4352779c2a7dce3fdb587ee5d2"
 dependencies = [
  "accesskit",
  "accesskit_android",
@@ -3119,7 +3118,6 @@ dependencies = [
 [[package]]
 name = "rune-accesskit-atspi-common"
 version = "0.21.1"
-source = "git+https://github.com/anomalyco/rune?rev=d81a070ccbb97d4352779c2a7dce3fdb587ee5d2#d81a070ccbb97d4352779c2a7dce3fdb587ee5d2"
 dependencies = [
  "accesskit",
  "accesskit_consumer",
@@ -3132,7 +3130,6 @@ dependencies = [
 [[package]]
 name = "rune-accesskit-macos"
 version = "0.27.2"
-source = "git+https://github.com/anomalyco/rune?rev=d81a070ccbb97d4352779c2a7dce3fdb587ee5d2#d81a070ccbb97d4352779c2a7dce3fdb587ee5d2"
 dependencies = [
  "accesskit",
  "accesskit_consumer",
@@ -3145,7 +3142,6 @@ dependencies = [
 [[package]]
 name = "rune-accesskit-unix"
 version = "0.24.1"
-source = "git+https://github.com/anomalyco/rune?rev=d81a070ccbb97d4352779c2a7dce3fdb587ee5d2#d81a070ccbb97d4352779c2a7dce3fdb587ee5d2"
 dependencies = [
  "accesskit",
  "async-channel",
@@ -3162,7 +3158,6 @@ dependencies = [
 [[package]]
 name = "rune-accesskit-windows"
 version = "0.35.2"
-source = "git+https://github.com/anomalyco/rune?rev=d81a070ccbb97d4352779c2a7dce3fdb587ee5d2#d81a070ccbb97d4352779c2a7dce3fdb587ee5d2"
 dependencies = [
  "accesskit",
  "accesskit_consumer",
@@ -3357,7 +3352,6 @@ dependencies = [
 [[package]]
 name = "rune-render"
 version = "0.0.1"
-source = "git+https://github.com/anomalyco/rune?rev=d81a070ccbb97d4352779c2a7dce3fdb587ee5d2#d81a070ccbb97d4352779c2a7dce3fdb587ee5d2"
 dependencies = [
  "blake3",
  "bytemuck",
