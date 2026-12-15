@@ -855,6 +855,9 @@ pub(crate) fn clear(s: &mut State) {
     s.account = None;
     s.adding_back = None;
     s.settings.notices = false;
+    s.settings.saved_open = false;
+    s.settings.confirm_forget_all = false;
+    s.settings.saved_names_loading = false;
     s.servers.menu = None;
     s.servers.add_open = false;
     s.servers.confirm_remove = None;

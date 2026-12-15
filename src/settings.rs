@@ -178,6 +178,7 @@ pub fn query_changed(s: &mut State) -> bool {
     if next == Section::Accounts { servers::refresh_reach(s); profiles::want_all_avatars(s); }
     if next == Section::Profile { profiles::want_avatars(s); }
     if next == Section::Playback { refresh_playback_hints(s); }
+    if next == Section::SubtitlesAudio { refresh_saved_names(s); }
     true
 }
 
@@ -200,6 +201,12 @@ pub struct Settings {
     pub hints: std::collections::HashMap<String, CachedHints>,
     /// The cache was cleared this visit, for the row's feedback line.
     pub cache_cleared: bool,
+    /// Whether the Saved shows disclosure in Subtitles & Audio is open.
+    pub saved_open: bool,
+    /// Whether Forget all is waiting for its confirmation dialog.
+    pub confirm_forget_all: bool,
+    /// Whether a batch item-name lookup for saved shows is in flight.
+    pub saved_names_loading: bool,
 }
 
 /// Cached server detection for one server/account. A `None` result means detection was impossible
@@ -222,7 +229,8 @@ impl Default for Settings {
         Settings {
             section: Section::About, back: Screen::Main, query: TextEdit::new(""), notices: false,
             trickplay_hint: None, skip_hint: None, hints: std::collections::HashMap::new(),
-            cache_cleared: false,
+            cache_cleared: false, saved_open: false, confirm_forget_all: false,
+            saved_names_loading: false,
         }
     }
 }
@@ -247,6 +255,8 @@ pub fn open_at(s: &mut State, section: Section) {
     s.settings.query = TextEdit::new("");
     s.settings.notices = false;
     s.settings.cache_cleared = false;
+    s.settings.saved_open = false;
+    s.settings.confirm_forget_all = false;
     s.palette = None;
     s.nav_search.open = false;
     s.account = None;
@@ -254,6 +264,7 @@ pub fn open_at(s: &mut State, section: Section) {
     match section {
         Section::Accounts => servers::refresh_reach(s),
         Section::Playback => refresh_playback_hints(s),
+        Section::SubtitlesAudio => refresh_saved_names(s),
         _ => {}
     }
     if section == Section::Accounts { profiles::want_all_avatars(s); }
@@ -273,6 +284,7 @@ pub fn reopen(s: &mut State, section: Section) {
 pub fn close(s: &mut State) {
     s.menu = None;
     s.settings.notices = false;
+    s.settings.confirm_forget_all = false;
     let back = s.settings.back;
     s.screen = if s.session.is_some() || back != Screen::Main { back }
         else if s.profiles.list().is_empty() { Screen::Login } else { Screen::Profiles };
@@ -294,14 +306,48 @@ fn refresh_playback_hints(s: &mut State) {
     }
 }
 
+/// Fills in saved shows from before names were stored: first from the in-memory library index,
+/// then with one batched `/Items?Ids=…` request. Resolved names are written back to the prefs
+/// file so the list stays named offline.
+fn refresh_saved_names(s: &mut State) {
+    if s.settings.saved_names_loading { return; }
+    let Some(session) = s.session.clone() else { return };
+    let missing = crate::series_prefs::missing_names(&session);
+    if missing.is_empty() { return; }
+    let from_index: Vec<(String, String, String)> = s.index.iter().filter_map(|item| {
+        missing.iter().any(|key| key == &item.id)
+            .then(|| (item.id.clone(), item.title.clone(), item.kind.clone()))
+    }).collect();
+    if !from_index.is_empty() {
+        crate::series_prefs::set_titles(&session, &from_index);
+    }
+    let missing = crate::series_prefs::missing_names(&session);
+    if missing.is_empty() || s.offline { return; }
+    s.settings.saved_names_loading = true;
+    let work_session = session.clone();
+    s.run(move || crate::api::item_names(&work_session, &missing), move |s, r| {
+        s.settings.saved_names_loading = false;
+        if let Ok(names) = r {
+            if let Some(session) = s.session.clone() {
+                let resolved: Vec<(String, String, String)> = names.into_iter()
+                    .map(|name| (name.id, name.name, name.kind)).collect();
+                crate::series_prefs::set_titles(&session, &resolved);
+            }
+        }
+    });
+}
+
 fn select(s: &mut State, section: Section, tx: &mut Tx) {
     if s.settings.section == section { return; }
     s.settings.section = section;
     s.settings.notices = false;
     s.settings.cache_cleared = false;
+    s.settings.saved_open = false;
+    s.settings.confirm_forget_all = false;
     if section == Section::Accounts { servers::refresh_reach(s); profiles::want_all_avatars(s); }
     if section == Section::Profile { profiles::want_avatars(s); }
     if section == Section::Playback { refresh_playback_hints(s); }
+    if section == Section::SubtitlesAudio { refresh_saved_names(s); }
     // A section is a different pane, not a variation of the last one: swap it in this frame,
     // with no layout spring and no shared node to morph through. The sidebar's selected fill
     // lands at once too.
@@ -510,6 +556,23 @@ fn action_link(
     text(label.to_owned()).key(key).role("button").label(label.to_owned()).focusable(true)
         .font(ACTION).color(color).cursor(rune::Cursor::Pointer).hover_brightness(1.25)
         .on_press(press)
+}
+
+fn saved_shows_control(ui: &Ui, open: bool) -> El {
+    let t = &ui.t;
+    row().key("settings/subtitles/saved-shows/control").role("button")
+        .label(if open { "Hide saved shows" } else { "Show saved shows" }).expanded(open).focusable(true)
+        .h(32.0).min_w(112.0).pl(11.0).pr(10.0).gap(10.0).items_center().radius(8.0)
+        .fill(select_fill(ui)).border(1.0, select_border(ui)).hover_fill(t.control_off)
+        .cursor(rune::Cursor::Pointer)
+        .on_press(|s: &mut State, tx: &mut Tx| {
+            s.settings.saved_open = !s.settings.saved_open;
+            s.settings.confirm_forget_all = false;
+            if s.settings.saved_open { refresh_saved_names(s); }
+            tx.animated();
+        })
+        .child(text(if open { "Hide" } else { "Show" }).font(CONTROL).color(t.text).grow(1.0).shrink().min_w(0.0).truncate())
+        .child(icon(if open { &icons::CHEVRON_UP } else { &icons::CHEVRON_DOWN }, 12.0).color(t.text_secondary).a11y_hidden())
 }
 
 fn select_control(
@@ -784,21 +847,37 @@ fn subtitles_section(s: &State, ui: &Ui) -> El {
             prefs.remember_choices(), |s, on| crate::playback::set_prefs(s, |p| p.remember_choices = Some(on))),
     ];
     let remembered = s.session.as_ref().map(crate::series_prefs::list).unwrap_or_default();
-    if remembered.is_empty() {
-        choice_rows.push(setting_row(ui, "settings/subtitles/remembered-empty", "Remembered shows",
-            "No shows or movies remembered yet. Pick an audio track, subtitle or speed while watching to save them for next time.", None));
+    let count = remembered.len();
+    let saved_detail = if count == 0 {
+        "None yet".to_string()
     } else {
+        format!("{count} {} with saved choices", if count == 1 { "show" } else { "shows" })
+    };
+    let saved_control = (count > 0).then(|| saved_shows_control(ui, s.settings.saved_open));
+    choice_rows.push(setting_row(ui, "settings/subtitles/saved-shows", "Saved shows", &saved_detail, saved_control));
+    if count > 0 && s.settings.saved_open {
         for r in remembered {
             let key = r.key.clone();
             let session = s.session.clone();
             let forget = action_link(ui, format!("settings/subtitles/forget/{key}"), "Forget", ui.danger(),
-                move |_s: &mut State, tx: &mut Tx| {
+                move |s: &mut State, tx: &mut Tx| {
                     if let Some(session) = &session { crate::series_prefs::forget(session, &key); }
+                    if s.session.as_ref().map(crate::series_prefs::list).unwrap_or_default().is_empty() {
+                        s.settings.saved_open = false;
+                        s.settings.confirm_forget_all = false;
+                    }
                     tx.animated();
                 });
             choice_rows.push(setting_row(ui, format!("settings/subtitles/remembered/{}", r.key),
                 &r.title, &r.summary, Some(forget)));
         }
+        let forget_all = action_link(ui, "settings/subtitles/forget-all", "Forget all", ui.danger(),
+            |s: &mut State, tx: &mut Tx| {
+                s.settings.confirm_forget_all = true;
+                tx.focus_when_shown("settings/subtitles/forget-all-confirm/cancel", false);
+            });
+        choice_rows.push(row().key("settings/subtitles/forget-all-row").w_full().px(CARD_PX).py(12.0)
+            .items_center().justify_end().child(forget_all));
     }
     groups.push(grouped(ui, "Per-show choices", choice_rows, None));
 
@@ -1002,6 +1081,7 @@ fn close_notices(s: &mut State, tx: &mut Tx) {
 /// generated notice document for this edition as structured text: proportional sans headings and
 /// prose, compact component entries, neat lists, and the full licence texts in a monospace block.
 pub fn dialog(s: &State, ui: &Ui, layer: &mut Vec<El>) {
+    forget_all_dialog(s, ui, layer);
     if !s.settings.notices { return; }
     use crate::notices::Kind;
     let t = &ui.t;
@@ -1107,6 +1187,28 @@ pub fn dialog(s: &State, ui: &Ui, layer: &mut Vec<El>) {
         footer: None,
         on_close: close_notices,
     }));
+}
+
+/// The Forget all confirmation, in the window's overlay layer (like the delete confirmations).
+fn forget_all_dialog(s: &State, ui: &Ui, layer: &mut Vec<El>) {
+    if !s.settings.confirm_forget_all { return; }
+    use rune_kit_core::{Button, ButtonVariant, Dialog};
+    let session = s.session.clone();
+    let actions = row().w_full().padding(16.0).gap(8.0).justify_end()
+        .child(Button::new("Cancel").variant(ButtonVariant::Ghost)
+            .on_press(|s: &mut State| s.settings.confirm_forget_all = false)
+            .build(&ui.k).key("settings/subtitles/forget-all-confirm/cancel"))
+        .child(Button::new("Forget All").variant(ButtonVariant::Danger)
+            .on_press(move |s: &mut State| {
+                if let Some(session) = &session { crate::series_prefs::forget_all(session); }
+                s.settings.confirm_forget_all = false;
+                s.settings.saved_open = false;
+            }).build(&ui.k).key("settings/subtitles/forget-all-confirm/forget"));
+    Dialog::new("settings/subtitles/forget-all-confirm", "Forget all saved choices?")
+        .description("This removes the saved audio, subtitle and speed choices for every show and movie on this account.")
+        .width(420.0).fit().open(true)
+        .on_close(|s: &mut State| s.settings.confirm_forget_all = false)
+        .child(actions).build(&ui.k, layer);
 }
 
 // ── Accounts ────────────────────────────────────────────────────────────────────────

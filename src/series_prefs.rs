@@ -64,9 +64,13 @@ pub struct Pref {
     pub subtitle: Option<SubPref>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speed: Option<f64>,
-    /// The show's (or movie's) title for the Settings list; older entries fall back to their key.
+    /// The show's (or movie's) title for the Settings list; older entries resolve it from the
+    /// server and fall back to a generic label.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// Whether the entry is a "show" or a "movie", for the Settings list and its fallback label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
 }
 
 impl Pref {
@@ -382,9 +386,16 @@ pub struct Remembered {
     pub key: String,
     pub title: String,
     pub summary: String,
+    /// Whether this entry already has a stored display name.
+    pub named: bool,
 }
 
-/// Every remembered choice for the signed-in profile, sorted by title.
+fn fallback_title(pref: &Pref) -> String {
+    if pref.kind.as_deref() == Some("movie") { "Unknown movie".into() } else { "Unknown show".into() }
+}
+
+/// Every remembered choice for the signed-in profile, sorted by title. Entries without a stored
+/// title show a generic fallback rather than their raw Jellyfin id.
 pub fn list(session: &ApiSession) -> Vec<Remembered> {
     let profile = profile_key(session);
     with_db(|st| {
@@ -392,17 +403,80 @@ pub fn list(session: &ApiSession) -> Vec<Remembered> {
         let mut out: Vec<Remembered> = map.iter().filter_map(|(key, pref)| {
             let summary = summary(pref);
             if summary.is_empty() { return None; }
-            let title = pref.title.clone().filter(|t| !t.trim().is_empty()).unwrap_or_else(|| key.clone());
-            Some(Remembered { key: key.clone(), title, summary })
+            let stored = pref.title.clone().filter(|t| !t.trim().is_empty());
+            let named = stored.is_some();
+            let title = stored.unwrap_or_else(|| fallback_title(pref));
+            Some(Remembered { key: key.clone(), title, summary, named })
         }).collect();
         out.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()).then_with(|| a.key.cmp(&b.key)));
         out
     })
 }
 
+/// Keys of remembered entries that still have no display name, sorted.
+pub fn missing_names(session: &ApiSession) -> Vec<String> {
+    let profile = profile_key(session);
+    with_db(|st| {
+        let Some(map) = st.db.profiles.get(&profile) else { return Vec::new() };
+        let mut out: Vec<String> = map.iter().filter_map(|(key, pref)| {
+            let summary = summary(pref);
+            let named = pref.title.as_deref().is_some_and(|t| !t.trim().is_empty());
+            if summary.is_empty() || named { None } else { Some(key.clone()) }
+        }).collect();
+        out.sort();
+        out
+    })
+}
+
+/// Stores resolved display names and kinds for remembered entries that lacked them, writing the
+/// prefs file back so the resolution is cached for offline launches too.
+pub fn set_titles(session: &ApiSession, names: &[(String, String, String)]) -> bool {
+    let profile = profile_key(session);
+    let (changed, rev) = with_db(|st| {
+        let mut changed = false;
+        let mut rev = st.rev;
+        if let Some(map) = st.db.profiles.get_mut(&profile) {
+            for (key, name, kind) in names {
+                let name = name.trim();
+                if name.is_empty() { continue; }
+                let Some(pref) = map.get_mut(key) else { continue };
+                let mut touched = false;
+                if pref.title.as_deref().map_or(true, |t| t.trim().is_empty()) {
+                    pref.title = Some(name.to_string());
+                    touched = true;
+                }
+                if pref.kind.is_none() {
+                    pref.kind = Some(if kind == "Movie" { "movie" } else { "show" }.into());
+                    touched = true;
+                }
+                changed |= touched;
+            }
+            if changed {
+                st.rev += 1;
+                rev = st.rev;
+            }
+        }
+        (changed, rev)
+    });
+    if changed { schedule_save(rev); }
+    changed
+}
+
 /// Forgets one remembered show or movie for the signed-in profile.
 pub fn forget(session: &ApiSession, key: &str) -> bool {
     remove_pref(&profile_key(session), key)
+}
+
+/// Forgets every remembered show or movie for the signed-in profile.
+pub fn forget_all(session: &ApiSession) -> bool {
+    let profile = profile_key(session);
+    let (existed, rev) = with_db(|st| {
+        let existed = st.db.profiles.remove(&profile).is_some();
+        if existed { st.rev += 1; }
+        (existed, st.rev)
+    });
+    if existed { schedule_save(rev); }
+    existed
 }
 
 /// Whether per-show choices are enabled, read from `player.json` for editions that don't keep
@@ -480,6 +554,8 @@ pub struct Session {
     item_id: String,
     /// The show's (or movie's) title, stored with a remembered choice for the Settings list.
     title: String,
+    /// Whether this playback remembers into a show or a movie bucket ("show"/"movie").
+    kind: Option<String>,
     resolved: bool,
     series_id: Option<String>,
     key: Option<String>,
@@ -492,7 +568,7 @@ impl Session {
     pub fn new(enabled: bool, session: &ApiSession, item_id: &str, title: &str) -> Self {
         Session {
             enabled, profile: profile_key(session), item_id: item_id.to_string(),
-            title: title.to_string(),
+            title: title.to_string(), kind: None,
             resolved: false, series_id: None, key: None, pref: None,
             tracks_applied: false, speed_applied: false,
         }
@@ -508,6 +584,7 @@ impl Session {
     pub fn resolve(&mut self, series_id: Option<String>) -> bool {
         if !self.enabled || self.resolved { return self.pref.is_some(); }
         self.resolved = true;
+        self.kind = Some(if series_id.is_some() { "show" } else { "movie" }.into());
         self.series_id = series_id;
         let key = self.series_id.clone().unwrap_or_else(|| self.item_id.clone());
         self.key = Some(key.clone());
@@ -569,6 +646,7 @@ impl Session {
         f(&mut pref);
         let title = self.title.trim();
         if !title.is_empty() { pref.title = Some(title.to_string()); }
+        if let Some(kind) = &self.kind { pref.kind = Some(kind.clone()); }
         if pref.has_any() {
             store_pref(&self.profile, &key, pref.clone());
             if std::env::var_os("SPLICE_DEBUG").is_some() {

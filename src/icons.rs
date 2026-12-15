@@ -4,7 +4,7 @@
 
 use rune::Icon;
 
-pub use rune_kit_core::glyphs::{CHECK, CHEVRON_LEFT, SEARCH};
+pub use rune_kit_core::glyphs::{CHECK, CHEVRON_LEFT, CHEVRON_UP, SEARCH};
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 pub use rune_kit_core::glyphs::CLOSE;
 
