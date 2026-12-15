@@ -1590,8 +1590,10 @@ pub fn keep_watching(s: &mut State) {
 }
 
 /// Return/Enter while the prompt is up: skips the offered segment, or plays the next episode
-/// when the Next Episode card is showing.
+/// when the Next Episode card or Labs Up Next card is showing.
 pub fn activate_prompt(s: &mut State) -> bool {
+    let up_next = up_next_active(s) && s.playing.as_ref().is_some_and(|p| p.next().is_some());
+    if up_next { play_next(s); return true; }
     let counting = {
         let Some(p) = s.playing.as_mut() else { return false };
         p.skip.counting_down()
@@ -1658,7 +1660,7 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Escape => {
             if s.playing.as_ref().is_some_and(|p| p.full_screen) { toggle_full_screen(s, tx); } else { stop(s, Some(tx)); }
         }
-        Key::Enter if seg::enabled(s) && activate_prompt(s) => {}
+        Key::Enter if seg::enabled(s) && crate::player_view::return_owns_player(tx) && activate_prompt(s) => {}
         Key::Text(t) => match t.to_lowercase().as_str() {
             "f" => toggle_full_screen(s, tx),
             "m" => toggle_mute(s),
