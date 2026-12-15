@@ -1583,8 +1583,8 @@ pub fn dismiss_credits(s: &mut State) {
     if let Some(p) = s.playing.as_mut() { p.skip.dismiss_credits(); }
 }
 
-/// "Keep watching" on the Labs Up Next card (or Escape / a click on the shrunken video):
-/// dismiss the card and restore the video, with no autoplay for this episode.
+/// "Keep watching" on the Labs Up Next card (or Escape): dismiss the card, with no
+/// autoplay for this episode.
 pub fn keep_watching(s: &mut State) {
     if let Some(p) = s.playing.as_mut() { p.skip.dismiss_credits(); }
 }

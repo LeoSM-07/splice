@@ -204,7 +204,7 @@ pub struct Flags {
     pub recap_auto: bool,
     /// The per-show preference has been resolved for this item's series.
     pub recap_known: bool,
-    /// Labs: the Up Next card (video shrinks into a corner, card appears at credits).
+    /// Labs: the Up Next card (small card appears in the corner at credits).
     pub up_next: bool,
     /// Jellyfin's `EnableNextEpisodeAutoPlay` (autoplay on the server/account).
     pub auto_play: bool,
@@ -271,7 +271,7 @@ pub struct Skip {
     entered: Option<Entered>,
     countdown: Option<Countdown>,
     up_next: Option<UpNext>,
-    /// The user pressed "Keep watching" (or clicked the shrunken video): no Up Next card or
+    /// The user pressed "Keep watching" (or Escape): no Up Next card or
     /// autoplay for the rest of this episode.
     kept_watching: bool,
 }
@@ -832,6 +832,15 @@ pub mod overlay {
     const TINY: TextStyle = TextStyle::new(11.5, 600.0);
     const SMALL: TextStyle = TextStyle::new(12.5, 500.0);
 
+    /// The Up Next card's fixed width: compact enough to sit in the player's bottom-right
+    /// corner above the controls without covering the picture.
+    const UP_NEXT_W: f32 = 300.0;
+    // The Up Next card keeps prose regular weight: only the title is medium.
+    const UP_TITLE: TextStyle = TextStyle::new(13.0, 500.0);
+    const UP_META: TextStyle = TextStyle::new(11.0, 400.0);
+    const UP_SMALL: TextStyle = TextStyle::new(12.0, 400.0);
+    const UP_BUTTON: TextStyle = TextStyle::new(12.0, 500.0);
+
     fn white(a: f32) -> Color { Color::srgb(0xffffff).alpha(a) }
     fn black(a: f32) -> Color { Color::srgb(0x000000).alpha(a) }
 
@@ -873,9 +882,10 @@ pub mod overlay {
     }
 
     /// The Labs Up Next card: next episode thumbnail, "S2:E4 · Title", a countdown line and bar
-    /// when autoplay is on, and Play now / Keep watching buttons. Focus lands on Play now when
-    /// the card mounts; Escape and clicking the shrunken video are Keep watching too.
-    pub fn up_next_card(s: &crate::State, skip: &Skip, next: &QueueEp, width: f32, ui: &Ui) -> El {
+    /// when autoplay is on, and Play now / Keep watching buttons. A small translucent card in
+    /// the player's bottom-right corner above the control bar. Focus lands on Play now when the
+    /// card mounts; Escape is Keep watching too.
+    pub fn up_next_card(s: &crate::State, skip: &Skip, next: &QueueEp, ui: &Ui) -> El {
         let now = Instant::now();
         let countdown = skip.countdown(now);
         let ep = match (next.season, next.number) {
@@ -888,7 +898,7 @@ pub mod overlay {
             Some((_, left)) => format!("Up next: {title_line}. Next episode in {left} seconds."),
             None => format!("Up next: {title_line}."),
         };
-        let thumb = el().w(128.0).h(72.0).radius(8.0).clip_rounded(8.0).fill(white(0.08)).center().a11y_hidden();
+        let thumb = el().w(96.0).h(54.0).radius(6.0).clip_rounded(6.0).fill(white(0.08)).center().a11y_hidden();
         // The queue preloads the next episode's still at 120 pt on desktop and 240 pt on the web;
         // try both so the card finds an image whichever edition fetched it.
         let still = [s.still_url_w(next.still.as_ref(), 120.0), s.still_url(next.still.as_ref())]
@@ -907,26 +917,28 @@ pub mod overlay {
                 .springs(SpringPair::new(Spring::new(0.2, 0.0), Spring::new(0.16, 0.0)))
         };
         let mut card = col().key("player/upnext").role("group").label(label)
-            .pin(Some(24.0), None, None, Some(118.0)).w(width)
-            .radius(14.0).clip_rounded(14.0).fill(Color::srgb(0x141414).alpha(0.96))
-            .border(1.0, white(0.16)).shadow(20.0, 48.0, black(0.55))
+            .pin(None, None, Some(24.0), Some(118.0)).w(UP_NEXT_W)
+            .radius(12.0).clip_rounded(12.0)
+            .backdrop_blur(20.0).fill(Color::srgb(0x161616).alpha(0.78))
+            .border_gradient(1.0, white(0.16), white(0.03))
+            .shadow(14.0, 36.0, black(0.5))
             .transition(card_in)
             .on_mount(|_: &mut crate::State, tx: &mut rune::Tx| {
                 let ring = tx.focus_visible();
                 tx.focus_when_shown("player/upnext/play", ring);
             })
-            .child(row().w_full().padding(14.0).gap(14.0).items_center()
+            .child(row().w_full().padding(10.0).gap(10.0).items_center()
                 .child(thumb)
-                .child(col().gap(4.0).grow(1.0).min_w(0.0)
-                    .child(text("Up next").font(TINY).color(white(0.62)).a11y_hidden())
-                    .child(text(title_line).font(STRONG).color(white(1.0)).wrap().max_lines(2).a11y_hidden())));
+                .child(col().gap(3.0).grow(1.0).min_w(0.0)
+                    .child(text("Up next").font(UP_META).color(white(0.6)).a11y_hidden())
+                    .child(text(title_line).font(UP_TITLE).color(white(1.0)).wrap().max_lines(2).a11y_hidden())));
         if let Some((frac, left)) = countdown {
-            card = card.child(col().w_full().gap(8.0).px(14.0)
-                .child(text(format!("Next episode in {left}s")).font(SMALL).color(white(0.78)).a11y_hidden())
-                .child(el().w_full().h(3.0).radius(1.5).fill(white(0.16))
-                    .child(el().h_full().w_frac(frac as f32).radius(1.5).fill(accent))));
+            card = card.child(col().w_full().gap(6.0).px(10.0).pb(2.0)
+                .child(text(format!("Next episode in {left}s")).font(UP_SMALL).color(white(0.75)).a11y_hidden())
+                .child(el().w_full().h(2.0).radius(1.0).fill(white(0.16))
+                    .child(el().h_full().w_frac(frac as f32).radius(1.0).fill(accent))));
         }
-        card.child(row().w_full().px(14.0).py(12.0).gap(8.0).items_center()
+        card.child(row().w_full().px(10.0).pt(8.0).pb(10.0).gap(6.0).items_center()
             .child(up_next_button("player/upnext/play", "Play now", "Play the next episode now", true, accent,
                 |s: &mut crate::State, tx: &mut rune::Tx| {
                     tx.instant();
@@ -947,12 +959,12 @@ pub mod overlay {
         press: impl Fn(&mut crate::State, &mut rune::Tx) + 'static,
     ) -> El {
         let (fill, ink) = if primary { (accent, Color::srgb(0xffffff)) } else { (white(0.14), white(1.0)) };
-        row().key(key).role("button").label(label).help(help).focusable(true).press_on_return().h(34.0).px(16.0)
-            .center().radius(8.0).cursor(Cursor::Pointer).fill(fill)
+        row().key(key).role("button").label(label).help(help).focusable(true).press_on_return().h(28.0).px(12.0)
+            .center().radius(6.0).cursor(Cursor::Pointer).fill(fill)
             .hover_fill(if primary { accent.alpha(0.85) } else { white(0.22) })
             .press_fill(if primary { accent.alpha(0.75) } else { white(0.3) })
             .on_press(press)
-            .child(text(label).font(LABEL).color(ink).a11y_hidden())
+            .child(text(label).font(UP_BUTTON).color(ink).a11y_hidden())
     }
 
     /// The recap/preview auto-skip countdown chip: "Skipping recap in 3…" with a Cancel action.
@@ -960,7 +972,7 @@ pub mod overlay {
         let noun = kind.noun();
         let label = format!("Skipping {noun} in {left}…");
         let a11y = format!("Skipping {noun} in {left} seconds. Press Cancel to keep {noun}s for this show.");
-        row().key("player/recap-skip").role("status").label(a11y.clone()).help(a11y).help_above()
+        row().key("player/recap-skip").role("status").label(a11y)
             .pin(None, None, Some(24.0), Some(118.0))
             .h(44.0).px(18.0).gap(12.0).items_center().radius(8.0)
             .fill(white(0.95)).shadow(12.0, 30.0, black(0.45))
