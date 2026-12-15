@@ -230,6 +230,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     // Every context menu (cards, downloads, the player's) is one in-app popover, not a native
     // one: its scrim and surface sit above the page, below any confirmation it asks for.
     crate::menu::render(s, &ui, &mut layer);
+    // The Labs subtitle-search sub-panel nests beside the player's Subtitles submenu.
+    #[cfg(not(target_os = "ios"))]
+    layer.extend(crate::subtitle_search::overlay(s, &ui));
     // The server picker on "Who's watching?" (the Servers page itself is a screen, not a layer).
     layer.extend(crate::servers::menu(s, &ui));
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]

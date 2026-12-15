@@ -497,6 +497,8 @@ fn mixed_content(session: &api::Session) -> Option<String> {
     ))
 }
 
+pub fn browser_caps() -> api::BrowserCaps { caps() }
+
 fn caps() -> api::BrowserCaps {
     let value = video_caps();
     let field = |name: &str| js_sys::Reflect::get(&value, &JsValue::from_str(name)).ok().and_then(|v| v.as_bool()).unwrap_or(false);
@@ -888,6 +890,7 @@ fn report(s: &mut State, path: &'static str, event: Option<&str>) {
 /// Leaves the player: reports where it stopped and refreshes resume points.
 pub fn stop(s: &mut State, tx: Option<&mut Tx>) {
     let Some(mut p) = s.playing.take() else { return };
+    crate::subtitle_search::close(s);
     crate::now_playing::closed(s);
     for u in p.sheets.drain(..) { s.forget_image(&u); }
     if p.full_screen && let Some(tx) = tx { tx.set_full_screen(false); }
@@ -1136,6 +1139,47 @@ pub fn set_track(s: &mut State, kind: &str, id: &str) {
         }
     }
     restart(s, audio, sub);
+}
+
+/// Stream request matching the current browser playback, plus the stream indices it already
+/// knows, for refreshing the item's streams after a Labs subtitle-search download.
+pub fn subtitle_refresh_context(s: &State) -> Option<(api::StreamOpts, Vec<i64>)> {
+    let p = s.playing.as_ref()?;
+    let pb = p.pb.as_ref()?;
+    let cap = quality(p.quality);
+    let opts = api::StreamOpts {
+        max_bitrate: cap.bits as u64,
+        max_height: cap.height,
+        start: 0.0,
+        audio_index: p.audio,
+        subtitle_index: p.sub,
+        source_id: Some(pb.media_source_id.clone()),
+    };
+    Some((opts, pb.streams.iter().map(|s| s.index).collect()))
+}
+
+/// Selects the newly downloaded subtitle stream in the browser player. The browser burns text
+/// subtitles into the transcode, so this takes the same path as picking a subtitle track: restart
+/// at the current position with the new SubtitleStreamIndex.
+pub fn apply_downloaded_subtitle(s: &mut State, new_pb: api::Playback, stream: api::MediaStream) -> Result<(), String> {
+    let index = stream.index;
+    let audio = {
+        let Some(p) = s.playing.as_mut() else {
+            return Err("Playback ended before the subtitle could be added.".into());
+        };
+        if p.item_id != new_pb.item_id {
+            return Err("Playback changed before the subtitle could be added.".into());
+        }
+        p.sub = Some(index);
+        papi::remember_subtitle(&p.item_id.clone(), index);
+        p.prefs.record_sub_stream(&stream);
+        p.snap.tracks = tracks_from(&new_pb, p.audio, Some(index));
+        p.audio
+    };
+    let label = stream.title.clone().filter(|t| !t.trim().is_empty())
+        .or_else(|| stream.language.clone()).unwrap_or_else(|| "Subtitle".into());
+    restart_with_notice(s, audio, Some(index), Some(Notice::new(format!("Subtitles: {label}"))));
+    Ok(())
 }
 
 /// The "C" key: turn the active subtitles off (remembering the track), or turn on the item's
