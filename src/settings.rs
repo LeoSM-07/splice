@@ -126,7 +126,7 @@ impl Section {
             Section::Downloads => "offline storage files folder finder location downloads",
             Section::Storage => "storage cache clear image api cached data",
             Section::Updates => "version build commit updates check release what's new",
-            Section::Labs => "experimental labs features flags smart downloads travel",
+            Section::Labs => "experimental labs features flags smart downloads travel skip recaps previews",
             Section::About => "version build commit credits licence license updates what's new trademark",
         }
     }
@@ -180,6 +180,7 @@ pub fn query_changed(s: &mut State) -> bool {
     if next == Section::Accounts { servers::refresh_reach(s); profiles::want_all_avatars(s); }
     if next == Section::Profile { profiles::want_avatars(s); }
     if next == Section::Playback { refresh_playback_hints(s); }
+    if next == Section::Labs { refresh_labs_hint(s); }
     if next == Section::SubtitlesAudio { refresh_saved_names(s); }
     true
 }
@@ -271,6 +272,7 @@ pub fn open_at(s: &mut State, section: Section) {
     match section {
         Section::Accounts => servers::refresh_reach(s),
         Section::Playback => refresh_playback_hints(s),
+        Section::Labs => refresh_labs_hint(s),
         Section::SubtitlesAudio => refresh_saved_names(s),
         _ => {}
     }
@@ -306,6 +308,21 @@ fn refresh_playback_hints(s: &mut State) {
         else { s.settings.skip_hint = None; }
         if p.show_scrub_previews() { crate::trickplay::refresh_server_hint(s); }
         else { s.settings.trickplay_hint = None; }
+    }
+    #[cfg(target_os = "ios")]
+    {
+        let _ = s;
+    }
+}
+
+/// Asks the server about the Labs features that depend on it (the Skip recaps and previews
+/// segment-provider warning).
+fn refresh_labs_hint(s: &mut State) {
+    #[cfg(not(target_os = "ios"))]
+    {
+        if labs::enabled(s, labs::Lab::SkipRecaps) {
+            crate::skip_segments::refresh_server_hint(s);
+        }
     }
     #[cfg(target_os = "ios")]
     {
@@ -354,6 +371,7 @@ fn select(s: &mut State, section: Section, tx: &mut Tx) {
     if section == Section::Accounts { servers::refresh_reach(s); profiles::want_all_avatars(s); }
     if section == Section::Profile { profiles::want_avatars(s); }
     if section == Section::Playback { refresh_playback_hints(s); }
+    if section == Section::Labs { refresh_labs_hint(s); }
     if section == Section::SubtitlesAudio { refresh_saved_names(s); }
     // A section is a different pane, not a variation of the last one: swap it in this frame,
     // with no layout spring and no shared node to morph through. The sidebar's selected fill
@@ -1033,12 +1051,25 @@ fn labs_section(s: &State, ui: &Ui) -> El {
         return col().w_full()
             .child(text("No labs are available on this platform.").font(BODY).color(t.text_secondary));
     }
-    let rows: Vec<El> = available.into_iter().map(|lab| {
+    let mut rows: Vec<El> = Vec::new();
+    for lab in available {
         let on = labs::enabled(s, lab);
-        toggle_row(ui, format!("labs/{}", lab.id()), format!("labs/toggle/{}", lab.id()),
+        rows.push(toggle_row(ui, format!("labs/{}", lab.id()), format!("labs/toggle/{}", lab.id()),
             lab.title(), lab.description(), on,
-            move |s: &mut State, on: bool| labs::set(s, lab, on))
-    }).collect();
+            move |s: &mut State, on: bool| {
+                labs::set(s, lab, on);
+                if lab == labs::Lab::SkipRecaps {
+                    if on { crate::skip_segments::refresh_server_hint(s); }
+                    else if crate::playback::prefs().skip_active() { crate::skip_segments::refresh_server_hint(s); }
+                    else { s.settings.skip_hint = None; }
+                }
+            }));
+        if lab == labs::Lab::SkipRecaps && on && s.settings.skip_hint == Some(true) {
+            let warning = ui.k.c.warning.fg;
+            rows.push(warning_row(ui, "labs/hint/skip-recaps",
+                skip_hint_widget(ui, crate::skip_segments::NO_RECAPS_HINT, warning)));
+        }
+    }
     grouped(ui, "Experimental", rows, None)
 }
 
