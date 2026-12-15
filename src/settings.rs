@@ -411,7 +411,7 @@ fn nav_rows(s: &State, ui: &Ui, visible: &[Section]) -> El {
     for &section in visible {
         if section.group() != group {
             group = section.group();
-            list = list.child(text(group).key(format!("settings/nav/group/{group}")).font(GROUP).color(t.text_secondary.alpha(0.7)).px(9.0).pt(12.0).pb(3.0));
+            list = list.child(text(group).key(format!("settings/nav/group/{group}")).font(GROUP).color(t.text_secondary.alpha(0.8)).px(9.0).pt(12.0).pb(3.0));
         }
         list = list.child(nav_row(ui, section, section == s.settings.section));
     }
@@ -1152,7 +1152,7 @@ pub fn dialog(s: &State, ui: &Ui, layer: &mut Vec<El>) {
                 for line in block.text.lines() {
                     let (num, label) = line.split_once(' ').unwrap_or(("", line));
                     items = items.child(row().w_full().gap(6.0).items_start()
-                        .child(text(num.to_owned()).font(list).color(t.text_secondary.alpha(0.65)).w(20.0)
+                        .child(text(num.to_owned()).font(list).color(t.text_secondary.alpha(0.85)).w(20.0)
                             .selectable(true).selection_color(sel))
                         .child(text(label.to_owned()).font(list).color(t.text_secondary).wrap()
                             .grow(1.0).shrink().min_w(0.0).selectable(true).selection_color(sel)));
@@ -1178,7 +1178,7 @@ pub fn dialog(s: &State, ui: &Ui, layer: &mut Vec<El>) {
                             .selectable(true).selection_color(sel));
                     }
                     items = items.child(row().w_full().gap(8.0).items_start()
-                        .child(text("•").font(list).color(t.text_secondary.alpha(0.7)))
+                        .child(text("•").font(list).color(t.text_secondary.alpha(0.85)))
                         .child(text_col));
                 }
                 body = body.child(items);

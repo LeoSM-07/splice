@@ -123,12 +123,13 @@ fn kit(dark: bool, t: &Theme) -> Kit {
     *bg_icon_button_contrast = t.text;
     *text_base = t.text;
     *text_muted = t.text_secondary;
-    *text_faint = t.text_secondary.alpha(0.8);
+    // Faint text still clears WCAG AA (4.5:1) on every dark card; 0.8 over #242424 was 4.49.
+    *text_faint = t.text_secondary.alpha(0.85);
     *text_inverse = t.card;
     *text_contrast = t.card;
     *icon_base = t.text;
     *icon_muted = t.text_secondary;
-    *icon_faint = t.text_secondary.alpha(0.7);
+    *icon_faint = t.text_secondary.alpha(0.75);
     *icon_inverse = t.card;
     *icon_contrast = t.card;
     *border_muted = t.separator;
