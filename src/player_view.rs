@@ -143,9 +143,6 @@ pub fn player(s: &State, p: &Playing, lead: f32, ui: &Ui) -> El {
     if let Some(notice) = &p.mode_notice {
         stage = stage.child(mode_pill(notice.value, pill_top));
     }
-    if let Some(msg) = p.prefs.pill() {
-        stage = stage.child(pref_pill(msg, pill_top));
-    }
     // Developer Tools: the live playback info overlay (corner panel, pointer-transparent).
     if s.playback_info && (p.player.is_some() || p.snap.loaded) {
         stage = stage.child(playback_info_overlay(p));
@@ -197,12 +194,6 @@ fn speed_pill(speed: f64, top: f32) -> El {
 /// The audio-mode announcement ("Night mode on") in the same top-left slot as the speed pill.
 fn mode_pill(label: &str, top: f32) -> El {
     notice_pill("player/mode", label, label, top)
-}
-
-/// The remembered-settings pill ("Using your Modern Family settings: English · Subtitles off ·
-/// 1.25×"): shown once per playback when the series choices lab applies saved choices.
-fn pref_pill(msg: &str, top: f32) -> El {
-    notice_pill("player/choices", msg, msg, top)
 }
 
 fn codec_name(raw: &str) -> String {

@@ -16,7 +16,6 @@
 use crate::api::{MediaStream, Session as ApiSession};
 use crate::player_state::Track;
 use crate::store;
-use rune::Tx;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -24,9 +23,6 @@ use std::time::Duration;
 
 const FILE: &str = "series_prefs.json";
 const SAVE_DELAY: Duration = Duration::from_millis(500);
-/// How long the "Using your … settings" pill stays up.
-const PILL_MS: f64 = 4500.0;
-const PILL_WAKE: rune::WakeKey = rune::WakeKey::new(0x7365_7269_6573_7072);
 
 // ── Data model ───────────────────────────────────────────────────────────────────────
 
@@ -433,39 +429,25 @@ fn schedule_save(rev: u64) {
 
 // ── Per-playback session ─────────────────────────────────────────────────────────────
 
-fn now_ms() -> f64 {
-    #[cfg(target_arch = "wasm32")]
-    { js_sys::Date::now() }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default().as_secs_f64() * 1000.0
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct Session {
     enabled: bool,
     profile: String,
     item_id: String,
-    title: String,
     resolved: bool,
     series_id: Option<String>,
     key: Option<String>,
     pref: Option<Pref>,
     tracks_applied: bool,
     speed_applied: bool,
-    pill_shown: bool,
-    pill: Option<String>,
-    pill_until: f64,
 }
 
 impl Session {
-    pub fn new(enabled: bool, session: &ApiSession, item_id: &str, title: &str) -> Self {
+    pub fn new(enabled: bool, session: &ApiSession, item_id: &str) -> Self {
         Session {
-            enabled, profile: profile_key(session), item_id: item_id.to_string(), title: title.to_string(),
+            enabled, profile: profile_key(session), item_id: item_id.to_string(),
             resolved: false, series_id: None, key: None, pref: None,
-            tracks_applied: false, speed_applied: false, pill_shown: false, pill: None, pill_until: 0.0,
+            tracks_applied: false, speed_applied: false,
         }
     }
 
@@ -514,43 +496,6 @@ impl Session {
         if tracks { self.tracks_applied = false; }
     }
 
-    /// Show the "Using your … settings" pill, once per playback, when something was applied.
-    pub fn maybe_pill(&mut self, applied: bool) {
-        if !applied || !self.enabled || self.pill_shown { return; }
-        let Some(pref) = &self.pref else { return };
-        let body = summary(pref);
-        if body.is_empty() { return; }
-        let title = self.title.trim();
-        let text = if title.is_empty() {
-            format!("Using your settings: {body}")
-        } else {
-            format!("Using your {title} settings: {body}")
-        };
-        self.pill_shown = true;
-        self.pill = Some(text);
-        self.pill_until = now_ms() + PILL_MS;
-    }
-
-    pub fn pill(&self) -> Option<&str> {
-        if !self.enabled { return None; }
-        self.pill.as_deref()
-    }
-
-    /// Retirement on the app clock: clears the pill when its time is up, and asks for a wake at
-    /// the deadline while it is still up.
-    pub fn tick(&mut self, tx: &mut Tx) -> bool {
-        if self.pill.is_none() { return false; }
-        let now = now_ms();
-        if now >= self.pill_until {
-            self.pill = None;
-            tx.animated();
-            return true;
-        }
-        let remain = (self.pill_until - now).max(1.0);
-        tx.wake_after_key(PILL_WAKE, Duration::from_millis(remain.ceil() as u64));
-        false
-    }
-
     pub fn can_forget(&self) -> bool {
         self.enabled && self.resolved && self.pref.as_ref().is_some_and(Pref::has_any)
     }
@@ -567,8 +512,6 @@ impl Session {
         self.pref = None;
         self.tracks_applied = true;
         self.speed_applied = true;
-        self.pill = None;
-        self.pill_shown = true;
         existed
     }
 
@@ -582,9 +525,6 @@ impl Session {
             if std::env::var_os("SPLICE_DEBUG").is_some() {
                 eprintln!("splice: remember {key}: {}", summary(&pref));
             }
-            // A choice made by hand in this playback is remembered for the next episode, not
-            // re-announced as an automatic application if the stream restarts here.
-            self.pill_shown = true;
             self.pref = Some(pref);
         }
     }
