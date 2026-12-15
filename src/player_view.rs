@@ -198,7 +198,8 @@ pub fn player(s: &State, p: &Playing, lead: f32, ui: &Ui) -> El {
         // player opens, stays visible while focus is inside, and returns to the trigger on close.
         .on_mount(|s: &mut State, tx: &mut Tx| {
             let key = if s.playing.as_ref().is_some_and(|p| p.error.is_some()) { "player/error-back" } else { "player/play" };
-            tx.focus_when_shown(key, true);
+            let ring = tx.focus_visible();
+            tx.focus_when_shown(key, ring);
         })
         .on_focus_within_change(|s: &mut State, focused: bool, _: &mut Tx| {
             if let Some(p) = s.playing.as_mut() { p.keyboard_focus = focused; }

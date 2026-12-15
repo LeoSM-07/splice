@@ -745,6 +745,7 @@ fn load_meta(s: &mut State, instance: u64, item_id: String, lab: bool) {
             apply_resolved_prefs(s, instance);
             crate::trickplay::want_chapters(s);
             crate::now_playing::sync(s);
+            skip_observe(s);
         });
         let Some(series) = series else { return };
         match papi::series_episodes(&session, &series) {
@@ -1429,6 +1430,10 @@ pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
         if outcome.changed { changed = true; }
         let blocked = up_next_on && up_next_countdown_blocked(s);
         if blocked && let Some(p) = s.playing.as_mut() { p.skip.suppress_countdown(); }
+        if let Some(at) = outcome.seek {
+            seek_to(s, at);
+            changed = true;
+        }
         if outcome.next && !sleep_end_of_episode_active(s) && !blocked {
             play_next(s);
             crate::now_playing::sync(s);
@@ -1447,12 +1452,13 @@ pub fn toggle_full_screen(s: &mut State, tx: &mut Tx) {
 
 const SKIP_WAKE: WakeKey = WakeKey::new(0x736b_6970_7365_6773);
 
-fn skip_flags(s: &State) -> seg::Flags {
+fn skip_flags(s: &State, recaps: bool, recap_auto: bool, recap_known: bool) -> seg::Flags {
     let p = prefs();
     seg::Flags {
         auto_intro: p.auto_skip_intro,
         auto_recap: p.auto_skip_recap,
         next_on_credits: p.play_next_on_credits,
+        recaps, recap_auto, recap_known,
         up_next: crate::labs::enabled(s, crate::labs::Lab::UpNext),
         auto_play: s.session.as_ref().is_none_or(|sess| sess.auto_play),
         countdown_blocked: up_next_countdown_blocked(s),
@@ -1479,7 +1485,11 @@ fn up_next_active(s: &State) -> bool {
 /// the next episode when the credits countdown runs out.
 fn skip_observe(s: &mut State) {
     if !seg::enabled(s) { return; }
-    let flags = skip_flags(s);
+    let recaps = seg::recaps_enabled(s);
+    let (recap_auto, recap_known) = s.playing.as_ref()
+        .map(|p| (p.prefs.auto_skip_recaps(), p.prefs.is_resolved()))
+        .unwrap_or((false, false));
+    let flags = skip_flags(s, recaps, recap_auto, recap_known);
     let action = {
         let Some(p) = s.playing.as_mut() else { return };
         let next = p.next().map(|e| e.id.clone());
@@ -1491,6 +1501,16 @@ fn skip_observe(s: &mut State) {
         Some(seg::Action::Next) if !sleep_end_of_episode_active(s) => play_next(s),
         _ => {}
     }
+}
+
+/// Cancels a running recap/preview auto-skip countdown: remembers "don't auto-skip recaps for
+/// this show" in the per-show prefs and leaves the manual Skip button up. Returns true when a
+/// countdown was cancelled.
+pub fn cancel_recap_auto(s: &mut State) -> bool {
+    let Some(p) = s.playing.as_mut() else { return false };
+    if !p.skip.cancel_recap_auto(Instant::now()) { return false; }
+    p.prefs.record_recap_manual();
+    true
 }
 
 /// The Skip Intro / Recap / Credits button was pressed.
@@ -1560,8 +1580,12 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Escape if up_next_active(s) => {
             tx.animated();
             keep_watching(s);
-            tx.focus_when_shown("player/play", false);
+            let ring = tx.focus_visible();
+            tx.focus_when_shown("player/play", ring);
             return true;
+        }
+        Key::Escape if seg::enabled(s) && cancel_recap_auto(s) => {
+            if tx.focused() == Some("player/recap-cancel") { tx.focus_when_shown("player/skip", false); }
         }
         Key::Escape => {
             if s.playing.as_ref().is_some_and(|p| p.full_screen) { toggle_full_screen(s, tx); } else { stop(s, Some(tx)); }

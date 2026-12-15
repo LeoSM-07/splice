@@ -1,11 +1,16 @@
-//! Skip intro / recap / credits and the next-episode countdown (a Labs feature).
+//! Skip intro / credits and the next-episode countdown, plus the "Skip recaps and previews" Lab.
 //!
-//! Jellyfin 10.10+ media segments (`GET /MediaSegments/{itemId}`) drive this: an `Intro` or
-//! `Recap` segment offers a Skip button, an `Outro` segment on an episode with a next episode
-//! offers the next-episode card (auto-playing after a ten-second countdown when the preference is
-//! on), and an `Outro` on a movie offers "Skip Credits". Older servers with the Intro Skipper
-//! plugin fall back to its `/Episode/{id}/IntroTimestamps` (or `/IntroSkipper/Segments`) route;
-//! a server with neither simply gets nothing.
+//! Jellyfin 10.10+ media segments (`GET /MediaSegments/{itemId}`) drive this: an `Intro` segment
+//! offers a Skip button, an `Outro` segment on an episode with a next episode offers the
+//! next-episode card (auto-playing after a ten-second countdown when the preference is on), and
+//! an `Outro` on a movie offers "Skip Credits". Older servers with the Intro Skipper plugin fall
+//! back to its `/Episode/{id}/IntroTimestamps` (or `/IntroSkipper/Segments`) route; a server with
+//! neither simply gets nothing.
+//!
+//! `Recap` and `Preview` segments are handled only when the Labs flag "Skip recaps and previews"
+//! is on: the first time one appears for a show a three-second countdown chip auto-skips it, and
+//! cancelling that remembers a per-show preference (in `series_prefs`) to offer the manual Skip
+//! button instead from then on.
 //!
 //! Playback modules own the fetching (a thread on desktop, `crate::task` on the web, a GCD hop
 //! on iOS) and the seeking / next-episode commands; everything else lives here in [`Skip`].
@@ -16,6 +21,8 @@ use serde_json::Value;
 use std::time::Duration;
 
 pub const COUNTDOWN: f64 = 10.0;
+/// How long the recap/preview auto-skip chip counts down before seeking past the segment.
+pub const RECAP_COUNTDOWN: f64 = 3.0;
 /// How long the Skip button stays up after the segment starts before it fades back into the
 /// chrome (it returns when the pointer wakes the controls or the video pauses).
 pub const FADE: Duration = Duration::from_secs(5);
@@ -26,9 +33,17 @@ pub fn enabled(_s: &crate::State) -> bool {
     !cfg!(target_os = "ios")
 }
 
+/// Whether the Labs "Skip recaps and previews" feature is on. When it is off, Recap and Preview
+/// segments are ignored entirely (the prelab behaviour).
+pub fn recaps_enabled(s: &crate::State) -> bool {
+    enabled(s) && crate::labs::enabled(s, crate::labs::Lab::SkipRecaps)
+}
+
 /// Shown when no media segment provider or segments are detected, so the person knows how to
 /// set up skip markers in Jellyfin.
 pub const NO_SEGMENTS_HINT: &str = "No intro/credits segments detected on your Jellyfin server. Intro Skipper is a community plugin not in Jellyfin's default catalog; add via Dashboard › Plugins › Manage Repositories. Install guide";
+/// Shown on the Labs row when the server has no recap/preview segment provider or data.
+pub const NO_RECAPS_HINT: &str = "No recap/preview segments detected on your Jellyfin server. Intro Skipper is a community plugin not in Jellyfin's default catalog; add via Dashboard › Plugins › Manage Repositories, enable Recap and Preview under Segment Types to Scan, and rescan your shows. Install guide";
 
 /// Official Intro Skipper installation instructions (from the project README/wiki).
 pub const INSTALL_URL: &str = "https://github.com/intro-skipper/intro-skipper/wiki/Installation";
@@ -121,12 +136,25 @@ impl Kind {
     pub fn label(self) -> &'static str {
         match self {
             Kind::Intro => "Skip Intro",
-            Kind::Recap => "Skip Recap",
+            Kind::Recap => "Skip recap",
             Kind::Outro => "Skip Credits",
-            Kind::Preview => "Skip Preview",
+            Kind::Preview => "Skip preview",
             Kind::Commercial => "Skip Commercial",
             Kind::Other => "Skip",
         }
+    }
+
+    /// The lowercase noun used by the auto-skip countdown chip ("Skipping recap in 3…").
+    pub fn noun(self) -> &'static str {
+        match self {
+            Kind::Recap => "recap",
+            Kind::Preview => "preview",
+            _ => "segment",
+        }
+    }
+
+    fn is_recap_or_preview(self) -> bool {
+        matches!(self, Kind::Recap | Kind::Preview)
     }
 
 }
@@ -158,6 +186,12 @@ pub struct Flags {
     pub auto_intro: bool,
     pub auto_recap: bool,
     pub next_on_credits: bool,
+    /// Labs "Skip recaps and previews": Recap/Preview segments are active only when true.
+    pub recaps: bool,
+    /// Per-show preference: auto-skip recaps/previews for this show (default true).
+    pub recap_auto: bool,
+    /// The per-show preference has been resolved for this item's series.
+    pub recap_known: bool,
     /// Labs: the Up Next card (video shrinks into a corner, card appears at credits).
     pub up_next: bool,
     /// Jellyfin's `EnableNextEpisodeAutoPlay` (autoplay on the server/account).
@@ -182,6 +216,10 @@ struct Entered {
     /// The fade was already reported, so the tick stops asking for redraws until the chrome
     /// wakes the button again.
     faded: bool,
+    /// A Recap/Preview auto-skip countdown is running; Cancel turns this into a manual prompt.
+    auto: bool,
+    /// The last whole seconds shown by the countdown, so ticks redraw only when it changes.
+    shown: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -204,6 +242,8 @@ struct UpNext {
 pub struct Tick {
     pub changed: bool,
     pub next: bool,
+    /// Seek position for an expired recap/preview auto-skip countdown.
+    pub seek: Option<f64>,
     pub wake: Option<Duration>,
 }
 
@@ -270,7 +310,19 @@ impl Skip {
             if self.countdown.as_ref().is_some_and(|c| before.contains(&c.idx)) { self.countdown = None; }
         }
 
-        // The countdown owns its segment once running.
+        // If the show's preference has now resolved as manual while a countdown was running,
+        // turn the chip into the manual Skip button instead of skipping.
+        if !flags.recap_auto
+            && let Some(e) = self.entered.as_mut()
+            && e.auto
+        {
+            e.auto = false;
+            e.since = now;
+            e.faded = false;
+            e.shown = 0;
+        }
+
+        // The next-episode countdown owns its segment once running.
         if let Some(c) = &self.countdown {
             if self.segments.get(c.idx).is_some_and(|s| s.contains(time, duration)) { return None; }
             // The credits segment ended (or the user sought out of it): stop counting down.
@@ -279,7 +331,11 @@ impl Skip {
         }
 
         let active = self.segments.iter().enumerate()
-            .find(|(i, s)| !self.done.contains(i) && s.contains(time, duration))
+            .find(|(i, s)| {
+                if self.done.contains(i) { return false; }
+                if s.kind.is_recap_or_preview() && !flags.recaps { return false; }
+                s.contains(time, duration)
+            })
             .map(|(i, _)| i);
         let Some(idx) = active else {
             self.entered = None;
@@ -287,17 +343,29 @@ impl Skip {
         };
         let seg = self.segments[idx].clone();
         if self.entered.as_ref().is_none_or(|e| e.idx != idx) {
-            let auto = match seg.kind {
-                Kind::Intro => flags.auto_intro,
-                Kind::Recap => flags.auto_recap,
-                _ => false,
-            };
-            if auto {
-                self.done.push(idx);
+            // A Recap/Preview waits for the series key to resolve so a show that chose manual
+            // never briefly starts a countdown.
+            if seg.kind.is_recap_or_preview() && !flags.recap_known {
+                self.entered = None;
+                return None;
+            }
+            if seg.kind == Kind::Intro && flags.auto_intro {
+                if !self.done.contains(&idx) { self.done.push(idx); }
                 self.entered = None;
                 return Some(Action::Seek(seg.target(duration, time)));
             }
-            self.entered = Some(Entered { idx, since: now, faded: false });
+            // The Playback setting "Auto-skip recaps" (when the Lab is on) skips recaps at once,
+            // unless this show chose the manual button.
+            if seg.kind == Kind::Recap && flags.auto_recap && flags.recap_auto {
+                if !self.done.contains(&idx) { self.done.push(idx); }
+                self.entered = None;
+                return Some(Action::Seek(seg.target(duration, time)));
+            }
+            let auto = seg.kind.is_recap_or_preview() && flags.recap_auto;
+            self.entered = Some(Entered {
+                idx, since: now, faded: false, auto,
+                shown: if auto { RECAP_COUNTDOWN.ceil() as u32 } else { 0 },
+            });
         }
         // An episode's credits with a next episode: show the Next Episode card. Starting the
         // countdown here (not only on entry) also catches the queue arriving a moment late.
@@ -328,16 +396,29 @@ impl Skip {
         if !can_countdown && self.up_next.is_some() && self.countdown.is_some() {
             self.countdown = None;
         }
+        if !flags.recap_auto
+            && let Some(e) = self.entered.as_mut()
+            && e.auto
+        {
+            e.auto = false;
+            e.since = now;
+            e.faded = false;
+            e.shown = 0;
+        }
         // The countdown owns the credits once running: the Skip Credits button stays out of
         // its way until the timer fires or the person seeks back out of the segment.
         if self.countdown.is_some() {
             return None;
         }
 
-        // Intro / recap prompts and Outro-without-next "Skip Credits" behave exactly as in the
-        // non-card path. An Outro with a next episode is offered through the card instead.
+        // Intro / recap / preview prompts and Outro-without-next "Skip Credits" behave exactly
+        // as in the non-card path. An Outro with a next episode is offered through the card.
         let active = self.segments.iter().enumerate()
-            .find(|(i, s)| !self.done.contains(i) && s.contains(time, duration))
+            .find(|(i, s)| {
+                if self.done.contains(i) { return false; }
+                if s.kind.is_recap_or_preview() && !flags.recaps { return false; }
+                s.contains(time, duration)
+            })
             .map(|(i, _)| i);
         if let Some(idx) = active {
             let seg = self.segments[idx].clone();
@@ -345,17 +426,25 @@ impl Skip {
             if credits_with_next {
                 self.entered = None;
             } else if self.entered.as_ref().is_none_or(|e| e.idx != idx) {
-                let auto = match seg.kind {
-                    Kind::Intro => flags.auto_intro,
-                    Kind::Recap => flags.auto_recap,
-                    _ => false,
-                };
-                if auto {
-                    self.done.push(idx);
+                if seg.kind.is_recap_or_preview() && !flags.recap_known {
+                    self.entered = None;
+                    return None;
+                }
+                if seg.kind == Kind::Intro && flags.auto_intro {
+                    if !self.done.contains(&idx) { self.done.push(idx); }
                     self.entered = None;
                     return Some(Action::Seek(seg.target(duration, time)));
                 }
-                self.entered = Some(Entered { idx, since: now, faded: false });
+                if seg.kind == Kind::Recap && flags.auto_recap && flags.recap_auto {
+                    if !self.done.contains(&idx) { self.done.push(idx); }
+                    self.entered = None;
+                    return Some(Action::Seek(seg.target(duration, time)));
+                }
+                let auto = seg.kind.is_recap_or_preview() && flags.recap_auto;
+                self.entered = Some(Entered {
+                    idx, since: now, faded: false, auto,
+                    shown: if auto { RECAP_COUNTDOWN.ceil() as u32 } else { 0 },
+                });
             }
         } else {
             self.entered = None;
@@ -410,10 +499,36 @@ impl Skip {
         self.entered.as_ref().map(|e| e.idx)
     }
 
+    /// The offered segment's kind.
+    pub fn prompt_kind(&self) -> Option<Kind> {
+        let idx = self.prompt()?;
+        self.segments.get(idx).map(|s| s.kind)
+    }
+
     /// The active segment's label for the Skip button.
     pub fn prompt_label(&self) -> Option<&'static str> {
         let idx = self.prompt()?;
         Some(self.segments.get(idx)?.kind.label())
+    }
+
+    /// The running recap/preview auto-skip countdown: (kind, seconds remaining rounded up).
+    pub fn auto_countdown(&self, now: Instant) -> Option<(Kind, u32)> {
+        let e = self.entered.as_ref().filter(|e| e.auto)?;
+        let kind = self.segments.get(e.idx)?.kind;
+        let elapsed = now.saturating_duration_since(e.since).as_secs_f64();
+        let left = (RECAP_COUNTDOWN - elapsed).max(0.0).ceil() as u32;
+        Some((kind, left))
+    }
+
+    /// Cancels a running recap/preview auto-skip countdown, turning the chip into the manual Skip
+    /// button for this segment. Returns true when a countdown was running.
+    pub fn cancel_recap_auto(&mut self, now: Instant) -> bool {
+        let Some(e) = self.entered.as_mut().filter(|e| e.auto) else { return false };
+        e.auto = false;
+        e.since = now;
+        e.faded = false;
+        e.shown = 0;
+        true
     }
 
     /// Whether the Skip button should be drawn: always during its first [`FADE`], then only
@@ -475,9 +590,9 @@ impl Skip {
     pub fn counting_down(&self) -> bool { self.countdown.is_some() }
 
     /// Runs on the player's clock: advances the next-episode countdown (firing `next` when it
-    /// runs out) and notices the Skip button's fade deadline.
+    /// runs out), expires the recap/preview auto-skip countdown (reporting `seek`) and notices
+    /// the Skip button's fade deadline.
     pub fn tick(&mut self, now: Instant, duration: f64, chrome_visible: bool) -> Tick {
-        let _ = duration;
         if let Some(c) = &self.countdown {
             let elapsed = now.saturating_duration_since(c.started).as_secs_f64();
             if elapsed >= c.secs {
@@ -485,11 +600,34 @@ impl Skip {
                 self.countdown = None;
                 self.entered = None;
                 if idx < self.segments.len() && !self.done.contains(&idx) { self.done.push(idx); }
-                return Tick { changed: true, next: true, wake: None };
+                return Tick { changed: true, next: true, seek: None, wake: None };
             }
             let left = (c.secs - elapsed).max(0.0);
             // Redraw the progress bar about ten times a second; commit only while it moves.
-            return Tick { changed: true, next: false, wake: Some(Duration::from_secs_f64(left.min(0.1).max(0.016))) };
+            return Tick { changed: true, next: false, seek: None, wake: Some(Duration::from_secs_f64(left.min(0.1).max(0.016))) };
+        }
+        if let Some(e) = self.entered.as_ref().filter(|e| e.auto) {
+            let elapsed = now.saturating_duration_since(e.since).as_secs_f64();
+            if elapsed >= RECAP_COUNTDOWN {
+                let idx = e.idx;
+                let at = self.segments.get(idx).map(|s| s.target(duration, duration)).unwrap_or(duration);
+                self.entered = None;
+                if !self.done.contains(&idx) { self.done.push(idx); }
+                return Tick { changed: true, next: false, seek: Some(at), wake: None };
+            }
+            let left = (RECAP_COUNTDOWN - elapsed).max(0.0);
+            let secs = left.ceil() as u32;
+            let changed = self.entered.as_mut().is_some_and(|e| {
+                let changed = e.shown != secs;
+                e.shown = secs;
+                changed
+            });
+            let frac = left - left.floor();
+            let wait = if frac > 0.0001 { frac } else { 1.0 };
+            return Tick {
+                changed, next: false, seek: None,
+                wake: Some(Duration::from_secs_f64(wait.max(0.016))),
+            };
         }
         if let Some(e) = self.entered.as_mut() {
             let elapsed = now.saturating_duration_since(e.since);
@@ -497,11 +635,11 @@ impl Skip {
                 let mut changed = false;
                 if e.faded { e.faded = false; changed = true; }
                 let wake = if elapsed < FADE { Some(FADE - elapsed) } else { None };
-                return Tick { changed, next: false, wake };
+                return Tick { changed, next: false, seek: None, wake };
             }
             if !e.faded {
                 e.faded = true;
-                return Tick { changed: true, next: false, wake: None };
+                return Tick { changed: true, next: false, seek: None, wake: None };
             }
         }
         Tick::default()
@@ -636,10 +774,12 @@ pub fn saved_flags() -> Flags {
     let saved = crate::store::read("player.json")
         .and_then(|b| serde_json::from_slice::<Saved>(&b).ok())
         .unwrap_or_default();
+    // Recap/preview skipping is a desktop/web Labs feature (unavailable on iOS).
     Flags {
         auto_intro: saved.auto_skip_intro,
         auto_recap: saved.auto_skip_recap,
         next_on_credits: saved.play_next_on_credits,
+        recaps: false, recap_auto: false, recap_known: true,
         up_next: false,
         auto_play: true,
         countdown_blocked: false,
@@ -679,6 +819,9 @@ pub mod overlay {
             return Some(next_card(s, skip, next, now, ui));
         }
         if !skip.prompt_visible(now, chrome_visible) { return None; }
+        if let Some((kind, left)) = skip.auto_countdown(now) {
+            return Some(auto_skip_chip(kind, left));
+        }
         let label = skip.prompt_label()?;
         Some(skip_button(label))
     }
@@ -686,7 +829,7 @@ pub mod overlay {
     fn skip_button(label: &'static str) -> El {
         // Auto-hide after FADE: the mount is dropped and this transition fades it out.
         row().key("player/skip").role("button").label(label).help(label).help_above()
-            .focusable(true).pin(None, None, Some(24.0), Some(118.0))
+            .focusable(true).press_on_return().pin(None, None, Some(24.0), Some(118.0))
             .h(44.0).px(18.0).gap(10.0).items_center().radius(8.0).cursor(Cursor::Pointer)
             .fill(white(0.95)).hover_fill(white(1.0)).press_fill(white(0.82))
             .shadow(12.0, 30.0, black(0.45))
@@ -740,7 +883,8 @@ pub mod overlay {
             .border(1.0, white(0.16)).shadow(20.0, 48.0, black(0.55))
             .transition(card_in)
             .on_mount(|_: &mut crate::State, tx: &mut rune::Tx| {
-                tx.focus_when_shown("player/upnext/play", false);
+                let ring = tx.focus_visible();
+                tx.focus_when_shown("player/upnext/play", ring);
             })
             .child(row().w_full().padding(14.0).gap(14.0).items_center()
                 .child(thumb)
@@ -774,12 +918,39 @@ pub mod overlay {
         press: impl Fn(&mut crate::State, &mut rune::Tx) + 'static,
     ) -> El {
         let (fill, ink) = if primary { (accent, Color::srgb(0xffffff)) } else { (white(0.14), white(1.0)) };
-        row().key(key).role("button").label(label).help(help).focusable(true).h(34.0).px(16.0)
+        row().key(key).role("button").label(label).help(help).focusable(true).press_on_return().h(34.0).px(16.0)
             .center().radius(8.0).cursor(Cursor::Pointer).fill(fill)
             .hover_fill(if primary { accent.alpha(0.85) } else { white(0.22) })
             .press_fill(if primary { accent.alpha(0.75) } else { white(0.3) })
             .on_press(press)
             .child(text(label).font(LABEL).color(ink).a11y_hidden())
+    }
+
+    /// The recap/preview auto-skip countdown chip: "Skipping recap in 3…" with a Cancel action.
+    fn auto_skip_chip(kind: super::Kind, left: u32) -> El {
+        let noun = kind.noun();
+        let label = format!("Skipping {noun} in {left}…");
+        let a11y = format!("Skipping {noun} in {left} seconds. Press Cancel to keep {noun}s for this show.");
+        row().key("player/recap-skip").role("status").label(a11y.clone()).help(a11y).help_above()
+            .pin(None, None, Some(24.0), Some(118.0))
+            .h(44.0).px(18.0).gap(12.0).items_center().radius(8.0)
+            .fill(white(0.95)).shadow(12.0, 30.0, black(0.45))
+            .transition(fade())
+            .child(text(label).font(STRONG).color(black(1.0)).a11y_hidden())
+            .child(row().key("player/recap-cancel").role("button")
+                .label(format!("Cancel, don't auto-skip {noun}s for this show"))
+                .help(format!("Keep {noun}s for this show; show the Skip button instead"))
+                .focusable(true).press_on_return()
+                .h(26.0).px(9.0).center().radius(5.0).cursor(Cursor::Pointer)
+                .fill(black(0.1)).hover_fill(black(0.18)).press_fill(black(0.28))
+                .on_press(|s: &mut crate::State, tx: &mut rune::Tx| {
+                    tx.instant();
+                    crate::playback::cancel_recap_auto(s);
+                    if tx.focused() == Some("player/recap-cancel") {
+                        tx.focus_when_shown("player/skip", false);
+                    }
+                })
+                .child(text("Cancel").font(TINY).color(black(0.78)).a11y_hidden()))
     }
 
     fn next_card(s: &crate::State, skip: &Skip, next: &QueueEp, now: Instant, ui: &Ui) -> El {

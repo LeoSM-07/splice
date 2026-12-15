@@ -71,10 +71,17 @@ pub struct Pref {
     /// Whether the entry is a "show" or a "movie", for the Settings list and its fallback label.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
+    /// Whether recaps and previews may auto-skip for this show (`false` once the person cancels
+    /// the auto-skip countdown; unset means the first time auto-skips with a countdown).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_skip_recaps: Option<bool>,
 }
 
 impl Pref {
-    fn has_any(&self) -> bool { self.audio.is_some() || self.subtitle.is_some() || self.speed.is_some() }
+    fn has_any(&self) -> bool {
+        self.audio.is_some() || self.subtitle.is_some() || self.speed.is_some()
+            || self.auto_skip_recaps.is_some()
+    }
 }
 
 /// What an audio/subtitle pref resolves to among an item's tracks or streams.
@@ -562,6 +569,8 @@ pub struct Session {
     pref: Option<Pref>,
     tracks_applied: bool,
     speed_applied: bool,
+    /// A recap choice made before the series key resolved; applied on resolve.
+    pending_recap_auto: Option<bool>,
 }
 
 impl Session {
@@ -570,7 +579,7 @@ impl Session {
             enabled, profile: profile_key(session), item_id: item_id.to_string(),
             title: title.to_string(), kind: None,
             resolved: false, series_id: None, key: None, pref: None,
-            tracks_applied: false, speed_applied: false,
+            tracks_applied: false, speed_applied: false, pending_recap_auto: None,
         }
     }
 
@@ -582,7 +591,7 @@ impl Session {
     /// series for an episode, the item for a movie) and load what was saved. Returns true when a
     /// remembered pref exists.
     pub fn resolve(&mut self, series_id: Option<String>) -> bool {
-        if !self.enabled || self.resolved { return self.pref.is_some(); }
+        if self.resolved { return self.pref.is_some(); }
         self.resolved = true;
         self.kind = Some(if series_id.is_some() { "show" } else { "movie" }.into());
         self.series_id = series_id;
@@ -595,6 +604,9 @@ impl Session {
         self.tracks_applied = pref.as_ref().is_none_or(|p| p.audio.is_none() && p.subtitle.is_none());
         self.speed_applied = pref.as_ref().is_none_or(|p| p.speed.is_none());
         self.pref = pref;
+        if let Some(auto) = self.pending_recap_auto.take() {
+            self.write_recap_auto(auto);
+        }
         self.pref.is_some()
     }
 
@@ -634,6 +646,7 @@ impl Session {
             eprintln!("splice: forgot settings for {key}");
         }
         self.pref = None;
+        self.pending_recap_auto = None;
         self.tracks_applied = true;
         self.speed_applied = true;
         existed
@@ -654,6 +667,37 @@ impl Session {
             }
             self.pref = Some(pref);
         }
+    }
+
+    /// Whether recaps/previews auto-skip for this show (the first time is automatic).
+    pub fn auto_skip_recaps(&self) -> bool {
+        self.pref.as_ref().and_then(|p| p.auto_skip_recaps).unwrap_or(true)
+    }
+
+    fn write_recap_auto(&mut self, auto: bool) {
+        if !self.resolved {
+            self.pending_recap_auto = Some(auto);
+            return;
+        }
+        let Some(key) = self.key.clone() else { return };
+        let mut pref = self.pref.clone().unwrap_or_default();
+        pref.auto_skip_recaps = Some(auto);
+        let title = self.title.trim();
+        if !title.is_empty() { pref.title = Some(title.to_string()); }
+        if let Some(kind) = &self.kind { pref.kind = Some(kind.clone()); }
+        if pref.has_any() {
+            store_pref(&self.profile, &key, pref.clone());
+            if std::env::var_os("SPLICE_DEBUG").is_some() {
+                eprintln!("splice: remember {key}: auto-skip recaps = {auto}");
+            }
+            self.pref = Some(pref);
+        }
+    }
+
+    /// Remembers "don't auto-skip recaps for this show"; the manual Skip button is offered
+    /// thereafter. Independent of the per-show audio/subtitle "Remember choices" setting.
+    pub fn record_recap_manual(&mut self) {
+        self.write_recap_auto(false);
     }
 
     pub fn record_speed(&mut self, v: f64) {
