@@ -14,27 +14,30 @@ use crate::State;
 const KEY: &str = "labs";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Lab { SmartDownloads }
+pub enum Lab { SmartDownloads, SkipRecaps }
 
 impl Lab {
-    pub const ALL: [Lab; 1] = [Lab::SmartDownloads];
+    pub const ALL: [Lab; 2] = [Lab::SmartDownloads, Lab::SkipRecaps];
 
     /// Stable persisted key.
     pub fn id(self) -> &'static str {
         match self {
             Lab::SmartDownloads => "smart-downloads",
+            Lab::SkipRecaps => "skip-recaps-previews",
         }
     }
 
     pub fn title(self) -> &'static str {
         match self {
             Lab::SmartDownloads => "Smart downloads",
+            Lab::SkipRecaps => "Skip recaps and previews",
         }
     }
 
     pub fn description(self) -> &'static str {
         match self {
             Lab::SmartDownloads => "Keep the next few episodes of shows you're watching downloaded and remove watched ones. Includes a travel mode that fills a size you choose.",
+            Lab::SkipRecaps => "Skip “Previously on…” recaps after a three-second countdown and offer a Skip button for end-of-episode previews. Cancel once to stop auto-skipping recaps for that show.",
         }
     }
 
@@ -42,7 +45,7 @@ impl Lab {
     #[allow(dead_code)]
     pub fn hint(self) -> Option<&'static str> {
         match self {
-            Lab::SmartDownloads => None,
+            Lab::SmartDownloads | Lab::SkipRecaps => None,
         }
     }
 
@@ -51,6 +54,7 @@ impl Lab {
         let native_desktop = !cfg!(any(target_arch = "wasm32", target_os = "ios"));
         match self {
             Lab::SmartDownloads => native_desktop,
+            Lab::SkipRecaps => !cfg!(target_os = "ios"),
         }
     }
 
