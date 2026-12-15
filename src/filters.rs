@@ -24,9 +24,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-const FILTER_LABEL: TextStyle = TextStyle::new(12.5, 480.0);
-const FILTER_LABEL_STRONG: TextStyle = TextStyle::new(12.5, 600.0);
-const ROW_LABEL: TextStyle = TextStyle::new(13.5, 450.0);
+const FILTER_LABEL: TextStyle = TextStyle::new(12.5, 400.0);
+const ROW_LABEL: TextStyle = TextStyle::new(13.5, 400.0);
 const HEAD_LABEL: TextStyle = TextStyle::new(11.5, 600.0);
 const HINT_LABEL: TextStyle = TextStyle::new(11.5, 400.0);
 const POPOVER_W: f32 = 220.0;
@@ -1123,7 +1122,7 @@ fn filter_chip(ui: &Ui, lib: &Library, lf: &LibraryFilters, panel: Panel) -> El 
     let trigger = row().key(panel.anchor_key()).role("button").label(access).has_popup(HasPopup::Menu).focusable(true)
         .h(30.0).pl(11.0).pr(if active { 4.0 } else { 9.0 }).gap(5.0).items_center()
         .cursor(Cursor::Pointer)
-        .child(text(label).font(if active { FILTER_LABEL_STRONG } else { FILTER_LABEL }).color(ink).max_w(190.0).truncate())
+        .child(text(label).font(FILTER_LABEL).color(ink).max_w(190.0).truncate())
         .child(icon(&CHEVRON_DOWN, 12.0).color(chev).a11y_hidden())
         .on_press(move |s: &mut State, tx: &mut Tx| open_panel(s, tx, lib_open.clone(), panel));
     let mut outer = row().key(format!("filters/chip/{}/box", panel.id())).h(30.0).radius(15.0).items_center()
@@ -1151,7 +1150,7 @@ fn favorites_chip(ui: &Ui, lib: &Library, lf: &LibraryFilters) -> El {
         .h(30.0).pl(10.0).pr(if active { 4.0 } else { 11.0 }).gap(5.0).items_center()
         .cursor(Cursor::Pointer)
         .child(icon(if active { &STAR_FILLED } else { &STAR }, 13.0).color(if active { ink } else { t.text_secondary }).a11y_hidden())
-        .child(text("Favorites").font(if active { FILTER_LABEL_STRONG } else { FILTER_LABEL }).color(ink))
+        .child(text("Favorites").font(FILTER_LABEL).color(ink))
         .on_press(move |s: &mut State, tx: &mut Tx| {
             let now = !s.filters.for_lib(&lib_toggle.id).filter.favorites;
             s.filters.for_lib_mut(&lib_toggle.id).filter.favorites = now;
@@ -1184,7 +1183,7 @@ fn sort_button(ui: &Ui, lib: &Library, lf: &LibraryFilters) -> El {
     let trigger = row().key("filter/sort").role("button").label(format!("{label}, choose sort order")).has_popup(HasPopup::Menu).focusable(true)
         .h_full().px(10.0).gap(6.0).items_center().cursor(Cursor::Pointer)
         .child(icon(&SORT_ICON, 14.0).color(if active { t.text } else { t.text_secondary }).a11y_hidden())
-        .child(text(label).font(TextStyle::new(12.5, if active { 550.0 } else { 480.0 })).color(t.text))
+        .child(text(label).font(FILTER_LABEL).color(t.text))
         .child(icon(&CHEVRON_DOWN, 12.0).color(t.text_secondary).a11y_hidden())
         .on_press(move |s: &mut State, tx: &mut Tx| open_panel(s, tx, lib_open.clone(), Panel::Sort));
     row().key("filters/sort/box").h(30.0).radius(8.0).items_center().fill(Color::TRANSPARENT)
@@ -1214,7 +1213,7 @@ pub fn bar(s: &State, ui: &Ui, lib: &Library) -> El {
     if lf.is_active() {
         let lib_clear = lib.clone();
         chips = chips.child(text("Clear all").key("filters/clear-all").role("button").label("Clear all filters").focusable(true)
-            .font(FILTER_LABEL).color(ui.t.text_secondary).px(8.0).py(6.0).radius(6.0)
+            .font(TextStyle::new(12.5, 500.0)).color(ui.t.text_secondary).px(8.0).py(6.0).radius(6.0)
             .hover_fill(ui.t.hover).cursor(Cursor::Pointer)
             .on_press(move |s: &mut State, tx: &mut Tx| clear_all(s, tx, &lib_clear)));
     }
@@ -1232,7 +1231,7 @@ pub fn empty(_s: &State, ui: &Ui, lib: &Library) -> El {
             .fill(ui.t.control_off).hover_fill(ui.t.control_track)
             .role("button").label("Clear filters").focusable(true).cursor(Cursor::Pointer)
             .on_press(move |s: &mut State, tx: &mut Tx| clear_all(s, tx, &lib_clear))
-            .child(text("Clear filters").font(view::STRONG).color(ui.t.text)))
+            .child(text("Clear filters").font(view::BUTTON).color(ui.t.text)))
 }
 
 // ── Popover ──────────────────────────────────────────────────────────────────────────
@@ -1443,7 +1442,7 @@ fn panel_body(s: &State, ui: &Ui, lib: &Library, lf: &LibraryFilters, panel: Pan
     let selected_row = s.filters.lit.filter(|i| *i < data.rows.len()).map(|i| row_key(panel, &data.rows[i].id));
     let mut body = col().w_full();
     if panel.searchable() {
-        let mut search = text_input(&s.filters.search, TextStyle::new(13.5, 420.0)).key("filter/search")
+        let mut search = text_input(&s.filters.search, TextStyle::new(13.5, 400.0)).key("filter/search")
             .role("combobox").auto_complete(AutoComplete::List).expanded(true)
             .label("Search").placeholder(if panel == Panel::Genre { "Search genres" } else { "Search studios" }, t.text_secondary)
             .color(t.text).single_line().grow(1.0).shrink().min_w(0.0).h(30.0).align_y(Align::Center)
@@ -1498,7 +1497,7 @@ fn panel_body(s: &State, ui: &Ui, lib: &Library, lf: &LibraryFilters, panel: Pan
                     .px(8.0).py(3.0).radius(5.0).cursor(Cursor::Pointer)
                     .hover_fill(popover::hover_bg(t))
                     .on_press(move |s: &mut State, tx: &mut Tx| clear_panel(s, tx, &lib_clear, panel))
-                    .child(text("Clear").font(TextStyle::new(11.5, 550.0)).color(t.text_secondary))),
+                    .child(text("Clear").font(TextStyle::new(11.5, 500.0)).color(t.text_secondary))),
         );
     }
     body

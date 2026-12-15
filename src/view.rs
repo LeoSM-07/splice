@@ -19,11 +19,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub(crate) const BODY: TextStyle = TextStyle::new(14.0, 400.0);
 pub(crate) const SMALL: TextStyle = TextStyle::new(12.5, 400.0);
 pub(crate) const STRONG: TextStyle = TextStyle::new(14.0, 600.0);
+/// Button labels: the one place medium (500) is used, matching the kit's own buttons.
+pub(crate) const BUTTON: TextStyle = TextStyle::new(14.0, 500.0);
 pub(crate) const H1: TextStyle = TextStyle::new(26.0, 700.0);
 /// A page's title (Movies, Shows, Downloads, a Settings section): H1 scaled down a quarter.
 pub(crate) const PAGE_TITLE: TextStyle = TextStyle::new(19.5, 700.0);
-pub(crate) const H2: TextStyle = TextStyle::new(18.0, 650.0);
-const HERO: TextStyle = TextStyle::new(38.0, 750.0);
+pub(crate) const H2: TextStyle = TextStyle::new(18.0, 600.0);
+const HERO: TextStyle = TextStyle::new(38.0, 700.0);
 
 pub const BAR_H: f32 = 52.0;
 /// The titlebar's Back control. The detail page and Settings share this key: only one of them is
@@ -313,12 +315,24 @@ pub(crate) fn titlebar_back(ui: &Ui, on: impl Fn(&mut State, &mut Tx) + 'static)
 fn button(ui: &Ui, key: &str, label: &str, primary: bool) -> El { button_icon(ui, key, None, label, primary) }
 
 pub(crate) fn button_icon(ui: &Ui, key: &str, glyph: Option<&'static Icon>, label: &str, primary: bool) -> El {
+    button_icon_tinted(ui, key, glyph, label, primary, None)
+}
+
+/// `button_icon` with the glyph in `glyph_color` (defaults to the label's ink), for toggled
+/// buttons that mark their on state with a subtly accented icon.
+pub(crate) fn button_icon_tinted(ui: &Ui, key: &str, glyph: Option<&'static Icon>, label: &str, primary: bool, glyph_color: Option<Color>) -> El {
     let t = &ui.t;
+    let ink = if primary { t.bg } else { t.text };
+    let mut words = row().gap(7.0).items_center();
+    if let Some(g) = glyph {
+        words = words.child(icon(g, 14.0).color(glyph_color.unwrap_or(ink)).a11y_hidden());
+    }
+    words = words.child(text(label).font(BUTTON).color(ink));
     el().key(key).role("button").label(label).focusable(true).h(38.0).px(18.0).center().radius(8.0)
         .fill(if primary { t.text } else { t.control_off })
         .hover_fill(if primary { t.text.alpha(0.85) } else { t.control_track })
         .cursor(rune::Cursor::Pointer)
-        .child(labelled(glyph, label, STRONG, if primary { t.bg } else { t.text }))
+        .child(words)
 }
 
 fn chip(ui: &Ui, key: String, label: &str, on: bool) -> El {
@@ -675,7 +689,7 @@ fn nav_search(s: &State, ui: &Ui) -> El {
         .child(icon(&icons::SEARCH, 13.0).color(t.text_secondary).a11y_hidden())
         .child(field)
         .child(el().px(5.0).h(18.0).center().radius(4.0).fill(t.control_off)
-            .child(text("⌘F").font(TextStyle::new(11.0, 500.0)).color(t.text_secondary).a11y_hidden()))
+            .child(text("⌘F").font(TextStyle::new(11.0, 400.0)).color(t.text_secondary).a11y_hidden()))
         .on_background_press(|s: &mut State, tx: &mut Tx| crate::focus_nav_search(s, tx, false))
 }
 
@@ -881,12 +895,12 @@ fn palette(s: &State, ui: &Ui) -> El {
     let mut head = row().w_full().px(14.0).gap(10.0).items_center().border_sides([0.0, 0.0, 1.0, 0.0], t.separator);
     head = if dev {
         head.child(back)
-            .child(text("Developer Tools").font(TextStyle::new(13.0, 550.0)).color(t.text).shrink())
+            .child(text("Developer Tools").font(TextStyle::new(13.0, 600.0)).color(t.text).shrink())
     } else {
         head.child(icon(&icons::SEARCH, 16.0).color(t.text_secondary))
     };
     head = head.child(field_el)
-        .child(el().px(6.0).h(20.0).center().radius(5.0).fill(t.control_off).child(text("esc").font(TextStyle::new(11.0, 500.0)).color(t.text_secondary)));
+        .child(el().px(6.0).h(20.0).center().radius(5.0).fill(t.control_off).child(text("esc").font(TextStyle::new(11.0, 400.0)).color(t.text_secondary)));
 
     // The card is a modal dialog anchored at the top: it traps Tab, makes the page under it
     // inert to keyboard and assistive technology, and a press outside or Escape goes back a
@@ -1483,7 +1497,7 @@ fn play_button(_s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
         None => "Play".into(),
     };
     let enabled = matches!(&target, Some(t) if !t.5);
-    let words = swap(format!("play/{label}"), labelled(Some(&icons::PLAY), &label, STRONG, t.bg).max_w(PLAY_W - 28.0));
+    let words = swap(format!("play/{label}"), labelled(Some(&icons::PLAY), &label, BUTTON, t.bg).max_w(PLAY_W - 28.0));
     let b = el().key("play").role("button").label(label.as_str()).focusable(enabled)
         .w(PLAY_W).h(PLAY_H).center().radius(8.0)
         .fill(if enabled { t.text } else { t.text.alpha(0.35) })
@@ -1773,7 +1787,7 @@ fn episode(s: &State, ui: &Ui, e: &Episode, info: &Info, season_id: Option<Strin
         .on_secondary_press(move |s: &mut State, press: rune::PointerPress, tx: &mut Tx| crate::card_menu::open(s, target.clone(), crate::card_menu::Place::Episode, press, tx))
         .child(still)
         .child(col().gap(4.0).grow(1.0).shrink().min_w(0.0)
-            .child(text(title).font(STRONG).color(t.text).truncate())
+            .child(text(title).font(BODY).color(t.text).truncate())
             .child(text(meta).font(SMALL).color(t.text_secondary))
             .child(text(e.overview.as_str()).font(SMALL.lh(18.0)).color(t.text_secondary).wrap().max_lines(3)))
         .children(episode_download(s, ui, info, season_id, e))

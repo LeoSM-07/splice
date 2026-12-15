@@ -22,7 +22,7 @@ const SETTLE: Duration = Duration::from_secs(1);
 const LIFE: Duration = Duration::from_secs(3);
 /// Its distance from the window's foot and right edge.
 const FOOT: f32 = 24.0;
-const LABEL: TextStyle = TextStyle::new(13.0, 500.0);
+const LABEL: TextStyle = TextStyle::new(13.0, 400.0);
 /// One key for the expiry wake, so rescheduling across frames replaces it rather than piling up.
 const WAKE: WakeKey = WakeKey::new(0x706c_6179_746f_6173);
 

@@ -126,7 +126,7 @@ pub fn server_header(s: &State, ui: &Ui, i: usize, v: &profiles::Server) -> El {
     col().key(format!("server/header/{url}")).w_full().px(18.0).py(16.0).gap(3.0)
         .child(row().w_full().gap(11.0).items_center()
             .child(dot(ui, reach(s, &url)))
-            .child(text(v.name.as_str()).font(STRONG).color(t.text).grow(1.0).shrink().min_w(0.0).truncate())
+            .child(text(v.name.as_str()).font(BODY).color(t.text).grow(1.0).shrink().min_w(0.0).truncate())
             .children(current.then(|| current_badge(ui).key(format!("server/current/{url}"))))
             .child(more(ui, format!("servers/{i}/more"), &name)
                 .on_press(move |s: &mut State, tx: &mut Tx| open_card_menu(s, tx, i, &menu_url, &name))))
@@ -136,7 +136,7 @@ pub fn server_header(s: &State, ui: &Ui, i: usize, v: &profiles::Server) -> El {
 /// The one "Current" badge both panes use.
 pub fn current_badge(ui: &Ui) -> El {
     el().h(20.0).px(8.0).center().radius(10.0).fill(ui.t.control_off)
-        .child(text("Current").font(TextStyle::new(11.25, 500.0)).color(ui.t.text_secondary))
+        .child(text("Current").font(TextStyle::new(11.25, 400.0)).color(ui.t.text_secondary))
 }
 
 fn subtitle(s: &State, url: &str) -> Option<&'static str> {
