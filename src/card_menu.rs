@@ -277,6 +277,7 @@ pub fn confirm_delete(s: &mut State) {
         for e in d.episodes.values_mut() { if let Load::Ready(eps) = e { eps.retain(|e| e.id != id); } }
     }
     if s.detail.as_ref().is_some_and(|d| d.id == id) { crate::close_detail(s); }
+    s.touch_search_data();
     write(s, "DELETE", format!("/Items/{id}"), None);
 }
 
@@ -316,6 +317,7 @@ fn patch(s: &mut State, id: &str, f: impl Fn(&mut Marks)) {
     };
     if let Some(i) = s.infos.get_mut(id) { resume(i); }
     if let Some(d) = &mut s.detail && let Load::Ready(i) = &mut d.info { resume(i); }
+    s.touch_search_data();
 }
 
 fn drop_from_resume(s: &mut State, id: &str) {
