@@ -359,6 +359,7 @@ fn activate(s: &mut State, session: Session) {
     open_tab(s, tab);
     crate::load_index(s);
     refresh_me(s);
+    crate::admin::on_profile_changed(s);
     want_avatars(s);
 }
 

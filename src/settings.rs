@@ -27,18 +27,18 @@ pub const SEARCH: &str = "settings/search";
 
 const SIDEBAR: f32 = 246.0;
 /// The comfortable reading width of a section's content.
-const CONTENT_W: f32 = 680.0;
+pub(crate) const CONTENT_W: f32 = 680.0;
 
-const NAV: TextStyle = TextStyle::new(13.0, 400.0);
-const GROUP: TextStyle = TextStyle::new(11.0, 600.0);
-const HEAD_TITLE: TextStyle = TextStyle::new(22.0, 700.0).tracking(-0.015);
-const CONTROL: TextStyle = TextStyle::new(13.0, 400.0);
-const ACTION: TextStyle = TextStyle::new(13.0, 500.0);
+pub(crate) const NAV: TextStyle = TextStyle::new(13.0, 400.0);
+pub(crate) const GROUP: TextStyle = TextStyle::new(11.0, 600.0);
+pub(crate) const HEAD_TITLE: TextStyle = TextStyle::new(22.0, 700.0).tracking(-0.015);
+pub(crate) const CONTROL: TextStyle = TextStyle::new(13.0, 400.0);
+pub(crate) const ACTION: TextStyle = TextStyle::new(13.0, 500.0);
 /// Setting row title and description, on the standard 13-point body size.
-const ROW_TEXT: TextStyle = TextStyle::new(13.0, 400.0);
+pub(crate) const ROW_TEXT: TextStyle = TextStyle::new(13.0, 400.0);
 
 /// The card's inset: rows and their dividers share this horizontal padding.
-const CARD_PX: f32 = 18.0;
+pub(crate) const CARD_PX: f32 = 18.0;
 
 const RUNE_URL: &str = "https://github.com/anomalyco/rune";
 const WEBSITE_URL: &str = "https://splice.leomindlin.xyz";
@@ -48,6 +48,7 @@ const WEBSITE_URL: &str = "https://splice.leomindlin.xyz";
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Section {
     Profile, Accounts, WatchStats, Playback, SubtitlesAudio, Downloads, Storage, Updates, Labs, About,
+    Admin(crate::admin::AdminPage),
 }
 
 impl Section {
@@ -63,6 +64,7 @@ impl Section {
             Section::Updates => "updates",
             Section::Labs => "labs",
             Section::About => "about",
+            Section::Admin(p) => p.key(),
         }
     }
 
@@ -78,6 +80,7 @@ impl Section {
             Section::Updates => "Updates",
             Section::Labs => "Labs",
             Section::About => "About",
+            Section::Admin(p) => p.label(),
         }
     }
 
@@ -93,6 +96,7 @@ impl Section {
             Section::Updates => "Version, release notes and updates.",
             Section::Labs => "Try experimental features.",
             Section::About => "",
+            Section::Admin(p) => p.subtitle(),
         }
     }
 
@@ -101,6 +105,7 @@ impl Section {
             Section::Profile | Section::Accounts | Section::WatchStats => "Account",
             Section::Playback | Section::SubtitlesAudio | Section::Downloads => "Playback",
             Section::Storage | Section::Updates | Section::Labs | Section::About => "App",
+            Section::Admin(_) => "admin",
         }
     }
 
@@ -116,6 +121,7 @@ impl Section {
             Section::Updates => &icons::REFRESH,
             Section::Labs => &icons::FLASK,
             Section::About => &icons::INFO,
+            Section::Admin(p) => p.icon(),
         }
     }
 
@@ -133,6 +139,7 @@ impl Section {
             Section::Updates => "version build commit updates check release what's new",
             Section::Labs => "experimental labs features flags smart downloads travel skip recaps previews watch stats",
             Section::About => "version build commit credits licence license updates what's new trademark",
+            Section::Admin(p) => p.keywords(),
         }
     }
 }
@@ -164,7 +171,20 @@ fn all(s: &State) -> Vec<Section> {
     if updates_shown() { out.push(Section::Updates); }
     if labs_shown() { out.push(Section::Labs); }
     out.push(Section::About);
+    if crate::admin::is_allowed(s) {
+        for page in crate::admin::AdminPage::ALL {
+            if crate::admin::allowed(s, page) { out.push(Section::Admin(page)); }
+        }
+    }
     out
+}
+
+/// The section actually shown: an admin page that stopped being allowed falls back to Profile.
+fn effective_section(s: &State) -> Section {
+    match s.settings.section {
+        Section::Admin(p) if !crate::admin::allowed(s, p) => Section::Profile,
+        other => other,
+    }
 }
 
 /// The pages the search field leaves visible. An empty query keeps everything.
@@ -189,6 +209,7 @@ pub fn query_changed(s: &mut State) -> bool {
     if next == Section::Playback { refresh_playback_hints(s); }
     if next == Section::Labs { refresh_labs_hint(s); }
     if next == Section::SubtitlesAudio { refresh_saved_names(s); }
+    if let Section::Admin(page) = next { crate::admin::open_page(s, page); }
     true
 }
 
@@ -418,6 +439,12 @@ pub fn open_at(s: &mut State, section: Section) {
     let mut section = section;
     // Watch stats is a Labs page: without the lab it doesn't exist, so fall back quietly.
     if section == Section::WatchStats && !labs::enabled(s, labs::Lab::WatchStats) { section = Section::Profile; }
+    if let Section::Admin(page) = section {
+        crate::admin::on_settings_open(s);
+        if !crate::admin::allowed(s, page) { section = Section::Profile; }
+    } else {
+        crate::admin::on_settings_open(s);
+    }
     if s.screen != Screen::Settings { s.settings.back = s.screen; }
     s.settings.section = section;
     s.settings.query = TextEdit::new("");
@@ -435,6 +462,7 @@ pub fn open_at(s: &mut State, section: Section) {
         Section::Playback => refresh_playback_hints(s),
         Section::Labs => refresh_labs_hint(s),
         Section::SubtitlesAudio => refresh_saved_names(s),
+        Section::Admin(page) => crate::admin::open_page(s, page),
         _ => {}
     }
     if section == Section::Accounts { profiles::want_all_avatars(s); }
@@ -455,6 +483,7 @@ pub fn close(s: &mut State) {
     s.menu = None;
     s.settings.notices = false;
     s.settings.confirm_forget_all = false;
+    crate::admin::on_close(s);
     let back = s.settings.back;
     s.screen = if s.session.is_some() || back != Screen::Main { back }
         else if s.profiles.list().is_empty() { Screen::Login } else { Screen::Profiles };
@@ -531,17 +560,23 @@ fn refresh_saved_names(s: &mut State) {
 fn select(s: &mut State, section: Section, tx: &mut Tx) {
     if s.settings.section == section { return; }
     if section == Section::WatchStats && !labs::enabled(s, labs::Lab::WatchStats) { return; }
+    if let Section::Admin(page) = section {
+        crate::admin::on_settings_open(s);
+        if !crate::admin::allowed(s, page) { return; }
+    }
     s.settings.section = section;
     s.settings.notices = false;
     s.settings.cache_cleared = false;
     s.settings.saved_open = false;
     s.settings.confirm_forget_all = false;
+    crate::admin::on_close(s);
     if section == Section::Accounts { servers::refresh_reach(s); profiles::want_all_avatars(s); }
     if section == Section::Profile { profiles::want_avatars(s); }
     if section == Section::WatchStats { crate::watch_stats::on_open(s); }
     if section == Section::Playback { refresh_playback_hints(s); }
     if section == Section::Labs { refresh_labs_hint(s); }
     if section == Section::SubtitlesAudio { refresh_saved_names(s); }
+    if let Section::Admin(page) = section { crate::admin::open_page(s, page); }
     // A section is a different pane, not a variation of the last one: swap it in this frame,
     // with no layout spring and no shared node to morph through. The sidebar's selected fill
     // lands at once too.
@@ -553,14 +588,15 @@ fn select(s: &mut State, section: Section, tx: &mut Tx) {
 pub fn page(s: &State, ui: &Ui) -> El {
     let t = &ui.t;
     let visible = visible(s);
+    let current = effective_section(s);
     let left = col().key("settings/sidebar").w(SIDEBAR).h_full().pl(18.0).pr(12.0).pt(12.0).pb(12.0).gap(14.0)
         .child(search_field(s, ui))
         .child(col().key("settings/nav").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default())
             .child(nav_rows(s, ui, &visible)));
-    let content = if visible.is_empty() { no_results(s, ui) } else { content(s, ui, s.settings.section) };
+    let content = if visible.is_empty() { no_results(s, ui) } else { content(s, ui, current) };
     // Each pane is its own node. Without this a title or card at the same position would be the
     // same element to Rune and could be animated from one section's layout to the next.
-    let pane = if visible.is_empty() { "search" } else { s.settings.section.key() };
+    let pane = if visible.is_empty() { "search" } else { current.key() };
     let content = content.key(format!("settings/pane/{pane}"));
     let panel = ui.panel_rim(el().key("settings/panel").grow(1.0).min_w(0.0).h_full().radius(12.0).clip_rounded(12.0)
         .fill(t.card))
@@ -595,12 +631,17 @@ fn nav_rows(s: &State, ui: &Ui, visible: &[Section]) -> El {
     }
     let mut list = col().key("settings/nav/list").w_full().gap(1.0);
     let mut group = "";
+    let current = effective_section(s);
     for &section in visible {
         if section.group() != group {
             group = section.group();
-            list = list.child(text(group).key(format!("settings/nav/group/{group}")).font(GROUP).color(t.text_secondary.alpha(0.8)).px(9.0).pt(12.0).pb(3.0));
+            let heading = if group == "admin" {
+                let name = s.profiles.server_name();
+                if name.is_empty() { "Server · Admin".to_string() } else { format!("Server · {name}") }
+            } else { group.to_string() };
+            list = list.child(text(heading).key(format!("settings/nav/group/{group}")).font(GROUP).color(t.text_secondary.alpha(0.8)).px(9.0).pt(12.0).pb(3.0));
         }
-        list = list.child(nav_row(ui, section, section == s.settings.section));
+        list = list.child(nav_row(ui, section, section == current));
     }
     list
 }
@@ -621,6 +662,10 @@ fn nav_row(ui: &Ui, section: Section, selected: bool) -> El {
 fn content(s: &State, ui: &Ui, section: Section) -> El {
     // About is deliberately headerless: the centred column is the whole pane.
     if section == Section::About { return about_page(s, ui); }
+    if let Section::Admin(page) = section {
+        let (title, subtitle, action, body) = crate::admin::content(s, ui, page);
+        return content_shell(ui, &title, &subtitle, action, body);
+    }
     let action = match section {
         Section::Accounts => Some(servers::add_button(ui)),
         _ => None,
@@ -636,7 +681,7 @@ fn content(s: &State, ui: &Ui, section: Section) -> El {
         Section::Storage => storage_section(s, ui),
         Section::Updates => updates_content(s, ui),
         Section::Labs => labs_section(s, ui),
-        Section::About => unreachable!(),
+        Section::About | Section::Admin(_) => unreachable!(),
     };
     content_shell(ui, section.label(), section.subtitle(), action, body)
 }
@@ -669,15 +714,15 @@ fn no_results(s: &State, ui: &Ui) -> El {
 
 // ── Shared card and control pieces ──────────────────────────────────────────────────
 
-fn is_dark(ui: &Ui) -> bool { ui.dark }
+pub(crate) fn is_dark(ui: &Ui) -> bool { ui.dark }
 
-fn card_fill(ui: &Ui) -> Color { popover::menu_bg(&ui.t) }
+pub(crate) fn card_fill(ui: &Ui) -> Color { popover::menu_bg(&ui.t) }
 
-fn card_border(ui: &Ui) -> Color {
+pub(crate) fn card_border(ui: &Ui) -> Color {
     if is_dark(ui) { Color::srgb(0x2b2b2b) } else { ui.t.card_border }
 }
 
-fn divider_color(ui: &Ui) -> Color {
+pub(crate) fn divider_color(ui: &Ui) -> Color {
     if is_dark(ui) { Color::srgb(0x2e2e2e) } else { ui.t.separator }
 }
 
@@ -685,7 +730,7 @@ fn card_divider(ui: &Ui) -> El {
     el().w_full().h(1.0).fill(divider_color(ui)).mx(CARD_PX)
 }
 
-fn sidebar_selected(ui: &Ui) -> Color {
+pub(crate) fn sidebar_selected(ui: &Ui) -> Color {
     if is_dark(ui) { Color::srgb(0x3a3a3a) } else { ui.t.control_track }
 }
 
@@ -693,19 +738,19 @@ fn sidebar_field_fill(ui: &Ui) -> Color {
     if is_dark(ui) { Color::srgb(0x1c1c1c) } else { ui.t.control_track }
 }
 
-fn select_fill(ui: &Ui) -> Color {
+pub(crate) fn select_fill(ui: &Ui) -> Color {
     if is_dark(ui) { Color::srgb(0x1c1c1c) } else { ui.t.control_track }
 }
 
-fn select_border(ui: &Ui) -> Color {
+pub(crate) fn select_border(ui: &Ui) -> Color {
     if is_dark(ui) { Color::srgb(0x2b2b2b) } else { ui.t.card_border }
 }
 
-fn group_title(ui: &Ui, title: &str) -> El {
+pub(crate) fn group_title(ui: &Ui, title: &str) -> El {
     text(title.to_owned()).font(GROUP).color(ui.t.text_secondary).px(2.0)
 }
 
-fn card_with(ui: &Ui, rows: Vec<El>, footer: Option<El>) -> El {
+pub(crate) fn card_with(ui: &Ui, rows: Vec<El>, footer: Option<El>) -> El {
     // A growth stack lets rows that arrive or leave (setup warnings, saved shows) expand or
     // collapse their own height while the rows below slide smoothly from where they were.
     let mut card = col().w_full().radius(12.0).clip_rounded(12.0)
@@ -727,13 +772,13 @@ fn card_with(ui: &Ui, rows: Vec<El>, footer: Option<El>) -> El {
     card
 }
 
-fn grouped(ui: &Ui, title: &str, rows: Vec<El>, footer: Option<El>) -> El {
+pub(crate) fn grouped(ui: &Ui, title: &str, rows: Vec<El>, footer: Option<El>) -> El {
     col().w_full().gap(8.0)
         .child(group_title(ui, title).key(format!("settings/group/{title}")))
         .child(card_with(ui, rows, footer))
 }
 
-fn setting_row_padded(ui: &Ui, key: impl Into<String>, title: &str, detail: &str, control: Option<El>, pb: f32) -> El {
+pub(crate) fn setting_row_padded(ui: &Ui, key: impl Into<String>, title: &str, detail: &str, control: Option<El>, pb: f32) -> El {
     let t = &ui.t;
     let key: String = key.into();
     let mut copy = col().gap(4.0).grow(1.0).shrink().min_w(0.0)
@@ -746,11 +791,11 @@ fn setting_row_padded(ui: &Ui, key: impl Into<String>, title: &str, detail: &str
     r
 }
 
-fn setting_row(ui: &Ui, key: impl Into<String>, title: &str, detail: &str, control: Option<El>) -> El {
+pub(crate) fn setting_row(ui: &Ui, key: impl Into<String>, title: &str, detail: &str, control: Option<El>) -> El {
     setting_row_padded(ui, key, title, detail, control, 15.0)
 }
 
-fn toggle_row(
+pub(crate) fn toggle_row(
     ui: &Ui, key: impl Into<String>, toggle_key: impl Into<String>,
     title: &str, detail: &str, on: bool,
     toggle: impl Fn(&mut State, bool) + 'static,
@@ -763,7 +808,7 @@ fn toggle_row(
 /// A toggle setting with an optional server-setup hint kept inside the same card item, directly
 /// below its description with a small gap and no divider. The outer key stays on the item across
 /// hint appear/disappear so the card dividers and rows below slide instead of cross-fading.
-fn toggle_row_with_hint(
+pub(crate) fn toggle_row_with_hint(
     ui: &Ui, key: impl Into<String>, toggle_key: impl Into<String>,
     title: &str, detail: &str, on: bool,
     toggle: impl Fn(&mut State, bool) + 'static, hint: Option<El>,
@@ -775,7 +820,7 @@ fn toggle_row_with_hint(
     col().key(key).w_full().pb(15.0).child(row).children(hint)
 }
 
-fn action_link(
+pub(crate) fn action_link(
     _ui: &Ui, key: impl Into<String>, label: &str, color: Color,
     press: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
@@ -804,7 +849,7 @@ fn saved_shows_control(ui: &Ui, open: bool) -> El {
             .color(ink).a11y_hidden())
 }
 
-fn select_control(
+pub(crate) fn select_control(
     ui: &Ui, key: impl Into<String>, title: &'static str, current: String,
     items: Vec<popover::Item>,
 ) -> El {
@@ -828,7 +873,7 @@ fn select_control(
 /// A setup hint under its setting's copy (same inset, no divider above it). Its host setting
 /// row is a growth-stack row, so the warning's short fade plays while the row expands/collapses
 /// and the rows below slide from where they were.
-fn warning_block(_ui: &Ui, key: &'static str, content: El) -> El {
+pub(crate) fn warning_block(_ui: &Ui, key: &'static str, content: El) -> El {
     row().key(key).w_full().px(CARD_PX).pt(4.0).items_center()
         .transition(Transition::opacity().springs(crate::view::springs()))
         .child(col().w_full().grow(1.0).shrink().min_w(0.0).child(content))
@@ -843,6 +888,10 @@ pub fn pick_menu(s: &mut State, id: &str, tx: &mut Tx) {
     }
     #[cfg(not(target_os = "ios"))]
     {
+    if let Some(rest) = id.strip_prefix("admin\u{1f}") {
+        crate::admin::pick_menu(s, rest, tx);
+        return;
+    }
     let Some((kind, value)) = id.split_once(':') else { return };
     match kind {
         "quality" => if let Ok(n) = value.parse::<u32>() {
@@ -1367,6 +1416,7 @@ fn close_notices(s: &mut State, tx: &mut Tx) {
 /// prose, compact component entries, neat lists, and the full licence texts in a monospace block.
 pub fn dialog(s: &State, ui: &Ui, layer: &mut Vec<El>) {
     forget_all_dialog(s, ui, layer);
+    crate::admin::dialog(s, ui, layer);
     if !s.settings.notices { return; }
     use crate::notices::Kind;
     let t = &ui.t;
