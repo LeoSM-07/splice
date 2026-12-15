@@ -11,7 +11,7 @@ use crate::icons;
 use crate::popover;
 use crate::{Detail, Grid, Load, Screen, State, Tab};
 use rune::tok::{self, TextStyle, Theme};
-use rune::{Align, AutoComplete, Color, Cx, El, HasPopup, Icon, IntersectionSpec, PixelsWrap, ScrollSpec, Side, Span, Spring, SpringPair, SurfaceFit, Transition, Tx, col, el, icon, row, text, text_input};
+use rune::{Align, Anim, AutoComplete, Color, Cx, El, HasPopup, Icon, IntersectionSpec, PixelsWrap, ScrollSpec, Side, Span, Spring, SpringPair, SurfaceFit, Transition, Tx, col, el, icon, row, text, text_input};
 use rune_kit_core::{IconButton, Kit, Palette, ScrollBar, ScrollBarStyle, SegmentedControl, SegmentedMetrics};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -767,7 +767,8 @@ fn search_note(ui: &Ui, q: &crate::Search, has_items: bool, term: &str, prefix: 
 }
 
 /// The result list shared by both searches: headers where the group changes, rows keyed by what
-/// they show so the ones that stay slide to their new places, and the highlight where `sel` is.
+/// they show so the ones that stay slide to their new places, and the highlight where `sel` is
+/// (with instant frame motion, so moving the selection never slides it between rows).
 /// `hover` and `pick` are the owner's (palette or popover) handlers.
 #[allow(clippy::too_many_arguments)]
 fn result_rows(
@@ -825,7 +826,9 @@ fn result_rows(
     if dim { list = list.opacity(0.5); }
     let mut rows = el().w_full().pt(top_pad).pb(6.0);
     if let Some(y) = hl_y {
-        rows = rows.child(el().key(format!("{prefix}/highlight")).absolute(0.0, y + top_pad).w_full().h(PALETTE_ROW_H).radius(8.0).fill(t.control_track));
+        // The highlight snaps straight to the selected row: its own frame motion is instant, so
+        // arrow keys and hover never slide it across the rows between.
+        rows = rows.child(el().key(format!("{prefix}/highlight")).absolute(0.0, y + top_pad).w_full().h(PALETTE_ROW_H).radius(8.0).fill(t.control_track).frame_motion(Anim::INSTANT));
     }
     rows.child(col().w_full().child(list).children(note))
 }
@@ -836,7 +839,7 @@ const PALETTE_HEAD_H: f32 = 26.0;
 /// The ⌘K palette: the field, then rows grouped Go to / Movies / Shows. Rows are keyed by what
 /// they show, so as results change the ones that stay slide to their new places, new ones fade
 /// in and gone ones fade out; the card's height follows on the same spring, and the highlight
-/// glides between rows. While a search is on its way the last results stay, dimmed.
+/// lands immediately on the chosen row. While a search is on its way the last results stay, dimmed.
 fn palette(s: &State, ui: &Ui) -> El {
     let t = &ui.t;
     let Some(p) = &s.palette else { return el() };
