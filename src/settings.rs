@@ -126,7 +126,7 @@ impl Section {
             Section::Downloads => "offline storage files folder finder location downloads",
             Section::Storage => "storage cache clear image api cached data",
             Section::Updates => "version build commit updates check release what's new",
-            Section::Labs => "experimental labs features flags smart downloads travel",
+            Section::Labs => "experimental labs features flags smart downloads travel skip recaps previews",
             Section::About => "version build commit credits licence license updates what's new trademark",
         }
     }
@@ -180,6 +180,7 @@ pub fn query_changed(s: &mut State) -> bool {
     if next == Section::Accounts { servers::refresh_reach(s); profiles::want_all_avatars(s); }
     if next == Section::Profile { profiles::want_avatars(s); }
     if next == Section::Playback { refresh_playback_hints(s); }
+    if next == Section::Labs { refresh_labs_hint(s); }
     if next == Section::SubtitlesAudio { refresh_saved_names(s); }
     true
 }
@@ -199,6 +200,8 @@ pub struct Settings {
     pub trickplay_hint: Option<bool>,
     /// Whether the server appears to have no media segment provider / segments.
     pub skip_hint: Option<bool>,
+    /// Subtitle search prerequisite warning (provider missing or no permission), when the lab is on.
+    pub subtitle_hint: Option<crate::subtitle_search::ServerSetup>,
     /// Cached feature detection per server (and account), keyed by [`hint_key`].
     pub hints: std::collections::HashMap<String, CachedHints>,
     /// The cache was cleared this visit, for the row's feedback line.
@@ -219,6 +222,8 @@ pub struct CachedHints {
     pub trickplay_missing: Option<bool>,
     pub skip_checked: bool,
     pub skip_missing: Option<bool>,
+    pub subtitle_checked: bool,
+    pub subtitle_setup: Option<crate::subtitle_search::ServerSetup>,
 }
 
 /// The cache key for a session: per server and signed-in user (admin rights differ by user).
@@ -230,7 +235,8 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             section: Section::About, back: Screen::Main, query: TextEdit::new(""), notices: false,
-            trickplay_hint: None, skip_hint: None, hints: std::collections::HashMap::new(),
+            trickplay_hint: None, skip_hint: None, subtitle_hint: None,
+            hints: std::collections::HashMap::new(),
             cache_cleared: false, saved_open: false, confirm_forget_all: false,
             saved_names_loading: false,
         }
@@ -271,6 +277,7 @@ pub fn open_at(s: &mut State, section: Section) {
     match section {
         Section::Accounts => servers::refresh_reach(s),
         Section::Playback => refresh_playback_hints(s),
+        Section::Labs => refresh_labs_hint(s),
         Section::SubtitlesAudio => refresh_saved_names(s),
         _ => {}
     }
@@ -310,6 +317,22 @@ fn refresh_playback_hints(s: &mut State) {
     #[cfg(target_os = "ios")]
     {
         let _ = s;
+    }
+}
+
+/// Asks the server about the Labs features that depend on it: the Skip recaps and previews
+/// segment-provider warning, and the Subtitle search provider/permission check.
+fn refresh_labs_hint(s: &mut State) {
+    #[cfg(not(target_os = "ios"))]
+    {
+        if labs::enabled(s, labs::Lab::SkipRecaps) {
+            crate::skip_segments::refresh_server_hint(s);
+        }
+    }
+    if labs::enabled(s, labs::Lab::SubtitleSearch) {
+        crate::subtitle_search::refresh_server_hint(s);
+    } else {
+        s.settings.subtitle_hint = None;
     }
 }
 
@@ -354,6 +377,7 @@ fn select(s: &mut State, section: Section, tx: &mut Tx) {
     if section == Section::Accounts { servers::refresh_reach(s); profiles::want_all_avatars(s); }
     if section == Section::Profile { profiles::want_avatars(s); }
     if section == Section::Playback { refresh_playback_hints(s); }
+    if section == Section::Labs { refresh_labs_hint(s); }
     if section == Section::SubtitlesAudio { refresh_saved_names(s); }
     // A section is a different pane, not a variation of the last one: swap it in this frame,
     // with no layout spring and no shared node to morph through. The sidebar's selected fill
@@ -814,9 +838,28 @@ fn skip_hint_widget(ui: &Ui, hint: &'static str, warning: Color) -> El {
     let start = hint.rfind(label).unwrap_or(hint.len());
     let span = Span::new(start, start + label.len()).color(ui.accent()).underline(ui.accent());
     rich(hint, vec![span]).font(SMALL).color(warning).wrap()
-        .focus_within_ring(1.5, 2.0, ui.accent())
+        .focus_visible_within_ring(1.5, 2.0, ui.accent())
         .link(Link::new(start..start + label.len(), url).href(url))
         .on_link(|_: &mut State, url: &str, tx: &mut Tx| { let _ = tx.open_url(url); })
+}
+
+/// The Subtitle search warning: the provider/plugin install guide link, or the permission note.
+fn subtitle_hint_widget(ui: &Ui, setup: crate::subtitle_search::ServerSetup) -> El {
+    let warning = ui.k.c.warning.fg;
+    match setup {
+        crate::subtitle_search::ServerSetup::NoProvider => {
+            let hint = crate::subtitle_search::NO_PROVIDER_HINT;
+            let label = crate::subtitle_search::INSTALL_LABEL;
+            let url = crate::subtitle_search::INSTALL_URL;
+            let start = hint.rfind(label).unwrap_or(hint.len());
+            let span = Span::new(start, start + label.len()).color(ui.accent()).underline(ui.accent());
+            rich(hint, vec![span]).font(SMALL).color(warning).wrap()
+                .focus_within_ring(1.5, 2.0, ui.accent())
+                .link(Link::new(start..start + label.len(), url).href(url))
+                .on_link(|_: &mut State, url: &str, tx: &mut Tx| { let _ = tx.open_url(url); })
+        }
+        _ => text(crate::subtitle_search::NO_PERMISSION_HINT).font(SMALL).color(warning).wrap(),
+    }
 }
 
 // ── Subtitles & Audio ──────────────────────────────────────────────────────────────
@@ -1033,12 +1076,34 @@ fn labs_section(s: &State, ui: &Ui) -> El {
         return col().w_full()
             .child(text("No labs are available on this platform.").font(BODY).color(t.text_secondary));
     }
-    let rows: Vec<El> = available.into_iter().map(|lab| {
+    let mut rows: Vec<El> = Vec::new();
+    for lab in available {
         let on = labs::enabled(s, lab);
-        toggle_row(ui, format!("labs/{}", lab.id()), format!("labs/toggle/{}", lab.id()),
+        rows.push(toggle_row(ui, format!("labs/{}", lab.id()), format!("labs/toggle/{}", lab.id()),
             lab.title(), lab.description(), on,
-            move |s: &mut State, on: bool| labs::set(s, lab, on))
-    }).collect();
+            move |s: &mut State, on: bool| {
+                labs::set(s, lab, on);
+                if lab == labs::Lab::SkipRecaps {
+                    if on { crate::skip_segments::refresh_server_hint(s); }
+                    else if crate::playback::prefs().skip_active() { crate::skip_segments::refresh_server_hint(s); }
+                    else { s.settings.skip_hint = None; }
+                }
+                if lab == labs::Lab::SubtitleSearch {
+                    if on { crate::subtitle_search::refresh_server_hint(s); }
+                    else { s.settings.subtitle_hint = None; }
+                }
+            }));
+        if lab == labs::Lab::SkipRecaps && on && s.settings.skip_hint == Some(true) {
+            let warning = ui.k.c.warning.fg;
+            rows.push(warning_row(ui, "labs/hint/skip-recaps",
+                skip_hint_widget(ui, crate::skip_segments::NO_RECAPS_HINT, warning)));
+        }
+        if lab == labs::Lab::SubtitleSearch && on
+            && let Some(hint) = s.settings.subtitle_hint.filter(|h| h.warns())
+        {
+            rows.push(warning_row(ui, "settings/labs/hint/subtitle-search", subtitle_hint_widget(ui, hint)));
+        }
+    }
     grouped(ui, "Experimental", rows, None)
 }
 
