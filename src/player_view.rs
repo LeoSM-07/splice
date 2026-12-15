@@ -126,10 +126,15 @@ pub fn player(s: &State, p: &Playing, lead: f32, ui: &Ui) -> El {
             .radius(10.0).clip_rounded(10.0).fill(black(1.0))
             .border(1.0, white(0.22)).shadow(18.0, 36.0, black(0.55));
     }
+    // The video is named for assistive technology, but has no hover tooltip: the pointer rests
+    // on the picture while the controls auto-hide, and a tooltip there would be noise. Rune's
+    // `help` is a visible tooltip; `label`/`description` are the accessible name and description.
     let video_label = if upnext { "Keep watching the episode" } else { "Play or pause the video" };
-    let video_tip = if upnext { "Return the video to full size and keep watching" } else { video_label };
-    let surface = el().key("player/video").role("button").label(video_label).help(video_tip)
-        .w_full().h_full().native_surface(&p.surface, SurfaceFit::Fit);
+    let mut surface = el().key("player/video").role("button").label(video_label);
+    if upnext {
+        surface = surface.description("Return the video to full size and keep watching");
+    }
+    let surface = surface.w_full().h_full().native_surface(&p.surface, SurfaceFit::Fit);
     let surface = if upnext {
         surface.on_press(|s: &mut State, tx: &mut Tx| {
             tx.animated();
