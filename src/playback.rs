@@ -1000,9 +1000,15 @@ pub fn set_track(s: &mut State, kind: &str, id: &str) {
     })
 }
 
-/// "Forget settings for this show" from the player's settings menu.
+/// "Forget settings for this show" from the player's settings menu: drops the remembered
+/// choices and puts the current playback back to the default speed.
 pub fn forget_prefs(s: &mut State) {
-    with(s, |p| { p.prefs.forget(); });
+    with(s, |p| {
+        p.prefs.forget();
+        p.snap.speed = 1.0;
+        if let Some(m) = &p.player { m.set("speed", "1"); }
+    });
+    crate::now_playing::sync(s);
 }
 
 /// The "C" key: turn the active subtitles off (remembering the track), or turn on the item's

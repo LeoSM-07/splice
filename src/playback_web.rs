@@ -957,9 +957,15 @@ fn restart_with_notice(s: &mut State, audio: Option<i64>, sub: Option<i64>, noti
     crate::now_playing::sync(s);
 }
 
-/// "Forget settings for this show" from the player's settings menu.
+/// "Forget settings for this show" from the player's settings menu: drops the remembered
+/// choices and puts the current playback back to the default speed.
 pub fn forget_prefs(s: &mut State) {
-    with(s, |p| { p.prefs.forget(); });
+    with(s, |p| {
+        p.prefs.forget();
+        p.snap.speed = 1.0;
+        p.cmd("rate", "1.0");
+    });
+    crate::now_playing::sync(s);
 }
 
 /// Changes the streaming cap; a stream that is already playing restarts at the same position.
