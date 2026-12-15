@@ -19,7 +19,7 @@ use crate::switch;
 use crate::view::{BODY, PAGE_TITLE, SMALL, STRONG, Ui};
 use crate::{Screen, State};
 use rune::tok::TextStyle;
-use rune::{Color, El, Icon, ScrollSpec, SurfaceFit, TextEdit, Tx, col, el, icon, row, text, text_input};
+use rune::{Color, El, Icon, Link, ScrollSpec, Span, SurfaceFit, TextEdit, Tx, col, el, icon, rich, row, text, text_input};
 
 /// The screen's key and its search field.
 pub const PAGE: &str = "screen/settings";
@@ -164,11 +164,33 @@ pub struct Settings {
     pub notices: bool,
     /// Whether the server appears to have no library with trickplay extraction on.
     pub trickplay_hint: Option<bool>,
+    /// Whether the server appears to have no media segment provider / segments.
+    pub skip_hint: Option<bool>,
+    /// Cached feature detection per server (and account), keyed by [`hint_key`].
+    pub hints: std::collections::HashMap<String, CachedHints>,
+}
+
+/// Cached server detection for one server/account. A `None` result means detection was impossible
+/// (non-admin, offline): the UI shows nothing rather than nagging.
+#[derive(Clone, Copy, Default)]
+pub struct CachedHints {
+    pub trickplay_checked: bool,
+    pub trickplay_missing: Option<bool>,
+    pub skip_checked: bool,
+    pub skip_missing: Option<bool>,
+}
+
+/// The cache key for a session: per server and signed-in user (admin rights differ by user).
+pub(crate) fn hint_key(session: &crate::api::Session) -> String {
+    format!("{}|{}", session.server, session.user_id)
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { section: Section::About, back: Screen::Main, query: TextEdit::new(""), notices: false, trickplay_hint: None }
+        Settings {
+            section: Section::About, back: Screen::Main, query: TextEdit::new(""), notices: false,
+            trickplay_hint: None, skip_hint: None, hints: std::collections::HashMap::new(),
+        }
     }
 }
 
@@ -197,7 +219,7 @@ pub fn open_at(s: &mut State, section: Section) {
     s.screen = Screen::Settings;
     match section {
         Section::Accounts => servers::refresh_reach(s),
-        Section::Labs if labs::enabled(s, labs::Lab::Trickplay) => crate::trickplay::refresh_server_hint(s),
+        Section::Labs => refresh_lab_hints(s),
         _ => {}
     }
     if section == Section::Accounts { profiles::want_all_avatars(s); }
@@ -221,13 +243,30 @@ pub fn close(s: &mut State) {
         else if s.profiles.list().is_empty() { Screen::Login } else { Screen::Profiles };
 }
 
+/// Asks the server about each enabled lab's prerequisite (using cached answers when present).
+fn refresh_lab_hints(s: &mut State) {
+    for lab in [labs::Lab::Trickplay, labs::Lab::SkipSegments] {
+        match lab {
+            labs::Lab::Trickplay => {
+                if labs::enabled(s, lab) { crate::trickplay::refresh_server_hint(s); }
+                else { s.settings.trickplay_hint = None; }
+            }
+            labs::Lab::SkipSegments => {
+                if labs::enabled(s, lab) { crate::skip_segments::refresh_server_hint(s); }
+                else { s.settings.skip_hint = None; }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn select(s: &mut State, section: Section, tx: &mut Tx) {
     if s.settings.section == section { return; }
     s.settings.section = section;
     s.settings.notices = false;
     if section == Section::Accounts { servers::refresh_reach(s); }
     if section == Section::Accounts { profiles::want_all_avatars(s); }
-    if section == Section::Labs && labs::enabled(s, labs::Lab::Trickplay) { crate::trickplay::refresh_server_hint(s); }
+    if section == Section::Labs { refresh_lab_hints(s); }
     // A section is a different pane, not a variation of the last one: swap it in this frame,
     // with no layout spring and no shared node to morph through. The sidebar's selected fill
     // lands at once too.
@@ -618,18 +657,37 @@ fn lab_row(s: &State, ui: &Ui, lab: labs::Lab) -> El {
     let mut details = col().gap(4.0).grow(1.0).shrink().min_w(0.0)
         .child(text(lab.title()).font(LAB_TITLE).color(t.text).wrap())
         .child(text(lab.description()).font(SMALL).color(t.text_secondary).wrap());
-    if lab == labs::Lab::Trickplay && on && s.settings.trickplay_hint == Some(true) {
-        details = details.child(text(crate::trickplay::NO_TRICKPLAY_HINT).font(SMALL)
-            .color(t.text_secondary.alpha(0.8)).wrap());
-    }
-    if on && let Some(hint) = lab.hint() {
-        details = details.child(text(hint).key(format!("labs/hint/{}", lab.id()))
-            .font(SMALL).color(t.text_secondary).wrap().mt(2.0));
+    let warning = ui.k.c.warning.fg;
+    if on {
+        let hint = match lab {
+            labs::Lab::Trickplay if s.settings.trickplay_hint == Some(true) => Some(crate::trickplay::NO_TRICKPLAY_HINT),
+            labs::Lab::SkipSegments if s.settings.skip_hint == Some(true) => Some(crate::skip_segments::NO_SEGMENTS_HINT),
+            _ => None,
+        };
+        if let Some(hint) = hint {
+            let hint = if lab == labs::Lab::SkipSegments {
+                skip_hint(ui, hint, warning)
+            } else {
+                text(hint).font(SMALL).color(warning).wrap()
+            };
+            details = details.child(hint.key(format!("labs/hint/{}", lab.id())).mt(2.0));
+        }
     }
     row().key(format!("labs/{}", lab.id())).w_full().px(16.0).py(20.0).gap(14.0).items_center()
         .child(details)
         .child(switch::switch(ui, format!("labs/toggle/{}", lab.id()), on, lab.title(),
             move |s: &mut State, on: bool| labs::set(s, lab, on)))
+}
+
+/// The Skip segments warning with its trailing install-guide link in the accent colour.
+fn skip_hint(ui: &Ui, hint: &'static str, warning: Color) -> El {
+    let label = crate::skip_segments::INSTALL_LABEL;
+    let url = crate::skip_segments::INSTALL_URL;
+    let start = hint.rfind(label).unwrap_or(hint.len());
+    let span = Span::new(start, start + label.len()).color(ui.accent()).underline(ui.accent());
+    rich(hint, vec![span]).font(SMALL).color(warning).wrap()
+        .link(Link::new(start..start + label.len(), url).href(url))
+        .on_link(|_: &mut State, url: &str, tx: &mut Tx| { let _ = tx.open_url(url); })
 }
 
 // ── Accounts ────────────────────────────────────────────────────────────────────────
