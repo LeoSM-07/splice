@@ -109,8 +109,10 @@ pub fn player(s: &State, p: &Playing, lead: f32, ui: &Ui) -> El {
     let upnext_on = crate::labs::enabled(s, crate::labs::Lab::UpNext);
     let upnext = upnext_on && p.skip.up_next_active() && p.next().is_some();
     let video = el().key("player/video-box").w_full().h_full();
+    // The video is named for assistive technology, but has no hover tooltip: the pointer rests
+    // on the picture while the controls auto-hide, and a tooltip there would be noise. Rune's
+    // `help` is a visible tooltip; `label`/`description` are the accessible name and description.
     let surface = el().key("player/video").role("button").label("Play or pause the video")
-        .help("Play or pause the video")
         .w_full().h_full().native_surface(&p.surface, SurfaceFit::Fit)
         .on_press(click_video);
     let mut stage = el().key("player/stage").h_full().grow(1.0).min_w(0.0)

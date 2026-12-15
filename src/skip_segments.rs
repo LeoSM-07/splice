@@ -972,7 +972,7 @@ pub mod overlay {
         let noun = kind.noun();
         let label = format!("Skipping {noun} in {left}…");
         let a11y = format!("Skipping {noun} in {left} seconds. Press Cancel to keep {noun}s for this show.");
-        row().key("player/recap-skip").role("status").label(a11y.clone()).help(a11y).help_above()
+        row().key("player/recap-skip").role("status").label(a11y)
             .pin(None, None, Some(24.0), Some(118.0))
             .h(44.0).px(18.0).gap(12.0).items_center().radius(8.0)
             .fill(white(0.95)).shadow(12.0, 30.0, black(0.45))
