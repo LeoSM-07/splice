@@ -144,10 +144,13 @@ pub struct WebPlayer {
 }
 
 impl WebPlayer {
-    fn start(surface: &NativeSurface, surface_id: &str, url: &str, hls: bool, at: f64) -> Result<Self, String> {
+    fn start(surface: &NativeSurface, surface_id: &str, url: &str, hls: bool, at: f64, volume: f64, muted: bool) -> Result<Self, String> {
         let handle = rune::web::register_surface(surface_id, surface)?;
         let id = video_create(surface_id);
         if id.is_empty() { return Err("The browser couldn't make a video element.".into()); }
+        // Apply the global volume/mute before loading so audio never starts at the browser default.
+        let _ = video_command(&id, "volume", &format!("{volume:.0}"));
+        let _ = video_command(&id, "mute", if muted { "1" } else { "0" });
         video_load(&id, url, hls, at);
         Ok(WebPlayer { id, _surface: handle })
     }
@@ -204,6 +207,10 @@ pub struct Prefs {
     pub auto_skip_recap: bool,
     /// Labs: play the next episode when an episode's credits segment starts (after a countdown).
     pub play_next_on_credits: bool,
+    /// Playback volume (0–100), global across player sessions and restarts.
+    pub volume: f64,
+    /// Muted state, global across player sessions and restarts.
+    pub muted: bool,
 }
 
 impl Default for Prefs {
@@ -212,6 +219,7 @@ impl Default for Prefs {
             skip_back: 10, skip_forward: 30, sub_scale: 1.0, sub_pos: 100, quality: 0,
             dialogue_boost: false, night_mode: false,
             auto_skip_intro: false, auto_skip_recap: false, play_next_on_credits: true,
+            volume: 100.0, muted: false,
         }
     }
 }
@@ -258,8 +266,12 @@ pub fn set_prefs(s: &mut State, f: impl FnOnce(&mut Prefs)) {
         *g
     };
     let _ = s;
-    if let Ok(bytes) = serde_json::to_vec_pretty(&p) { crate::store::write("player.json", &bytes); }
+    save_prefs(&p);
     crate::now_playing::sync(s);
+}
+
+fn save_prefs(p: &Prefs) {
+    if let Ok(bytes) = serde_json::to_vec_pretty(p) { crate::store::write("player.json", &bytes); }
 }
 
 static INSTANCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -287,7 +299,8 @@ fn start(
     if s.playing.is_some() { stop(s, None); }
     sleep.carry();
     let Some(session) = s.session.clone() else { return };
-    let cap = quality(prefs().quality);
+    let gp = prefs();
+    let cap = quality(gp.quality);
     let caps = caps();
     let instance = INSTANCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let lab = seg::enabled(s);
@@ -297,7 +310,7 @@ fn start(
     let prefs = crate::series_prefs::Session::new(choices, &session, &item_id, &title);
     s.playing = Some(Playing {
         instance, item_id: item_id.clone(), title, subtitle, resume, surface: NativeSurface::new(), player: None,
-        pb: None, snap: Snapshot { paused: false, speed: 1.0, volume: 100.0, ..Default::default() },
+        pb: None, snap: Snapshot { paused: false, speed: 1.0, volume: gp.volume, muted: gp.muted, ..Default::default() },
         error: None, scrub: None, vol_scrub: None, active: Instant::now(), full_screen: false,
         meta: None, favorite: false, queue: Vec::new(), queue_open: false, chapters_open: false, hover: None, drag: None,
         speed_notice: None, sub_notice: None, mode_notice: None,
@@ -526,7 +539,8 @@ fn begin(s: &mut State, instance: u64, r: Result<Playback, String>) {
                 restart_to = if p.prefs.enabled() { pref_selection(p, &pb) } else { None };
                 if restart_to.is_none() {
                     let surface_id = format!("splice-player-{instance}");
-                    match WebPlayer::start(&p.surface, &surface_id, &pb.url, pb.transcode, p.resume) {
+                    let gp = prefs();
+                    match WebPlayer::start(&p.surface, &surface_id, &pb.url, pb.transcode, p.resume, gp.volume, gp.muted) {
                         Ok(player) => {
                             p.player = Some(player);
                             p.transcode = pb.transcode;
@@ -816,6 +830,8 @@ pub fn jump_chapter(s: &mut State, at: f64) {
     seek_to(s, at);
 }
 
+/// Applies `v` (0–100) to the current playback only; does not change the saved preference.
+/// Transient adjustments such as the sleep-timer fade must use this.
 pub fn set_volume(s: &mut State, v: f64) {
     with(s, |p| {
         let v = v.clamp(0.0, 100.0);
@@ -868,11 +884,35 @@ fn sleep_end_of_episode_active(s: &State) -> bool {
     })
 }
 
+/// A user-initiated volume change: applies it live and persists it globally.
+pub fn set_volume_user(s: &mut State, v: f64) {
+    let v = v.clamp(0.0, 100.0);
+    set_volume(s, v);
+    if s.playing.is_none() { return; }
+    prefs();
+    let p = {
+        let mut g = PREFS.get().unwrap().lock().unwrap();
+        g.volume = v;
+        if v > 0.0 { g.muted = false; }
+        *g
+    };
+    save_prefs(&p);
+}
+
 pub fn toggle_mute(s: &mut State) {
+    let muted = s.playing.as_ref().map(|p| !p.snap.muted);
     with(s, |p| {
         p.snap.muted = !p.snap.muted;
         p.cmd("mute", if p.snap.muted { "1" } else { "0" });
-    })
+    });
+    let Some(muted) = muted.filter(|_| s.playing.is_some()) else { return };
+    prefs();
+    let p = {
+        let mut g = PREFS.get().unwrap().lock().unwrap();
+        g.muted = muted;
+        *g
+    };
+    save_prefs(&p);
 }
 
 pub fn set_speed(s: &mut State, v: f64) {
@@ -1279,8 +1319,8 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::PageDown if chapters => { crate::trickplay::step_chapter(s, true); }
         Key::Left => seek_by(s, -(prefs().skip_back as f64)),
         Key::Right => seek_by(s, prefs().skip_forward as f64),
-        Key::Up => set_volume(s, volume + 5.0),
-        Key::Down => set_volume(s, volume - 5.0),
+        Key::Up => set_volume_user(s, volume + 5.0),
+        Key::Down => set_volume_user(s, volume - 5.0),
         Key::Escape if s.playing.as_ref().is_some_and(|p| p.queue_open) => toggle_queue(s, tx),
         Key::Escape if s.playing.as_ref().is_some_and(|p| p.chapters_open) => toggle_chapters(s, tx),
         Key::Escape => {

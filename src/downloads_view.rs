@@ -269,12 +269,13 @@ pub fn page(s: &State, ui: &Ui) -> El {
             .child(refresh_button(ui, "downloads/offline/refresh", s.dl.checking)));
     }
     if entries.is_empty() {
-        return c.child(status(ui, "Nothing downloaded yet. Movies and episodes you download play here without the server.", false, crate::retry));
+        return c.child(status(ui, "Nothing downloaded yet. Movies and episodes you download play here without the server.", false, crate::retry)
+            .key("downloads/empty").transition(rune::Transition::none()));
     }
     let mut movies: Vec<&Entry> = entries.iter().filter(|e| e.kind != "Episode").collect();
     movies.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
     if !movies.is_empty() {
-        c = c.child(movies.iter().fold(col().w_full().gap(6.0).child(text("Movies").font(H2).color(t.text).pb(6.0)),
+        c = c.child(movies.iter().fold(col().key("downloads/movies").w_full().gap(6.0).child(text("Movies").font(H2).color(t.text).pb(6.0)),
             |col, e| col.child(entry_row(s, ui, e))));
     }
     let mut shows: Vec<(String, String)> = Vec::new();
@@ -306,7 +307,7 @@ pub fn page(s: &State, ui: &Ui) -> El {
             header = header.child(action(ui, anchor.clone(), &icons::MORE, if show_smart { "Smart Downloads options" } else { "Smart Downloads" })
                 .on_press(move |s: &mut State, tx: &mut Tx| smart_downloads::open_show_menu(s, tx, &anchor, &sid)));
         }
-        header = header.on_press(move |s: &mut State, tx: &mut rune::Tx| crate::open_item(s, &item, Some(tx)));        c = c.child(eps.iter().fold(col().w_full().gap(6.0).child(header), |col, e| col.child(entry_row(s, ui, e))));
+        header = header.on_press(move |s: &mut State, tx: &mut rune::Tx| crate::open_item(s, &item, Some(tx)));        c = c.child(eps.iter().fold(col().key(format!("downloads/showcol/{series_id}")).w_full().gap(6.0).child(header), |col, e| col.child(entry_row(s, ui, e))));
     }
     c
 }

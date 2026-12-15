@@ -467,7 +467,7 @@ fn scrub_volume(s: &mut State, d: &mut Drag, tx: &mut Tx) {
     tx.instant();
     if d.phase == Phase::Up {
         p.vol_scrub = None;
-        if !d.cancelled() { pb::set_volume(s, v); }
+        if !d.cancelled() { pb::set_volume_user(s, v); }
     } else {
         p.vol_scrub = Some(v);
         pb::poke(s);

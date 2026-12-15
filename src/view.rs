@@ -833,13 +833,16 @@ pub(crate) fn status(ui: &Ui, msg: &str, error: bool, retry: fn(&mut State)) -> 
 }
 
 fn home(s: &State, ui: &Ui) -> El {
+    // The loading/empty note and the rows are separate keyed nodes: an unkeyed note in the same
+    // slot as the rows would lend its centred rect to the first row, which would then slide in
+    // from the middle of the page.
     let rows = match &s.home {
-        None | Some(Load::Loading) => return status(ui, "Loading…", false, crate::retry),
-        Some(Load::Failed(e)) => return failed(s, ui, e, crate::retry),
+        None | Some(Load::Loading) => return status(ui, "Loading…", false, crate::retry).key("home/status").transition(Transition::none()),
+        Some(Load::Failed(e)) => return failed(s, ui, e, crate::retry).key("home/status").transition(Transition::none()),
         Some(Load::Ready(rows)) => rows,
     };
     if rows.iter().all(|r| r.1.is_empty()) {
-        return status(ui, "Nothing here yet.", false, crate::retry);
+        return status(ui, "Nothing here yet.", false, crate::retry).key("home/status").transition(Transition::none());
     }
     // Shared-element ids carry the signed-in user. Within one user's Home a revalidated row can
     // then still fly a card to its new place, but a *profile switch* replaces the whole page: the
@@ -847,7 +850,7 @@ fn home(s: &State, ui: &Ui) -> El {
     // Home does not assemble itself out of the old profile's card positions (which read as the
     // page streaming in from wherever those cards sat — often the bottom right).
     let who = s.session.as_ref().map(|x| x.user_id.as_str()).unwrap_or_default();
-    let mut c = col().gap(32.0).motion(MOVE);
+    let mut c = col().key("home/rows").gap(32.0).motion(MOVE);
     // Each row is its own page scope for the poster↔detail handover (`poster`), so an item in two
     // rows is two ids and the one pressed is the one that flies.
     for (title, items) in rows.iter().filter(|r| !r.1.is_empty()) {
@@ -881,14 +884,17 @@ fn library(s: &State, ui: &Ui) -> El {
         .child(body.w_full().padding(PAD));
     let kind = crate::kind(s.tab);
     match &s.libs {
-        None | Some(Load::Loading) => return shell(format!("scroll/{kind}"), status(ui, "Loading…", false, crate::retry)),
-        Some(Load::Failed(e)) => return shell(format!("scroll/{kind}"), failed(s, ui, e, crate::retry)),
+        None | Some(Load::Loading) => return shell(format!("scroll/{kind}"),
+            status(ui, "Loading…", false, crate::retry).key("library/status").transition(Transition::none())),
+        Some(Load::Failed(e)) => return shell(format!("scroll/{kind}"),
+            failed(s, ui, e, crate::retry).key("library/status").transition(Transition::none())),
         Some(Load::Ready(_)) => {}
     }
     let libs = crate::libraries_for(s, s.tab);
     let Some(current) = crate::current_library(s) else {
         let msg = if s.tab == Tab::Movies { "No movie libraries." } else { "No TV libraries." };
-        return shell(format!("scroll/{kind}"), status(ui, msg, false, crate::retry));
+        return shell(format!("scroll/{kind}"),
+            status(ui, msg, false, crate::retry).key("library/status").transition(Transition::none()));
     };
     let mut c = col().gap(18.0);
     if libs.len() > 1 {
@@ -898,15 +904,44 @@ fn library(s: &State, ui: &Ui) -> El {
                 .on_press(move |s: &mut State| crate::pick_library(s, id.clone())))
         }));
     }
-    let body = match s.grids.get(&current.id) {
-        None | Some(Load::Loading) => c.child(status(ui, "Loading…", false, crate::retry)),
-        Some(Load::Failed(e)) => c.child(failed(s, ui, e, crate::retry)),
-        Some(Load::Ready(g)) => c.child(grid(s, ui, &current, g)),
+    // The page header (title + count + filter bar) is one stable keyed node outside the
+    // loading/failed/grid branch. If it sat inside the branch, Rune would reuse the centred
+    // "Loading…" column's node for the grid and spring the header from that rect to the top-left.
+    let lf = s.filters.for_lib(&current.id);
+    let active = lf.is_active();
+    let count = match s.grids.get(&current.id) {
+        Some(Load::Ready(g)) => {
+            let all_total = s.filters.base_total(&current.id).unwrap_or(g.total).max(g.total);
+            if active {
+                format!("{} of {} {}", g.total, all_total, if all_total == 1 { "title" } else { "titles" })
+            } else {
+                format!("{} {}", g.total, if g.total == 1 { "title" } else { "titles" })
+            }
+        }
+        // Keep the count line's height reserved until the grid lands, so the header and filter
+        // bar never move when the number arrives.
+        _ => "\u{00a0}".to_string(),
     };
+    let head = col().gap(3.0)
+        .child(text(current.name.as_str()).font(PAGE_TITLE).color(ui.t.text))
+        .child(swap(format!("grid/count/{}/{}", current.id, count), text(count.as_str()).font(SMALL).color(ui.t.text_secondary)));
+    let header = col().key(format!("grid/header/{}", current.id)).w_full().gap(15.0)
+        .transition(Transition::none())
+        .child(head)
+        .child(crate::filters::bar(s, ui, &current));
+    // Each state below the header is its own keyed node, so a status never lends its layout to
+    // the grid that replaces it.
+    let body = match s.grids.get(&current.id) {
+        None | Some(Load::Loading) => status(ui, "Loading…", false, crate::retry)
+            .key(format!("grid/loading/{}", current.id)).transition(Transition::none()),
+        Some(Load::Failed(e)) => failed(s, ui, e, crate::retry).key(format!("grid/failed/{}", current.id)),
+        Some(Load::Ready(g)) => grid(s, ui, &current, g),
+    };
+    c = c.child(col().key(format!("grid/{}", current.id)).w_full().gap(20.0).child(header).child(body));
     // One viewport per library, so each reports its own distance from the end. Within ~1.5
     // screens of it, the next page loads.
     let id = current.id.clone();
-    page_scroll(ui, shell(format!("scroll/{}", current.id), body)
+    page_scroll(ui, shell(format!("scroll/{}", current.id), c)
         .on_scroll_tail_gap(ui.h * 1.5, move |s: &mut State, far| crate::near_end(s, id.clone(), !far)))
 }
 
@@ -933,33 +968,19 @@ fn grid(s: &State, ui: &Ui, lib: &crate::api::Library, g: &Grid) -> El {
             r.child(card)
         },
     );
-    // The same page header as the Downloads page: a large title over a small count. Only the
-    // count is keyed, so loading another page never re-creates (or moves) the title. With
-    // filters active the count reads "214 of 1487 titles" (filtered of whole library).
-    let lf = s.filters.for_lib(&lib.id);
-    let active = lf.is_active();
-    let all_total = s.filters.base_total(&lib.id).unwrap_or(g.total).max(g.total);
-    let count = if active {
-        format!("{} of {} {}", g.total, all_total, if all_total == 1 { "title" } else { "titles" })
-    } else {
-        format!("{} {}", g.total, if g.total == 1 { "title" } else { "titles" })
-    };
-    let head = col().gap(3.0)
-        .child(text(lib.name.as_str()).font(PAGE_TITLE).color(ui.t.text))        .child(swap(format!("grid/count/{}/{}", lib.id, count), text(count).font(SMALL).color(ui.t.text_secondary)));
-    let bar = crate::filters::bar(s, ui, lib);
-    let mut c = col().w_full().gap(20.0)
-        .child(col().w_full().gap(15.0).child(head).child(bar));
+    let active = s.filters.for_lib(&lib.id).is_active();
+    let mut c = col().key(format!("grid/results/{}", lib.id)).w_full().gap(20.0);
     // Keep the grid row mounted when a filter leaves nothing, so departing cards play their
     // exit while the empty note fades in. The previous results stay visible (dimmed) while a
     // debounced query is on its way.
     let dim = s.filters.is_dim_loading(&lib.id);
-    let body = el().w_full().opacity(if dim { 0.55 } else { 1.0 })
+    let body = el().key(format!("grid/body/{}", lib.id)).w_full().opacity(if dim { 0.55 } else { 1.0 })
         .transition(Transition::opacity().springs(springs()))
         .child(posters);
     if g.items.is_empty() {
         c = c.child(body);
-        return c.child(if active { crate::filters::empty(s, ui, lib) } else {
-            status(ui, "This library is empty.", false, crate::retry)
+        return c.child(if active { crate::filters::empty(s, ui, lib).key(format!("grid/empty/{}", lib.id)) } else {
+            status(ui, "This library is empty.", false, crate::retry).key(format!("grid/empty/{}", lib.id))
         });
     }
     c = c.child(body);
@@ -970,7 +991,7 @@ fn grid(s: &State, ui: &Ui, lib: &crate::api::Library, g: &Grid) -> El {
                 .child(button(ui, "more-retry", "Retry", false).h(30.0).on_press(|s: &mut State| crate::retry_more(s))),
             _ => row().child(text("Loading…").font(SMALL).color(ui.t.text_secondary)),
         };
-        c = c.child(tail.key("grid-tail").self_center().py(12.0));
+        c = c.child(tail.key(format!("grid-tail/{}", lib.id)).self_center().py(12.0));
     }
     c
 }
@@ -1088,11 +1109,15 @@ fn swap(key: String, e: El) -> El {
 fn bar(ui: &Ui, w: f32, h: f32) -> El { el().w(w).h(h).radius(h / 2.0).fill(ui.t.control_track) }
 
 fn detail(s: &State, ui: &Ui, d: &Detail) -> El {
+    // The loading note and the detail body are separate keyed nodes, so the status's centred
+    // rect is never reused for the page's top-aligned hero.
     let body = match &d.info {
-        Load::Loading => status(ui, "Loading…", false, crate::retry_detail),
-        Load::Failed(e) => failed(s, ui, e, crate::retry_detail),
+        Load::Loading => status(ui, "Loading…", false, crate::retry_detail)
+            .key("detail/status").transition(Transition::none()),
+        Load::Failed(e) => failed(s, ui, e, crate::retry_detail)
+            .key("detail/failed").transition(Transition::none()),
         Load::Ready(info) => {
-            let mut c = col().w_full().child(hero(s, ui, d, info));
+            let mut c = col().key(format!("detail/body/{}", d.id)).w_full().child(hero(s, ui, d, info));
             if info.kind == "Series" {
                 c = c.child(seasons(s, ui, d, info));
             }
