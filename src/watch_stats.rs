@@ -23,7 +23,7 @@ use crate::view::{SMALL, Ui};
 use crate::State;
 use rune::time::Instant;
 use rune::tok::TextStyle;
-use rune::{Color, Cursor, El, Tx, col, el, row, text};
+use rune::{Color, Cursor, El, Link, Span, Tx, col, el, rich, row, text};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -416,6 +416,10 @@ struct RawData {
     metas: HashMap<String, MediaMeta>,
     plugin_events: Vec<RawEvent>,
     plugin_used: bool,
+    /// `Some(true)` when `/Plugins` was readable and Playback Reporting is not installed.
+    plugin_missing: Option<bool>,
+    /// Admin-only core playback start/stop entries from `/System/ActivityLog/Entries`.
+    activity_events: Vec<RawEvent>,
     local: Vec<PlayRecord>,
     history_error: Option<String>,
     offline: bool,
@@ -506,6 +510,125 @@ fn plugin_events(session: &Session) -> Result<Vec<RawEvent>, String> {
     Ok(out)
 }
 
+/// Whether a readable `/Plugins` answer includes the official Playback Reporting plugin.
+fn plugins_have_reporting(v: &Value) -> Option<bool> {
+    let list = v.as_array()?;
+    Some(list.iter().any(|p| {
+        let active = p["Status"].as_str().is_none_or(|s| s.eq_ignore_ascii_case("Active"));
+        active && p["Name"].as_str().is_some_and(|n| n.to_lowercase().contains("playback report"))
+    }))
+}
+
+/// Whether the server appears to lack Playback Reporting. `None` when `/Plugins` can't be read
+/// (a non-admin user or offline): the UI then shows no warning rather than guessing.
+pub fn detect_server_missing(session: &Session) -> Option<bool> {
+    let v = api::get(session, "/Plugins").ok()?;
+    Some(!plugins_have_reporting(&v)?)
+}
+
+pub const REPORTING_HINT: &str = "Stats are estimated because Playback Reporting isn't installed on your Jellyfin server. Install it from Dashboard › Plugins › Catalog. Plugin page";
+pub const PLUGIN_PAGE_LABEL: &str = "Plugin page";
+pub const PLUGIN_PAGE_URL: &str = "https://jellyfin.org/docs/general/server/plugins/index.html#playback-reporting";
+
+fn reporting_hint_widget(ui: &Ui, color: Color) -> El {
+    let start = REPORTING_HINT.rfind(PLUGIN_PAGE_LABEL).unwrap_or(REPORTING_HINT.len());
+    let span = Span::new(start, start + PLUGIN_PAGE_LABEL.len()).color(ui.accent()).underline(ui.accent());
+    rich(REPORTING_HINT, vec![span]).font(SMALL).color(color).wrap()
+        .focus_visible_within_ring(1.5, 2.0, ui.accent())
+        .link(Link::new(start..start + PLUGIN_PAGE_LABEL.len(), PLUGIN_PAGE_URL).href(PLUGIN_PAGE_URL))
+        .on_link(|_: &mut State, url: &str, tx: &mut Tx| { let _ = tx.open_url(url); })
+}
+
+/// Hint used inside the Labs warning row (same warning tone as the skip/trickplay hints).
+pub fn labs_hint_widget(ui: &Ui) -> El {
+    reporting_hint_widget(ui, ui.k.c.warning.fg)
+}
+
+/// Asks the server whether Playback Reporting is missing and caches the answer per account.
+pub fn refresh_server_hint(s: &mut crate::State) {
+    s.settings.reporting_hint = None;
+    let Some(session) = s.session.clone() else { return };
+    let key = crate::settings::hint_key(&session);
+    if let Some(c) = s.settings.hints.get(&key) && c.reporting_checked {
+        s.settings.reporting_hint = c.reporting_missing;
+        return;
+    }
+    let Some(h) = s.handle.clone().filter(|_| !s.sync) else {
+        let missing = detect_server_missing(&session);
+        let entry = s.settings.hints.entry(key).or_default();
+        entry.reporting_checked = true;
+        entry.reporting_missing = missing;
+        s.settings.reporting_hint = missing;
+        return;
+    };
+    let generation = s.generation;
+    crate::task::spawn("reporting-check", move || {
+        let missing = detect_server_missing(&session);
+        let _ = h.update(move |s, tx| {
+            if s.generation == generation {
+                let entry = s.settings.hints.entry(key).or_default();
+                entry.reporting_checked = true;
+                entry.reporting_missing = missing;
+                tx.instant();
+                s.settings.reporting_hint = missing;
+            }
+        });
+    });
+}
+
+/// Paired `VideoPlayback` / `VideoPlaybackStopped` entries from Jellyfin's activity log, for an
+/// admin user. Core's log keeps start/stop times (no duration): we pair them per item, filtered
+/// to this user, and treat the interval as the play's duration (estimated: pauses count).
+fn activity_events(session: &Session) -> Result<Vec<RawEvent>, String> {
+    let year_start = range_bounds(Range::Year, now_unix()).0;
+    let p = parts(year_start - 8 * 86400);
+    let min_date = format!("{:04}-{:02}-{:02}T00%3A00%3A00Z", p.year, p.month, p.day);
+    let mut items: Vec<Value> = Vec::new();
+    let mut start = 0usize;
+    loop {
+        let path = format!("/System/ActivityLog/Entries?startIndex={start}&limit=5000&minDate={min_date}&hasUserId=true");
+        let v = api::get(session, &path)?;
+        let list = v["Items"].as_array().cloned().unwrap_or_default();
+        let total = v["TotalRecordCount"].as_u64().unwrap_or(list.len() as u64) as usize;
+        let n = list.len();
+        items.extend(list);
+        start += n;
+        if n == 0 || start >= total || start >= 20000 { break; }
+    }
+    let mut rows: Vec<(i64, i64, String, String, String)> = Vec::new();
+    for it in &items {
+        let typ = it["Type"].as_str().unwrap_or("");
+        if typ != "VideoPlayback" && typ != "VideoPlaybackStopped" { continue; }
+        let user = it["UserId"].as_str().unwrap_or_default();
+        if !user.is_empty() && user != session.user_id { continue; }
+        let Some(ts) = it["Date"].as_str().and_then(parse_iso_time) else { continue };
+        let item_id = it["ItemId"].as_str().unwrap_or_default().to_string();
+        if item_id.is_empty() { continue; }
+        let id = it["Id"].as_i64().unwrap_or(0);
+        let name = it["Name"].as_str().unwrap_or_default().to_string();
+        rows.push((ts, id, typ.to_string(), item_id, name));
+    }
+    rows.sort_by_key(|r| (r.0, r.1));
+    let mut open: HashMap<String, i64> = HashMap::new();
+    let mut out: Vec<RawEvent> = Vec::new();
+    for (ts, _, typ, item_id, name) in rows {
+        if typ == "VideoPlayback" {
+            open.insert(item_id, ts);
+        } else if let Some(begin) = open.remove(&item_id) {
+            let secs = (ts - begin).max(0) as f64;
+            if secs >= 1.0 {
+                out.push(RawEvent { item_id, ts: begin, seconds: secs, kind: String::new(), name });
+            }
+        }
+    }
+    // A still-open play (or one whose stop fell outside the log) gets its runtime filled in by
+    // compute() when seconds is 0.
+    for (item_id, begin) in open {
+        out.push(RawEvent { item_id, ts: begin, seconds: 0.0, kind: String::new(), name: String::new() });
+    }
+    Ok(out)
+}
+
 fn fetch_data(session: &Session, offline: bool) -> Result<RawData, String> {
     let local = load_records(&session.server, &session.user_id);
     if offline {
@@ -527,13 +650,9 @@ fn fetch_data(session: &Session, offline: bool) -> Result<RawData, String> {
         Err(e) => raw.history_error = Some(e),
     }
 
-    let has_plugin = api::get(session, "/Plugins").ok().and_then(|v| {
-        v.as_array().map(|arr| arr.iter().any(|p| {
-            let active = p["Status"].as_str().is_none_or(|s| s.eq_ignore_ascii_case("Active"));
-            active && p["Name"].as_str().is_some_and(|n| n.to_lowercase().contains("playback report"))
-        }))
-    }).unwrap_or(false);
-    if has_plugin {
+    let has_plugin = api::get(session, "/Plugins").ok().and_then(|v| plugins_have_reporting(&v));
+    raw.plugin_missing = has_plugin.map(|has| !has);
+    if has_plugin == Some(true) {
         match plugin_events(session) {
             Ok(evs) => {
                 raw.plugin_used = true;
@@ -544,6 +663,11 @@ fn fetch_data(session: &Session, offline: bool) -> Result<RawData, String> {
             }
         }
     }
+    if !raw.plugin_used
+        && let Ok(evs) = activity_events(session)
+    {
+        raw.activity_events = evs;
+    }
 
     // Metadata for local or plugin items Jellyfin didn't list as played (in-progress, or
     // played before the plugin's own filters caught up).
@@ -553,6 +677,7 @@ fn fetch_data(session: &Session, offline: bool) -> Result<RawData, String> {
         if !raw.metas.contains_key(id) && !missing.iter().any(|x| x == id) { missing.push(id.to_string()); }
     };
     for e in &raw.plugin_events { want(&e.item_id, &mut missing); }
+    for e in &raw.activity_events { want(&e.item_id, &mut missing); }
     for r in &raw.local { if r.start >= cutoff { want(&r.item_id, &mut missing); } }
     for chunk in missing.chunks(80) {
         let path = format!(
@@ -664,19 +789,20 @@ struct BingeStat {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Source { Local, Estimate, Mixed, Plugin, PluginLocal }
+enum Source { Plugin, Estimated, Local }
 
 impl Source {
-    fn note(self, raw: &RawData) -> String {
+    fn note(self, raw: &RawData, local_count: usize, session: Option<&Session>) -> String {
+        let server = session.map(|x| x.server_name.as_str()).filter(|n| !n.is_empty()).unwrap_or("your server");
         let mut out = match self {
-            Source::Plugin => "Exact history from the Playback Reporting plugin.".to_string(),
-            Source::PluginLocal => "Exact history from the Playback Reporting plugin, plus offline sessions recorded by Splice.".to_string(),
-            Source::Estimate => "Hours and counts are estimated from your Jellyfin history.".to_string(),
-            Source::Mixed => "Hours are estimated from your Jellyfin history; sessions played in Splice on this device are exact.".to_string(),
-            Source::Local => "Recorded by Splice on this device.".to_string(),
+            Source::Plugin if local_count > 0 => format!("From Playback Reporting on {server}, plus offline Splice sessions"),
+            Source::Plugin => format!("From Playback Reporting on {server}"),
+            Source::Estimated if local_count > 0 => "Estimated from your Jellyfin history, plus sessions recorded in Splice".to_string(),
+            Source::Estimated => "Estimated from your Jellyfin history".to_string(),
+            Source::Local => "Recorded by Splice on this device".to_string(),
         };
-        if raw.offline { out.push_str(" You're offline, so only sessions recorded on this device are shown."); }
-        if let Some(e) = &raw.history_error { out.push_str(&format!(" Couldn't load Jellyfin's history ({e}).")); }
+        if raw.offline { out.push_str(" · offline"); }
+        if let Some(e) = &raw.history_error { out.push_str(&format!(" · Jellyfin history unavailable ({e})")); }
         out
     }
 }
@@ -690,6 +816,7 @@ struct Stats {
     binge: Option<BingeStat>,
     buckets: Vec<Bucket>,
     source: Source,
+    local_count: usize,
 }
 
 fn compute(raw: &RawData, range: Range, now: i64) -> Stats {
@@ -700,17 +827,18 @@ fn compute(raw: &RawData, range: Range, now: i64) -> Stats {
     let mut local_count = 0usize;
 
     if raw.plugin_used {
+        // Playback Reporting records every client's plays with durations: use it for all numbers.
         for e in &raw.plugin_events {
             if !in_range(e.ts) { continue; }
             let meta = resolve_meta(raw, &e.item_id, &e.kind, &e.name, None);
             events.push(Ev { item_id: e.item_id.clone(), ts: e.ts, seconds: e.seconds, meta });
         }
+        // Local sessions only supplement plays the plugin never saw (offline downloads, etc.);
+        // anything the server also recorded is skipped to avoid double counting.
         for r in &raw.local {
             if r.start < start || r.start > end + 60 || r.seconds <= 0.0 { continue; }
-            // Plugin already recorded this session (it reports to the server); only add local
-            // sessions the plugin doesn't know about (offline playback).
             let covered = raw.plugin_events.iter().any(|e| {
-                e.item_id == r.item_id && e.ts >= r.start - 900 && e.ts <= r.end + 900
+                e.item_id == r.item_id && e.ts >= r.start - 600 && e.ts <= r.end + 600
             });
             if covered { continue; }
             let meta = resolve_meta(raw, &r.item_id, &r.kind, &r.title, Some(r));
@@ -719,22 +847,44 @@ fn compute(raw: &RawData, range: Range, now: i64) -> Stats {
         }
     } else {
         let mut local_in_range: Vec<&PlayRecord> = Vec::new();
+        let mut covered_items: HashSet<String> = HashSet::new();
         for r in &raw.local {
             if r.start < start || r.start > end + 60 || r.seconds <= 0.0 { continue; }
             let meta = resolve_meta(raw, &r.item_id, &r.kind, &r.title, Some(r));
             events.push(Ev { item_id: r.item_id.clone(), ts: r.start, seconds: r.seconds, meta });
             local_in_range.push(r);
+            covered_items.insert(r.item_id.clone());
             local_count += 1;
         }
+        let mut server_count = 0usize;
+        // Admin-only activity log: playback start/stop pairs, all clients. Pair duration is
+        // estimated playback time (pauses count) but far better than a flat runtime guess.
+        for e in &raw.activity_events {
+            if !in_range(e.ts) { continue; }
+            let covered = local_in_range.iter().any(|r| {
+                r.item_id == e.item_id && e.ts >= r.start - 600 && e.ts <= r.end + 600
+            });
+            if covered { continue; }
+            let meta = resolve_meta(raw, &e.item_id, &e.kind, &e.name, None);
+            let secs = if e.seconds > 0.0 {
+                e.seconds
+            } else {
+                raw.metas.get(&e.item_id).map(|m| m.runtime).unwrap_or(0.0)
+            };
+            if secs <= 0.0 { continue; }
+            covered_items.insert(e.item_id.clone());
+            events.push(Ev { item_id: e.item_id.clone(), ts: e.ts, seconds: secs, meta });
+            server_count += 1;
+        }
+        approx_count = server_count;
+        // Core UserData fills in items the activity log doesn't cover (older plays, non-admin,
+        // or no stop entry): PlayCount plays attributed to LastPlayedDate at full runtime.
         for m in raw.metas.values() {
-            if m.play_count == 0 { continue; }
+            if m.play_count == 0 || covered_items.contains(&m.id) { continue; }
             let Some(last) = m.last_played else { continue };
             if !in_range(last) { continue; }
-            let local_item_count = local_in_range.iter().filter(|r| r.item_id == m.id).count() as u32;
-            let extra = m.play_count.saturating_sub(local_item_count);
-            if extra == 0 { continue; }
             let meta = EvMeta::from_meta(m);
-            for _ in 0..extra {
+            for _ in 0..m.play_count {
                 events.push(Ev {
                     item_id: m.id.clone(),
                     ts: last,
@@ -872,16 +1022,16 @@ fn compute(raw: &RawData, range: Range, now: i64) -> Stats {
     };
 
     let source = if raw.plugin_used {
-        if local_count > 0 { Source::PluginLocal } else { Source::Plugin }
-    } else if approx_count > 0 && local_count > 0 {
-        Source::Mixed
-    } else if approx_count > 0 {
-        Source::Estimate
-    } else {
+        Source::Plugin
+    } else if raw.offline || (raw.history_error.is_some() && approx_count == 0 && local_count > 0) {
         Source::Local
+    } else if approx_count == 0 && local_count > 0 {
+        Source::Local
+    } else {
+        Source::Estimated
     };
 
-    Stats { watched, episodes, movies, shows, genres, binge, buckets, source }
+    Stats { watched, episodes, movies, shows, genres, binge, buckets, source, local_count }
 }
 
 // ── State and loading ─────────────────────────────────────────────────────────────────
@@ -1145,7 +1295,19 @@ fn error_card(s: &State, ui: &Ui, error: &str) -> El {
 pub fn page(s: &State, ui: &Ui) -> El {
     if !enabled(s) { return el(); }
     let t = &ui.t;
-    let mut body = col().key("stats/page").w_full().gap(18.0).child(range_bar(s, ui));
+    let show_hint = match &s.watch_stats.load {
+        LoadState::Ready(raw) => raw.plugin_missing == Some(true),
+        _ => s.settings.reporting_hint == Some(true),
+    };
+    let mut body = col().key("stats/page").w_full().gap(18.0);
+    if show_hint {
+        body = body.child(card(ui, vec![
+            row().key("stats/reporting-hint").w_full().px(18.0).py(14.0).items_center()
+                .child(col().w_full().grow(1.0).shrink().min_w(0.0)
+                    .child(reporting_hint_widget(ui, ui.k.c.warning.fg))),
+        ]));
+    }
+    body = body.child(range_bar(s, ui));
     match &s.watch_stats.load {
         LoadState::Idle | LoadState::Loading => body = body.child(loading_card(ui)),
         LoadState::Failed(e) => body = body.child(error_card(s, ui, e)),
@@ -1159,7 +1321,7 @@ pub fn page(s: &State, ui: &Ui) -> El {
                 .child(genres_card(ui, &st))
                 .child(binge_card(s, ui, &st));
 
-            let note = st.source.note(raw);
+            let note = st.source.note(raw, st.local_count, s.session.as_ref());
             let clear = text("Clear watch history").key("stats/clear").role("button")
                 .label("Clear watch history").help("Remove sessions Splice recorded on this device")
                 .focusable(true).font(ROW_STRONG).color(ui.danger()).cursor(Cursor::Pointer)
@@ -1243,7 +1405,12 @@ pub fn seed_demo(s: &mut State) {
     }
     demo_record(&mut local, &metas, "m1", (base - 5 * 2800).max(today), 6960.0);
     // Earlier in the month/year for the other ranges.
-    demo_record(&mut local, &metas, "m3", now - 9 * 86400, 9300.0);
+    // One item only in Jellyfin's approximate UserData (no local session): exercises the
+    // estimated-history path in the demo.
+    if let Some(m) = metas.get_mut("m3") {
+        m.last_played = Some(now - 9 * 86400);
+        m.play_count = 1;
+    }
     demo_record(&mut local, &metas, "s4-1-2", now - 11 * 86400, 2700.0);
     demo_record(&mut local, &metas, "m4", now - 20 * 86400, 6300.0);
     demo_record(&mut local, &metas, "s2-1-1", now - 36 * 86400, 2700.0);
@@ -1261,7 +1428,8 @@ pub fn seed_demo(s: &mut State) {
     s.watch_stats.seq = s.watch_stats.seq.wrapping_add(1);
     s.watch_stats.range = Range::Week;
     s.watch_stats.cleared = false;
+    s.settings.reporting_hint = Some(true);
     s.watch_stats.load = LoadState::Ready(Box::new(RawData {
-        metas, plugin_used: false, local, ..Default::default()
+        metas, plugin_used: false, plugin_missing: Some(true), local, ..Default::default()
     }));
 }

@@ -500,7 +500,8 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
         Some(crate::view::titlebar_back(ui, |s: &mut State, tx: &mut Tx| {
             crate::settings::close(s);
             tx.animated();
-            tx.focus_when_shown("titlebar/account", true);
+            let ring = tx.focus_visible();
+            tx.focus_when_shown("titlebar/account", ring);
         }))
     } else if s.detail.is_some() {
         Some(crate::view::titlebar_back(ui, |s: &mut State, _: &mut Tx| crate::close_detail(s)))

@@ -1146,7 +1146,10 @@ pub fn open_from(s: &mut State, it: &Item, from: Option<CardSource>, mut tx: Opt
     load_similar(s, false);
     // Keyboard focus moves with the page: the detail sheet itself takes focus (announcing its
     // title), and Tab then reaches its actions and episodes in order.
-    if let Some(tx) = tx { tx.focus_when_shown(format!("detail/{id}"), true); }
+    if let Some(tx) = tx {
+        let ring = tx.focus_visible();
+        tx.focus_when_shown(format!("detail/{id}"), ring);
+    }
     let fetch = id.clone();
     s.revalidate(key, false, move |ss| api::info(ss, &fetch), move |s, r| {
         if let Ok(i) = &r { s.infos.insert(id.clone(), i.clone()); want_hero(s, i); }
@@ -2321,7 +2324,8 @@ fn on_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
         Some(ScreenBack::Settings) => {
             settings::close(s);
             tx.animated();
-            tx.focus_when_shown("titlebar/account", true);
+            let ring = tx.focus_visible();
+            tx.focus_when_shown("titlebar/account", ring);
             return true;
         }
         // Escape leaves a detail page, as the titlebar's Back does (Settings owns it above, and

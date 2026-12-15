@@ -14,15 +14,16 @@ use crate::State;
 const KEY: &str = "labs";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Lab { SmartDownloads, WatchStats }
+pub enum Lab { SmartDownloads, SkipRecaps, WatchStats }
 
 impl Lab {
-    pub const ALL: [Lab; 2] = [Lab::SmartDownloads, Lab::WatchStats];
+    pub const ALL: [Lab; 3] = [Lab::SmartDownloads, Lab::SkipRecaps, Lab::WatchStats];
 
     /// Stable persisted key.
     pub fn id(self) -> &'static str {
         match self {
             Lab::SmartDownloads => "smart-downloads",
+            Lab::SkipRecaps => "skip-recaps-previews",
             Lab::WatchStats => "watch-stats",
         }
     }
@@ -30,6 +31,7 @@ impl Lab {
     pub fn title(self) -> &'static str {
         match self {
             Lab::SmartDownloads => "Smart downloads",
+            Lab::SkipRecaps => "Skip recaps and previews",
             Lab::WatchStats => "Watch stats",
         }
     }
@@ -37,6 +39,7 @@ impl Lab {
     pub fn description(self) -> &'static str {
         match self {
             Lab::SmartDownloads => "Keep the next few episodes of shows you're watching downloaded and remove watched ones. Includes a travel mode that fills a size you choose.",
+            Lab::SkipRecaps => "Skip “Previously on…” recaps after a three-second countdown and offer a Skip button for end-of-episode previews. Cancel once to stop auto-skipping recaps for that show.",
             Lab::WatchStats => "A quiet page of hours watched, top shows and genres, and your longest binge. Records sessions on this device and estimates the rest from Jellyfin's history.",
         }
     }
@@ -45,7 +48,7 @@ impl Lab {
     #[allow(dead_code)]
     pub fn hint(self) -> Option<&'static str> {
         match self {
-            Lab::SmartDownloads | Lab::WatchStats => None,
+            Lab::SmartDownloads | Lab::SkipRecaps | Lab::WatchStats => None,
         }
     }
 
@@ -55,6 +58,7 @@ impl Lab {
         let has_web = cfg!(target_arch = "wasm32");
         match self {
             Lab::SmartDownloads => native_desktop,
+            Lab::SkipRecaps => !cfg!(target_os = "ios"),
             Lab::WatchStats => native_desktop || has_web,
         }
     }
