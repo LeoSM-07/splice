@@ -14,27 +14,30 @@ use crate::State;
 const KEY: &str = "labs";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Lab { SmartDownloads }
+pub enum Lab { SmartDownloads, WatchStats }
 
 impl Lab {
-    pub const ALL: [Lab; 1] = [Lab::SmartDownloads];
+    pub const ALL: [Lab; 2] = [Lab::SmartDownloads, Lab::WatchStats];
 
     /// Stable persisted key.
     pub fn id(self) -> &'static str {
         match self {
             Lab::SmartDownloads => "smart-downloads",
+            Lab::WatchStats => "watch-stats",
         }
     }
 
     pub fn title(self) -> &'static str {
         match self {
             Lab::SmartDownloads => "Smart downloads",
+            Lab::WatchStats => "Watch stats",
         }
     }
 
     pub fn description(self) -> &'static str {
         match self {
             Lab::SmartDownloads => "Keep the next few episodes of shows you're watching downloaded and remove watched ones. Includes a travel mode that fills a size you choose.",
+            Lab::WatchStats => "A quiet page of hours watched, top shows and genres, and your longest binge. Records sessions on this device and estimates the rest from Jellyfin's history.",
         }
     }
 
@@ -42,15 +45,17 @@ impl Lab {
     #[allow(dead_code)]
     pub fn hint(self) -> Option<&'static str> {
         match self {
-            Lab::SmartDownloads => None,
+            Lab::SmartDownloads | Lab::WatchStats => None,
         }
     }
 
     /// False where a lab can't work (platform); hidden in UI.
     pub fn available(self) -> bool {
         let native_desktop = !cfg!(any(target_arch = "wasm32", target_os = "ios"));
+        let has_web = cfg!(target_arch = "wasm32");
         match self {
             Lab::SmartDownloads => native_desktop,
+            Lab::WatchStats => native_desktop || has_web,
         }
     }
 

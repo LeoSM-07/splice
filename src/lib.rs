@@ -56,6 +56,7 @@ mod trickplay;
 #[cfg_attr(any(target_arch = "wasm32", target_os = "ios"), path = "update_web.rs")]
 mod update;
 mod view;
+mod watch_stats;
 // The iOS edition's native UI (bottom tabs, push navigation, sheets). Desktop and web keep
 // `view.rs`; this module only exists when building for iOS.
 #[cfg(target_os = "ios")]
@@ -393,6 +394,8 @@ pub struct State {
     pub servers: servers::Servers,
     /// The Settings screen's section, search and notices.
     pub settings: settings::Settings,
+    /// Watch stats (Labs): selected range and loaded history for the current profile.
+    pub watch_stats: watch_stats::WatchUi,
     /// The About page's app icon, decoded once after the image cache exists.
     pub app_icon: Option<Image>,
     /// The account popover, when open.
@@ -476,6 +479,7 @@ impl State {
             profiles,
             servers: servers::Servers::default(),
             settings: settings::Settings::default(),
+            watch_stats: watch_stats::WatchUi::default(),
             app_icon: None,
             account: None,
             adding: false,
@@ -858,6 +862,7 @@ pub(crate) fn clear(s: &mut State) {
     s.settings.saved_open = false;
     s.settings.confirm_forget_all = false;
     s.settings.saved_names_loading = false;
+    s.watch_stats.reset();
     s.servers.menu = None;
     s.servers.add_open = false;
     s.servers.confirm_remove = None;
@@ -1535,7 +1540,7 @@ fn poll(s: &mut State, _: f64, tx: &mut rune::Tx) -> bool {
     true
 }
 
-pub enum Pick { Tab(Tab), Item(Item), Refresh, ClearCache, PlaybackInfo, Developer, SignOut, Profile(String), CheckUpdates, WhatsNew, Settings }
+pub enum Pick { Tab(Tab), Item(Item), Refresh, ClearCache, PlaybackInfo, Developer, SignOut, Profile(String), CheckUpdates, WhatsNew, Settings, WatchStats }
 
 /// One row of the palette.
 pub struct Row { pub key: String, pub group: &'static str, pub label: String, pub info: String, pub image: Option<(String, String)>, pub hash: Option<String>, pub pick: Pick, pub enabled: bool, pub score: i32 }
@@ -2066,6 +2071,9 @@ pub fn palette_results(s: &State) -> Vec<Row> {
         ("Settings…", Pick::Settings),
         ("Developer Tools", Pick::Developer),
     ]);
+    if crate::labs::enabled(s, crate::labs::Lab::WatchStats) {
+        commands.push(("Watch stats", Pick::WatchStats));
+    }
     // Dev builds have no updater at all, so they do not even offer the row.
     if !edition::DEV {
         commands.push(("Check for Updates…", Pick::CheckUpdates));
@@ -2097,6 +2105,7 @@ pub fn palette_results(s: &State) -> Vec<Row> {
             Pick::CheckUpdates => "No update feed".to_owned(),
             Pick::WhatsNew => "Release notes".to_owned(),
             Pick::Settings => "Accounts".to_owned(),
+            Pick::WatchStats => "Watch history".to_owned(),
             Pick::Developer => "Refresh, clear cache, playback info".to_owned(),
             Pick::Refresh | Pick::ClearCache | Pick::PlaybackInfo => "Developer Tools".to_owned(),
             _ => "Command".to_owned(),
@@ -2211,6 +2220,7 @@ fn choose(s: &mut State, pick: Pick, tx: &mut rune::Tx) {
         Pick::Profile(id) => profiles::switch(s, &id, Some(tx)),
         Pick::WhatsNew => changelog::open(s),
         Pick::Settings => settings::open_on(s, settings::Section::Accounts, Some(tx)),
+        Pick::WatchStats => settings::open_on(s, settings::Section::WatchStats, Some(tx)),
         Pick::Developer | Pick::CheckUpdates => {}
     }
     let _ = tx;
@@ -2654,6 +2664,11 @@ fn run_desktop() {
             ("settings-labs", |s| {
                 scene_session(s);
                 settings::open_at(s, settings::Section::Labs);
+            }),
+            ("watch-stats", |s| {
+                scene_session(s);
+                settings::open_at(s, settings::Section::WatchStats);
+                crate::watch_stats::seed_demo(s);
             }),
             ("settings-profile", |s| {
                 scene_session(s);
