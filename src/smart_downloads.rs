@@ -17,7 +17,7 @@ use crate::api::{self, Episode, Info, Item};
 use crate::downloads::{self as dl, Entry, Status};
 use crate::labs::{self, Lab};
 use crate::popover;
-use crate::view::{BODY, BUTTON, SMALL, Ui};
+use crate::view::{BODY, SMALL, Ui};
 use crate::State;
 use rune::tok::TextStyle;
 use rune::{Align, Color, Cursor, El, ScrollSpec, Side, Tx, col, el, icon, row, text};
@@ -876,24 +876,27 @@ pub fn overlay(s: &State, ui: &Ui, layer: &mut Vec<El>) {
     layer.push(placed);
 }
 
+/// The detail page's Auto-download button: narrower than Download Season (200) so the pair reads
+/// as a clear toggle beside the action, with the same height, padding, radius and type.
+const AUTO_BUTTON_W: f32 = 190.0;
+
 /// The Smart Downloads opt-in control on a show's detail page.
 pub fn detail_button(s: &State, ui: &Ui, info: &Info) -> El {
     let on = show_on(s, &info.id);
-    let label = if on { format!("Smart · Next {}", s.smart.settings.keep_count()) } else { "Smart Downloads".to_string() };
+    let label = if on { "Auto-downloading" } else { "Auto-download" };
     let help = if on {
-        "Smart Downloads is on for this show: watched episodes are removed and the next unwatched one downloaded"
+        "Auto-downloading: keeping the next episodes of this show downloaded automatically"
     } else {
-        "Keep the next unwatched episodes downloaded and remove them after you watch them"
+        "Keep the next episodes of this show downloaded automatically"
     };
     let (id, title) = (info.id.clone(), info.title.clone());
-    let t = &ui.t;
-    el().key("detail/smart").role("button").label(label.clone()).help(help).focusable(true)
-        .h(32.0).px(14.0).gap(7.0).items_center().center().radius(8.0)
-        .fill(if on { t.control_track } else { t.control_off })
-        .hover_fill(if on { t.hover } else { t.control_track }).cursor(Cursor::Pointer)
-        .child(icon(if on { &crate::icons::CHECK } else { &crate::icons::DOWNLOAD }, 13.0).color(if on { ui.accent() } else { t.text_secondary }).a11y_hidden())
-        .child(text(label).font(BUTTON).color(if on { t.text } else { t.text_secondary }))
-        .on_press(move |s: &mut State| toggle_show(s, &id, &title))
+    // Same component as Download Season (`view::button_icon_tinted`), a touch narrower so the
+    // pair never shifts or outgrows its neighbour between the two states.
+    crate::view::button_icon_tinted(ui, "detail/smart",
+        Some(if on { &crate::icons::CHECK } else { &crate::icons::REFRESH }),
+        label, false, on.then(|| ui.accent()))
+        .w(AUTO_BUTTON_W).h(32.0).px(14.0).help(help).checked(on)
+        .on_press(move |s: &mut State, tx: &mut Tx| { toggle_show(s, &id, &title); tx.animated(); })
 }
 
 fn choice_pill(ui: &Ui, key: String, label: &str, selected: bool, press: impl Fn(&mut State) + 'static) -> El {
