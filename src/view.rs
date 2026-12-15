@@ -167,6 +167,7 @@ fn kit(dark: bool, t: &Theme) -> Kit {
 }
 
 /// The theme plus what the view needs from the window.
+#[derive(Clone)]
 pub(crate) struct Ui { pub t: Theme, pub k: Kit, pub dark: bool, pub w: f32, pub h: f32, pub reduced: bool }
 
 impl Ui {
@@ -1047,18 +1048,42 @@ fn grid(s: &State, ui: &Ui, lib: &crate::api::Library, g: &Grid) -> El {
     // FLIP-style reflow: every card is keyed by its item id, so Rune matches the same item in
     // the new grid and glides only it to its own new position; remaining cards fade/scale in,
     // removed ones fade/scale out from where they stood, and nothing morphs between items.
+    // The grid is virtualized to the visible rows (plus Rune's overscan): a library page holds
+    // up to hundreds of titles, and animating/filtering only the mounted cards keeps the
+    // per-frame paint proportional to what is on screen instead of everything loaded.
     let motion = crate::filters::grid_move_motion(ui);
     let presence = crate::filters::poster_motion(ui);
-    let posters = g.items.iter().fold(
-        row().key(format!("grid/posters/{}", lib.id)).w_full().gap(GAP).flex_wrap()
-            .child_exit(presence),
-        |r, it| {
-            let card = poster(s, ui, &lib.id, it, card_w, Some(&page))
-                .motion(motion)
-                .transition(presence);
-            r.child(card)
-        },
-    );
+    // One line of body title and one of small subtitle between the gaps: the default Rune
+    // line height is 1.25× the font size (17.5 + 15.625 pt here), matching Taffy's card height.
+    let text_h = BODY.line_px() + SMALL.line_px();
+    let card_h = card_w * 1.5 + 12.0 + text_h;
+    let grid_id = lib.id.clone();
+    let build_id = lib.id.clone();
+    let build_page = page.clone();
+    let build_ui = ui.clone();
+    let count = g.items.len();
+    let posters = col().key(format!("grid/posters/{}", lib.id)).w_full().gap(GAP)
+        .child_exit(presence)
+        .virtual_grid_cols(cols as usize)
+        .virtual_grid(
+            count,
+            (card_w, card_h),
+            move |s: &State, i| match s.grids.get(&grid_id) {
+                Some(Load::Ready(g)) => g.items.get(i)
+                    .map(|it| std::borrow::Cow::Owned(format!("poster/{}", it.id)))
+                    .unwrap_or(std::borrow::Cow::Borrowed("")),
+                _ => std::borrow::Cow::Borrowed(""),
+            },
+            move |s: &State, i| {
+                let Some(it) = s.grids.get(&build_id).and_then(|g| match g {
+                    Load::Ready(g) => g.items.get(i),
+                    _ => None,
+                }) else { return el() };
+                poster(s, &build_ui, &build_id, it, card_w, Some(&build_page))
+                    .motion(motion)
+                    .transition(presence)
+            },
+        );
     let active = s.filters.for_lib(&lib.id).is_active();
     let mut c = col().key(format!("grid/results/{}", lib.id)).w_full().gap(20.0);
     // Keep the grid row mounted when a filter leaves nothing, so departing cards play their
