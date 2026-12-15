@@ -1,4 +1,4 @@
-//! Sleep timer (a Labs feature): a per-playback countdown that fades the volume down, pauses
+//! Sleep timer: a per-playback countdown that fades the volume down, pauses
 //! playback and restores the volume. The state lives on `Playing`, so it carries across
 //! autoplayed episodes and server restarts within the same player session, and resets when the
 //! player closes. Nothing is persisted: the next session starts Off.
