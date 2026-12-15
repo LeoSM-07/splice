@@ -111,7 +111,7 @@ pub fn parse_chapters(v: &Value) -> Vec<Chapter> {
 
 /// Shown when the server has no trickplay data for an item (or no library has extraction on),
 /// so the person knows to turn it on in Jellyfin rather than blame the lab.
-pub const NO_TRICKPLAY_HINT: &str = "Jellyfin isn't generating trickplay images. In Dashboard → Libraries, enable \u{201c}Trickplay image extraction\u{201d}, then run \u{201c}Generate Trickplay Images\u{201d} in Dashboard → Scheduled Tasks.";
+pub const NO_TRICKPLAY_HINT: &str = "Trickplay isn't enabled on your Jellyfin server. Turn on trickplay image extraction for a library, then run Generate Trickplay Images in Scheduled Tasks.";
 
 /// Whether at least one library has trickplay extraction on, from `/Library/VirtualFolders`.
 /// `None` when the user can't read library options (non-admin, offline) or no libraries exist.
@@ -122,14 +122,22 @@ pub fn parse_library_trickplay(v: &Value) -> Option<bool> {
 }
 
 /// Asks the server (when the signed-in user is an admin) whether any library extracts
-/// trickplay, and updates the Settings hint: `Some(true)` means none do.
+/// trickplay, and updates the Settings hint: `Some(true)` means none do. Cached per server.
 pub fn refresh_server_hint(s: &mut crate::State) {
     s.settings.trickplay_hint = None;
     let Some(session) = s.session.clone() else { return };
+    let key = crate::settings::hint_key(&session);
+    if let Some(c) = s.settings.hints.get(&key) && c.trickplay_checked {
+        s.settings.trickplay_hint = c.trickplay_missing;
+        return;
+    }
     let Some(h) = s.handle.clone() else {
-        if let Ok(v) = crate::api::get(&session, "/Library/VirtualFolders") {
-            s.settings.trickplay_hint = parse_library_trickplay(&v).map(|on| !on);
-        }
+        let missing = crate::api::get(&session, "/Library/VirtualFolders").ok()
+            .and_then(|v| parse_library_trickplay(&v)).map(|on| !on);
+        let entry = s.settings.hints.entry(key).or_default();
+        entry.trickplay_checked = true;
+        entry.trickplay_missing = missing;
+        s.settings.trickplay_hint = missing;
         return;
     };
     let generation = s.generation;
@@ -138,6 +146,9 @@ pub fn refresh_server_hint(s: &mut crate::State) {
             .and_then(|v| parse_library_trickplay(&v)).map(|on| !on);
         let _ = h.update(move |s, tx| {
             if s.generation == generation {
+                let entry = s.settings.hints.entry(key).or_default();
+                entry.trickplay_checked = true;
+                entry.trickplay_missing = missing;
                 tx.instant();
                 s.settings.trickplay_hint = missing;
             }
