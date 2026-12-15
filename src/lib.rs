@@ -75,9 +75,7 @@ mod ios;
 use api::{Episode, Info, Item, Library, Season, Session};
 use rune::{App, AppHandle, AppSpec, ColorScheme, Image, ImageCache, TextEdit, Waker};
 use rune::time::Instant;
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -221,13 +219,11 @@ pub struct Search {
     pub hits: Option<Result<Vec<Item>, String>>,
     pub hits_term: String,
     pub waiting: bool,
-    /// Bumps whenever `hits`/`hits_term` change, so cached result rows invalidate.
-    revision: u64,
 }
 
 impl Search {
     fn new() -> Self {
-        Search { query: TextEdit::new(""), hits: None, hits_term: String::new(), waiting: false, revision: 0 }
+        Search { query: TextEdit::new(""), hits: None, hits_term: String::new(), waiting: false }
     }
 
     pub fn term(&self) -> String { self.query.text.trim().to_string() }
@@ -237,8 +233,8 @@ impl Search {
     pub fn changed(&mut self, session: Option<Session>, latest: &mut rune::Latest<(String, Result<Vec<Item>, String>)>) {
         let term = self.term();
         if term.chars().count() < MIN_QUERY {
-            if self.hits.take().is_some() || !self.hits_term.is_empty() { self.revision = self.revision.wrapping_add(1); }
             self.waiting = false;
+            self.hits = None;
             self.hits_term.clear();
             latest.cancel();
             return;
@@ -256,7 +252,6 @@ impl Search {
         self.hits = Some(result);
         self.hits_term = term;
         self.waiting = false;
-        self.revision = self.revision.wrapping_add(1);
         items
     }
 
@@ -277,7 +272,6 @@ pub struct Palette {
     /// The highlighted row.
     pub sel: usize,
     pub page: PalettePage,
-    results: RefCell<Option<CachedRows>>,
 }
 
 /// The titlebar search's popover: where it sits open, and its highlighted result.
@@ -286,12 +280,6 @@ pub struct NavSearch {
     pub search: Search,
     pub sel: usize,
     pub open: bool,
-    results: RefCell<Option<CachedRows>>,
-}
-
-struct CachedRows {
-    key: u64,
-    rows: Rc<Vec<Row>>,
 }
 
 impl Default for Search {
@@ -364,8 +352,6 @@ pub struct State {
     pub index: Vec<Item>,
     /// The palette's server search: debounced, latest wins.
     search: rune::Latest<(String, Result<Vec<Item>, String>)>,
-    /// Bumps when local searchable items (index, grids, Home, their marks) change.
-    search_data_rev: u64,
     /// The card menu's Delete from server, waiting for its confirmation.
     pub confirm_delete: Option<card_menu::Target>,
     /// The one open in-app overlay menu (cards, downloads, player), a themed popover.
@@ -443,11 +429,6 @@ pub struct State {
 }
 
 impl State {
-    /// Marks local palette/nav search inputs as changed.
-    pub(crate) fn touch_search_data(&mut self) {
-        self.search_data_rev = self.search_data_rev.wrapping_add(1);
-    }
-
     /// Whether the player screen is covering the app right now. While Labs Picture in Picture
     /// is showing the library stays usable even though `playing` is still alive.
     pub fn player_visible(&self) -> bool {
@@ -489,7 +470,6 @@ impl State {
             nav_search: NavSearch::default(),
             index: Vec::new(),
             search: rune::Latest::default().debounce(Duration::from_millis(200)),
-            search_data_rev: 0,
             confirm_delete: None,
             menu: None,
             subsearch: subtitle_search::Panel::default(),
@@ -544,7 +524,6 @@ impl State {
                 // The first frame shows the last Home this user saw.
                 if let Some(rows) = s.store.as_ref().and_then(|st| st.read::<Rows>("home")) {
                     s.home = Some(Load::Ready(rows));
-                    s.touch_search_data();
                 }
             } else if any {
                 // Several profiles and none chosen: "Who's watching?".
@@ -878,7 +857,6 @@ pub(crate) fn clear(s: &mut State) {
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
     downloads::close(s);
     s.index.clear();
-    s.touch_search_data();
     s.generation += 1;
     s.store = None;
     s.home = None;
@@ -965,7 +943,7 @@ pub fn refresh_home(s: &mut State) {
 fn load_home(s: &mut State, force: bool) {
     if s.offline { return; }
     if !matches!(s.home, Some(Load::Ready(_))) {
-        s.home = Some(match s.cached::<Rows>("home") { Some(rows) => { s.touch_search_data(); Load::Ready(rows) }, None => Load::Loading });
+        s.home = Some(match s.cached::<Rows>("home") { Some(rows) => Load::Ready(rows), None => Load::Loading });
     }
     if let Some(Load::Ready(rows)) = &s.home {
         let all: Vec<Item> = rows.iter().flat_map(|r| r.1.iter().cloned()).collect();
@@ -987,9 +965,9 @@ fn load_home(s: &mut State, force: bool) {
                 let all: Vec<Item> = rows.iter().flat_map(|r| r.1.iter().cloned()).collect();
                 s.want_images(&all);
                 // Swap in only what changed, so an unchanged Home doesn't redraw.
-                if !matches!(&s.home, Some(Load::Ready(old)) if *old == rows) { s.home = Some(Load::Ready(rows)); s.touch_search_data(); }
+                if !matches!(&s.home, Some(Load::Ready(old)) if *old == rows) { s.home = Some(Load::Ready(rows)); }
             }
-            Err(e) => if !matches!(s.home, Some(Load::Ready(_))) { s.home = Some(Load::Failed(e)); s.touch_search_data(); },
+            Err(e) => if !matches!(s.home, Some(Load::Ready(_))) { s.home = Some(Load::Failed(e)) },
         }
         if std::mem::take(&mut s.home_again) { refresh_home(s); }
     });
@@ -1050,7 +1028,6 @@ pub fn clear_caches(s: &mut State) {
     s.reset_images();
     s.fresh.clear();
     s.index.clear();
-    s.touch_search_data();
     s.infos.clear();
     s.seasons.clear();
     s.episodes.clear();
@@ -1410,8 +1387,8 @@ pub fn close_detail(s: &mut State) {
 /// The library index the palette searches locally: from disk at once, refreshed in the background.
 fn load_index(s: &mut State) {
     if s.offline { return; }
-    if s.index.is_empty() && let Some(ix) = s.cached::<Vec<Item>>("index") { s.index = ix; s.touch_search_data(); }
-    s.revalidate("index".into(), false, api::index, |s, r| if let Ok(ix) = r { s.index = ix; s.touch_search_data(); });
+    if s.index.is_empty() && let Some(ix) = s.cached::<Vec<Item>>("index") { s.index = ix; }
+    s.revalidate("index".into(), false, api::index, |s, r| if let Ok(ix) = r { s.index = ix; });
 }
 
 // ── Search: the ⌘K palette and the titlebar field ────────────────────────────────────
@@ -1424,7 +1401,7 @@ pub fn toggle_palette(s: &mut State, tx: &mut rune::Tx) {
         // Only one search is open at a time; the titlebar field keeps its query for later.
         s.nav_search.open = false;
         s.nav_search.search.cancel(&mut s.search);
-        s.palette = Some(Palette { search: Search::new(), sel: 0, page: PalettePage::Root, results: RefCell::new(None) });
+        s.palette = Some(Palette { search: Search::new(), sel: 0, page: PalettePage::Root });
         tx.focus_when_shown("palette/input", false);
     } else {
         if let Some(p) = s.palette.as_mut() { p.search.cancel(&mut s.search); }
@@ -1593,11 +1570,9 @@ fn poll(s: &mut State, _: f64, tx: &mut rune::Tx) -> bool {
     true
 }
 
-#[derive(Clone)]
 pub enum Pick { Tab(Tab), Item(Item), Refresh, ClearCache, PlaybackInfo, Developer, SignOut, Profile(String), CheckUpdates, WhatsNew, Settings, WatchStats, PictureInPicture }
 
 /// One row of the palette.
-#[derive(Clone)]
 pub struct Row { pub key: String, pub group: &'static str, pub label: String, pub info: String, pub image: Option<(String, String)>, pub hash: Option<String>, pub pick: Pick, pub enabled: bool, pub score: i32 }
 
 /// Fold one character to its plain lowercase form, so matching ignores case and the accents
@@ -1635,49 +1610,23 @@ fn fold(c: char) -> char {
 /// dropped; "&" reads as "and", apostrophes join ("What's" → "whats"), everything else splits
 /// words. Spaces are single and trimmed, so word boundaries can be trusted.
 fn normalize(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut pending_space = false;
-    let push = |out: &mut String, pending: &mut bool, c: char| {
-        if *pending && !out.is_empty() { out.push(' '); }
-        *pending = false;
-        out.push(c);
-    };
+    let mut out = String::new();
     for raw in s.chars().flat_map(char::to_lowercase) {
         if matches!(raw, '\'' | '’' | '‘' | '`' | 'ʼ') { continue; }
         if matches!(raw as u32, 0x0300..=0x036F) { continue; }
         if raw == '&' {
-            pending_space = true;
-            for c in "and".chars() { push(&mut out, &mut pending_space, c); }
-            pending_space = true;
+            out.push_str(" and ");
             continue;
         }
         let expanded = match raw { 'æ' => "ae", 'œ' => "oe", 'ß' => "ss", 'ĳ' => "ij", _ => "" };
         if !expanded.is_empty() {
-            for c in expanded.chars() { push(&mut out, &mut pending_space, c); }
+            out.push_str(expanded);
             continue;
         }
         let c = fold(raw);
-        if c.is_alphanumeric() { push(&mut out, &mut pending_space, c); } else { pending_space = true; }
+        if c.is_alphanumeric() { out.push(c); } else { out.push(' '); }
     }
-    out
-}
-
-thread_local! {
-    static NORM_CACHE: RefCell<HashMap<String, Rc<str>>> = RefCell::new(HashMap::new());
-}
-
-/// Normalized title text, cached by raw title: the same library titles are compared against
-/// every query prefix the reader types, and normalizing them again per keystroke was pure
-/// repeated work and allocation.
-fn normalize_cached(s: &str) -> Rc<str> {
-    NORM_CACHE.with(|c| {
-        let mut m = c.borrow_mut();
-        if let Some(v) = m.get(s) { return v.clone(); }
-        if m.len() > 16_384 { m.clear(); }
-        let v: Rc<str> = Rc::from(normalize(s));
-        m.insert(s.to_string(), v.clone());
-        v
-    })
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// The title without a leading article ("the bear" → Some("bear")), when something follows it.
@@ -1713,7 +1662,7 @@ fn prefix_score(t: &str, q: &str, offset: i32) -> Option<i32> {
 /// the best bonus over every assignment: exact words, order, adjacency and a match from word one.
 fn token_prefix_bonus(q_tokens: &[&str], t_tokens: &[&str]) -> Option<i32> {
     if q_tokens.is_empty() || q_tokens.len() > t_tokens.len() { return None; }
-    fn dfs(qi: usize, q_tokens: &[&str], t_tokens: &[&str], used: &mut [bool], picks: &mut [usize]) -> Option<i32> {
+    fn dfs(qi: usize, q_tokens: &[&str], t_tokens: &[&str], used: &mut [bool], picks: &mut Vec<usize>) -> Option<i32> {
         if qi == q_tokens.len() {
             let exact = picks.iter().enumerate().filter(|&(i, at)| t_tokens[*at] == q_tokens[i]).count() as i32;
             let increasing = picks.windows(2).all(|w| w[0] < w[1]);
@@ -1729,23 +1678,18 @@ fn token_prefix_bonus(q_tokens: &[&str], t_tokens: &[&str]) -> Option<i32> {
         for (i, word) in t_tokens.iter().enumerate() {
             if used[i] || !word.starts_with(tok) { continue; }
             used[i] = true;
-            picks[qi] = i;
+            picks.push(i);
             if let Some(b) = dfs(qi + 1, q_tokens, t_tokens, used, picks) {
                 best = Some(best.map_or(b, |cur: i32| cur.max(b)));
             }
+            picks.pop();
             used[i] = false;
         }
         best
     }
-    if t_tokens.len() <= 16 {
-        let mut used = [false; 16];
-        let mut picks = [0usize; 16];
-        dfs(0, q_tokens, t_tokens, &mut used[..t_tokens.len()], &mut picks[..q_tokens.len()])
-    } else {
-        let mut used = vec![false; t_tokens.len()];
-        let mut picks = vec![0usize; q_tokens.len()];
-        dfs(0, q_tokens, t_tokens, &mut used, &mut picks)
-    }
+    let mut used = vec![false; t_tokens.len()];
+    let mut picks = Vec::with_capacity(q_tokens.len());
+    dfs(0, q_tokens, t_tokens, &mut used, &mut picks)
 }
 
 fn token_match_score(q_tokens: &[&str], t_tokens: &[&str]) -> Option<i32> {
@@ -1766,57 +1710,11 @@ fn substring_score(t: &str, q: &str) -> Option<i32> {
 
 /// Restricted (optimal string alignment) Damerau-Levenshtein distance: a substitution, insertion,
 /// deletion or adjacent transposition each cost one edit. `None` once it exceeds `max`.
-/// Titles are short: keep the three DP rows on the stack for the common length so a query that
-/// enters the typo tier does not heap-allocate per title per keystroke.
 fn edit_distance(a: &[char], b: &[char], max: usize) -> Option<usize> {
     let (la, lb) = (a.len(), b.len());
     if la.abs_diff(lb) > max { return None; }
     if la == 0 { return (lb <= max).then_some(lb); }
     if lb == 0 { return (la <= max).then_some(la); }
-    if max <= 4 {
-        // Only cells within `max` of the diagonal can end within the budget, so a banded DP
-        // over at most 2*max+1 columns finds the distance (or proves it over budget) with
-        // stack arrays and no per-call clearing of title-length rows.
-        const INF: usize = usize::MAX / 4;
-        let mut prev = [INF; 9];
-        let mut cur = [INF; 9];
-        let mut prev2 = [INF; 9];
-        let w = 2 * max + 1;
-        let (mut prev_lo, mut prev_hi) = (0usize, 0usize);
-        for j in 0..=lb.min(max) { prev[j] = j; prev_hi = j; }
-        prev2 = prev;
-        let mut prev2_lo = 0usize;
-        let mut prev2_hi = prev_hi;
-        for i in 1..=la {
-            let lo = i.saturating_sub(max);
-            let hi = (i + max).min(lb);
-            for v in cur[..w].iter_mut() { *v = INF; }
-            for j in lo..=hi {
-                if j == 0 { cur[0] = i; continue; }
-                let cost = usize::from(a[i - 1] != b[j - 1]);
-                let del = if j >= prev_lo && j <= prev_hi { prev[j - prev_lo] + 1 } else { INF };
-                let ins = if j > lo { cur[j - 1 - lo] + 1 } else if j == 0 { i } else { INF };
-                let sub = if j > 0 && j - 1 >= prev_lo && j - 1 <= prev_hi { prev[j - 1 - prev_lo] + cost } else if j == 0 { i } else { INF };
-                let mut v = del.min(ins).min(sub);
-                if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1]
-                    && j - 2 >= prev2_lo && j - 2 <= prev2_hi
-                {
-                    v = v.min(prev2[j - 2 - prev2_lo] + 1);
-                }
-                cur[j - lo] = v;
-            }
-            // shift prev2 <- prev, prev <- cur
-            prev2 = prev;
-            prev2_lo = prev_lo;
-            prev2_hi = prev_hi;
-            prev = cur;
-            prev_lo = lo;
-            prev_hi = hi;
-        }
-        if lb < prev_lo || lb > prev_hi { return None; }
-        let d = prev[lb - prev_lo];
-        return (d <= max).then_some(d);
-    }
     let mut prev2 = vec![0usize; lb + 1];
     let mut prev: Vec<usize> = (0..=lb).collect();
     let mut cur = vec![0usize; lb + 1];
@@ -1836,27 +1734,16 @@ fn edit_distance(a: &[char], b: &[char], max: usize) -> Option<usize> {
     let d = prev[lb];
     (d <= max).then_some(d)
 }
-/// [`edit_distance`] against a `&str`, without collecting the title into a `Vec<char>` unless it
-/// is long; the length-difference check rejects most titles before any conversion.
-fn edit_distance_str(a: &[char], b: &str, max: usize) -> Option<usize> {
-    let lb = b.chars().count();
-    if a.len().abs_diff(lb) > max { return None; }
-    if lb < 96 {
-        let mut buf = ['\0'; 96];
-        for (i, c) in b.chars().enumerate() { buf[i] = c; }
-        return edit_distance(a, &buf[..lb], max);
-    }
-    let chars: Vec<char> = b.chars().collect();
-    edit_distance(a, &chars, max)
-}
 
 /// Every query token is within the typo budget of a distinct title word (some may only need a
 /// word prefix); total cost is the sum of edits, so a two-word phrase gets one slip overall.
-fn token_typo_score(q_tokens: &[&str], q_chars: &[Vec<char>], t_tokens: &[&str], budget: usize) -> Option<i32> {
+fn token_typo_score(q_tokens: &[&str], t_tokens: &[&str], budget: usize) -> Option<i32> {
     if q_tokens.is_empty() || q_tokens.len() > t_tokens.len() { return None; }
+    let q_chars: Vec<Vec<char>> = q_tokens.iter().map(|s| s.chars().collect()).collect();
+    let t_chars: Vec<Vec<char>> = t_tokens.iter().map(|s| s.chars().collect()).collect();
     #[allow(clippy::too_many_arguments)]
-    fn dfs(qi: usize, q_tokens: &[&str], t_tokens: &[&str], q_chars: &[Vec<char>],
-           budget: usize, used: &mut [bool], picks: &mut [usize], cost: usize) -> Option<(usize, i32)> {
+    fn dfs(qi: usize, q_tokens: &[&str], t_tokens: &[&str], q_chars: &[Vec<char>], t_chars: &[Vec<char>],
+           budget: usize, used: &mut [bool], picks: &mut Vec<usize>, cost: usize) -> Option<(usize, i32)> {
         if qi == q_tokens.len() {
             let exact = picks.iter().enumerate().filter(|&(i, at)| t_tokens[*at] == q_tokens[i]).count() as i32;
             let increasing = picks.windows(2).all(|w| w[0] < w[1]);
@@ -1873,64 +1760,53 @@ fn token_typo_score(q_tokens: &[&str], q_chars: &[Vec<char>], t_tokens: &[&str],
             let extra = if word.starts_with(q_tokens[qi]) {
                 0
             } else {
-                match edit_distance_str(&q_chars[qi], word, budget.saturating_sub(cost)) {
+                match edit_distance(&q_chars[qi], &t_chars[i], budget.saturating_sub(cost)) {
                     Some(d) => d,
                     None => continue,
                 }
             };
             if cost + extra > budget { continue; }
             used[i] = true;
-            picks[qi] = i;
-            if let Some((c, b)) = dfs(qi + 1, q_tokens, t_tokens, q_chars, budget, used, picks, cost + extra) {
+            picks.push(i);
+            if let Some((c, b)) = dfs(qi + 1, q_tokens, t_tokens, q_chars, t_chars, budget, used, picks, cost + extra) {
                 let better = best.is_none_or(|(bc, bb)| c < bc || (c == bc && b > bb));
                 if better { best = Some((c, b)); }
             }
+            picks.pop();
             used[i] = false;
         }
         best
     }
-    let (cost, bonus) = if t_tokens.len() <= 16 {
-        let mut used = [false; 16];
-        let mut picks = [0usize; 16];
-        dfs(0, q_tokens, t_tokens, q_chars, budget, &mut used[..t_tokens.len()], &mut picks[..q_tokens.len()], 0)?
-    } else {
-        let mut used = vec![false; t_tokens.len()];
-        let mut picks = vec![0usize; q_tokens.len()];
-        dfs(0, q_tokens, t_tokens, q_chars, budget, &mut used, &mut picks, 0)?
-    };
+    let mut used = vec![false; t_tokens.len()];
+    let mut picks = Vec::with_capacity(q_tokens.len());
+    let (cost, bonus) = dfs(0, q_tokens, t_tokens, &q_chars, &t_chars, budget, &mut used, &mut picks, 0)?;
     let extra = (t_tokens.len() - q_tokens.len()).min(20) as i32;
     Some(TIER_TYPO - cost.saturating_sub(1) as i32 * 500 + bonus.min(60) - extra * 2)
 }
 
 /// Last-resort subsequence match: every query character in order with gaps allowed, strongly
 /// penalized and capped below the typo tier. Word starts and runs soften the penalty a little.
-fn subsequence_score(t: &str, need: &[char]) -> Option<i32> {
+fn subsequence_score(t: &str, q: &str) -> Option<i32> {
+    let need: Vec<char> = q.chars().filter(|c| !c.is_whitespace()).collect();
     if need.is_empty() { return None; }
-    let (mut prev, mut score) = (None::<usize>, 900i32);
-    let mut hay = t.chars().enumerate();
-    let mut cur = hay.next();
-    let mut prev_char = None;
-    for &want in need {
-        loop {
-            let (i, ch) = cur?;
-            cur = hay.next();
-            if ch == want {
-                let boundary = i == 0 || prev_char == Some(' ');
-                if i == 0 { score += 100; } else if boundary { score += 25; }
-                match prev {
-                    Some(p) if p + 1 == i => score += 30,
-                    Some(p) => score -= ((i - p - 1).min(10) as i32) * 8,
-                    None if i > 0 => score -= (i.min(10) as i32) * 6,
-                    None => {}
-                }
-                prev = Some(i);
-                prev_char = Some(ch);
-                break;
-            }
-            prev_char = Some(ch);
+    let hay: Vec<char> = t.chars().collect();
+    let (mut at, mut prev, mut score) = (0usize, None::<usize>, 900i32);
+    for &want in &need {
+        let mut i = at;
+        while i < hay.len() && hay[i] != want { i += 1; }
+        if i == hay.len() { return None; }
+        at = i + 1;
+        let boundary = i == 0 || hay[i - 1] == ' ';
+        if i == 0 { score += 100; } else if boundary { score += 25; }
+        match prev {
+            Some(p) if p + 1 == i => score += 30,
+            Some(p) => score -= ((i - p - 1).min(10) as i32) * 8,
+            None if i > 0 => score -= (i.min(10) as i32) * 6,
+            None => {}
         }
+        prev = Some(i);
     }
-    let hay_len = t.chars().filter(|c| !c.is_whitespace()).count().max(1);
+    let hay_len = hay.iter().filter(|c| !c.is_whitespace()).count().max(1);
     score -= (hay_len.saturating_sub(need.len()).min(60) / 2) as i32;
     Some(score.clamp(500, TIER_SUBSEQ_CAP))
 }
@@ -1940,96 +1816,50 @@ fn subsequence_score(t: &str, need: &[char]) -> Option<i32> {
 /// the title without "The") > every query word matching a title word prefix in any order >
 /// substring > bounded typo repair > scattered subsequence. Palette commands, profile names and
 /// every movie/show title use this same scorer, so cross-type ordering is one scale.
-/// A query prepared once for scoring many titles: the normalized text, its words and
-/// characters, and the typo budget. Re-normalizing and re-splitting the same query for every
-/// item in a 1,600-title library was most of the cost of a palette keystroke.
-struct PreparedQuery {
-    norm: String,
-    empty_raw: bool,
-    tokens: Vec<(usize, usize)>,
-    tokens_chars: Vec<Vec<char>>,
-    chars: Vec<char>,
-    need: Vec<char>,
-    budget: usize,
-}
-
-impl PreparedQuery {
-    fn new(raw: &str) -> Self {
-        let empty_raw = raw.trim().is_empty();
-        let norm = if empty_raw { String::new() } else { normalize(raw) };
-        let mut tokens = Vec::new();
-        let mut start = 0usize;
-        for (i, b) in norm.bytes().enumerate() {
-            if b == b' ' {
-                if i > start { tokens.push((start, i)); }
-                start = i + 1;
-            }
-        }
-        if norm.len() > start { tokens.push((start, norm.len())); }
-        let tokens_chars: Vec<Vec<char>> = tokens.iter().map(|&(a, b)| norm[a..b].chars().collect()).collect();
-        let chars: Vec<char> = norm.chars().collect();
-        let need: Vec<char> = chars.iter().copied().filter(|c| !c.is_whitespace()).collect();
-        let budget = if need.len() < 4 { 0 } else if need.len() < 8 { 1 } else { 2 };
-        Self { norm, empty_raw, tokens, tokens_chars, chars, need, budget }
-    }
-
-    fn token_slices(&self) -> Vec<&str> {
-        self.tokens.iter().map(|&(a, b)| &self.norm[a..b]).collect()
-    }
-}
-
-fn title_score_prepared(title: &str, pq: &PreparedQuery, q_tokens: &[&str]) -> Option<i32> {
-    if pq.empty_raw { return Some(0); }
-    let t_rc = normalize_cached(title);
-    let t: &str = &t_rc;
-    let q = pq.norm.as_str();
+pub(crate) fn title_score(title: &str, query: &str) -> Option<i32> {
+    if query.trim().is_empty() { return Some(0); }
+    let t = normalize(title);
+    let q = normalize(query);
     if t.is_empty() || q.is_empty() { return None; }
     if t == q { return Some(TIER_EXACT); }
     let core = strip_article(&t);
     if let Some(core) = core && core == q { return Some(TIER_EXACT - 200); }
 
     // Prefix of the full title, or of the title with its article stripped ("bear" → "The Bear").
-    let mut best: Option<i32> = prefix_score(&t, q, 0);
+    let mut best: Option<i32> = prefix_score(&t, &q, 0);
     if let Some(core) = core {
-        if let Some(s) = prefix_score(core, q, -100) { best = Some(best.map_or(s, |b| b.max(s))); }
+        if let Some(s) = prefix_score(core, &q, -100) { best = Some(best.map_or(s, |b| b.max(s))); }
     }
     if best.is_some() { return best; }
 
-    let mut t_arr = [""; 16];
-    let mut t_n = 0usize;
-    let mut t_overflow = false;
-    for w in t.split(' ') {
-        if t_n < t_arr.len() { t_arr[t_n] = w; t_n += 1; } else { t_overflow = true; break; }
-    }
-    let t_owned: Vec<&str>;
-    let t_tokens: &[&str] = if t_overflow { t_owned = t.split(' ').collect(); &t_owned } else { &t_arr[..t_n] };
-    if let Some(s) = token_match_score(q_tokens, t_tokens) { return Some(s); }
-    if let Some(s) = substring_score(&t, q) { return Some(s); }
+    let q_tokens: Vec<&str> = q.split(' ').collect();
+    let t_tokens: Vec<&str> = t.split(' ').collect();
+    if let Some(s) = token_match_score(&q_tokens, &t_tokens) { return Some(s); }
+    if let Some(s) = substring_score(&t, &q) { return Some(s); }
 
     // Typo repair: one edit on a short query, up to two on a longer one; never on 2–3 letters.
-    if pq.budget > 0 {
+    let q_len = q.chars().filter(|c| !c.is_whitespace()).count();
+    let budget = if q_len < 4 { 0 } else if q_len < 8 { 1 } else { 2 };
+    if budget > 0 {
+        let q_chars: Vec<char> = q.chars().collect();
+        let t_chars: Vec<char> = t.chars().collect();
         let mut typo: Option<i32> = None;
         let mut consider = |s: i32| typo = Some(typo.map_or(s, |b: i32| b.max(s)));
-        if let Some(d) = edit_distance_str(&pq.chars, &t, pq.budget) {
-            let t_len = t.chars().count();
-            consider(TIER_TYPO - d.saturating_sub(1) as i32 * 500 - (t_len.saturating_sub(pq.chars.len()).min(40) / 8) as i32);
+        if let Some(d) = edit_distance(&q_chars, &t_chars, budget) {
+            consider(TIER_TYPO - d.saturating_sub(1) as i32 * 500 - (t_chars.len().saturating_sub(q_chars.len()).min(40) / 8) as i32);
         }
         if let Some(core) = core {
-            if let Some(d) = edit_distance_str(&pq.chars, core, pq.budget) {
+            let core_chars: Vec<char> = core.chars().collect();
+            if let Some(d) = edit_distance(&q_chars, &core_chars, budget) {
                 consider(TIER_TYPO - d.saturating_sub(1) as i32 * 500 - 40);
             }
         }
-        if let Some(s) = token_typo_score(q_tokens, &pq.tokens_chars, t_tokens, pq.budget) { consider(s); }
+        if let Some(s) = token_typo_score(&q_tokens, &t_tokens, budget) { consider(s); }
         if typo.is_some() { return typo; }
     }
-    subsequence_score(&t, &pq.need)
+    subsequence_score(&t, &q)
 }
 
-pub(crate) fn title_score(title: &str, query: &str) -> Option<i32> {
-    let pq = PreparedQuery::new(query);
-    let q_tokens = pq.token_slices();
-    title_score_prepared(title, &pq, &q_tokens)
-}
 /// The old name, kept for the palette commands, profiles and Settings search: the same title
 /// scorer, so an exact command still beats a fuzzy match and there is only one ranking scale.
 pub(crate) fn fuzzy_score(haystack: &str, needle: &str) -> Option<i32> {
@@ -2045,81 +1875,45 @@ fn kind_label(kind: &str) -> &'static str {
 }
 
 fn start_year(year: &str) -> Option<i32> {
-    let mut value = 0i32;
-    let mut count = 0usize;
-    for b in year.bytes() {
-        if b.is_ascii_digit() {
-            value = value * 10 + i32::from(b - b'0');
-            count += 1;
-            if count == 4 { return Some(value); }
-        } else if count > 0 {
-            // The old implementation skipped non-digits before the first digit and stopped
-            // after four digits; once a run starts it only took digits, so stop at the break.
-            return None;
-        }
-    }
-    None
+    let digits: String = year.chars().skip_while(|c| !c.is_ascii_digit()).take(4).collect();
+    (digits.len() == 4).then(|| digits.parse().ok()).flatten()
 }
 
 /// A modest tie-break from what the user already likes/watches and how new the title is.
 /// Bounded by `MAX_BOOST` so it can only order equal-quality matches, never cross a score tier.
-struct ScoreFields<'a> {
-    title: &'a str,
-    original: &'a str,
-    year: &'a str,
-    kind: &'a str,
-    favorite: bool,
-    played: bool,
-    position: f64,
-    progress: Option<f64>,
+fn item_boost(it: &Item) -> i32 {
+    let mut boost = 0;
+    if it.favorite { boost += 50; }
+    if it.played { boost += 15; }
+    if it.position > 0.0 || it.progress.is_some() { boost += 30; }
+    if let Some(y) = start_year(&it.year) {
+        let age = (2026 - y).clamp(0, 30);
+        boost += (30 - age) / 2;
+    }
+    boost.min(MAX_BOOST)
 }
 
-impl<'a> ScoreFields<'a> {
-    fn from_item(it: &'a Item) -> Self {
-        Self {
-            title: &it.title, original: &it.original, year: &it.year, kind: &it.kind,
-            favorite: it.favorite, played: it.played, position: it.position, progress: it.progress,
+/// How well a movie or show matches `q`: title (or original title, slightly lower), then year,
+/// then kind ("movie", "show") as weak fallbacks. Title tiers sit thousands of points above the
+/// fallbacks and above every other type's fuzzy match, so cross-type order stays honest.
+fn item_score(it: &Item, q: &str) -> Option<i32> {
+    let mut title = title_score(&it.title, q);
+    if !it.original.is_empty() {
+        if let Some(s) = title_score(&it.original, q) {
+            let s = s - 250;
+            title = Some(title.map_or(s, |b| b.max(s)));
         }
     }
-    fn with_merged(mut self, extra: &'a Item) -> Self {
-        if self.original.is_empty() { self.original = &extra.original; }
-        if self.year.is_empty() { self.year = &extra.year; }
-        self.favorite |= extra.favorite;
-        self.played |= extra.played;
-        if self.position <= 0.0 { self.position = extra.position; }
-        if self.progress.is_none() { self.progress = extra.progress; }
-        self
+    let boost = item_boost(it);
+    if let Some(s) = title { return Some(s + boost); }
+    if !it.year.is_empty() && let Some(s) = title_score(&it.year, q).filter(|s| *s >= TIER_SUBSTRING) {
+        return Some(YEAR_TIER + (s / 8).clamp(0, 300) + boost);
     }
-    fn boost(&self) -> i32 {
-        let mut boost = 0;
-        if self.favorite { boost += 50; }
-        if self.played { boost += 15; }
-        if self.position > 0.0 || self.progress.is_some() { boost += 30; }
-        if let Some(y) = start_year(self.year) {
-            let age = (2026 - y).clamp(0, 30);
-            boost += (30 - age) / 2;
-        }
-        boost.min(MAX_BOOST)
+    let kinds = kind_words(&it.kind);
+    if !kinds.is_empty() && let Some(s) = title_score(kinds, q).filter(|s| *s >= TIER_TOKENS) {
+        return Some(KIND_TIER + (s / 8).clamp(0, 300) + boost);
     }
-    fn score(&self, pq: &PreparedQuery, q_tokens: &[&str]) -> Option<i32> {
-        let mut title = title_score_prepared(self.title, pq, q_tokens);
-        if !self.original.is_empty() && self.original != self.title {
-            if let Some(s) = title_score_prepared(self.original, pq, q_tokens) {
-                let s = s - 250;
-                title = Some(title.map_or(s, |b| b.max(s)));
-            }
-        }
-        let boost = self.boost();
-        if let Some(s) = title { return Some(s + boost); }
-        if !self.year.is_empty() && let Some(s) = title_score_prepared(self.year, pq, q_tokens).filter(|s| *s >= TIER_SUBSTRING) {
-            return Some(YEAR_TIER + (s / 8).clamp(0, 300) + boost);
-        }
-        let kinds = kind_words(self.kind);
-        if !kinds.is_empty() && let Some(s) = title_score_prepared(kinds, pq, q_tokens).filter(|s| *s >= TIER_TOKENS) {
-            return Some(KIND_TIER + (s / 8).clamp(0, 300) + boost);
-        }
-        None
-    }
+    None
 }
 
 /// Where Jellyfin's own search put a hit: earlier hints break ties and add a few points to
@@ -2146,6 +1940,16 @@ fn merge_item(target: &mut Item, extra: &Item) {
     if !target.can_delete { target.can_delete = extra.can_delete; }
 }
 
+/// Best first, then by title and year: the one order both search surfaces use.
+fn sort_matches(found: &mut [(i32, Item)]) {
+    found.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.title.to_lowercase().cmp(&b.1.title.to_lowercase()))
+            .then_with(|| a.1.year.cmp(&b.1.year))
+            .then_with(|| a.1.id.cmp(&b.1.id))
+    });
+}
+
 /// The local library items a search looks through: the library index, then anything loaded
 /// (Home rows, grids, opened items).
 fn local_item_refs(s: &State) -> Vec<&Item> {
@@ -2154,39 +1958,28 @@ fn local_item_refs(s: &State) -> Vec<&Item> {
     s.index.iter().chain(grids).chain(home).collect()
 }
 
-/// Fuse local and server matches on one scale: both are scored by the same scorer, duplicates by
-/// id are merged (local poster + server user data, best score), and a server-only hit Jellyfin
-/// found through an actor or keyword survives low as a suggestion. Sorted best first, keeping
-/// only the rows the list can show: the library is thousands of titles, and cloning/sorting every
-/// match of a common prefix such as "the" cost more than scoring them.
-fn rank_items<'a>(q: &str, local: impl IntoIterator<Item = &'a Item>, server: &'a [Item]) -> Vec<(i32, Item)> {
-    struct Cand<'a> {
-        score: i32,
-        local: Option<&'a Item>,
-        extra: Option<&'a Item>,
-        server: Option<&'a Item>,
-        year: &'a str,
-    }
-    let pq = PreparedQuery::new(q);
-    let q_tokens = pq.token_slices();
+/// Fuse local and server matches on one scale: both are scored by `item_score`, duplicates by id
+/// are merged (local poster + server user data, best score), and a server-only hit Jellyfin found
+/// through an actor or keyword survives low as a suggestion. Sorted best first.
+fn rank_items<'a>(q: &str, local: impl IntoIterator<Item = &'a Item>, server: &[Item]) -> Vec<(i32, Item)> {
     let mut server_first: HashMap<&str, (usize, &Item)> = HashMap::new();
     for (rank, h) in server.iter().enumerate() {
         if h.kind != "Movie" && h.kind != "Series" { continue; }
         server_first.entry(h.id.as_str()).or_insert((rank, h));
     }
     let mut seen: HashSet<&str> = HashSet::new();
-    let mut cands: Vec<Cand<'a>> = Vec::new();
+    let mut found: Vec<(i32, Item)> = Vec::new();
     for it in local {
         if it.kind != "Movie" && it.kind != "Series" { continue; }
         if !seen.insert(it.id.as_str()) { continue; }
         if let Some(&(rank, hit)) = server_first.get(it.id.as_str()) {
+            let mut merged = it.clone();
+            merge_item(&mut merged, hit);
             let hint = server_rank_bonus(rank);
-            let fields = ScoreFields::from_item(it).with_merged(hit);
-            let year = fields.year;
-            let score = fields.score(&pq, &q_tokens).map_or(SERVER_TIER + hint, |s| s + hint);
-            cands.push(Cand { score, local: Some(it), extra: Some(hit), server: None, year });
-        } else if let Some(score) = ScoreFields::from_item(it).score(&pq, &q_tokens) {
-            cands.push(Cand { score, local: Some(it), extra: None, server: None, year: &it.year });
+            let score = item_score(&merged, q).map_or(SERVER_TIER + hint, |s| s + hint);
+            found.push((score, merged));
+        } else if let Some(score) = item_score(it, q) {
+            found.push((score, it.clone()));
         }
     }
     for (rank, h) in server.iter().enumerate() {
@@ -2194,33 +1987,13 @@ fn rank_items<'a>(q: &str, local: impl IntoIterator<Item = &'a Item>, server: &'
         if seen.contains(h.id.as_str()) { continue; }
         if server_first.get(h.id.as_str()).is_some_and(|(first, _)| *first != rank) { continue; }
         let hint = server_rank_bonus(rank);
-        let score = ScoreFields::from_item(h).score(&pq, &q_tokens).map_or(SERVER_TIER + hint, |s| s + hint);
-        cands.push(Cand { score, local: None, extra: None, server: Some(h), year: &h.year });
+        let score = item_score(h, q).map_or(SERVER_TIER + hint, |s| s + hint);
+        found.push((score, h.clone()));
     }
-    cands.sort_by_cached_key(|c| {
-        let (title, id) = match c.local {
-            Some(it) => (it.title.as_str(), it.id.as_str()),
-            None => {
-                let h = c.server.expect("candidate has a source");
-                (h.title.as_str(), h.id.as_str())
-            }
-        };
-        (std::cmp::Reverse(c.score), title.to_lowercase(), c.year, id)
-    });
-    cands.into_iter().take(MAX_ITEM_ROWS).map(|c| {
-        let item = match (c.local, c.extra, c.server) {
-            (Some(it), Some(extra), _) => {
-                let mut merged = it.clone();
-                merge_item(&mut merged, extra);
-                merged
-            }
-            (Some(it), None, _) => it.clone(),
-            (None, _, Some(h)) => h.clone(),
-            (None, _, None) => unreachable!("candidate has a source"),
-        };
-        (c.score, item)
-    }).collect()
+    sort_matches(&mut found);
+    found
 }
+
 /// The downloaded items the offline searches look through: each movie, and one show per series
 /// with downloaded episodes (matching how Downloads groups them).
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
@@ -2306,18 +2079,7 @@ pub(crate) fn default_selection(rows: &[Row]) -> usize {
 
 /// Commands first when the query names them (all of them when it's empty), then movies and
 /// shows from the shared search.
-pub fn palette_results(s: &State) -> Rc<Vec<Row>> {
-    let Some(p) = &s.palette else { return Rc::new(Vec::new()) };
-    let key = rows_key(s, 1 + p.page as u8, &p.search.query.text, p.search.revision);
-    if let Some(c) = p.results.borrow().as_ref() && c.key == key {
-        return c.rows.clone();
-    }
-    let rows = Rc::new(palette_results_uncached(s));
-    *p.results.borrow_mut() = Some(CachedRows { key, rows: rows.clone() });
-    rows
-}
-
-fn palette_results_uncached(s: &State) -> Vec<Row> {
+pub fn palette_results(s: &State) -> Vec<Row> {
     let Some(p) = &s.palette else { return vec![] };
     let q = p.search.term().to_lowercase();
     if p.page == PalettePage::Developer { return developer_rows(&q, s.playback_info); }
@@ -2456,43 +2218,10 @@ fn developer_rows(q: &str, info_on: bool) -> Vec<Row> {
 }
 
 /// The titlebar popover's rows: movies and shows only, from the shared search.
-pub fn nav_results(s: &State) -> Rc<Vec<Row>> {
-    let n = &s.nav_search;
-    if n.search.term().chars().count() < MIN_QUERY { return Rc::new(Vec::new()); }
-    let key = rows_key(s, 3, &n.search.query.text, n.search.revision);
-    if let Some(c) = n.results.borrow().as_ref() && c.key == key {
-        return c.rows.clone();
-    }
-    let q = n.search.term().to_lowercase();
-    let rows = Rc::new(item_rows(s, &q, &n.search.hits));
-    *n.results.borrow_mut() = Some(CachedRows { key, rows: rows.clone() });
-    rows
-}
-
-/// Everything `palette_results`/`nav_results` read that is cheap to fingerprint, plus the
-/// monotonically bumped local-item revision.
-fn rows_key(s: &State, kind: u8, query_text: &str, search_rev: u64) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    kind.hash(&mut h);
-    query_text.trim().to_lowercase().hash(&mut h);
-    s.playback_info.hash(&mut h);
-    s.offline.hash(&mut h);
-    s.search_data_rev.hash(&mut h);
-    search_rev.hash(&mut h);
-    s.player_visible().hash(&mut h);
-    s.playing.as_ref().map(|p| p.pip).hash(&mut h);
-    crate::pip::enabled(s).hash(&mut h);
-    crate::labs::enabled(s, crate::labs::Lab::WatchStats).hash(&mut h);
-    update::enabled().hash(&mut h);
-    s.updates.info().hash(&mut h);
-    s.session.as_ref().map(|x| &x.user_id).hash(&mut h);
-    s.profiles.active().hash(&mut h);
-    for p in s.profiles.list() {
-        p.user_id.hash(&mut h);
-        p.name.hash(&mut h);
-    }
-    h.finish()
+pub fn nav_results(s: &State) -> Vec<Row> {
+    let q = s.nav_search.search.term().to_lowercase();
+    if q.chars().count() < MIN_QUERY { return Vec::new(); }
+    item_rows(s, &q, &s.nav_search.search.hits)
 }
 
 pub fn palette_move(s: &mut State, by: i32) {
@@ -2564,13 +2293,13 @@ fn toggle_playback_info(s: &mut State) {
 }
 
 pub fn palette_pick(s: &mut State, index: usize, tx: &mut rune::Tx) {
-    let Some(row) = palette_results(s).get(index).cloned() else { return };
+    let Some(row) = palette_results(s).into_iter().nth(index) else { return };
     if !row.enabled { return; }
     choose(s, row.pick, tx);
 }
 
 pub fn nav_pick(s: &mut State, index: usize, tx: &mut rune::Tx) {
-    let Some(pick) = nav_results(s).get(index).map(|r| r.pick.clone()) else { return };
+    let Some(pick) = nav_results(s).into_iter().nth(index).map(|r| r.pick) else { return };
     choose(s, pick, tx);
 }
 
@@ -2768,11 +2497,11 @@ fn run_desktop() {
             ("cached", |s| { s.sync = true; if s.session.is_some() { s.home = s.cached::<Rows>("home").map(Load::Ready); } }),
             ("palette", |s| {
                 scene_session(s);
-                s.palette = Some(Palette { search: Search::new(), sel: 0, page: PalettePage::Root, results: RefCell::new(None) });
+                s.palette = Some(Palette { search: Search::new(), sel: 0, page: PalettePage::Root });
             }),
             ("palette-dev", |s| {
                 scene_session(s);
-                s.palette = Some(Palette { search: Search::new(), sel: 0, page: PalettePage::Developer, results: RefCell::new(None) });
+                s.palette = Some(Palette { search: Search::new(), sel: 0, page: PalettePage::Developer });
             }),
             ("movies", |s| { scene_session(s); open_tab(s, Tab::Movies); }),
             // The Movies grid loaded synchronously, then left on the normal async path so a
@@ -3178,11 +2907,6 @@ fn run_desktop() {
     let app = App::new(spec).color_scheme(APPEARANCE).titlebar(rune::Titlebar::new(view::BAR_H))
         .wide_color(true).wide_color_blend(rune::WideColorBlend::Srgb)
         .font_smoothing(if cfg!(target_os = "macos") { rune::FontSmoothing::Off } else { rune::FontSmoothing::default() })
-        // Palette, filter popovers and menus animate their entrance through isolated layers
-        // (opacity/scale) and the player's skip menu uses a backdrop blur; compile those
-        // pipelines on the background worker after the first frame instead of stalling the UI
-        // thread for hundreds of ms the first time the palette or a menu opens.
-        .prewarm_effects(rune::PrewarmEffects::ALL.with(rune::PrewarmEffects::SECONDARY))
         .tab_visits_controls(true);
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
     let app = app.on_edr_headroom(|_, headroom, _| {

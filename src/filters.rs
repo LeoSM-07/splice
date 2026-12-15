@@ -595,7 +595,6 @@ fn install_cached(s: &mut State, lib: &Library, lf: &LibraryFilters, key: &str) 
     if lf.filter.is_empty() { s.filters.base_totals.insert(lib.id.clone(), total.max(items.len())); }
     s.want_images(&items);
     s.grids.insert(lib.id.clone(), Load::Ready(Grid { items, total, more: None, query: key.to_string() }));
-    s.touch_search_data();
     true
 }
 
@@ -653,7 +652,6 @@ fn apply_loaded(s: &mut State, lib_id: &str, lf: &LibraryFilters, key: &str, loa
         if cur_key == key {
             s.want_images(&grid_items);
             s.grids.insert(lib_id.to_string(), Load::Ready(Grid { items: grid_items, total, more: None, query: key.to_string() }));
-            s.touch_search_data();
             crate::keep_filling(s, lib_id);
             changed = true;
         }
@@ -705,7 +703,6 @@ fn fetch_now(s: &mut State, lib: &Library, lf: LibraryFilters, key: String, limi
                     let same_ready = matches!(s.grids.get(&lib_id), Some(Load::Ready(g)) if g.query == key2);
                     if !same_ready {
                         s.grids.insert(lib_id.clone(), Load::Failed(e));
-                        s.touch_search_data();
                     }
                 }
             }
@@ -852,7 +849,6 @@ pub fn load_more(s: &mut State) {
                 g.more = None;
                 (g.items.clone(), g.total)
             };
-            s.touch_search_data();
             if let Some(c) = s.filters.cache.get_mut(&key2) {
                 let all_len = c.all.as_ref().map_or(0, |a| a.len());
                 if all_len > 0 {
@@ -892,7 +888,6 @@ pub fn load_more(s: &mut State) {
                     g.more = None;
                     (g.items.clone(), g.total)
                 };
-                s.touch_search_data();
                 if let Some(c) = s.filters.cache.get_mut(&key2) {
                     c.items = snap_items.clone();
                     c.total = snap_total;
