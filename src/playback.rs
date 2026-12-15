@@ -79,6 +79,8 @@ pub struct Playing {
     pub prefs: crate::series_prefs::Session,
     /// Sleep timer: countdown, fade and restored volume for this player session.
     pub sleep: crate::sleep_timer::Timer,
+    /// Labs watch stats: records watched seconds locally while that lab is on.
+    pub watch: crate::watch_stats::Recorder,
 }
 
 impl Playing {
@@ -379,6 +381,7 @@ fn start(
     let skip = seed.map(seg::Skip::seeded).unwrap_or_default();
     let choices = prefs().remember_choices();
     let prefs = crate::series_prefs::Session::new(choices, &session, &item_id, &title);
+    let watch = crate::watch_stats::Recorder::begin(s, &session, &item_id);
     s.playing = Some(Playing {
         instance, item_id: item_id.clone(), title, subtitle, resume, surface, player: None, pb: None,
         snap: Snapshot { paused: false, speed: 1.0, volume: gp.volume, muted: gp.muted, ..Default::default() },
@@ -387,7 +390,7 @@ fn start(
         speed_notice: None, sub_notice: None, mode_notice: None,
         transcode_state: TranscodeState::default(), info: PlaybackInfoState::default(), audio_af: String::new(),
         last_scrub_seek: Instant::now(), sheets: Vec::new(),        started: false, last_report: Instant::now(), last_paused: false, local: local.is_some(),
-        transcode: false, quality: cap.bits, subs_applied: false, skip, prefs, sleep,
+        transcode: false, quality: cap.bits, subs_applied: false, skip, prefs, sleep, watch,
     });
     crate::now_playing::sync(s);
     if lab && !seeded { load_segments(s, instance, item_id.clone()); }
@@ -952,11 +955,15 @@ fn on_event(s: &mut State, instance: u64, ev: Event, tx: &mut Tx) {
             } else {
                 None
             };
+            let (wt, paused, started) = (p.snap.time, p.snap.paused, p.started);
+            p.watch.observe(wt, paused, started, false);
             if let Some((path, event)) = what { report(s, path, event); }
             skip_observe(s);
         }
         Event::Seeked(snap) => {
             p.snap = snap;
+            let (wt, paused, started) = (p.snap.time, p.snap.paused, p.started);
+            p.watch.observe(wt, paused, started, true);
             maybe_apply_subtitles(p);
             apply_audio_modes(p, &prefs());
             if p.started { report(s, "Playing/Progress", Some("timeupdate")); }
@@ -1036,6 +1043,8 @@ pub fn stop(s: &mut State, tx: Option<&mut Tx>) {
     crate::subtitle_search::close(s);
     crate::local_trickplay::cancel();
     crate::now_playing::closed(s);
+    let watch = std::mem::take(&mut p.watch);
+    watch.finish(s, p.meta.as_ref(), &p.title, &p.subtitle);
     for u in p.sheets.drain(..) { s.forget_image(&u); }
     if p.full_screen && let Some(tx) = tx { tx.set_full_screen(false); }
     let (session, player) = (s.session.clone(), p.player.take());

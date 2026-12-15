@@ -750,6 +750,7 @@ fn result_rows(
             crate::Pick::Profile(id) => s.profiles.get(id).map_or_else(|| el().size(26.0, 26.0),
                 |p| crate::profiles::avatar(s, ui, p, 26.0)),
             crate::Pick::Settings => el().size(26.0, 26.0).center().child(icon(&icons::GEAR, 15.0).color(t.text_secondary)),
+            crate::Pick::WatchStats => el().size(26.0, 26.0).center().child(icon(&icons::CHART, 15.0).color(t.text_secondary)),
             crate::Pick::WhatsNew => el().size(26.0, 26.0).center().child(icon(&icons::SPARKLES, 15.0).color(t.text_secondary)),
             crate::Pick::SignOut => el().size(26.0, 26.0).center().child(icon(&icons::SIGN_OUT, 15.0).color(t.text_secondary)),
             crate::Pick::Developer => el().size(26.0, 26.0).center().child(icon(&icons::WRENCH, 15.0).color(t.text_secondary)),
