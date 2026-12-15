@@ -1,3 +1,6 @@
+mod admin;
+mod admin_pages;
+mod admin_pages_more;
 mod api;
 #[cfg(not(target_os = "ios"))]
 mod audio_modes;
@@ -383,9 +386,9 @@ pub struct State {
     /// Home was asked to refresh again while one was in flight: run it when that lands.
     home_again: bool,
     /// Bumped on sign-out so late answers from the old session are dropped.
-    generation: u64,
+    pub(crate) generation: u64,
     /// Headless scenes run network work inline instead of on threads.
-    sync: bool,
+    pub(crate) sync: bool,
     pub(crate) handle: Option<AppHandle<State>>,
     cache: Option<ImageCache>,
     /// Visibility-aware image scheduler (see `images.rs`).
@@ -403,6 +406,8 @@ pub struct State {
     pub servers: servers::Servers,
     /// The Settings screen's section, search and notices.
     pub settings: settings::Settings,
+    /// Server-admin settings: gating, cached snapshots, forms and dialogs.
+    pub admin: admin::Admin,
     /// Watch stats (Labs): selected range and loaded history for the current profile.
     pub watch_stats: watch_stats::WatchUi,
     /// The About page's app icon, decoded once after the image cache exists.
@@ -498,6 +503,7 @@ impl State {
             profiles,
             servers: servers::Servers::default(),
             settings: settings::Settings::default(),
+            admin: admin::Admin::default(),
             watch_stats: watch_stats::WatchUi::default(),
             app_icon: None,
             account: None,
@@ -2797,6 +2803,89 @@ fn run_desktop() {
                 servers::refresh_reach(s);
                 settings::open_servers_menu(s, 0);
             }),
+            ("settings-admin-nonadmin", |s| {
+                s.sync = true;
+                let server = api::env_var("SPLICE_TEST_SERVER").unwrap_or_else(|| "http://127.0.0.1:18097".into());
+                s.server_in = TextEdit::new(&server);
+                connect(s);
+                s.user_in = TextEdit::new("sam");
+                s.pass_in = TextEdit::new("pw");
+                sign_in(s);
+                settings::open_at(s, settings::Section::Profile);
+            }),
+            ("settings-admin-fallback", |s| {
+                scene_session(s);
+                settings::open_at(s, settings::Section::Admin(admin::AdminPage::General));
+                s.admin.is_admin = Some(false);
+            }),
+            ("settings-admin-saved", |s| {
+                s.sync = true;
+                let page = match api::env_var("SPLICE_ADMIN_PAGE").as_deref() {
+                    Some("general") => admin::AdminPage::General,
+                    Some("users") => admin::AdminPage::Users,
+                    Some("libraries") => admin::AdminPage::Libraries,
+                    Some("playback") => admin::AdminPage::Playback,
+                    Some("devices") => admin::AdminPage::Devices,
+                    Some("plugins") => admin::AdminPage::Plugins,
+                    Some("tasks") => admin::AdminPage::Tasks,
+                    Some("networking") => admin::AdminPage::Networking,
+                    Some("keys") => admin::AdminPage::ApiKeys,
+                    Some("backups") => admin::AdminPage::Backups,
+                    Some("logs") => admin::AdminPage::Logs,
+                    Some("livetv") => admin::AdminPage::LiveTv,
+                    _ => admin::AdminPage::Overview,
+                };
+                settings::open_at(s, settings::Section::Admin(page));
+            }),
+            ("settings-admin-async", |s| {
+                scene_session(s);
+                let page = match api::env_var("SPLICE_ADMIN_PAGE").as_deref() {
+                    Some("general") => admin::AdminPage::General,
+                    Some("users") => admin::AdminPage::Users,
+                    Some("libraries") => admin::AdminPage::Libraries,
+                    Some("playback") => admin::AdminPage::Playback,
+                    Some("devices") => admin::AdminPage::Devices,
+                    Some("plugins") => admin::AdminPage::Plugins,
+                    Some("tasks") => admin::AdminPage::Tasks,
+                    Some("networking") => admin::AdminPage::Networking,
+                    Some("keys") => admin::AdminPage::ApiKeys,
+                    Some("backups") => admin::AdminPage::Backups,
+                    Some("logs") => admin::AdminPage::Logs,
+                    Some("livetv") => admin::AdminPage::LiveTv,
+                    _ => admin::AdminPage::Overview,
+                };
+                s.sync = false;
+                settings::open_at(s, settings::Section::Admin(page));
+            }),
+            ("settings-admin-overview", |s| { scene_session(s); settings::open_at(s, settings::Section::Admin(admin::AdminPage::Overview)); }),
+            ("settings-admin-general", |s| { scene_session(s); settings::open_at(s, settings::Section::Admin(admin::AdminPage::General)); }),
+            ("settings-admin-users", |s| { scene_session(s); settings::open_at(s, settings::Section::Admin(admin::AdminPage::Users)); }),
+            ("settings-admin-libraries", |s| { scene_session(s); settings::open_at(s, settings::Section::Admin(admin::AdminPage::Libraries)); }),
+            ("settings-admin-playback", |s| { scene_session(s); settings::open_at(s, settings::Section::Admin(admin::AdminPage::Playback)); }),
+            ("settings-admin-devices", |s| { scene_session(s); settings::open_at(s, settings::Section::Admin(admin::AdminPage::Devices)); }),
+            ("settings-admin-plugins", |s| { scene_session(s); settings::open_at(s, settings::Section::Admin(admin::AdminPage::Plugins)); }),
+            ("settings-admin-tasks", |s| { scene_session(s); settings::open_at(s, settings::Section::Admin(admin::AdminPage::Tasks)); }),
+            ("settings-admin-networking", |s| { scene_session(s); settings::open_at(s, settings::Section::Admin(admin::AdminPage::Networking)); }),
+            ("settings-admin-keys", |s| { scene_session(s); settings::open_at(s, settings::Section::Admin(admin::AdminPage::ApiKeys)); }),
+            ("settings-admin-backups", |s| { scene_session(s); settings::open_at(s, settings::Section::Admin(admin::AdminPage::Backups)); }),
+            ("settings-admin-logs", |s| { scene_session(s); settings::open_at(s, settings::Section::Admin(admin::AdminPage::Logs)); }),
+            ("settings-admin-livetv", |s| { scene_session(s); settings::open_at(s, settings::Section::Admin(admin::AdminPage::LiveTv)); }),
+            ("settings-admin-user-profile", |s| { scene_session(s); settings::open_at(s, settings::Section::Admin(admin::AdminPage::Users)); admin::scene_open_user(s, "u2", 0); }),
+            ("settings-admin-user-access", |s| { scene_session(s); settings::open_at(s, settings::Section::Admin(admin::AdminPage::Users)); admin::scene_open_user(s, "u2", 1); }),
+            ("settings-admin-user-parental", |s| { scene_session(s); settings::open_at(s, settings::Section::Admin(admin::AdminPage::Users)); admin::scene_open_user(s, "u2", 2); }),
+            ("settings-admin-user-password", |s| { scene_session(s); settings::open_at(s, settings::Section::Admin(admin::AdminPage::Users)); admin::scene_open_user(s, "u2", 3); }),
+            ("settings-admin-user-prefs", |s| { scene_session(s); settings::open_at(s, settings::Section::Admin(admin::AdminPage::Users)); admin::scene_user_prefs(s, "u2"); }),
+            ("settings-admin-library-options", |s| { scene_session(s); settings::open_at(s, settings::Section::Admin(admin::AdminPage::Libraries)); admin::scene_open_library(s, "f-movies"); }),
+            ("settings-admin-libraries-metadata", |s| { scene_session(s); settings::open_at(s, settings::Section::Admin(admin::AdminPage::Libraries)); admin::scene_set_tab(s, admin::AdminPage::Libraries, 2); }),
+            ("settings-admin-libraries-nfo", |s| { scene_session(s); settings::open_at(s, settings::Section::Admin(admin::AdminPage::Libraries)); admin::scene_set_tab(s, admin::AdminPage::Libraries, 3); }),
+            ("settings-admin-plugin-catalog", |s| { scene_session(s); settings::open_at(s, settings::Section::Admin(admin::AdminPage::Plugins)); admin::scene_set_tab(s, admin::AdminPage::Plugins, 1); }),
+            ("settings-admin-plugin-repos", |s| { scene_session(s); settings::open_at(s, settings::Section::Admin(admin::AdminPage::Plugins)); admin::scene_set_tab(s, admin::AdminPage::Plugins, 2); }),
+            ("settings-admin-task-detail", |s| { scene_session(s); settings::open_at(s, settings::Section::Admin(admin::AdminPage::Tasks)); admin::scene_open_task(s, "t-guide"); }),
+            ("settings-admin-log-view", |s| { scene_session(s); settings::open_at(s, settings::Section::Admin(admin::AdminPage::Logs)); admin::scene_open_log(s, "log_20261215.log"); }),
+            ("settings-admin-activity", |s| { scene_session(s); settings::open_at(s, settings::Section::Admin(admin::AdminPage::Devices)); admin::scene_set_tab(s, admin::AdminPage::Devices, 1); }),
+            ("settings-admin-playback-resume", |s| { scene_session(s); settings::open_at(s, settings::Section::Admin(admin::AdminPage::Playback)); admin::scene_set_tab(s, admin::AdminPage::Playback, 1); }),
+            ("settings-admin-playback-streaming", |s| { scene_session(s); settings::open_at(s, settings::Section::Admin(admin::AdminPage::Playback)); admin::scene_set_tab(s, admin::AdminPage::Playback, 2); }),
+            ("settings-admin-playback-trickplay", |s| { scene_session(s); settings::open_at(s, settings::Section::Admin(admin::AdminPage::Playback)); admin::scene_set_tab(s, admin::AdminPage::Playback, 3); }),
         ],
         ..AppSpec::new(APP_NAME, (1100.0, 760.0), || unreachable!(), view::view)
     };
@@ -2832,6 +2921,7 @@ fn run_desktop() {
         // After the first frame: load (or revalidate) the current page, leaving open overlays be.
         .on_ready(move |_| ready.update(|s, _| {
             profiles::want_avatars(s);
+            admin::on_profile_changed(s);
             if s.screen == Screen::Main {
                 match s.tab { Tab::Home => load_home(s, false), _ => load_libs(s, false) }
                 load_index(s);
