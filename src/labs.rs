@@ -14,14 +14,15 @@ use crate::State;
 const KEY: &str = "labs";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Lab { SmartDownloads, SkipRecaps }
+pub enum Lab { UpNext, SmartDownloads, SkipRecaps }
 
 impl Lab {
-    pub const ALL: [Lab; 2] = [Lab::SmartDownloads, Lab::SkipRecaps];
+    pub const ALL: [Lab; 3] = [Lab::UpNext, Lab::SmartDownloads, Lab::SkipRecaps];
 
     /// Stable persisted key.
     pub fn id(self) -> &'static str {
         match self {
+            Lab::UpNext => "up-next",
             Lab::SmartDownloads => "smart-downloads",
             Lab::SkipRecaps => "skip-recaps-previews",
         }
@@ -29,6 +30,7 @@ impl Lab {
 
     pub fn title(self) -> &'static str {
         match self {
+            Lab::UpNext => "Up Next card",
             Lab::SmartDownloads => "Smart downloads",
             Lab::SkipRecaps => "Skip recaps and previews",
         }
@@ -36,6 +38,7 @@ impl Lab {
 
     pub fn description(self) -> &'static str {
         match self {
+            Lab::UpNext => "When an episode reaches its credits, shrink the video into a corner and show an Up next card for the next episode.",
             Lab::SmartDownloads => "Keep the next few episodes of shows you're watching downloaded and remove watched ones. Includes a travel mode that fills a size you choose.",
             Lab::SkipRecaps => "Skip “Previously on…” recaps after a three-second countdown and offer a Skip button for end-of-episode previews. Cancel once to stop auto-skipping recaps for that show.",
         }
@@ -45,14 +48,16 @@ impl Lab {
     #[allow(dead_code)]
     pub fn hint(self) -> Option<&'static str> {
         match self {
-            Lab::SmartDownloads | Lab::SkipRecaps => None,
+            Lab::UpNext | Lab::SmartDownloads | Lab::SkipRecaps => None,
         }
     }
 
     /// False where a lab can't work (platform); hidden in UI.
     pub fn available(self) -> bool {
         let native_desktop = !cfg!(any(target_arch = "wasm32", target_os = "ios"));
+        let has_web = cfg!(target_arch = "wasm32");
         match self {
+            Lab::UpNext => native_desktop || has_web,
             Lab::SmartDownloads => native_desktop,
             Lab::SkipRecaps => !cfg!(target_os = "ios"),
         }
