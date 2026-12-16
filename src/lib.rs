@@ -285,9 +285,10 @@ impl Default for Search {
 /// Searches start at two characters: one matches half the library.
 pub(crate) const MIN_QUERY: usize = 2;
 
-/// The element keys the titlebar search and its narrow-window popover field answer to. The
-/// popover anchors to the field's whole box (`NAV_FIELD`), so its trailing edge lines up with
-/// the field's, not with the inner text area; narrow, the glyph button is its own anchor.
+/// The element keys the titlebar search and its collapsed-window popover field answer to. The
+/// popover anchors to the search pill's whole box (`NAV_FIELD`), so its trailing edge lines up
+/// with the pill's, not with the inner text area; collapsed, the pill itself is the button and
+/// the popover carries the editing field (`NAV_POPOVER_INPUT`).
 pub const NAV_INPUT: &str = "titlebar/search";
 pub const NAV_FIELD: &str = "titlebar/search-field";
 pub const NAV_POPOVER_INPUT: &str = "nav-search/input";
@@ -344,6 +345,9 @@ pub struct State {
     pub palette: Option<Palette>,
     /// The titlebar search: its query stays when the popover closes.
     pub nav_search: NavSearch,
+    /// The titlebar's measured nav/search/account layout; collapses the search pill when the
+    /// centred pages control and expanded field would overlap.
+    pub nav_layout: view::NavLayout,
     /// Every movie and series, lightly: the palette's local search.
     pub index: Vec<Item>,
     /// The palette's server search: debounced, latest wins.
@@ -464,6 +468,7 @@ impl State {
             playback_info: false,
             palette: None,
             nav_search: NavSearch::default(),
+            nav_layout: view::NavLayout::default(),
             index: Vec::new(),
             search: rune::Latest::default().debounce(Duration::from_millis(200)),
             confirm_delete: None,
@@ -1413,7 +1418,7 @@ pub fn focus_nav_search(s: &mut State, tx: &mut rune::Tx, select: bool) {
     // The palette and the titlebar search never share the keyboard: taking the titlebar's
     // closes the palette's (and drops its search, if any was on its way).
     if s.palette.take().is_some() { s.search.cancel(); }
-    if crate::view::nav_narrow() {
+    if s.nav_layout.collapsed {
         s.nav_search.open = true;
         if select && tx.focused() == Some(NAV_POPOVER_INPUT) {
             let len = s.nav_search.search.query.text.len();
@@ -1436,7 +1441,7 @@ pub fn focus_nav_search(s: &mut State, tx: &mut rune::Tx, select: bool) {
 pub fn nav_query_changed(s: &mut State) {
     let session = if s.offline { None } else { s.session.clone() };
     let empty = s.nav_search.search.term().is_empty();
-    s.nav_search.open = !empty || crate::view::nav_narrow();
+    s.nav_search.open = !empty || s.nav_layout.collapsed;
     s.nav_search.search.changed(session, &mut s.search);
     s.nav_search.sel = default_selection(&nav_results(s));
 }
@@ -1468,8 +1473,8 @@ pub fn nav_on_input_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx) -
         rune::Key::Escape => {
             s.nav_search.open = false;
             s.nav_search.search.cancel(&mut s.search);
-            // Narrow, the field lives in the popover: hand focus back to its glyph.
-            if crate::view::nav_narrow() { tx.focus(NAV_INPUT, false); }
+            // Collapsed, the field lives in the popover: hand focus back to the pill's button.
+            if s.nav_layout.collapsed { tx.focus(NAV_FIELD, false); }
         }
         _ => return false,
     }
