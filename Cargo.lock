@@ -3866,6 +3866,7 @@ dependencies = [
  "blake3",
  "blurhash",
  "js-sys",
+ "libc",
  "rune-core",
  "serde",
  "serde_json",

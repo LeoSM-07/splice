@@ -156,9 +156,12 @@ pub struct Prefs {
     pub dialogue_boost: bool,
     /// Labs audio modes: compression + loudness normalisation.
     pub night_mode: bool,
-    /// Labs (skip segments): jump over intros / recaps on their own.
+    /// Labs (skip segments): jump over intros on their own.
     pub auto_skip_intro: bool,
-    pub auto_skip_recap: bool,
+    /// What to do with recap and preview segments. `None` falls back to the old "Skip recaps and
+    /// previews" lab flag on first launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recap_mode: Option<seg::RecapMode>,
     /// Play the next episode when an episode's credits segment starts (after a countdown).
     pub play_next_on_credits: bool,
     /// Show trickplay thumbnails while scrubbing. `None` until saved, then falls back to the old
@@ -186,7 +189,7 @@ impl Default for Prefs {
         Prefs {
             skip_back: 10, skip_forward: 30, sub_scale: 1.0, sub_pos: 100, quality: 0,
             dialogue_boost: false, night_mode: false,
-            auto_skip_intro: false, auto_skip_recap: false, play_next_on_credits: true,
+            auto_skip_intro: false, recap_mode: None, play_next_on_credits: true,
             scrub_previews: None, chapter_marks: None, remember_choices: None,
             sleep_timer: true, volume: 100.0, muted: false,
         }
@@ -197,9 +200,10 @@ impl Prefs {
     pub fn show_scrub_previews(&self) -> bool { self.scrub_previews.unwrap_or(false) }
     pub fn show_chapter_marks(&self) -> bool { self.chapter_marks.unwrap_or(false) }
     pub fn remember_choices(&self) -> bool { self.remember_choices.unwrap_or(false) }
+    pub fn recap_mode(&self) -> seg::RecapMode { self.recap_mode.unwrap_or(seg::RecapMode::Button) }
     /// Whether any skip-segments behaviour is switched on (the server setup warning follows this).
     pub fn skip_active(&self) -> bool {
-        self.auto_skip_intro || self.auto_skip_recap || self.play_next_on_credits
+        self.auto_skip_intro || self.recap_mode() != seg::RecapMode::Off || self.play_next_on_credits
     }
 }
 
@@ -213,6 +217,15 @@ fn resolve_legacy(p: &mut Prefs) {
     }
     if p.remember_choices.is_none() {
         p.remember_choices = Some(crate::labs::legacy_on("series-choices"));
+    }
+    if p.recap_mode.is_none() {
+        // The old lab showed a countdown chip with Cancel (whether or not the old instant
+        // "Auto-skip recaps" toggle was on); with the lab off, default to the Skip button.
+        p.recap_mode = Some(if crate::labs::legacy_on("skip-recaps-previews") {
+            seg::RecapMode::Auto
+        } else {
+            seg::RecapMode::Button
+        });
     }
 }
 
@@ -254,8 +267,10 @@ fn prefs_path() -> std::path::PathBuf { api::support_dir().join("player.json") }
 
 pub fn prefs() -> Prefs {
     *PREFS.get_or_init(|| {
-        let mut p = std::fs::read(prefs_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let mut p: Prefs = std::fs::read(prefs_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let migrate = p.recap_mode.is_none();
         resolve_legacy(&mut p);
+        if migrate { save_prefs(&p); }
         std::sync::Mutex::new(p)
     }).lock().unwrap()
 }
@@ -384,7 +399,7 @@ fn start(
     let skip = seed.map(seg::Skip::seeded).unwrap_or_default();
     let choices = prefs().remember_choices();
     let prefs = crate::series_prefs::Session::new(choices, &session, &item_id, &title);
-    let watch = crate::watch_stats::Recorder::begin(s, &session, &item_id);
+    let watch = crate::watch_stats::Recorder::begin(crate::watch_stats::enabled(s), &session, &item_id);
     s.playing = Some(Playing {
         instance, item_id: item_id.clone(), title, subtitle, resume, surface, player: None, pb: None,
         snap: Snapshot { paused: false, speed: 1.0, volume: gp.volume, muted: gp.muted, ..Default::default() },
@@ -1049,7 +1064,7 @@ pub fn stop(s: &mut State, tx: Option<&mut Tx>) {
     crate::local_trickplay::cancel();
     crate::now_playing::closed(s);
     let watch = std::mem::take(&mut p.watch);
-    watch.finish(s, p.meta.as_ref(), &p.title, &p.subtitle);
+    watch.finish(p.meta.as_ref(), &p.title, &p.subtitle);
     for u in p.sheets.drain(..) { s.forget_image(&u); }
     if p.full_screen && let Some(tx) = tx { tx.set_full_screen(false); }
     let (session, player) = (s.session.clone(), p.player.take());
@@ -1700,13 +1715,13 @@ pub fn toggle_full_screen(s: &mut State, tx: &mut Tx) {
 
 // ── Labs: skip segments ──────────────────────────────────────────────────────────────
 
-fn skip_flags(s: &State, recaps: bool, recap_auto: bool, recap_known: bool) -> seg::Flags {
+fn skip_flags(s: &State, recap_auto: bool, recap_known: bool) -> seg::Flags {
     let p = prefs();
     seg::Flags {
         auto_intro: p.auto_skip_intro,
-        auto_recap: p.auto_skip_recap,
+        recap_mode: p.recap_mode(),
         next_on_credits: p.play_next_on_credits,
-        recaps, recap_auto, recap_known,
+        recap_auto, recap_known,
         up_next: crate::labs::enabled(s, crate::labs::Lab::UpNext),
         auto_play: s.session.as_ref().is_none_or(|sess| sess.auto_play),
         countdown_blocked: up_next_countdown_blocked(s),
@@ -1729,15 +1744,14 @@ fn up_next_active(s: &State) -> bool {
     crate::labs::enabled(s, crate::labs::Lab::UpNext) && s.playing.as_ref().is_some_and(|p| p.skip.up_next_active())
 }
 
-/// Feeds the playhead to the segment state; seeks over an auto-skipped intro/recap, or starts
+/// Feeds the playhead to the segment state; seeks over an auto-skipped intro, or starts
 /// the next episode when the credits countdown runs out.
 fn skip_observe(s: &mut State) {
     if !seg::enabled(s) { return; }
-    let recaps = seg::recaps_enabled(s);
     let (recap_auto, recap_known) = s.playing.as_ref()
         .map(|p| (p.prefs.auto_skip_recaps(), p.prefs.is_resolved()))
         .unwrap_or((false, false));
-    let flags = skip_flags(s, recaps, recap_auto, recap_known);
+    let flags = skip_flags(s, recap_auto, recap_known);
     let action = {
         let Some(p) = s.playing.as_mut() else { return };
         let next = p.next().map(|e| e.id.clone());

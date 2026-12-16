@@ -9,12 +9,6 @@ pub fn enabled(_s: &crate::State) -> bool {
     !cfg!(target_os = "ios")
 }
 
-/// Whether the Labs "Skip recaps and previews" feature is on. When it is off, Recap and Preview
-/// segments are ignored entirely (the prelab behaviour).
-pub fn recaps_enabled(s: &crate::State) -> bool {
-    enabled(s) && crate::labs::enabled(s, crate::labs::Lab::SkipRecaps)
-}
-
 /// Asks the server whether it offers intro/credits segments and updates the Settings hint
 /// (`Some(true)` means none detected). Renders the persisted answer immediately, then
 /// revalidates in the background each time the page opens.
