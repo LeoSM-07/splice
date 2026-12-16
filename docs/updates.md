@@ -4,7 +4,9 @@ How the app should keep itself current from GitHub Releases, what the neighbouri
 what this branch implements. The updater fetches and authenticates a signed manifest, compares
 versions, downloads the archive, checks its size and SHA-256, verifies the unpacked bundle's code
 signature, stages it beside the install, and replaces the running `.app` from a small detached
-helper that relaunches it. Rollback/install-on-quit remain design notes below.
+helper that relaunches it. Automatic updates (Settings › Updates, default off) run the same check
+and staging in the background on every launch and apply the staged copy on the next launch before
+any window appears. Rollback remains a design note below.
 
 ## Recommendation in one page
 
@@ -21,16 +23,22 @@ helper that relaunches it. Rollback/install-on-quit remain design notes below.
   `YMN3MW57X2`), a Gatekeeper (`spctl`) assessment for every Developer ID update, and its bundle
   id/version must match the manifest. This is defence in depth: a compromised GitHub account can
   replace assets but still cannot mint an update that runs.
-- **Check**: manually from **⌘K → Check for Updates…** today; the launch/periodic/focus schedule
-  below is still design. Picking the row checks, downloads and installs in one pass, then
-  relaunches ("Restarting…"). Nothing reboots under a playing video or a running download: that
-  case stages the update and leaves a "Restart to update" row. Install-on-quit is not implemented.
+- **Check**: manually from **⌘K → Check for Updates…** or Settings › Updates ("Check Now"), or
+  automatically on launch when **Update automatically** is on (Settings › Updates, off by
+  default). Automatic checks run on a worker thread after the first frame, download and verify in
+  the background, and never prompt or block; a failure only leaves a quiet status line on the
+  Updates page. The manual flow shares the same worker and a staged update is never downloaded
+  twice: a manual check after an automatic stage shows "Ready to install". Picking the manual row
+  checks, downloads and installs in one pass, then relaunches ("Restarting…") unless a video is
+  playing or a download (including Smart Downloads) is writing.
 - **Apply**: download to a private cache, verify, stage a dot-named bundle beside the install when
   that directory is writable (normally `~/Applications`, and `/Applications` for an admin user),
   then have a detached helper move the old bundle aside, move the new one in, and `open -n` it.
-  A read-only, translocated, or otherwise unownable copy (e.g. launched from `~/Downloads` or a
-  mounted DMG) is refused with a message saying to move the app to Applications. The helper
-  removes the old bundle after the relaunch, and restores it if the swap or launch fails.
+  A staged update is applied on the next app launch before any window is created (the app starts
+  the helper and exits immediately) or from the ready toast's Restart button. A read-only,
+  translocated, or otherwise unownable copy (e.g. launched from `~/Downloads` or a mounted DMG) is
+  refused with a message saying to move the app to Applications. The helper removes the old
+  bundle after the relaunch, and restores it if the swap or launch fails.
 - **Not now**: binary deltas, a Sparkle framework dependency, a self-hosted release service, and a
   universal binary. The app is arm64 today because Homebrew's libmpv and its dependency tree are
   arm64; a "universal" zip would contain an arm64-only mpv. Ship per-arch (`macos-arm64` now,
@@ -311,13 +319,14 @@ If any step fails, remove the staging directory, keep the running app, and surfa
 
 ### Relaunch, prompts, and rollback
 
-- **Prompt**: the palette row is the prompt and the progress display. It shows `Downloading… · n%`
-  and then either `Restarting…` (the automatic path) or `Restart to update` (the deferred path,
-  picked by the person to restart). Install-on-quit is still a setting, off by default.
-- **While busy**: defer the restart while the player is open or a download is queued/writing. The
-  verified update stays staged beside the app and the row says "Restart to update"; picking it is
-  the explicit confirmation. A normal quit leaves the staged app for the next attempt, which
-  fetches and stages again.
+- **Prompt**: the palette row and Settings › Updates are the status surface. They show
+  `Downloading… · n%` and then either `Restarting…` (the manual path) or `Ready to install`
+  (the deferred path / automatic stage). Automatic stages also offer the ready toast with Restart
+  once the player is closed.
+- **While busy**: defer the restart while the player is open or a download (Downloads or Smart
+  Downloads) is queued/writing; the toast shows a short explanation. The verified update stays
+  staged beside the app and applies on the next launch; a normal quit also leaves it for the next
+  launch to apply before UI.
 - **Relaunch**: the app starts `scripts/install-update.sh` (written to its cache) with its pid and
   exits after a short "Restarting…" frame. The helper waits for the pid to disappear, moves the
   old `.app` aside, moves the verified bundle in, clears quarantine, `open -n`s it, then removes
@@ -496,6 +505,42 @@ Files:
 - `macos/Splice.entitlements` — hardened-runtime JIT entitlements for Homebrew's LuaJIT-backed libmpv.
 - `.github/workflows/release.yml` — the skeleton above.
 
+### Automatic updates (Settings › Updates)
+
+`Update automatically` is off by default and persisted as `updates.json` in the support directory.
+When on, every launch checks the feed in the background after the first frame (`on_ready`, no
+blocking, no prompt). A newer release is downloaded and fully verified exactly like the manual
+flow: SHA-256 and size, Ed25519 manifest signature, `codesign --verify --deep --strict`, the
+team-id rule, Gatekeeper for Developer ID updates, bundle identity/version, and minimum macOS.
+Failures stay silent except for a quiet line on the Updates page (`settings/updates/auto-note`);
+manual checks still report `Update failed · …` in the palette row and Updates page.
+
+A staged update is remembered in `pending-update.json` beside the support files. On the next
+launch, before Rune creates a window, `update::apply_staged_on_launch` starts the same detached
+helper (`scripts/install-update.sh`) and exits; the helper waits for the pid, swaps the bundle,
+and reopens it. The new app clears the marker once the staged `.app.update` is gone. Applying at
+launch before UI is safe because the helper already waits for the old process and restores the old
+bundle if the swap or launch fails; applying at quit would miss a force-quit or crash.
+
+Once staged, the app shows a bottom-right toast "Splice X.Y.Z is ready" with a large, keyboard
+focusable, VoiceOver-labelled Restart button and a Dismiss button (stable keys
+`toast/update-ready`, `toast/update-ready/restart`, `toast/update-ready/dismiss`). It never shows
+while the player is open: if the update becomes ready during playback, it waits until the player
+is closed. Restart checks the same guard as the manual flow and refuses while a video is playing,
+a Downloads download is queued/writing, or Smart Downloads is syncing, showing a short explanation
+inside the toast (`toast/update-ready/note`). Dismissing hides it for the rest of the session and
+never re-offers it; the staged update still applies at the next launch. Manual checks share the
+same staging code and show "Ready to install" when one is already staged.
+
+Splice Dev keeps the updater disabled and hides the Updates page (so no toggle appears); web and
+iOS hide the page too. The feature was exercised end to end against a local loopback HTTP feed
+with a throwaway Ed25519 key, a debug-built release-edition bundle in a temp directory, and an
+isolated `SPLICE_HOME`: background check → download → verify → stage, no toast while in the
+player, toast after leaving the player, Restart applying and relaunching, dismissal not
+reappearing, and next-launch apply before UI. Debug builds accept `http://127.0.0.1` /
+`localhost` / `[::1]` feed and archive URLs for this local testing only (release builds require
+HTTPS or `file://`).
+
 The flow when the palette row is picked:
 
 1. Fetch and verify `latest.json` + `.sig`, compare versions, pick this Mac's target.
@@ -666,8 +711,9 @@ still design notes below.
   "update" dialog.
 - The app has no native menu bar integration today; the palette is the command surface. Add a real
   "Check for Updates…" menu item later if Rune exposes an `NSMenu`, and keep the same command.
-- The spike only checks manually. Launch/periodic checks are designed here and should be wired in
-  `on_ready`/`poll` with a persisted `last_check` and a jittered deadline, as downloads already do.
+- Launch checks are implemented behind the `Update automatically` setting, which defaults off to
+  match the explicit-prompt design. Periodic/focus checks with a persisted `last_check` and
+  jittered deadline remain future work.
 
 ## Decision log
 

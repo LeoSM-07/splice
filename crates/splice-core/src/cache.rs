@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 const IMAGE_CAP_BYTES: u64 = 400 * 1024 * 1024;
 
 #[cfg(not(target_arch = "wasm32"))]
-fn support() -> PathBuf { crate::api::support_dir() }
+fn support() -> PathBuf { crate::paths::storage_root() }
 
 /// One server+user's API cache.
 #[derive(Clone)]

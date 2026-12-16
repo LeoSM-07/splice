@@ -4,6 +4,30 @@ What changed in each Splice release, newest first. This file is the source of tr
 in-app "What's new" sheet and, at release time, the GitHub release notes: add a `## X.Y.Z`
 heading (optionally with a date) and a `- ` bullet for each user-facing change.
 
+## 0.7.0 — 2026-12-15
+
+### New features
+
+- Server administration for Jellyfin admins: Settings now has pages for Overview, General, Users, Libraries, Playback & Transcoding, Devices & Activity, Plugins, Scheduled Tasks, Networking, API Keys, Backups, Logs and Live TV & DVR. It's a Lab, on by default for admins, and can be turned off.
+- Optional automatic updates, off by default. Turn on Update automatically in Settings › Updates and Splice downloads updates in the background and installs them the next time it opens. When one is ready, a small notice offers to restart once you're done watching.
+- Recaps & previews is now a Playback setting: Off, Show Skip button or Auto-skip. The Skip button hides after five seconds if you'd rather watch.
+- Watch stats is now a Profile setting, off by default. See hours watched, top shows and genres, and your longest binge. Requires the Playback Reporting plugin on your server.
+- The Up Next card is now a Playback setting, on by default.
+- Picture in Picture is now a standard feature.
+
+### Improvements
+
+- Downloading a subtitle now turns it on right away, and subtitle menus show clean track names.
+- Pickers in Settings fit their contents and animate smoothly, and admin pages slide when you switch tabs.
+- The update notice is more compact.
+- Pages you've visited open instantly, with no loading screen. New pages show their layout straight away while content loads.
+- The web app loads faster, and refreshes are instant.
+
+### Fixes
+
+- Fixed cut-off preview thumbnails when scrubbing near the end of an episode.
+- Fixed focus outlines being cut off at the edges of lists.
+
 ## 0.6.0 — 2026-12-15
 
 ### New features

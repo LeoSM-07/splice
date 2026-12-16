@@ -28,7 +28,7 @@ use objc2_core_media::{
     kCMTimeInvalid, kCMTimePositiveInfinity, kCMSampleAttachmentKey_DisplayImmediately,
 };
 use objc2_core_video::{CVImageBuffer, CVPixelBufferGetHeight, CVPixelBufferGetWidth};
-use objc2_foundation::{NSObject, NSRect, NSSize};
+use objc2_foundation::{NSObject, NSRect, NSSize, NSString};
 use std::cell::{Cell, RefCell};
 use std::ffi::{c_char, c_void};
 use std::ptr::{self, NonNull};
@@ -67,6 +67,7 @@ unsafe extern "C" {
     fn objc_getProtocol(name: *const c_char) -> *mut c_void;
     fn class_addProtocol(cls: *mut c_void, protocol: *mut c_void) -> bool;
     fn CMSetAttachment(target: *mut c_void, key: *const c_void, value: *const c_void, mode: u32);
+    fn object_getClassName(obj: *mut AnyObject) -> *const c_char;
 }
 
 // ── Shared state between the UI thread, AVKit's delegates and the mpv render thread ────
@@ -117,6 +118,7 @@ thread_local! {
     static OBJECTS: RefCell<Option<Objects>> = const { RefCell::new(None) };
     /// Last `(width, height)` the PiP layer/window were sized to, main thread only.
     static APPLIED_SIZE: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+    static OBSERVER_INSTALLED: Cell<bool> = const { Cell::new(false) };
 }
 
 fn as_ptr(obj: &AnyObject) -> *mut AnyObject { obj as *const AnyObject as *mut AnyObject }
@@ -137,11 +139,18 @@ fn cleanup_session() {
     OBJECTS.with(|o| {
         if let Some(obj) = o.borrow_mut().take() {
             unsafe {
+                if let Some(center_cls) = AnyClass::get(c"NSNotificationCenter") {
+                    let center: *mut AnyObject = msg_send![center_cls, defaultCenter];
+                    if !center.is_null() {
+                        let _: () = msg_send![center, removeObserver: as_ptr(&obj._delegate)];
+                    }
+                }
                 let layer = as_ptr(&obj.layer);
                 let _: () = msg_send![layer, removeFromSuperlayer];
                 let _: () = msg_send![as_ptr(&obj.window), orderOut: ptr::null_mut::<AnyObject>()];
             }
             APPLIED_SIZE.with(|s| s.set((0, 0)));
+            OBSERVER_INSTALLED.with(|c| c.set(false));
             // Dropping obj releases controller, source, delegate, layer, window and timebase on
             // the main thread after the layer is detached.
         }
@@ -173,6 +182,111 @@ fn resize_on_main(width: usize, height: usize) {
     });
 }
 
+fn objc_name(obj: *mut AnyObject) -> String {
+    if obj.is_null() { return String::new(); }
+    unsafe {
+        let p = object_getClassName(obj);
+        if p.is_null() { String::new() } else { std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned() }
+    }
+}
+
+fn find_pip_window() -> *mut AnyObject {
+    unsafe {
+        let Some(cls) = AnyClass::get(c"NSApplication") else { return ptr::null_mut() };
+        let app: *mut AnyObject = msg_send![cls, sharedApplication];
+        if app.is_null() { return ptr::null_mut(); }
+        let wins: *mut AnyObject = msg_send![app, windows];
+        if wins.is_null() { return ptr::null_mut(); }
+        let n: usize = msg_send![wins, count];
+        for i in 0..n {
+            let w: *mut AnyObject = msg_send![wins, objectAtIndex: i];
+            let name = objc_name(w).to_lowercase();
+            if name.contains("pippanel") || name.contains("pictureinpicture") {
+                return w;
+            }
+        }
+        ptr::null_mut()
+    }
+}
+
+/// Hides AVKit's broken CALayerHost mirror overlay inside the PiP panel. On macOS the
+/// AVSampleBufferDisplayLayer PiP path draws an empty black `AVPictureInPictureCALayerHostView`
+/// over the correctly scaled video layer; hiding it leaves only the real video.
+fn hide_broken_pip_overlay(view: *mut AnyObject) {
+    if view.is_null() { return; }
+    unsafe {
+        if objc_name(view) == "AVPictureInPictureCALayerHostView" {
+            let _: () = msg_send![view, setHidden: Bool::YES];
+        }
+        let subviews: *mut AnyObject = msg_send![view, subviews];
+        if !subviews.is_null() {
+            let count: usize = msg_send![subviews, count];
+            for i in 0..count {
+                let sv: *mut AnyObject = msg_send![subviews, objectAtIndex: i];
+                hide_broken_pip_overlay(sv);
+            }
+        }
+    }
+}
+
+fn install_pip_frame_observer(content: *mut AnyObject) {
+    if OBSERVER_INSTALLED.with(|c| c.get()) { return; }
+    let Some(delegate) = OBJECTS.with(|o| o.borrow().as_ref().map(|obj| as_ptr(&obj._delegate) as usize)) else { return };
+    let Some(center_cls) = AnyClass::get(c"NSNotificationCenter") else { return };
+    unsafe {
+        let _: () = msg_send![content, setPostsFrameChangedNotifications: Bool::YES];
+        let center: *mut AnyObject = msg_send![center_cls, defaultCenter];
+        if center.is_null() { return; }
+        let name = NSString::from_str("NSViewFrameDidChangeNotification");
+        let _: () = msg_send![center, addObserver: delegate as *mut AnyObject, selector: sel!(pipFrameChanged:), name: &*name, object: content];
+        OBSERVER_INSTALLED.with(|c| c.set(true));
+    }
+}
+
+/// Keeps the source sample-buffer window/layer in step with the system PiP panel. AVKit's
+/// macOS PiP mirrors the sample-buffer layer 1:1, so the source must match the PiP content's
+/// pixel size for the video to fill it (otherwise only the bottom-left crop is visible).
+/// Returns whether a PiP panel exists and was configured.
+fn configure_pip_window() -> bool {
+    unsafe {
+        let pip_window = find_pip_window();
+        if pip_window.is_null() { return false; }
+        let content: *mut AnyObject = msg_send![pip_window, contentView];
+        if content.is_null() { return false; }
+        hide_broken_pip_overlay(content);
+        install_pip_frame_observer(content);
+
+        let bounds: NSRect = msg_send![content, bounds];
+        let pip_scale: f64 = msg_send![pip_window, backingScaleFactor];
+        let Some((src_scale, src_window, src_content, src_layer)) = OBJECTS.with(|o| {
+            o.borrow().as_ref().map(|obj| {
+                let s: f64 = msg_send![as_ptr(&obj.window), backingScaleFactor];
+                (s, as_ptr(&obj.window), as_ptr(&obj.content), as_ptr(&obj.layer))
+            })
+        }) else { return true };
+        if bounds.size.width <= 0.0 || bounds.size.height <= 0.0 { return true; }
+        if !src_scale.is_finite() || src_scale <= 0.0 || !pip_scale.is_finite() || pip_scale <= 0.0 { return true; }
+        let ratio = pip_scale / src_scale;
+        let width = bounds.size.width * ratio;
+        let height = bounds.size.height * ratio;
+        let key = (width.round().max(1.0) as usize, height.round().max(1.0) as usize);
+        if APPLIED_SIZE.with(|s| s.get()) == key { return true; }
+        let rect = NSRect {
+            origin: objc2_foundation::NSPoint { x: 0.0, y: 0.0 },
+            size: NSSize { width, height },
+        };
+        let _: () = msg_send![src_window, setContentSize: NSSize { width, height }];
+        let _: () = msg_send![src_content, setFrame: rect];
+        let _: () = msg_send![src_layer, setFrame: rect];
+        let _: () = msg_send![src_layer, setBounds: rect];
+        let _: () = msg_send![src_layer, setContentsScale: src_scale];
+        APPLIED_SIZE.with(|s| s.set(key));
+        true
+    }
+}
+
+extern "C" fn configure_on_main(_: *mut c_void) { configure_pip_window(); }
+
 fn with_timebase(f: impl FnOnce(&CMTimebase)) {
     OBJECTS.with(|o| {
         if let Some(obj) = o.borrow().as_ref() { f(&obj.timebase); }
@@ -193,6 +307,11 @@ define_class!(
     struct Delegate;
 
     impl Delegate {
+        #[unsafe(method(pipFrameChanged:))]
+        fn pip_frame_changed(&self, _note: &AnyObject) {
+            configure_pip_window();
+        }
+
         #[unsafe(method(pictureInPictureControllerWillStartPictureInPicture:))]
         fn will_start(&self, _controller: &AnyObject) {
             RUNNING.store(true, Ordering::SeqCst);
@@ -203,6 +322,13 @@ define_class!(
         #[unsafe(method(pictureInPictureControllerDidStartPictureInPicture:))]
         fn did_start(&self, _controller: &AnyObject) {
             RUNNING.store(true, Ordering::SeqCst);
+            configure_pip_window();
+            unsafe {
+                let when = dispatch_time(0, 60_000_000);
+                dispatch_after_f(when, &raw const _dispatch_main_q, ptr::null_mut(), configure_on_main);
+                let when = dispatch_time(0, 250_000_000);
+                dispatch_after_f(when, &raw const _dispatch_main_q, ptr::null_mut(), configure_on_main);
+            }
             crate::pip::on_started();
         }
 
@@ -310,7 +436,9 @@ define_class!(
         }
 
         #[unsafe(method(pictureInPictureController:didTransitionToRenderSize:))]
-        fn did_transition(&self, _controller: &AnyObject, _size: CMVideoDimensions) {}
+        fn did_transition(&self, _controller: &AnyObject, _size: CMVideoDimensions) {
+            configure_pip_window();
+        }
 
         #[unsafe(method(pictureInPictureController:skipByInterval:completionHandler:))]
         fn skip(&self, _controller: &AnyObject, interval: CMTime, completion: &DynBlock<dyn Fn()>) {
@@ -414,6 +542,16 @@ pub fn start(info: Info) -> Result<(), String> {
         let layer = Retained::from_raw(raw)
             .ok_or_else(|| "Could not create the PiP display layer.".to_string())?;
         let _: () = msg_send![as_ptr(&layer), setControlTimebase: CFRetained::as_ptr(&timebase).as_ptr()];
+        let gravity = NSString::from_str("AVLayerVideoGravityResizeAspect");
+        let _: () = msg_send![as_ptr(&layer), setVideoGravity: &*gravity];
+        let _: () = msg_send![as_ptr(&layer), setContentsScale: 1.0f64];
+        if let Some(ns_color_cls) = AnyClass::get(c"NSColor") {
+            let black: *mut AnyObject = msg_send![ns_color_cls, blackColor];
+            if !black.is_null() {
+                let cg: *mut AnyObject = msg_send![black, CGColor];
+                let _: () = msg_send![as_ptr(&layer), setBackgroundColor: cg];
+            }
+        }
 
         let view_cls = AnyClass::get(c"NSView")
             .ok_or_else(|| "Could not create the PiP host view.".to_string())?;
@@ -546,7 +684,9 @@ extern "C" fn start_on_main(_: *mut c_void) {
         .as_ref()
         .filter(|f| f.width > 0 && f.height > 0)
         .map(|f| (f.width, f.height));
-    if let Some((w, h)) = size { resize_on_main(w, h); }
+    if !configure_pip_window() {
+        if let Some((w, h)) = size { resize_on_main(w, h); }
+    }
     let controller = OBJECTS.with(|o| {
         o.borrow().as_ref().map(|obj| as_ptr(&obj.controller) as usize)
     });
@@ -676,7 +816,9 @@ pub fn sync(info: Info) {
         .as_ref()
         .filter(|f| f.width > 0 && f.height > 0)
         .map(|f| (f.width, f.height));
-    if let Some((w, h)) = size { resize_on_main(w, h); }
+    if !configure_pip_window() {
+        if let Some((w, h)) = size { resize_on_main(w, h); }
+    }
     let prev = {
         let mut i = INFO.lock().unwrap_or_else(|e| e.into_inner());
         let prev = *i;

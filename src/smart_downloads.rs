@@ -859,14 +859,14 @@ pub fn overlay(s: &State, ui: &Ui, layer: &mut Vec<El>) {
         }
         body = body.child(popover::divider(t)).child(col().w_full().mx(popover::INSET).pt(6.0).pb(4.0)
             .child(text("Shows").font(TextStyle::new(11.0, 600.0)).color(t.text_secondary).px(popover::ROW_PX).pb(4.0))
-            .child(col().key("smartdl/shows").w_full().max_h(176.0).scroll(ScrollSpec::default()).child(list)));
+            .child(col().key("smartdl/shows").w_full().max_h(176.0).scroll(ScrollSpec::default()).scroll_margin(4.0).child(list)));
     }
 
     let panel = popover::surface::<State>(&ui.k, t, PANEL, "Smart Downloads", 384.0)
         .role("dialog").focusable(true)
         .modal_tx(true, close_global)
         .on_escape(close_global)
-        .max_h((ui.h - 96.0).max(260.0)).scroll(ScrollSpec::default())
+        .max_h((ui.h - 96.0).max(260.0)).scroll(ScrollSpec::default()).scroll_margin(4.0)
         .child(body);
     let placed = if ui.reduced {
         panel.anchored_fit(TRIGGER.to_owned(), Side::Bottom, Align::End, 7.0).anchored_round()

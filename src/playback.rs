@@ -34,7 +34,7 @@ pub struct Playing {
     /// A single click waiting out the double-click window before it pauses (None if cancelled).
     pending_click: Option<Instant>,
     pub full_screen: bool,
-    /// Labs Picture in Picture is showing the system PiP window; the player screen is hidden
+    /// Picture in Picture is showing the system PiP window; the player screen is hidden
     /// and the library underneath is usable.
     pub pip: bool,
     /// Favourite flag, chapters and trickplay, once fetched.
@@ -76,6 +76,9 @@ pub struct Playing {
     pub quality: u32,
     /// The server's subtitle delivery has been applied (external tracks added, pick selected).
     subs_applied: bool,
+    /// Provider names for subtitles downloaded in this playback (stream index → provider),
+    /// used only to disambiguate menu labels.
+    subtitle_providers: std::collections::HashMap<i64, String>,
     /// Media segments (Labs): Skip Intro / Recap / Credits and the next-episode countdown.
     pub skip: seg::Skip,
     /// Remembered per-series/per-movie audio, subtitle and speed choices (Labs).
@@ -111,6 +114,18 @@ impl Playing {
     pub fn chapter_at(&self, secs: f64) -> Option<&str> {
         let ch = &self.meta.as_ref()?.chapters;
         crate::trickplay::chapter_at(ch, secs).map(|c| c.name.as_str()).filter(|n| !n.is_empty())
+    }
+
+    /// The player's subtitle menu rows: clean labels from Jellyfin's stream metadata, with
+    /// duplicates removed and same-language tracks disambiguated without ever showing a URL.
+    pub fn subtitle_tracks(&self) -> Vec<papi::SubTrack> {
+        let streams = self.pb.as_ref().map(|pb| pb.streams.as_slice()).unwrap_or(&[]);
+        let subs: Vec<&crate::player_state::Track> = self.snap.tracks.iter().filter(|t| t.kind == "sub").collect();
+        let mapped: Vec<Option<&api::MediaStream>> = subs.iter()
+            .map(|t| subtitle_index(streams, &self.snap.tracks, t)
+                .and_then(|i| streams.iter().find(|s| s.index == i)))
+            .collect();
+        papi::subtitle_rows(subs.into_iter().zip(mapped), &self.subtitle_providers)
     }
 
     /// Direct play, direct stream (repackaging) or transcode, refined by the live session once
@@ -156,9 +171,12 @@ pub struct Prefs {
     pub dialogue_boost: bool,
     /// Labs audio modes: compression + loudness normalisation.
     pub night_mode: bool,
-    /// Labs (skip segments): jump over intros / recaps on their own.
+    /// Labs (skip segments): jump over intros on their own.
     pub auto_skip_intro: bool,
-    pub auto_skip_recap: bool,
+    /// What to do with recap and preview segments. `None` falls back to the old "Skip recaps and
+    /// previews" lab flag on first launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recap_mode: Option<seg::RecapMode>,
     /// Play the next episode when an episode's credits segment starts (after a countdown).
     pub play_next_on_credits: bool,
     /// Show trickplay thumbnails while scrubbing. `None` until saved, then falls back to the old
@@ -172,6 +190,13 @@ pub struct Prefs {
     /// series-choices lab flag.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remember_choices: Option<bool>,
+    /// Show the Up Next card when an episode reaches its credits. On by default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub up_next_card: Option<bool>,
+    /// Record watch sessions and show the Watch stats page. Off by default; `None` falls back
+    /// to the old watch-stats lab flag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch_stats: Option<bool>,
     /// Show the Sleep Timer in the player's settings menu. On by default; off hides it and
     /// cancels any running timer.
     pub sleep_timer: bool,
@@ -186,8 +211,9 @@ impl Default for Prefs {
         Prefs {
             skip_back: 10, skip_forward: 30, sub_scale: 1.0, sub_pos: 100, quality: 0,
             dialogue_boost: false, night_mode: false,
-            auto_skip_intro: false, auto_skip_recap: false, play_next_on_credits: true,
+            auto_skip_intro: false, recap_mode: None, play_next_on_credits: true,
             scrub_previews: None, chapter_marks: None, remember_choices: None,
+            up_next_card: None, watch_stats: None,
             sleep_timer: true, volume: 100.0, muted: false,
         }
     }
@@ -197,9 +223,12 @@ impl Prefs {
     pub fn show_scrub_previews(&self) -> bool { self.scrub_previews.unwrap_or(false) }
     pub fn show_chapter_marks(&self) -> bool { self.chapter_marks.unwrap_or(false) }
     pub fn remember_choices(&self) -> bool { self.remember_choices.unwrap_or(false) }
+    pub fn show_up_next_card(&self) -> bool { self.up_next_card.unwrap_or(true) }
+    pub fn watch_stats_enabled(&self) -> bool { self.watch_stats.unwrap_or(false) }
+    pub fn recap_mode(&self) -> seg::RecapMode { self.recap_mode.unwrap_or(seg::RecapMode::Button) }
     /// Whether any skip-segments behaviour is switched on (the server setup warning follows this).
     pub fn skip_active(&self) -> bool {
-        self.auto_skip_intro || self.auto_skip_recap || self.play_next_on_credits
+        self.auto_skip_intro || self.recap_mode() != seg::RecapMode::Off || self.play_next_on_credits
     }
 }
 
@@ -213,6 +242,22 @@ fn resolve_legacy(p: &mut Prefs) {
     }
     if p.remember_choices.is_none() {
         p.remember_choices = Some(crate::labs::legacy_on("series-choices"));
+    }
+    if p.up_next_card.is_none() {
+        // Up Next is a normal setting now and on by default; an old enabled lab stays on.
+        p.up_next_card = Some(true);
+    }
+    if p.watch_stats.is_none() {
+        p.watch_stats = Some(crate::labs::legacy_on("watch-stats"));
+    }
+    if p.recap_mode.is_none() {
+        // The old lab showed a countdown chip with Cancel (whether or not the old instant
+        // "Auto-skip recaps" toggle was on); with the lab off, default to the Skip button.
+        p.recap_mode = Some(if crate::labs::legacy_on("skip-recaps-previews") {
+            seg::RecapMode::Auto
+        } else {
+            seg::RecapMode::Button
+        });
     }
 }
 
@@ -254,8 +299,10 @@ fn prefs_path() -> std::path::PathBuf { api::support_dir().join("player.json") }
 
 pub fn prefs() -> Prefs {
     *PREFS.get_or_init(|| {
-        let mut p = std::fs::read(prefs_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let mut p: Prefs = std::fs::read(prefs_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let migrate = p.recap_mode.is_none() || p.up_next_card.is_none() || p.watch_stats.is_none();
         resolve_legacy(&mut p);
+        if migrate { save_prefs(&p); }
         std::sync::Mutex::new(p)
     }).lock().unwrap()
 }
@@ -384,7 +431,7 @@ fn start(
     let skip = seed.map(seg::Skip::seeded).unwrap_or_default();
     let choices = prefs().remember_choices();
     let prefs = crate::series_prefs::Session::new(choices, &session, &item_id, &title);
-    let watch = crate::watch_stats::Recorder::begin(s, &session, &item_id);
+    let watch = crate::watch_stats::Recorder::begin(crate::watch_stats::enabled(s), &session, &item_id);
     s.playing = Some(Playing {
         instance, item_id: item_id.clone(), title, subtitle, resume, surface, player: None, pb: None,
         snap: Snapshot { paused: false, speed: 1.0, volume: gp.volume, muted: gp.muted, ..Default::default() },
@@ -393,7 +440,7 @@ fn start(
         speed_notice: None, sub_notice: None, mode_notice: None,
         transcode_state: TranscodeState::default(), info: PlaybackInfoState::default(), audio_af: String::new(),
         last_scrub_seek: Instant::now(), sheets: Vec::new(),        started: false, last_report: Instant::now(), last_paused: false, local: local.is_some(),
-        transcode: false, quality: cap.bits, subs_applied: false, skip, prefs, sleep, watch,
+        transcode: false, quality: cap.bits, subs_applied: false, subtitle_providers: std::collections::HashMap::new(), skip, prefs, sleep, watch,
     });
     crate::now_playing::sync(s);
     if lab && !seeded { load_segments(s, instance, item_id.clone()); }
@@ -618,8 +665,15 @@ fn apply_startup_subtitles(p: &mut Playing) {
     for s in &external {
         let Some(url) = s.delivery_url.as_deref() else { continue };
         let select = selected.is_some_and(|sel| sel.index == s.index);
-        if debug { eprintln!("splice: sub-add stream={} url={url} select={select}", s.index); }
-        if select { player.command(&["sub-add", url, "select"]); } else { player.command(&["sub-add", url]); }
+        if debug {
+            eprintln!("splice: sub-add stream={} url={} select={select}", s.index, api::redact_url(url));
+        }
+        let label = papi::subtitle_stream_label(s);
+        if select {
+            player.command(&["sub-add", url, "select", &label]);
+        } else {
+            player.command(&["sub-add", url, "auto", &label]);
+        }
     }
     let Some(sel) = selected else { return };
     if debug {
@@ -714,7 +768,8 @@ fn begin(s: &mut State, instance: u64, r: Result<Playback, String>, sub_files: V
                     if api::env_os("SPLICE_DEBUG").is_some() {
                         for s in pb.streams.iter().filter(|s| s.kind.eq_ignore_ascii_case("Subtitle")) {
                             eprintln!("splice: subtitle stream {} codec={:?} delivery={:?} url={}",
-                                s.index, s.codec, s.delivery, s.delivery_url.as_deref().unwrap_or("-"));
+                                s.index, s.codec, s.delivery,
+                                s.delivery_url.as_deref().map(api::redact_url).unwrap_or_else(|| "-".into()));
                         }
                         eprintln!("splice: play {} default_subtitle={:?}",
                             if pb.transcode { "transcode" } else { "direct" }, pb.default_subtitle);
@@ -937,7 +992,7 @@ pub fn drag_seek(s: &mut State, x: f32, w: f32, up: bool, cancelled: bool) {
 }
 
 fn on_event(s: &mut State, instance: u64, ev: Event, tx: &mut Tx) {
-    let up_next_on = crate::labs::enabled(s, crate::labs::Lab::UpNext);
+    let up_next_on = prefs().show_up_next_card();
     let Some(p) = s.playing.as_mut().filter(|p| p.instance == instance) else { return };
     match ev {
         Event::Changed(snap) => {
@@ -1049,7 +1104,7 @@ pub fn stop(s: &mut State, tx: Option<&mut Tx>) {
     crate::local_trickplay::cancel();
     crate::now_playing::closed(s);
     let watch = std::mem::take(&mut p.watch);
-    watch.finish(s, p.meta.as_ref(), &p.title, &p.subtitle);
+    watch.finish(p.meta.as_ref(), &p.title, &p.subtitle);
     for u in p.sheets.drain(..) { s.forget_image(&u); }
     if p.full_screen && let Some(tx) = tx { tx.set_full_screen(false); }
     let (session, player) = (s.session.clone(), p.player.take());
@@ -1274,9 +1329,10 @@ pub fn set_track(s: &mut State, kind: &str, id: &str) {
     })
 }
 
-/// Stream request matching the current playback, plus the stream indices it already knows, for
-/// refreshing the item's streams after a Labs subtitle-search download.
-pub fn subtitle_refresh_context(s: &State) -> Option<(api::StreamOpts, Vec<i64>)> {
+/// Stream request matching the current playback, plus the streams it already knows, for
+/// refreshing the item's streams after a Labs subtitle-search download. The old stream list is
+/// kept rather than its indices: Jellyfin renumbers every stream when a sidecar subtitle is added.
+pub fn subtitle_refresh_context(s: &State) -> Option<(api::StreamOpts, Vec<api::MediaStream>)> {
     let p = s.playing.as_ref()?;
     let pb = p.pb.as_ref()?;
     let (audio, sub) = picks(p);
@@ -1288,32 +1344,40 @@ pub fn subtitle_refresh_context(s: &State) -> Option<(api::StreamOpts, Vec<i64>)
         subtitle_index: sub,
         source_id: Some(pb.media_source_id.clone()),
     };
-    Some((opts, pb.streams.iter().map(|s| s.index).collect()))
+    Some((opts, pb.streams.clone()))
 }
 
 /// Adds the newly downloaded external subtitle to the running mpv through `sub-add` with the
 /// server's delivery URL, selects it, and keeps the refreshed stream list for track mapping.
-pub fn apply_downloaded_subtitle(s: &mut State, new_pb: api::Playback, stream: api::MediaStream) -> Result<(), String> {
+pub fn apply_downloaded_subtitle(
+    s: &mut State, new_pb: api::Playback, stream: api::MediaStream, provider: &str,
+) -> Result<(), String> {
+    let session = s.session.clone();
     let Some(p) = s.playing.as_mut() else {
         return Err("Playback ended before the subtitle could be added.".into());
     };
     if p.item_id != new_pb.item_id {
         return Err("Playback changed before the subtitle could be added.".into());
     }
-    let Some(url) = stream.delivery_url.clone().filter(|u| !u.is_empty()) else {
-        return Err("The server didn't offer a playable URL for the new subtitle.".into());
-    };
+    let url = session.as_ref()
+        .and_then(|session| api::subtitle_delivery_url(session, &new_pb.item_id, &new_pb.media_source_id, &stream))
+        .or_else(|| stream.delivery_url.clone().filter(|u| !u.is_empty()))
+        .ok_or_else(|| "The subtitle downloaded, but the player couldn't load it. Search online again in a moment.".to_string())?;
     let Some(player) = &p.player else {
         return Err("The player isn't ready for the new subtitle yet.".into());
     };
+    let label = papi::subtitle_stream_label(&stream);
+    let stream_index = stream.index;
+    p.prefs.record_sub_stream(&stream);
     if let Some(pb) = &mut p.pb {
         pb.streams = new_pb.streams;
-        pb.default_subtitle = Some(stream.index);
+        pb.default_subtitle = Some(stream_index);
     }
-    player.command(&["sub-add", &url, "select"]);
+    p.subtitle_providers.clear();
+    let provider = provider.trim();
+    if !provider.is_empty() { p.subtitle_providers.insert(stream_index, provider.to_string()); }
+    player.command(&["sub-add", &url, "select", &label]);
     p.active = Instant::now();
-    let label = stream.title.as_deref().filter(|t| !t.trim().is_empty()).map(String::from)
-        .or_else(|| stream.language.clone()).unwrap_or_else(|| "Subtitle".into());
     p.sub_notice = Some(Notice::new(format!("Subtitles: {label}")));
     Ok(())
 }
@@ -1336,8 +1400,7 @@ pub fn toggle_subtitles(s: &mut State) {
     let Some(p) = s.playing.as_mut() else { return };
     p.active = Instant::now();
     let item_id = p.item_id.clone();
-    let tracks: Vec<papi::SubTrack> = p.snap.tracks.iter().filter(|t| t.kind == "sub")
-        .map(|t| papi::SubTrack { id: t.id, label: t.label(), selected: t.selected }).collect();
+    let tracks = p.subtitle_tracks();
     let action = papi::subtitle_toggle(&tracks, papi::last_subtitle(&item_id), preferred_subtitle_id(p));
     match action {
         papi::SubtitleToggle::NoTracks => {
@@ -1591,7 +1654,7 @@ pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
     let mut changed = crate::pip::tick(s, tx);
     let sleep_on = prefs().sleep_timer;
     let lab = seg::enabled(s);
-    let up_next_on = crate::labs::enabled(s, crate::labs::Lab::UpNext);
+    let up_next_on = prefs().show_up_next_card();
     let up_next_blocked = up_next_on && up_next_countdown_blocked(s);
     let now = Instant::now();
     let info_on = s.playback_info;
@@ -1700,14 +1763,14 @@ pub fn toggle_full_screen(s: &mut State, tx: &mut Tx) {
 
 // ── Labs: skip segments ──────────────────────────────────────────────────────────────
 
-fn skip_flags(s: &State, recaps: bool, recap_auto: bool, recap_known: bool) -> seg::Flags {
+fn skip_flags(s: &State, recap_auto: bool, recap_known: bool) -> seg::Flags {
     let p = prefs();
     seg::Flags {
         auto_intro: p.auto_skip_intro,
-        auto_recap: p.auto_skip_recap,
+        recap_mode: p.recap_mode(),
         next_on_credits: p.play_next_on_credits,
-        recaps, recap_auto, recap_known,
-        up_next: crate::labs::enabled(s, crate::labs::Lab::UpNext),
+        recap_auto, recap_known,
+        up_next: p.show_up_next_card(),
         auto_play: s.session.as_ref().is_none_or(|sess| sess.auto_play),
         countdown_blocked: up_next_countdown_blocked(s),
     }
@@ -1726,18 +1789,17 @@ fn up_next_countdown_blocked(s: &State) -> bool {
 }
 
 fn up_next_active(s: &State) -> bool {
-    crate::labs::enabled(s, crate::labs::Lab::UpNext) && s.playing.as_ref().is_some_and(|p| p.skip.up_next_active())
+    prefs().show_up_next_card() && s.playing.as_ref().is_some_and(|p| p.skip.up_next_active())
 }
 
-/// Feeds the playhead to the segment state; seeks over an auto-skipped intro/recap, or starts
+/// Feeds the playhead to the segment state; seeks over an auto-skipped intro, or starts
 /// the next episode when the credits countdown runs out.
 fn skip_observe(s: &mut State) {
     if !seg::enabled(s) { return; }
-    let recaps = seg::recaps_enabled(s);
     let (recap_auto, recap_known) = s.playing.as_ref()
         .map(|p| (p.prefs.auto_skip_recaps(), p.prefs.is_resolved()))
         .unwrap_or((false, false));
-    let flags = skip_flags(s, recaps, recap_auto, recap_known);
+    let flags = skip_flags(s, recap_auto, recap_known);
     let action = {
         let Some(p) = s.playing.as_mut() else { return };
         let next = p.next().map(|e| e.id.clone());
@@ -1794,8 +1856,8 @@ pub fn activate_prompt(s: &mut State) -> bool {
     if counting { play_next(s); return true; }
     let at = {
         let Some(p) = s.playing.as_mut() else { return false };
-        let chrome = p.controls_visible();
-        if !p.skip.prompt_visible(Instant::now(), chrome) { return false; }
+        // The Return shortcut skips the offered segment even after its button has faded out,
+        // while the segment is still the active prompt.
         let (time, duration) = (p.snap.time, p.snap.duration);
         p.skip.skip_prompt(time, duration)
     };
@@ -1819,7 +1881,7 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.playing.as_ref().is_some_and(|p| p.pip) {
         if let Key::Text(t) = &ev.key
             && !ev.mods.shift && t.eq_ignore_ascii_case("p")
-            && crate::pip::enabled(s)
+            && crate::pip::supported()
         {
             crate::pip::toggle(s, tx);
             tx.instant();
@@ -1864,7 +1926,7 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             "d" => set_speed(s, speed + 0.5),
             "r" => set_speed(s, 1.0),
             "q" => toggle_queue(s, tx),
-            "p" if !ev.mods.shift && crate::pip::enabled(s) => crate::pip::toggle(s, tx),
+            "p" if !ev.mods.shift && crate::pip::supported() => crate::pip::toggle(s, tx),
             "n" if ev.mods.shift => play_next(s),
             "p" if ev.mods.shift => play_prev(s),
             _ => return false,

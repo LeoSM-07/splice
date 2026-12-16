@@ -1,4 +1,4 @@
-//! Labs: Picture in Picture (desktop macOS system PiP and browser native PiP).
+//! Picture in Picture (desktop macOS system PiP and browser native PiP).
 //!
 //! Desktop uses AVKit's `AVPictureInPictureController` with an `AVSampleBufferDisplayLayer`
 //! content source (macOS 12+), fed the SDR `CVPixelBuffer`s the mpv render thread already
@@ -6,17 +6,16 @@
 //! gets a format it supports; normal playback returns to the HDR path when PiP ends. The web
 //! edition calls the browser's `requestPictureInPicture` on its `<video>` element.
 //!
-//! Everything here is inert unless the [`Lab::PictureInPicture`](crate::labs::Lab::PictureInPicture)
-//! lab is enabled: no AVKit objects are created and no controls are shown while it is off. The
-//! player screen is hidden while system PiP is showing (`Playing::pip`), leaving the library
-//! usable underneath; restoring returns to the player and closing stops playback.
+//! Available wherever the platform supports it: macOS and the web. Unsupported platforms hide
+//! the player control. The player screen is hidden while system PiP is showing (`Playing::pip`),
+//! leaving the library usable underneath; restoring returns to the player and closing stops
+//! playback.
 
-use crate::labs::{self, Lab};
 use crate::State;
 use rune::Tx;
 
-/// Whether the Picture in Picture lab is enabled on this install.
-pub fn enabled(s: &State) -> bool { labs::enabled(s, Lab::PictureInPicture) }
+/// Whether Picture in Picture is supported on this platform.
+pub fn supported() -> bool { cfg!(any(target_os = "macos", target_arch = "wasm32")) }
 
 /// Playback snapshot the system PiP controller's delegates and timebase work from.
 #[derive(Clone, Copy, Debug, Default)]
@@ -75,7 +74,7 @@ pub(crate) fn with_state(f: impl FnOnce(&mut State, &mut Tx) + Send + 'static) {
 /// Toggles Picture in Picture: enters system PiP from the player, or leaves it back to the
 /// full player when already in PiP.
 pub fn toggle(s: &mut State, tx: &mut Tx) {
-    if !enabled(s) { return; }
+    if !supported() { return; }
     if s.playing.is_none() { return; }
     if s.playing.as_ref().is_some_and(|p| p.pip) {
         #[cfg(target_arch = "wasm32")]
@@ -126,35 +125,27 @@ pub fn toggle(s: &mut State, tx: &mut Tx) {
 /// range). Called from the player's tick and event handling; cheap and harmless if PiP is off.
 pub fn state_changed(s: &State) {
     #[cfg(target_os = "macos")]
-    if enabled(s) && let Some(i) = info(s) {
+    if let Some(i) = info(s) {
         crate::pip_macos::sync(i);
     }
     #[cfg(not(target_os = "macos"))]
     let _ = s;
 }
 
-/// Called by the player's tick: syncs playback state and turns PiP off if the lab was disabled
-/// or the player went away while a PiP session was still around.
+/// Called by the player's tick: syncs playback state and stops a stray system PiP session if the
+/// player went away while it was still around.
 pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
     #[cfg(target_os = "macos")]
-    if enabled(s) && let Some(i) = info(s) {
+    if let Some(i) = info(s) {
         crate::pip_macos::sync(i);
     }
-    let active = s.playing.as_ref().is_some_and(|p| p.pip) || backend_busy();
-    let mut changed = false;
-    if !enabled(s) && active {
-        #[cfg(target_arch = "wasm32")]
-        let id = s.playing.as_ref().and_then(|p| p.player.as_ref()).map(|w| w.id.clone());
-        if let Some(p) = s.playing.as_mut() { p.pip = false; }
-        #[cfg(target_os = "macos")]
-        crate::pip_macos::stop();
-        #[cfg(target_arch = "wasm32")]
-        if let Some(id) = id { web::exit(&id); }
-        request_redraw(s);
+    if s.playing.is_none() && backend_busy() {
+        shutdown();
         tx.animated();
-        changed = true;
+        return true;
     }
-    changed
+    let _ = (s, tx);
+    false
 }
 
 fn backend_busy() -> bool {
@@ -178,20 +169,6 @@ fn request_redraw(s: &State) {
 pub fn shutdown() {
     #[cfg(target_os = "macos")]
     crate::pip_macos::stop();
-}
-
-/// The Labs toggle was switched off: leave PiP back to the player if it was showing.
-pub fn on_lab_disabled(s: &mut State) {
-    let active = s.playing.as_ref().is_some_and(|p| p.pip) || backend_busy();
-    if !active { return; }
-    #[cfg(target_arch = "wasm32")]
-    let id = s.playing.as_ref().and_then(|p| p.player.as_ref()).map(|w| w.id.clone());
-    if let Some(p) = s.playing.as_mut() { p.pip = false; }
-    #[cfg(target_os = "macos")]
-    crate::pip_macos::stop();
-    #[cfg(target_arch = "wasm32")]
-    if let Some(id) = id { web::exit(&id); }
-    request_redraw(s);
 }
 
 // ── macOS PiP callbacks called from the AVKit delegate in `pip_macos.rs` ─────────────────
@@ -277,7 +254,6 @@ mod web {
         let cb = wasm_bindgen::closure::Closure::<dyn FnMut(String, bool)>::new(move |id: String, active: bool| {
             let h = handle.clone();
             h.update(move |s, tx| {
-                if !crate::pip::enabled(s) { return; }
                 let mut pause = false;
                 let mut changed = false;
                 if let Some(p) = s.playing.as_mut()

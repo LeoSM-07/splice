@@ -12,7 +12,7 @@ use crate::popover;
 use crate::{Detail, Grid, Load, Screen, State, Tab};
 use rune::tok::{self, TextStyle, Theme};
 use rune::{Align, Anim, AutoComplete, Color, Cx, El, HasPopup, Icon, IntersectionSpec, PixelsWrap, ScrollSpec, Side, Span, Spring, SpringPair, SurfaceFit, Transition, Tx, col, el, icon, row, text, text_input};
-use rune_kit_core::{IconButton, Kit, Palette, ScrollBar, ScrollBarStyle, SegmentedControl, SegmentedMetrics};
+use rune_kit_core::{IconButton, Kit, Palette, ScrollBar, ScrollBarStyle, SegmentedControl};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -166,8 +166,43 @@ fn kit(dark: bool, t: &Theme) -> Kit {
     k
 }
 
+/// The width of the default keyboard focus ring and of the inset rings drawn inside clipped
+/// controls and scroll viewports. The default ring sits just outside the control's box; inside
+/// a scroll/clip container that clips the ring at the edges, the same width and focus colour
+/// are drawn flush inside the control instead, so the full outline stays visible.
+pub(crate) const FOCUS_RING_W: f32 = 3.0;
+
+/// Inset focus rings for controls that live flush against a scroll viewport or clip edge.
+pub(crate) trait FocusInset {
+    /// Draw this control's keyboard-only focus ring flush inside its border box, in the window's
+    /// focus colour (the same width and colour as Rune's default ring), so a scroll viewport or
+    /// rounded card clip cannot cut its sides off.
+    fn focus_inset(self, ui: &Ui) -> Self;
+}
+
+impl FocusInset for El {
+    fn focus_inset(self, ui: &Ui) -> Self {
+        inset_focus_ring(self, ui.focus)
+    }
+}
+
+/// [`FocusInset::focus_inset`] with the focus colour already at hand (for closures that cannot
+/// borrow `Ui` past the frame, such as virtual-row builders).
+pub(crate) fn inset_focus_ring(el: El, focus: Color) -> El {
+    el.focus_ring(FOCUS_RING_W, -FOCUS_RING_W, focus)
+}
+
 /// The theme plus what the view needs from the window.
-pub(crate) struct Ui { pub t: Theme, pub k: Kit, pub dark: bool, pub w: f32, pub h: f32, pub reduced: bool }
+pub(crate) struct Ui {
+    pub t: Theme,
+    pub k: Kit,
+    pub dark: bool,
+    pub w: f32,
+    pub h: f32,
+    pub reduced: bool,
+    /// The window's keyboard focus-ring colour (`Cx::focus_color`).
+    pub focus: Color,
+}
 
 impl Ui {
     pub fn danger(&self) -> Color { if self.dark { Color::srgb(0xff6b6b) } else { Color::srgb(0xd92d20) } }
@@ -211,7 +246,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     NAV_NARROW.store(w < 860.0, Ordering::Relaxed);
     if crate::set_scale(cx.env().scale) { s.scale_changed(); }
     let t = theme(dark);
-    let ui = Ui { k: kit(dark, &t), t, dark, w, h, reduced: cx.is_reduced_motion() };
+    let ui = Ui { k: kit(dark, &t), t, dark, w, h, reduced: cx.is_reduced_motion(), focus: cx.focus_color() };
     let lead = cx.chrome_insets().leading;
     // How much room the titlebar's title has before the centred pages control. Measured from
     // last frame's layout (the control and the title both exist then), so it follows the window
@@ -239,10 +274,10 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     {
         root = root.child(crate::player_view::player(s, p, lead, &ui).transition(pop_transition(&ui)));
     }
-    // Labs Picture in Picture's ⌘K palette over the player (only the PiP command is offered
+    // Picture in Picture's ⌘K palette over the player (only the PiP command is offered
     // there), drawn above the player like the palette is above the page on the other screens.
     #[cfg(not(target_os = "ios"))]
-    if s.palette.is_some() && player_visible && crate::pip::enabled(s) {
+    if s.palette.is_some() && player_visible && crate::pip::supported() {
         root = root.child(palette(s, &ui));
     }
     let mut layer = Vec::new();
@@ -587,11 +622,11 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
     let mut browse = match s.tab {
         // The rows bare the page's left/right inset themselves (so they can bleed to the panel
         // edges); only the top and bottom inset stays on the page.
-        Tab::Home => crate::images::with_root("scroll/home", || page_scroll(ui, col().key("scroll/home").w_full().h_full().scroll(ScrollSpec::default())
+        Tab::Home => crate::images::with_root("scroll/home", || page_scroll(ui, col().key("scroll/home").w_full().h_full().scroll(ScrollSpec::default()).scroll_margin(4.0)
             .on_scroll_offset(|pos| crate::images::note_scroll_y(pos.offset[1]))
             .child(home(s, ui).w_full().py(PAD)))),
         #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
-        Tab::Downloads => crate::images::with_root("scroll/downloads", || page_scroll(ui, col().key("scroll/downloads").w_full().h_full().scroll(ScrollSpec::default())
+        Tab::Downloads => crate::images::with_root("scroll/downloads", || page_scroll(ui, col().key("scroll/downloads").w_full().h_full().scroll(ScrollSpec::default()).scroll_margin(4.0)
             .on_scroll_offset(|pos| crate::images::note_scroll_y(pos.offset[1]))
             .child(crate::downloads_view::page(s, ui).w_full().padding(PAD)))),
         _ => {
@@ -713,7 +748,7 @@ fn nav_search_popover(s: &State, ui: &Ui) -> El {
             .child(input)
     });
 
-    let body = col().w_full().px(6.0).pt(0.0).pb(6.0).max_h(ui.h * 0.55).scroll(ScrollSpec::default()).child(rows);
+    let body = col().w_full().px(6.0).pt(0.0).pb(6.0).max_h(ui.h * 0.55).scroll(ScrollSpec::default()).scroll_margin(4.0).child(rows);
     // The surface keeps the field focused on a press anywhere inside it, so a result's click
     // reaches its release (`on_press`) instead of blurring the field and unmounting the popover
     // first. The scrim under it still takes presses outside.
@@ -895,7 +930,7 @@ fn palette(s: &State, ui: &Ui) -> El {
         .w(560.0).radius(14.0).fill(t.card).border(1.0, t.card_border)
         .shadow(18.0, 48.0, t.shadow).clip_rounded(14.0)
         .child(head)
-        .child(col().w_full().px(6.0).max_h(ui.h * 0.6).scroll(ScrollSpec::default()).child(rows));
+        .child(col().w_full().px(6.0).max_h(ui.h * 0.6).scroll(ScrollSpec::default()).scroll_margin(4.0).child(rows));
     el().key("palette").role("presentation").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .fill(Color::srgb(0).alpha(if ui.dark { 0.35 } else { 0.12 }))
         .transition(pop_transition(ui))
@@ -917,12 +952,30 @@ pub(crate) fn status(ui: &Ui, msg: &str, error: bool, retry: fn(&mut State)) -> 
     c
 }
 
+/// A full Home page of muted placeholders, at the rows' own sizes: nothing says "Loading" and
+/// the cached rows that replace it land in the same shape.
+fn home_skeleton(ui: &Ui) -> El {
+    let t = &ui.t;
+    let mut c = col().key("home/skeleton").gap(32.0).transition(Transition::none());
+    for i in 0..3 {
+        let strip = (0..6).fold(row().gap(16.0), |r, k| r.child(
+            col().key(format!("home/skeleton/{i}/{k}")).w(POSTER_W).gap(6.0)
+                .child(el().size(POSTER_W, POSTER_W * 1.5).radius(8.0).fill(t.control_track))
+                .child(row().h(20.0).items_center().child(bar(ui, POSTER_W * 0.82, 11.0)))
+                .child(row().h(18.0).items_center().child(bar(ui, POSTER_W * 0.5, 9.0)))));
+        c = c.child(col().key(format!("home/skeleton/row/{i}")).w_full().gap(12.0)
+            .child(row().h(25.0).px(PAD).items_center().child(bar(ui, 124.0, 15.0)))
+            .child(el().key(format!("home/skeleton/strip/{i}")).w_full().scroll_x().child(strip.px(PAD))));
+    }
+    c.instant_entrances()
+}
+
 fn home(s: &State, ui: &Ui) -> El {
     // The loading/empty note and the rows are separate keyed nodes: an unkeyed note in the same
     // slot as the rows would lend its centred rect to the first row, which would then slide in
     // from the middle of the page.
     let rows = match &s.home {
-        None | Some(Load::Loading) => return status(ui, "Loading…", false, crate::retry).key("home/status").transition(Transition::none()),
+        None | Some(Load::Loading) => return home_skeleton(ui),
         Some(Load::Failed(e)) => return failed(s, ui, e, crate::retry).key("home/status").transition(Transition::none()),
         Some(Load::Ready(rows)) => rows,
     };
@@ -964,14 +1017,46 @@ fn page_scroll(ui: &Ui, viewport: El) -> El {
     viewport.scroll_bar_styled(bar)
 }
 
+/// Muted poster cards filling the same auto-fill grid as the real library, so a grid that has
+/// no cached page yet never shows a "Loading" screen or moves its header and columns when the
+/// first page lands.
+fn poster_grid_skeleton(ui: &Ui, key: &str, rows: usize) -> El {
+    let t = &ui.t;
+    let avail = ui.w - 2.0 * (PAD + INSET);
+    let cols = ((avail + GAP) / (POSTER_W + GAP)).floor().max(2.0);
+    let card_w = ((avail - (cols - 1.0) * GAP) / cols).floor();
+    let mut cards = row().key(format!("grid/skeleton-cards/{key}")).w_full().gap(GAP).flex_wrap();
+    let count = (cols as usize * rows).max(6);
+    for i in 0..count {
+        cards = cards.child(col().key(format!("grid/skeleton/{key}/{i}")).w(card_w).gap(6.0)
+            .child(el().size(card_w, card_w * 1.5).radius(8.0).fill(t.control_track))
+            .child(row().h(20.0).items_center().child(bar(ui, card_w * 0.84, 11.0)))
+            .child(row().h(18.0).items_center().child(bar(ui, card_w * 0.5, 9.0))));
+    }
+    col().key(format!("grid/loading/{key}")).w_full().gap(20.0)
+        .transition(Transition::none()).instant_entrances().child(cards)
+}
+
+fn library_page_skeleton(ui: &Ui) -> El {
+    let t = &ui.t;
+    col().key("library/skeleton").w_full().gap(20.0).transition(Transition::none()).instant_entrances()
+        .child(col().key("library/skeleton/header").w_full().gap(15.0)
+            .child(col().gap(3.0)
+                .child(row().h(25.0).items_center().child(bar(ui, 172.0, 18.0)))
+                .child(row().h(18.0).items_center().child(bar(ui, 84.0, 10.0))))
+            .child(row().gap(8.0).items_center()
+                .children((0..4).map(|i| el().key(format!("library/skeleton/filter/{i}")).h(30.0)
+                    .w(if i == 0 { 126.0 } else { 82.0 }).radius(8.0).fill(t.control_track)))))
+        .child(poster_grid_skeleton(ui, "library", 2))
+}
+
 fn library(s: &State, ui: &Ui) -> El {
-    let shell = |key: String, body: El| col().key(key).w_full().h_full().scroll(ScrollSpec::default())
+    let shell = |key: String, body: El| col().key(key).w_full().h_full().scroll(ScrollSpec::default()).scroll_margin(4.0)
         .on_scroll_offset(|pos| crate::images::note_scroll_y(pos.offset[1]))
         .child(body.w_full().padding(PAD));
     let kind = crate::kind(s.tab);
     match &s.libs {
-        None | Some(Load::Loading) => return shell(format!("scroll/{kind}"),
-            status(ui, "Loading…", false, crate::retry).key("library/status").transition(Transition::none())),
+        None | Some(Load::Loading) => return shell(format!("scroll/{kind}"), library_page_skeleton(ui)),
         Some(Load::Failed(e)) => return shell(format!("scroll/{kind}"),
             failed(s, ui, e, crate::retry).key("library/status").transition(Transition::none())),
         Some(Load::Ready(_)) => {}
@@ -1018,8 +1103,7 @@ fn library(s: &State, ui: &Ui) -> El {
     // Each state below the header is its own keyed node, so a status never lends its layout to
     // the grid that replaces it.
     let body = match s.grids.get(&current.id) {
-        None | Some(Load::Loading) => status(ui, "Loading…", false, crate::retry)
-            .key(format!("grid/loading/{}", current.id)).transition(Transition::none()),
+        None | Some(Load::Loading) => poster_grid_skeleton(ui, &current.id, 2),
         Some(Load::Failed(e)) => failed(s, ui, e, crate::retry).key(format!("grid/failed/{}", current.id)),
         Some(Load::Ready(g)) => grid(s, ui, &current, g),
     };
@@ -1139,6 +1223,12 @@ fn poster(s: &State, ui: &Ui, scope: &str, it: &Item, w: f32, page: Option<&str>
         .on_hover(move |s: &mut State| crate::prefetch(s, &hover))
         .on_press(move |s: &mut State, tx: &mut Tx| crate::open_from(s, &card, source.clone(), Some(tx)))
         .on_secondary_press(move |s: &mut State, press: rune::PointerPress, tx: &mut Tx| crate::card_menu::open(s, target.clone(), place, press, tx))
+        // A shelf viewport is exactly as tall as its cards, so the default outside ring is cut
+        // top and bottom (and at the edges while a shelf scrolls). Draw the ring inset on the
+        // poster art instead: a visual child painted last, so the picture never covers it and
+        // the card's text keeps its focus look untouched.
+        .child(el().absolute(0.0, 0.0).size(w, w * 1.5).radius(8.0)
+            .focus_ring(FOCUS_RING_W, -FOCUS_RING_W, ui.focus).inert().a11y_hidden())
 }
 
 /// A picture's progress bar (partly watched) or watched check, in its corner and foot.
@@ -1171,10 +1261,6 @@ const PLAY_H: f32 = 40.0;
 /// The action row's "…" button: square, the Download button's height and corner.
 const MORE_KEY: &str = "detail/more";
 const MORE_SIZE: f32 = 40.0;
-/// The season picker sits in a recessed track of the window's deep background (`Theme::bg`,
-/// what the titlebar band uses): 4 pt of it around the kit's control, with corners that follow
-/// the selected pill's (its radius plus the padding) so the roundings stay concentric.
-const SEASON_TRACK_PAD: f32 = 4.0;
 const STILL_W: f32 = 240.0;
 const STILL_H: f32 = 135.0;
 const EP_ROW_H: f32 = STILL_H + 12.0;
@@ -1229,7 +1315,7 @@ fn detail(s: &State, ui: &Ui, d: &Detail) -> El {
         detail.inert()
     };
     detail
-        .child(col().key("detail/scroll").w_full().h_full().scroll(ScrollSpec::default())
+        .child(col().key("detail/scroll").w_full().h_full().scroll(ScrollSpec::default()).scroll_margin(4.0)
             .on_scroll_offset(|pos| crate::images::note_scroll_y(pos.offset[1]))
             .child(body.pb(40.0)))
 }
@@ -1516,22 +1602,6 @@ fn shown_episodes(d: &Detail) -> (Option<&Vec<Episode>>, bool) {
     }
 }
 
-/// The kit's segmented metrics, with the built-in box when the kit doesn't override them.
-fn season_segmented_metrics(k: &Kit) -> SegmentedMetrics {
-    k.metrics.segmented.unwrap_or_else(|| SegmentedMetrics::kit(k))
-}
-
-/// The recessed track's corner radius: the kit pill's own radius (`radius - inset`, the pill
-/// sits inside the control's groove) plus the track padding, so the roundings are concentric.
-fn season_track_radius(k: &Kit) -> f32 {
-    let m = season_segmented_metrics(k);
-    (m.radius - m.inset).max(0.0) + SEASON_TRACK_PAD
-}
-
-/// The picker's reserved height: the control plus the track's padding, whatever the kit's
-/// segment height is, so the episodes below never move when seasons arrive or the track is added.
-fn season_track_height(k: &Kit) -> f32 { season_segmented_metrics(k).height + 2.0 * SEASON_TRACK_PAD }
-
 /// The kit's inner scroll viewport key for the season picker (`SegmentedControl` keys its
 /// chevroned viewport `segments` inside `ScrollOverflow`'s `segments-overflow` wrapper, under
 /// this picker's `seasons/list` swap), scoped so it never resolves the titlebar tabs' own
@@ -1542,7 +1612,7 @@ const SEASON_SCROLL_KEY: &str = "seasons/list/segments-overflow/segments";
 /// each equal segment's width (the widest label plus its padding), the gap between segments and
 /// the total content width. Mirrors the kit's `resolve_width` + `control` for plain text segments.
 fn season_segment_geometry(k: &Kit, names: &[&str]) -> (f32, f32, f32, f32) {
-    let m = season_segmented_metrics(k);
+    let m = crate::segmented::metrics(k);
     let font = TextStyle { line_height: k.text_size(13.0), ..k.ty.ui };
     let inset = m.inset.min(m.height / 2.0);
     let seg_w = names.iter().map(|l| {
@@ -1563,12 +1633,6 @@ fn season_picker_offset(inset: f32, seg_w: f32, gap: f32, content_w: f32, n: usi
     (chip_mid - viewport_w * 0.5).clamp(0.0, max)
 }
 
-/// The picked season's pill on the recessed #080808 track: one clear but quiet step above the
-/// titlebar pill, opaque so its grey renders as authored.
-fn season_pill_fill(dark: bool) -> Color {
-    if dark { Color::srgb(0x2c2c2c) } else { Color::srgb(0xbfbfbf) }
-}
-
 fn seasons(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
     let t = &ui.t;
     // Offline, the seasons and episodes below come from the downloads. A show with nothing
@@ -1582,11 +1646,11 @@ fn seasons(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
                 .child(text("This show's episodes appear here when you download them; until then they're on the Downloads page.").font(SMALL).color(t.text_secondary).wrap());
         }
     }
-    let track_h = season_track_height(&ui.k);
+    let track_h = crate::segmented::track_height(&ui.k);
     let picker = el().key("detail/seasons").w_full().min_h(track_h).child(match &d.seasons {
         // A bar of the control's own height, centred in the track's reserved row.
         None | Some(Load::Loading) => swap("seasons/wait".into(), row().h(track_h).items_center()
-            .child(bar(ui, 92.0, track_h - 2.0 * SEASON_TRACK_PAD))),
+            .child(bar(ui, 92.0, track_h - 2.0 * crate::segmented::TRACK_PAD))),
         Some(Load::Failed(e)) => swap("seasons/failed".into(), row().h(track_h).gap(10.0).items_center()
             .child(text(e.as_str()).font(SMALL).color(ui.danger()))
             .child(button(ui, "seasons-retry", "Retry", false).h(26.0).on_press(|s: &mut State| crate::retry_detail(s)))),
@@ -1604,14 +1668,9 @@ fn seasons(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
             // The detail panel's picker track is the window minus the panel inset and the
             // section's 32 pt side padding; its inner scroll viewport minus the track padding.
             // The layout callback below corrects this from the real rect on first layout/resize.
-            let viewport_est = (ui.w - 2.0 * (INSET + 32.0 + SEASON_TRACK_PAD)).max(0.0);
-            // The kit paints the picked segment's raised pill in `bg_base`; point just this
-            // control's copy at the season pill grey on the recessed track, leaving the rest of
-            // the page's kit on the titlebar pill token.
-            let mut pill_kit = ui.k.clone();
-            pill_kit.c.bg_base = season_pill_fill(ui.dark);
-            let control = SegmentedControl::new(&names, at).label("Seasons").fit().scrolls(true)
-                .on_pick(move |s: &mut State, i: usize, _: &mut Tx| {
+            let viewport_est = (ui.w - 2.0 * (INSET + 32.0 + crate::segmented::TRACK_PAD)).max(0.0);
+            let mut track = crate::segmented::picker(ui, "seasons/track", "Seasons", &names, at, false,
+                move |s: &mut State, i: usize, _: &mut Tx| {
                     if let Some(id) = ids.get(i) {
                         if s.detail.as_ref().and_then(|d| d.season.as_ref()) != Some(id)
                             && let Some(d) = s.detail.as_mut() {
@@ -1619,9 +1678,7 @@ fn seasons(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
                         }
                         crate::pick_season(s, id.clone());
                     }
-                })
-                .build(&pill_kit);
-            let radius = season_track_radius(&ui.k);
+                });
             // Align the picked chip on mount and whenever the selection changes (an external pick,
             // or the picker opening after seasons arrive): instant on open, gliding on a pick.
             let align = el().key(format!("seasons/align/{at:?}/{picked_id}"))
@@ -1641,14 +1698,12 @@ fn seasons(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
                     }
                     tx.live_only();
                 });
-            let track = row().key("seasons/track").max_w_full().padding(SEASON_TRACK_PAD)
-                .radius(radius).clip_rounded(radius).fill(t.bg)
-                .child(control)
+            track = track
                 .child(align)
                 // A new viewport width (first layout, window resize) re-centres the picked chip
                 // from the real rect; moves alone (the page scrolling) keep the user's offset.
                 .on_layout_tx(move |s: &mut State, r: [f32; 4], tx: &mut Tx| {
-                    let viewport_w = (r[2] - 2.0 * SEASON_TRACK_PAD).max(0.0);
+                    let viewport_w = (r[2] - 2.0 * crate::segmented::TRACK_PAD).max(0.0);
                     let changed = s.detail.as_mut().is_some_and(|d| {
                         let changed = d.season_scroll_w != Some(viewport_w);
                         d.season_scroll_w = Some(viewport_w);
@@ -1665,21 +1720,22 @@ fn seasons(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
     });
     let (shown, stale) = shown_episodes(d);
     let failed = match d.season.as_ref().and_then(|id| d.episodes.get(id)) { Some(Load::Failed(e)) => Some(e.clone()), _ => None };
-    let eps = match (shown, failed) {
-        (_, Some(e)) => swap("eps/failed".into(), col().w_full().h(EP_ROW_H).center().gap(10.0)
+    let (eps_key, eps) = match (shown, failed) {
+        (_, Some(e)) => ("eps/failed".to_string(), col().w_full().h(EP_ROW_H).center().gap(10.0)
             .child(text(e).font(SMALL).color(ui.danger()))
             .child(button(ui, "eps-retry", "Retry", false).h(30.0).on_press(|s: &mut State| crate::retry_detail(s)))),
-        (Some(list), None) if list.is_empty() => swap(format!("eps/empty/{}", d.season.clone().unwrap_or_default()), el().w_full().h(EP_ROW_H).center()
-            .child(text("No episodes.").font(SMALL).color(t.text_secondary))),
+        (Some(list), None) if list.is_empty() => (format!("eps/empty/{}", d.season.clone().unwrap_or_default()),
+            el().w_full().h(EP_ROW_H).center()
+                .child(text("No episodes.").font(SMALL).color(t.text_secondary))),
         (Some(list), None) => {
             // The season before stays, dimmed and still, until the picked one arrives.
             let key = if stale { d.prev_season.clone() } else { d.season.clone() }.unwrap_or_default();
             let season = if stale { d.prev_season.clone() } else { d.season.clone() };
             let mut c = list.iter().fold(col().w_full().gap(18.0), |c, e| c.child(episode(s, ui, e, info, season.clone())));
             if stale { c = c.opacity(0.45).inert(); }
-            c.key(format!("eps/{key}"))
+            (format!("eps/{key}"), c)
         }
-        (None, None) => swap("eps/wait".into(), (0..3).fold(col().w_full().gap(18.0), |c, i| c.child(episode_placeholder(ui, i)))),
+        (None, None) => ("eps/wait".to_string(), (0..3).fold(col().w_full().gap(18.0), |c, i| c.child(episode_placeholder(ui, i)))),
     };
     // Downloading seasons needs the server; offline the downloaded ones are already here.
     // The web build has no downloads at all, so the control isn't offered there either.
@@ -1725,21 +1781,7 @@ fn seasons(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
             .child(season_button)
             .children(offline))
         .child(picker)
-        .child(season_slide(ui, d, eps))
-}
-
-/// Seasons turn like pages: a later one slides in from the right as the old list leaves to the
-/// left (an earlier one the other way), on the pages' spring. The parent sets the exit, so the
-/// leaving list goes the way of the switch that removed it. Reduce Motion: at once.
-fn season_slide(ui: &Ui, d: &Detail, eps: El) -> El {
-    let by = 48.0 * d.season_dir;
-    let (enter, exit) = if ui.reduced {
-        (Transition::none(), Transition::none())
-    } else {
-        (Transition::offset(by, 0.0).combined(Transition::opacity()).springs(springs()),
-         Transition::offset(-by, 0.0).combined(Transition::opacity()).springs(springs()))
-    };
-    el().key("detail/episodes").w_full().clip_rounded(0.0).child_exit(exit).child(eps.transition(enter))
+        .child(crate::segmented::swipe_page(ui, "detail/episodes", eps_key, d.season_dir, eps))
 }
 
 /// An episode row's shape, with grey where its picture and words will be.
@@ -1765,7 +1807,7 @@ fn episode(s: &State, ui: &Ui, e: &Episode, info: &Info, season_id: Option<Strin
     let (id, series, name, resume) = (e.id.clone(), series.to_string(), e.title.clone(), if e.played { 0.0 } else { e.resume });
     let target = crate::card_menu::Target::episode(e, info, season_id.clone());
     row().key(format!("episode/{}", e.id)).role("button").label(title.as_str()).focusable(true).w_full().h(EP_ROW_H).gap(16.0)
-        .padding(6.0).radius(10.0).hover_fill(t.hover)
+        .padding(6.0).radius(10.0).hover_fill(t.hover).focus_inset(ui)
         .cursor(rune::Cursor::Pointer)
         .on_press(move |s: &mut State| crate::playback::play(s, id.clone(), series.clone(), name.clone(), resume))
         .on_secondary_press(move |s: &mut State, press: rune::PointerPress, tx: &mut Tx| crate::card_menu::open(s, target.clone(), crate::card_menu::Place::Episode, press, tx))

@@ -2,12 +2,13 @@
 //! trickplay tiles, the series' episodes for the queue, and the favourite toggle.
 
 use crate::api::{LiveTranscode, MediaStream, PlayMethod, Playback, Session, auth, describe, get, tag, ticks};
-use serde_json::Value;
+use crate::player_state::Track;
+use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 pub use crate::trickplay::{Chapter, Trickplay, TrickplaySet};
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct Meta {
     pub favorite: bool,
     pub series_id: Option<String>,
@@ -26,7 +27,7 @@ pub struct Meta {
     pub chapters: Vec<Chapter>,
     pub trickplay: Option<TrickplaySet>,}
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct QueueEp {
     pub id: String,
     pub season: Option<u64>,
@@ -104,6 +105,176 @@ pub struct SubTrack {
     pub id: i64,
     pub label: String,
     pub selected: bool,
+}
+
+/// Text that might be a URL, a query string or a token-bearing label. Such text must never be
+/// shown as a subtitle name.
+pub fn is_url_like_text(raw: &str) -> bool {
+    let t = raw.trim();
+    let l = t.to_ascii_lowercase();
+    t.is_empty() || t.contains("://") || t.contains('?') || t.contains('&') || t.contains('=')
+        || l.contains("apikey") || l.contains("api_key") || l.starts_with("stream.")
+        || l.contains("/videos/") || l.contains("/subtitles/")
+}
+
+/// A title/provider/filename safe to show in a menu: URL-like strings are dropped.
+pub fn safe_metadata_text(raw: &str) -> Option<String> {
+    let t = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if is_url_like_text(&t) { None } else { Some(t) }
+}
+
+/// How a subtitle codec is named in menus ("subrip" → "SRT").
+pub fn subtitle_codec_label(codec: &str) -> String {
+    match codec.trim().to_ascii_lowercase().as_str() {
+        "subrip" | "srt" => "SRT".into(),
+        "webvtt" | "vtt" => "VTT".into(),
+        "ass" | "ssa" => "ASS".into(),
+        "pgssub" | "pgs" => "PGS".into(),
+        "dvdsub" | "vobsub" => "DVDSUB".into(),
+        _ => codec.trim().to_ascii_uppercase(),
+    }
+}
+
+fn subtitle_base_from(lang: Option<&str>, codec: Option<&str>, title: Option<&str>, forced: bool, sdh: bool) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(l) = lang.filter(|l| !l.trim().is_empty()) {
+        parts.push(crate::series_prefs::lang_name(l));
+    } else if let Some(t) = title.and_then(safe_metadata_text) {
+        parts.push(t);
+    } else {
+        parts.push("Subtitle".into());
+    }
+    if let Some(c) = codec.filter(|c| !c.trim().is_empty()) {
+        let c = subtitle_codec_label(c);
+        if !parts.iter().any(|p| p.eq_ignore_ascii_case(&c)) { parts.push(c); }
+    }
+    if forced { parts.push("Forced".into()); }
+    if sdh { parts.push("SDH".into()); }
+    parts.join(" · ")
+}
+
+/// The clean base label of a Jellyfin subtitle stream: language, codec and flags.
+pub fn subtitle_stream_label(stream: &MediaStream) -> String {
+    subtitle_base_from(
+        stream.language.as_deref(), stream.codec.as_deref(), stream.title.as_deref(),
+        stream.forced, stream.hearing_impaired,
+    )
+}
+
+/// The clean fallback label of a decoder track with no matching Jellyfin stream.
+pub fn subtitle_track_label(track: &Track) -> String {
+    let title = track.title.as_deref().and_then(safe_metadata_text);
+    subtitle_base_from(track.lang.as_deref(), track.codec.as_deref(), title.as_deref(), track.forced, track.hearing_impaired)
+}
+
+fn meaningful_descriptor(base: &str, candidate: &str) -> Option<String> {
+    let c = safe_metadata_text(candidate)?;
+    let lower = c.to_ascii_lowercase();
+    let base_lower = base.to_ascii_lowercase();
+    if base_lower.split(" · ").any(|p| p.len() >= 2 && lower.contains(p)) { return None; }
+    if lower.len() <= 1 && !lower.chars().all(|ch| ch.is_ascii_digit()) { return None; }
+    Some(c)
+}
+
+fn subtitle_file_hint(stream: &MediaStream) -> Option<String> {
+    let name = stream.file_name.as_deref()?.trim();
+    let stem = name.rsplit_once('.').map(|(a, _)| a).unwrap_or(name);
+    let tail = stem.rsplit_once(']').map(|(_, t)| t).unwrap_or(stem);
+    let lang_key = stream.language.as_deref().map(crate::series_prefs::lang_key).unwrap_or_default();
+    let codec_key = stream.codec.as_deref().unwrap_or("").to_ascii_lowercase();
+    let mut tokens: Vec<String> = Vec::new();
+    for raw in tail.split(|ch: char| !ch.is_ascii_alphanumeric()) {
+        let l = raw.trim().to_ascii_lowercase();
+        let flag = matches!(l.as_str(), "sdh" | "hi" | "cc" | "forced");
+        let number = !l.is_empty() && l.chars().all(|ch| ch.is_ascii_digit());
+        if l.is_empty() || l == lang_key || l == codec_key || (!flag && !number) { continue; }
+        if !tokens.iter().any(|t| t == &l) { tokens.push(l); }
+        if tokens.len() == 2 { break; }
+    }
+    (!tokens.is_empty()).then(|| {
+        tokens.iter().map(|t| if t == "sdh" || t == "hi" { "SDH".to_string() } else if t == "cc" { "CC".into() } else { t.clone() }).collect::<Vec<_>>().join(" ")
+    })
+}
+
+/// Builds the subtitle menu rows from decoder tracks and their matched Jellyfin streams: labels
+/// come from stream metadata (never a URL or token), duplicate tracks/URLs are dropped, and
+/// tracks that share a language/codec get a safe Title/provider/filename/track disambiguator.
+pub fn subtitle_rows<'a, I>(tracks: I, providers: &HashMap<i64, String>) -> Vec<SubTrack>
+where
+    I: IntoIterator<Item = (&'a Track, Option<&'a MediaStream>)>,
+{
+    struct Entry {
+        id: i64,
+        selected: bool,
+        base: String,
+        descriptors: Vec<String>,
+    }
+    let mut entries: Vec<Entry> = Vec::new();
+    let mut seen_streams = std::collections::HashSet::new();
+    let mut seen_urls = std::collections::HashSet::new();
+    for (track, stream) in tracks {
+        if let Some(s) = stream {
+            if !seen_streams.insert(s.index) { continue; }
+            if let Some(url) = s.delivery_url.as_deref() {
+                let key = url.split_once('?').map(|(base, _)| base).unwrap_or(url).to_string();
+                if !key.is_empty() && !seen_urls.insert(key) { continue; }
+            }
+        }
+        let (base, mut descriptors) = match stream {
+            Some(s) => {
+                let base = subtitle_stream_label(s);
+                let mut d: Vec<String> = Vec::new();
+                if let Some(t) = s.title.as_deref().and_then(|t| meaningful_descriptor(&base, t)) {
+                    d.push(t);
+                }
+                if let Some(provider) = providers.get(&s.index).and_then(|p| meaningful_descriptor(&base, p)) {
+                    if !d.iter().any(|x| x.eq_ignore_ascii_case(&provider)) { d.push(provider); }
+                }
+                if let Some(hint) = subtitle_file_hint(s).and_then(|h| meaningful_descriptor(&base, &h)) {
+                    if !d.iter().any(|x| x.eq_ignore_ascii_case(&hint)) { d.push(hint); }
+                }
+                d.push(if s.is_external { "External".into() } else { "Embedded".into() });
+                d.push(format!("Track {}", s.index));
+                (base, d)
+            }
+            None => {
+                let base = subtitle_track_label(track);
+                let mut d = vec![if track.external { "External".into() } else { "Embedded".into() }];
+                d.push(format!("Track {}", track.id));
+                (base, d)
+            }
+        };
+        // Drop descriptors already present in the base label.
+        let base_lower = base.to_ascii_lowercase();
+        let base_parts: Vec<&str> = base_lower.split(" · ").collect();
+        descriptors.retain(|d| {
+            let l = d.to_ascii_lowercase();
+            !base_parts.iter().any(|p| *p == l)
+        });
+        if descriptors.is_empty() { descriptors.push(format!("Track {}", track.id)); }
+        entries.push(Entry { id: track.id, selected: track.selected, base, descriptors });
+    }
+    let mut labels: Vec<String> = entries.iter().map(|e| e.base.clone()).collect();
+    for depth in 0..8 {
+        let mut groups: std::collections::HashMap<String, Vec<usize>> = std::collections::HashMap::new();
+        for (i, label) in labels.iter().enumerate() {
+            groups.entry(label.clone()).or_default().push(i);
+        }
+        let dup = groups.values().any(|g| g.len() > 1);
+        if !dup { break; }
+        for group in groups.values().filter(|g| g.len() > 1) {
+            for &idx in group {
+                let e = &entries[idx];
+                if let Some(d) = e.descriptors.get(depth) {
+                    let suffix = e.descriptors[..=depth].join(" · ");
+                    labels[idx] = format!("{} · {suffix}", e.base);
+                } else {
+                    labels[idx] = format!("{} · Track {}", e.base, e.id);
+                }
+            }
+        }
+    }
+    entries.into_iter().zip(labels).map(|(e, label)| SubTrack { id: e.id, label, selected: e.selected }).collect()
 }
 
 /// What pressing the subtitles key does.

@@ -122,7 +122,7 @@ pub fn lang_key(lang: &str) -> String {
     mapped.to_string()
 }
 
-fn lang_name(lang: &str) -> String {
+pub fn lang_name(lang: &str) -> String {
     let key = lang_key(lang);
     match key.as_str() {
         "en" => "English", "es" => "Spanish", "fr" => "French", "de" => "German",
@@ -541,7 +541,7 @@ fn flush(rev: u64) {
 
 #[cfg(target_arch = "wasm32")]
 fn schedule_save(rev: u64) {
-    let _ = rune::task::spawn_after("series-prefs-save", SAVE_DELAY, move || flush(rev));
+    let _ = rune_core::task::spawn_after("series-prefs-save", SAVE_DELAY, move || flush(rev));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -737,8 +737,8 @@ mod tests {
     fn stream(index: i64, kind: &str, lang: &str, title: &str) -> MediaStream {
         MediaStream {
             index, kind: kind.into(), language: Some(lang.into()), title: Some(title.into()),
-            codec: Some("srt".into()), text: true, delivery: None, forced: false, hearing_impaired: false,
-            width: None, height: None, channels: None, profile: None, video_range: None, delivery_url: None,
+            codec: Some("srt".into()), text: true, is_external: false, delivery: None, forced: false, hearing_impaired: false,
+            width: None, height: None, channels: None, profile: None, video_range: None, delivery_url: None, file_name: None,
             dv_profile: None, dv_level: None, hdr10_plus: false, color_transfer: None,
         }
     }

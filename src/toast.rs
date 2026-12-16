@@ -11,7 +11,7 @@
 use crate::icons;
 use crate::view::{springs, Ui};
 use crate::State;
-use rune::{el, icon, row, text, Color, El, Icon, TextStyle, Transition, Tx, WakeKey};
+use rune::{col, el, icon, row, text, Color, El, Icon, TextStyle, Transition, Tx, WakeKey};
 use rune_kit_core::glyphs::CIRCLE_CHECK;
 use rune::time::Instant;
 use std::time::Duration;
@@ -35,6 +35,8 @@ pub enum Kind {
     /// The iOS player couldn't start or stopped on an error.
     #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
     PlayFailed,
+    /// A verified update is staged and offers Restart.
+    UpdateReady,
 }
 
 impl Kind {
@@ -43,6 +45,7 @@ impl Kind {
             Kind::Offline => "You're offline",
             Kind::Online => "Back online",
             Kind::PlayFailed => "This video couldn't be played",
+            Kind::UpdateReady => "Update ready",
         }
     }
     pub(crate) fn glyph(self) -> &'static Icon {
@@ -50,6 +53,7 @@ impl Kind {
             Kind::Offline => &icons::OFFLINE,
             Kind::Online => &CIRCLE_CHECK,
             Kind::PlayFailed => &icons::PLAY,
+            Kind::UpdateReady => &icons::DOWNLOAD,
         }
     }
     /// The glyph's ink alone: a reconnect wears the online green, a drop the app's danger red.
@@ -59,6 +63,7 @@ impl Kind {
             Kind::Offline => ui.danger(),
             Kind::Online => crate::view::online_green(),
             Kind::PlayFailed => ui.danger(),
+            Kind::UpdateReady => ui.accent(),
         }
     }
 }
@@ -66,9 +71,21 @@ impl Kind {
 /// The notice on screen and when it appeared.
 pub struct Toast {
     pub kind: Kind,
+    /// The update version for [`Kind::UpdateReady`].
+    pub version: Option<String>,
     pub shown: Instant,
     /// Tells two notices of the same kind apart, so a replacement plays its entrance again.
     id: u64,
+}
+
+impl Toast {
+    /// The sentence a notice reads; the update notice names its version.
+    pub fn message(&self) -> String {
+        match (self.kind, self.version.as_deref()) {
+            (Kind::UpdateReady, Some(v)) => format!("Splice {v} is ready"),
+            _ => self.kind.label().into(),
+        }
+    }
 }
 
 /// What the app remembers between commits: the one notice, a drop still settling, and whether a
@@ -87,8 +104,18 @@ pub struct Notices {
 impl Notices {
     fn show(&mut self, kind: Kind) {
         self.next_id += 1;
-        self.current = Some(Toast { kind, shown: Instant::now(), id: self.next_id });
+        self.current = Some(Toast { kind, version: None, shown: Instant::now(), id: self.next_id });
     }
+    fn show_update(&mut self, version: String) {
+        self.next_id += 1;
+        self.current = Some(Toast { kind: Kind::UpdateReady, version: Some(version), shown: Instant::now(), id: self.next_id });
+    }
+}
+
+/// A verified update is ready: show the persistent notice with its Restart button.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+pub fn update_ready(s: &mut State, version: String) {
+    s.toast.show_update(version);
 }
 
 /// The connection dropped: hold the notice for a moment so a blip stays quiet.
@@ -128,11 +155,14 @@ pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
         s.toast.show(Kind::Offline);
         changed = true;
     }
-    if s.toast.current.as_ref().is_some_and(|t| now >= t.shown + LIFE) {
+    if s.toast.current.as_ref().is_some_and(|t| t.kind != Kind::UpdateReady && now >= t.shown + LIFE) {
         s.toast.current = None;
         changed = true;
     }
-    let next = match (s.toast.due, s.toast.current.as_ref().map(|t| t.shown + LIFE)) {
+    let current_deadline = s.toast.current.as_ref()
+        .filter(|t| t.kind != Kind::UpdateReady)
+        .map(|t| t.shown + LIFE);
+    let next = match (s.toast.due, current_deadline) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
     };
@@ -147,8 +177,52 @@ pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
 /// by its right edge alone, so its box is the notice's and presses elsewhere pass through.
 pub fn layer(s: &State, ui: &Ui) -> El {
     let mut layer = el().key("toast").pin(None, None, Some(FOOT), Some(FOOT));
-    if let Some(t) = &s.toast.current { layer = layer.child(toast(t, ui)); }
+    if let Some(t) = &s.toast.current {
+        layer = layer.child(if t.kind == Kind::UpdateReady { update_toast(s, t, ui) } else { toast(t, ui) });
+    }
     layer
+}
+
+/// The ready-to-install notice: persistent until dismissed or Restart, with a generous, keyboard
+/// focusable Restart button and a dismiss control. Refuses while playing or downloading and shows
+/// why inside the notice.
+fn update_toast(s: &State, t: &Toast, ui: &Ui) -> El {
+    let theme = &ui.t;
+    let version = t.version.as_deref().unwrap_or_default();
+    let message = t.message();
+    let mut copy = col().key("toast/update-ready/copy").role("status").label(message.clone())
+        .gap(2.0).grow(1.0).shrink().min_w(0.0)
+        .child(text(message).key("toast/update-ready/label").font(TextStyle::new(14.0, 400.0)).color(theme.text));
+    if let Some(note) = &s.updates.restart_note {
+        copy = copy.child(text(note.clone()).key("toast/update-ready/note")
+            .font(TextStyle::new(12.5, 400.0)).color(theme.text_secondary).wrap());
+    }
+    let restart = row().key("toast/update-ready/restart").role("button")
+        .label(format!("Restart to update to Splice {version}")).help("Restart to update")
+        .focusable(true).h(28.0).px(12.0).center().radius(7.0)
+        .fill(theme.text).hover_fill(theme.text.alpha(0.85))
+        .cursor(rune::Cursor::Pointer).press_brightness(1.08)
+        .on_press(|s: &mut State, tx: &mut Tx| crate::update::install(s, tx))
+        .child(text("Restart").font(TextStyle::new(13.0, 500.0)).color(theme.bg));
+    let dismiss = el().key("toast/update-ready/dismiss").role("button").label("Dismiss update notice")
+        .help("Dismiss").focusable(true).size(28.0, 28.0).center().radius(7.0)
+        .fill(Color::TRANSPARENT).hover_fill(theme.control_off).cursor(rune::Cursor::Pointer)
+        .on_press(|s: &mut State, tx: &mut Tx| {
+            s.updates.dismissed = true;
+            s.updates.restart_note = None;
+            s.toast.current = None;
+            tx.animated();
+        })
+        .child(icon(&rune_kit_core::glyphs::CLOSE, 14.0).color(theme.text_secondary).a11y_hidden());
+    let card = row().key("toast/update-ready").max_w(540.0).pl(16.0).pr(10.0).py(8.0)
+        .gap(12.0).items_center().radius(16.0).fill(crate::popover::menu_bg(theme))
+        .border(1.0, theme.card_border)
+        .child(copy).child(restart).child(dismiss);
+    let card = ui.k.elevate(card, &crate::popover::menu_elevation(theme));
+    let (open, exit) = transition(ui);
+    el().key("toast/update-ready/notice")
+        .transition(Transition::asymmetric(open, exit))
+        .child(card)
 }
 
 fn toast(t: &Toast, ui: &Ui) -> El {

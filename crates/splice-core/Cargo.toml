@@ -1,0 +1,30 @@
+[package]
+name = "splice-core"
+version = "0.7.0"
+edition = "2024"
+
+[lib]
+name = "splice_core"
+crate-type = ["rlib"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+blurhash = "0.2.3"
+# Pure Rust avoids the ARM NEON C intrinsics that fail to link on tvOS device builds
+# (see docs/tvos-port.md); hash output is identical to the default implementation.
+blake3 = { version = "1", features = ["pure"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+ureq = { version = "2", features = ["json"] }
+base64 = "0.22"
+libc = "0.2"
+
+# On the web the blocking-looking HTTP layer waits on Rune's JSPI task fiber. `rune-core` is
+# Rune's headless subset (no UI/GPU/windowing) and is the only Rune dependency the core has,
+# and only on wasm32.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+rune-core = { git = "https://github.com/anomalyco/rune", rev = "d81a070ccbb97d4352779c2a7dce3fdb587ee5d2", default-features = false }
+wasm-bindgen = "0.2.130"
+js-sys = "0.3.107"
+web-sys = { version = "0.3.107", features = ["Window", "Storage"] }

@@ -3,7 +3,7 @@
 //! autoplayed episodes and server restarts within the same player session, and resets when the
 //! player closes. Nothing is persisted: the next session starts Off.
 
-use rune::time::Instant;
+use crate::time::Instant;
 use std::time::Duration;
 
 /// How long the volume fades down before playback pauses.

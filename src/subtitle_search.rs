@@ -13,16 +13,15 @@ use crate::view::Ui;
 use crate::State;
 use serde_json::Value;
 
-pub const INSTALL_URL: &str = "https://jellyfin.org/docs/general/server/plugins/open-subtitles/";
-pub const INSTALL_LABEL: &str = "Install guide";
-pub const NO_PROVIDER_HINT: &str = "No subtitle provider was detected on your Jellyfin server. Install Open Subtitles from Dashboard › Plugins › Catalog, add your OpenSubtitles.com account in its settings, and enable it for your library. Install guide";
-pub const NO_PERMISSION_HINT: &str = "Your Jellyfin account can't manage subtitles. Ask a server admin to enable subtitle management for your account.";
-
-/// The official Open Subtitles plugin's id, matched in `/Plugins` alongside its name.
-const OPEN_SUBTITLES_ID: &str = "4b9ed42f-5185-48b5-9803-6ff2989014c4";
+pub use splice_core::hints::{
+    NO_PROVIDER_HINT, NO_PERMISSION_HINT,
+    SUBTITLE_INSTALL_URL as INSTALL_URL, SUBTITLE_INSTALL_LABEL as INSTALL_LABEL,
+};
+pub use splice_core::hints::SubtitleSetup as ServerSetup;
 const LANG_KEY: &str = "subtitle_language";
-const RETRIES: usize = 8;
-const RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(400);
+/// How long to keep checking for Jellyfin to list a just-downloaded subtitle: 250 ms, 400 ms,
+/// 600 ms, 800 ms, then 1 s steps, about 10 s in all.
+const REFRESH_DELAYS_MS: &[u64] = &[250, 400, 600, 800, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000];
 
 /// A subtitle search language: Spice's short key, Jellyfin's ISO 639-2/B code and its name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,20 +91,6 @@ pub fn language_for(raw: &str) -> Language {
     LANGUAGES.iter().copied().find(|l| l.key == key).unwrap_or_else(english)
 }
 
-/// What `/Users/Me` and `/Plugins` say about subtitle search on this server.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum ServerSetup {
-    Ready,
-    NoProvider,
-    NoPermission,
-    #[default]
-    Unknown,
-}
-
-impl ServerSetup {
-    pub fn warns(self) -> bool { matches!(self, ServerSetup::NoProvider | ServerSetup::NoPermission) }
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct RemoteSubtitle {
     pub id: String,
@@ -148,7 +133,8 @@ pub struct Panel {
     pub results: Vec<RemoteSubtitle>,
     pub status: Status,
     pub perfect_only: bool,
-    pub downloading: Option<String>,
+    /// Index into `results` of the row being downloaded, if any.
+    pub downloading: Option<usize>,
     pub download_error: Option<String>,
     generation: u64,
 }
@@ -205,37 +191,9 @@ fn enc(s: &str) -> String {
     out
 }
 
-fn plugin_is_subtitle_provider(p: &Value) -> bool {
-    let id = p.get("Id").and_then(Value::as_str).unwrap_or_default();
-    if id.eq_ignore_ascii_case(OPEN_SUBTITLES_ID) { return true; }
-    let text = format!("{} {}",
-        p.get("Name").and_then(Value::as_str).unwrap_or_default(),
-        p.get("Description").and_then(Value::as_str).unwrap_or_default(),
-    ).to_ascii_lowercase();
-    ["subtitle", "opensub", "open subtitles", "subscene", "subf2m", "addic7ed",
-     "podnapisi", "shooter", "subsource", "assrt", "jimaku", "bazarr", "subtitlecat"]
-        .iter().any(|k| text.contains(k))
-}
-
-fn plugins_have_subtitle_provider(v: &Value) -> Option<bool> {
-    let list = v.as_array()?;
-    Some(list.iter().any(plugin_is_subtitle_provider))
-}
-
 /// Cheap server setup check: user policy first, then the installed plugin list for admins.
 pub fn detect_server(session: &Session) -> ServerSetup {
-    let Ok(me) = get_json(session, "/Users/Me") else { return ServerSetup::Unknown };
-    let Some(policy) = me.get("Policy").filter(|p| p.is_object()) else { return ServerSetup::Unknown };
-    let admin = policy.get("IsAdministrator").and_then(Value::as_bool).unwrap_or(false);
-    let can_manage = policy.get("EnableSubtitleManagement").and_then(Value::as_bool).unwrap_or(false);
-    if !can_manage { return ServerSetup::NoPermission; }
-    if !admin { return ServerSetup::Unknown; }
-    let Ok(plugins) = get_json(session, "/Plugins") else { return ServerSetup::Unknown };
-    match plugins_have_subtitle_provider(&plugins) {
-        Some(true) => ServerSetup::Ready,
-        Some(false) => ServerSetup::NoProvider,
-        None => ServerSetup::Unknown,
-    }
+    splice_core::hints::detect_subtitle_server(session)
 }
 
 fn apply_subtitle_hint(s: &mut State, _old: Option<ServerSetup>, new: Option<ServerSetup>) -> bool {
@@ -353,12 +311,41 @@ fn failure_message(f: &Failure) -> String {
     }
 }
 
-fn find_new_subtitle(old: &[i64], new: &[MediaStream], lang: Language) -> Option<MediaStream> {
-    new.iter()
-        .filter(|s| s.kind.eq_ignore_ascii_case("Subtitle") && !old.contains(&s.index))
+/// A stream's identity across a PlaybackInfo refresh, ignoring `Index` because Jellyfin
+/// renumbers every stream when a sidecar subtitle is added.
+fn stream_identity(s: &MediaStream) -> String {
+    let norm = |v: Option<&str>| v.unwrap_or_default().trim().to_ascii_lowercase();
+    format!("{}|{}|{}|{}|{}|{}|{}|{}",
+        norm(Some(&s.kind)), norm(s.language.as_deref()), norm(s.title.as_deref()),
+        norm(s.codec.as_deref()), s.is_external, s.forced, s.hearing_impaired,
+        norm(s.file_name.as_deref()))
+}
+
+/// Picks the subtitle stream the download just added. A sidecar is matched by its metadata,
+/// not by a stream index diff: adding one shifts every later stream's index, which used to make
+/// the old embedded subtitle that slipped onto a new index look like the download. Only an
+/// external subtitle (the kind the provider just added) is ever returned.
+fn find_new_subtitle(old: &[MediaStream], new: &[MediaStream], lang: Language) -> Option<MediaStream> {
+    let mut old_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for s in old { *old_counts.entry(stream_identity(s)).or_default() += 1; }
+    let mut candidates: Vec<&MediaStream> = Vec::new();
+    for s in new {
+        let key = stream_identity(s);
+        if let Some(count) = old_counts.get_mut(&key)
+            && *count > 0
+        {
+            *count -= 1;
+            continue;
+        }
+        if !s.kind.eq_ignore_ascii_case("Subtitle") { continue; }
+        let external = s.is_external || s.delivery.as_deref().is_some_and(|d| d.eq_ignore_ascii_case("External"));
+        if external { candidates.push(s); }
+    }
+    candidates.into_iter()
         .max_by_key(|s| {
             let mut score = 0i32;
-            if s.delivery.as_deref().is_some_and(|d| d.eq_ignore_ascii_case("External")) { score += 4; }
+            if s.is_external { score += 4; }
+            if s.delivery.as_deref().is_some_and(|d| d.eq_ignore_ascii_case("External")) { score += 2; }
             if s.delivery_url.is_some() { score += 2; }
             if s.language.as_deref().is_some_and(|l| crate::series_prefs::lang_key(l) == lang.key) { score += 3; }
             score
@@ -383,12 +370,12 @@ fn refresh_playback(session: &Session, item_id: &str, opts: &api::StreamOpts) ->
 
 fn download_and_refresh(
     session: &Session, item_id: &str, subtitle_id: &str, lang: Language,
-    opts: api::StreamOpts, old: Vec<i64>,
+    opts: api::StreamOpts, old: Vec<MediaStream>,
 ) -> Result<Completed, Failure> {
     download_remote(session, item_id, subtitle_id)?;
     let mut last_error: Option<String> = None;
-    for attempt in 0..RETRIES {
-        if attempt > 0 { rune::task::sleep(RETRY_DELAY); }
+    for delay_ms in REFRESH_DELAYS_MS {
+        rune::task::sleep(std::time::Duration::from_millis(*delay_ms));
         match refresh_playback(session, item_id, &opts) {
             Ok(pb) => {
                 if let Some(stream) = find_new_subtitle(&old, &pb.streams, lang) {
@@ -399,8 +386,8 @@ fn download_and_refresh(
         }
     }
     Err(Failure::Failed(match last_error {
-        Some(e) => format!("The subtitle downloaded, but the server couldn't refresh the item's streams ({e})."),
-        None => "The subtitle downloaded, but the server hasn't listed the new track yet. Try opening Subtitles again.".into(),
+        Some(_) => "The subtitle downloaded, but the server couldn't refresh the item's streams. Search online again in a moment.".into(),
+        None => "The subtitle downloaded, but it didn't appear in the player in time. Search online again in a moment.".into(),
     }))
 }
 
@@ -595,7 +582,8 @@ fn pick_result(s: &mut State, index: usize, tx: &mut Tx) {
     let item_id = s.subsearch.item_id.clone();
     let lang = s.subsearch.language;
     let generation = s.subsearch.generation;
-    s.subsearch.downloading = Some(remote.name.clone());
+    let provider = remote.provider.clone();
+    s.subsearch.downloading = Some(index);
     s.subsearch.download_error = None;
     s.subsearch.lit = Some(2 + index);
     spawn_work(s, "subtitle-download", move || {
@@ -604,7 +592,7 @@ fn pick_result(s: &mut State, index: usize, tx: &mut Tx) {
         if !s.subsearch.open || s.subsearch.generation != generation { return; }
         s.subsearch.downloading = None;
         match result {
-            Ok(done) => match crate::playback::apply_downloaded_subtitle(s, done.playback, done.stream) {
+            Ok(done) => match crate::playback::apply_downloaded_subtitle(s, done.playback, done.stream, &provider) {
                 Ok(()) => {
                     if let Some(tx) = tx {
                         crate::menu::close(s, tx);
@@ -774,10 +762,6 @@ fn panel_body(s: &State, ui: &Ui) -> El {
         .child(language_row(s, ui))
         .child(perfect_row(s, ui))
         .child(popover::divider(t));
-    if let Some(name) = &p.downloading {
-        body = body.child(note_row(ui, "subsearch/downloading", &format!("Downloading “{name}”…"), t.text_secondary));
-        return body;
-    }
     if let Some(err) = &p.download_error {
         body = body.child(note_row(ui, "subsearch/download-error", err, ui.danger()));
     }
@@ -853,7 +837,7 @@ fn languages_list(s: &State, ui: &Ui) -> El {
         }
         list = list.child(r);
     }
-    col().key("subsearch/languages-scroll").w_full().max_h(LIST_MAX_H).scroll(ScrollSpec::default()).child(list)
+    col().key("subsearch/languages-scroll").w_full().max_h(LIST_MAX_H).scroll(ScrollSpec::default()).scroll_margin(4.0).child(list)
 }
 
 #[cfg(not(target_os = "ios"))]
@@ -864,13 +848,13 @@ fn results_list(s: &State, ui: &Ui) -> El {
     for (i, item) in p.results.iter().enumerate() {
         let lit = p.lit == Some(2 + i);
         let key = format!("subsearch/result/{i}");
-        list = list.child(result_row(ui, i, item, lit, key));
+        list = list.child(result_row(ui, i, item, lit, p.downloading == Some(i), key));
     }
-    col().key("subsearch/results-scroll").w_full().max_h(LIST_MAX_H).scroll(ScrollSpec::default()).child(list)
+    col().key("subsearch/results-scroll").w_full().max_h(LIST_MAX_H).scroll(ScrollSpec::default()).scroll_margin(4.0).child(list)
 }
 
 #[cfg(not(target_os = "ios"))]
-fn result_row(ui: &Ui, index: usize, item: &RemoteSubtitle, lit: bool, key: String) -> El {
+fn result_row(ui: &Ui, index: usize, item: &RemoteSubtitle, lit: bool, downloading: bool, key: String) -> El {
     let t = &ui.t;
     let mut meta: Vec<String> = Vec::new();
     if !item.provider.is_empty() { meta.push(item.provider.clone()); }
@@ -886,11 +870,15 @@ fn result_row(ui: &Ui, index: usize, item: &RemoteSubtitle, lit: bool, key: Stri
     if item.perfect { a11y.push("perfect match".into()); }
     if item.hearing_impaired { a11y.push("hearing impaired".into()); }
     if item.forced { a11y.push("forced".into()); }
+    if downloading { a11y.push("downloading".into()); }
     let a11y = a11y.join(", ");
     let mut body = col().w_full().gap(2.0)
         .child(text(item.name.as_str()).font(popover::LABEL).color(popover::menu_text(t)).wrap().max_lines(2));
     if !meta.is_empty() {
         body = body.child(text(meta).font(META).color(t.text_secondary).truncate());
+    }
+    if downloading {
+        body = body.child(text("Downloading…").font(META).color(t.text_secondary).truncate());
     }
     let mut flags = row().gap(5.0).flex_wrap();
     if item.perfect { flags = flags.child(badge(ui, "Perfect match", crate::view::gold())); }

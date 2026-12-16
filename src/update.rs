@@ -19,10 +19,12 @@
 //! untouched; a read-only or translocated copy is refused with a message that says where to move
 //! the app.
 //!
-//! The feed is checked by [`check`], which the palette's "Check for Updates…" row calls. When a
-//! newer release is offered it is downloaded and staged in one go. If nothing is playing and no
-//! download is writing, the app replaces itself and relaunches; otherwise the staged update waits
-//! and the palette row offers "Restart to update".
+//! The feed is checked manually by [`check`] (the palette's "Check for Updates…" row and Settings ›
+//! Updates), and on every launch by [`auto_launch`] when the persisted "Update automatically"
+//! preference is on. Both share the download/verify/stage worker. A manual check replaces the app
+//! immediately when nothing is playing or downloading; an automatic one stages the update, offers
+//! a Restart toast once the player is closed, and applies the staged copy on the next launch
+//! before any window is created ([`apply_staged_on_launch`]).
 
 use base64::Engine as _;
 use ring::{digest, signature};
@@ -120,14 +122,46 @@ pub struct Staged {
     pub target: PathBuf,
 }
 
+const AUTO_FILE: &str = "updates.json";
+const PENDING_FILE: &str = "pending-update.json";
+
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct Prefs {
+    #[serde(default)]
+    automatic: bool,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Pending {
+    version: String,
+    new_app: String,
+    target: String,
+}
+
 /// The palette's update row, the last check, and a staged update kept across commits.
 #[derive(Default)]
 pub struct Updates {
     pub state: Check,
     staged: Option<Staged>,
+    /// Settings › Updates: check and stage in the background on launch, apply on next start.
+    pub automatic: bool,
+    /// A quiet status line for an automatic check that failed; manual checks still use `Failed`.
+    pub auto_note: Option<String>,
+    /// The ready toast was dismissed this session; the staged update still applies next launch.
+    pub dismissed: bool,
+    /// Why a Restart request was refused (playing or downloading), shown in the toast.
+    pub restart_note: Option<String>,
 }
 
 impl Updates {
+    pub fn load() -> Self {
+        let automatic = crate::store::read(AUTO_FILE)
+            .and_then(|bytes| serde_json::from_slice::<Prefs>(&bytes).ok())
+            .map(|p| p.automatic)
+            .unwrap_or(false);
+        Updates { automatic, ..Self::default() }
+    }
+
     /// The second line of the palette's "Check for Updates…" row.
     pub fn info(&self) -> String {
         match &self.state {
@@ -139,7 +173,7 @@ impl Updates {
                 if *total == 0 { return format!("Downloading {version}…"); }
                 format!("Downloading {version} · {}%", (done * 100 / total).min(100))
             }
-            Check::Ready(v) => format!("Restart to update · {v}"),
+            Check::Ready(v) => format!("Ready to install · {v}"),
             Check::Restarting(_) => "Restarting…".into(),
             Check::Failed(e) => format!("Update failed · {e}"),
         }
@@ -168,7 +202,7 @@ pub fn config() -> Result<Config, &'static str> {
     }
     let feed = setting(FEED_ENV, "SpliceUpdateFeed")
         .ok_or("no update feed configured")?;
-    if !(feed.starts_with("https://") || feed.starts_with("file://")) {
+    if !feed_allowed(&feed) {
         return Err("the update feed must be HTTPS");
     }
     let raw = setting(KEY_ENV, "SpliceUpdatePublicKey")
@@ -181,6 +215,32 @@ pub fn config() -> Result<Config, &'static str> {
 
 /// True when a manual check can run; the palette dims the row otherwise.
 pub fn enabled() -> bool { config().is_ok() }
+
+/// Loopback HTTP is accepted for local updater tests in debug builds (or with the compile-time
+/// `SPLICE_UPDATE_ALLOW_LOOPBACK_HTTP` override); the manifest's Ed25519 signature and the bundle
+/// checks still apply. Release builds only accept HTTPS or file://.
+fn loopback_http(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://") else { return false };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        match rest.split(']').next() {
+            Some(inside) => format!("[{inside}]"),
+            None => return false,
+        }
+    } else {
+        authority.split(':').next().unwrap_or("").to_owned()
+    };
+    matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]")
+}
+
+fn loopback_allowed() -> bool {
+    cfg!(debug_assertions) || option_env!("SPLICE_UPDATE_ALLOW_LOOPBACK_HTTP").is_some()
+}
+
+fn feed_allowed(feed: &str) -> bool {
+    feed.starts_with("https://") || feed.starts_with("file://")
+        || (loopback_allowed() && loopback_http(feed))
+}
 
 /// A runtime environment variable wins over the bundle's `Info.plist` and the compile-time value.
 fn setting(env: &str, plist_key: &str) -> Option<String> {
@@ -411,6 +471,9 @@ fn check_manifest_against(
     if asset.url.starts_with("file://") && !config.feed.starts_with("file://") {
         return Err("the update archive is not served over HTTPS".into());
     }
+    if loopback_http(&asset.url) && !(loopback_allowed() && loopback_http(&config.feed)) {
+        return Err("the update archive is not served over HTTPS".into());
+    }
     Ok(Outcome::Available(Update {
         version: manifest.version,
         build: manifest.build,
@@ -435,7 +498,9 @@ fn target(assets: &BTreeMap<String, Asset>) -> Option<(&'static str, &Asset)> {
 }
 
 fn validate_asset(asset: &Asset) -> Result<(), String> {
-    if !(asset.url.starts_with("https://") || asset.url.starts_with("file://")) {
+    if !(asset.url.starts_with("https://") || asset.url.starts_with("file://")
+        || (loopback_allowed() && loopback_http(&asset.url)))
+    {
         return Err("the update archive is not served over HTTPS".into());
     }
     if asset.size == 0 || asset.size > MAX_ARCHIVE { return Err("the update archive has an impossible size".into()); }
@@ -495,49 +560,108 @@ fn decode_key(text: &str) -> Option<[u8; 32]> {
 
 // ── The palette's check, download and install ───────────────────────────────────────
 
-/// Starts a check on a thread. A newer release is downloaded, verified and installed in the same
-/// pass; when it is ready the app relaunches unless something is playing or downloading. Picking
-/// the row again while an update is staged restarts into it. With nothing configured this is a
-/// no-op: the row is disabled.
+/// Persist the manual "Update automatically" setting.
+pub fn set_automatic(s: &mut State, on: bool) {
+    s.updates.automatic = on;
+    let prefs = Prefs { automatic: on };
+    if let Ok(bytes) = serde_json::to_vec_pretty(&prefs) {
+        crate::store::write(AUTO_FILE, &bytes);
+    }
+}
+
+/// Runs on every launch when "Update automatically" is on. The check and download happen on the
+/// worker thread; this never blocks the first frame, never shows a prompt, and records failures
+/// only as a quiet line on the Updates page.
+pub fn auto_launch(s: &mut State, tx: &mut Tx) {
+    if !s.updates.automatic || !enabled() { return; }
+    if s.updates.working() || s.updates.staged.is_some() { return; }
+    let Ok(config) = config() else { return };
+    let Some(handle) = s.handle.clone() else { return };
+    s.updates.state = Check::Checking;
+    s.updates.auto_note = None;
+    tx.animated();
+    let started = std::thread::Builder::new().name("update-auto-check".into()).spawn(move || {
+        work(&config, handle, true);
+    });
+    if started.is_err() {
+        s.updates.state = Check::Idle;
+        s.updates.auto_note = Some("Couldn't start the automatic update check.".into());
+    }
+}
+
+/// Starts a manual check on a thread. If an update is already staged (by an automatic check or
+/// an earlier attempt), it reports "Ready to install" instead of downloading it again.
 pub fn check(s: &mut State, tx: &mut Tx) {
     let Ok(config) = config() else { return };
-    // A verified update stays staged across a failed helper start: picking the row again retries
-    // the install instead of downloading the archive a second time.
-    if s.updates.staged.is_some() { restart(s, tx); return; }
     if s.updates.working() { return; }
+    if let Some(staged) = s.updates.staged.clone() {
+        s.updates.state = Check::Ready(staged.version);
+        tx.animated();
+        return;
+    }
     let Some(handle) = s.handle.clone() else {
         // Headless scenes never open the palette; running inline keeps that path deterministic.
-        s.updates.state = settled(check_feed(&config));
+        s.updates.state = settled(check_feed(&config), false);
         return;
     };
     s.updates.staged = None;
     s.updates.state = Check::Checking;
+    s.updates.auto_note = None;
     tx.animated();
     let started = std::thread::Builder::new().name("update-check".into()).spawn(move || {
-        work(&config, handle);
+        work(&config, handle, false);
     });
     if started.is_err() { s.updates.state = Check::Failed("couldn't start the check".into()); }
 }
 
-fn settled(result: Result<Outcome, String>) -> Check {
+/// Applies a staged update now, unless something is playing or downloading; in that case the
+/// reason is kept for the toast and the update stays staged for the next launch.
+pub fn install(s: &mut State, tx: &mut Tx) {
+    let Some(staged) = s.updates.staged.clone() else { return };
+    if let Some(note) = restart_block(s) {
+        s.updates.state = Check::Ready(staged.version);
+        s.updates.restart_note = Some(note.into());
+        tx.animated();
+        return;
+    }
+    restart(s, tx);
+}
+
+fn settled(result: Result<Outcome, String>, automatic: bool) -> Check {
     match result {
         Ok(Outcome::Current(v)) => Check::Current(v),
         Ok(Outcome::Available(u)) => Check::Available(u),
-        Err(e) => Check::Failed(e),
+        Err(e) => if automatic { Check::Idle } else { Check::Failed(e) },
     }
 }
 
+/// Why a restart must wait: the player is open, a download is writing (including Smart
+/// Downloads), or Smart Downloads is still syncing its queue.
+pub fn restart_block(s: &State) -> Option<&'static str> {
+    if s.playing.is_some() {
+        return Some("Pause playback before restarting to update.");
+    }
+    if s.dl.working() {
+        return Some("Wait for downloads to finish before restarting to update.");
+    }
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+    if s.smart.syncing {
+        return Some("Wait for Smart Downloads to finish before restarting to update.");
+    }
+    None
+}
+
 /// The check thread: compare, download, verify, stage, then hand the answer to the UI.
-fn work(config: &Config, handle: rune::AppHandle<State>) {
+fn work(config: &Config, handle: rune::AppHandle<State>, automatic: bool) {
     let update = match check_feed(config) {
-        Ok(Outcome::Current(v)) => return post(&handle, Check::Current(v)),
+        Ok(Outcome::Current(v)) => return post_current(&handle, v),
         Ok(Outcome::Available(u)) => u,
-        Err(e) => return post(&handle, Check::Failed(e)),
+        Err(e) => return post_failed(&handle, e, automatic),
     };
     // Refuse a read-only/untranslocated copy before spending bandwidth on the archive.
     let target = match install_target() {
         Ok(t) => t,
-        Err(e) => return post(&handle, Check::Failed(e)),
+        Err(e) => return post_failed(&handle, e, automatic),
     };
     let version = update.version.clone();
     let total = update.target.size;
@@ -560,12 +684,21 @@ fn work(config: &Config, handle: rune::AppHandle<State>) {
     });
     match staged {
         Ok(staged) => {
+            remember_staged(&staged);
             let version = staged.version.clone();
             handle.update(move |s, tx| {
                 s.updates.staged = Some(staged);
-                // Never restart under a playing video or a writing download: keep it staged and
-                // let the row offer "Restart to update".
-                if s.playing.is_some() || s.dl.working() {
+                s.updates.auto_note = None;
+                s.updates.restart_note = None;
+                if automatic {
+                    // Automatic updates never restart on their own: wait for the toast's Restart
+                    // or the next launch. The toast appears once the player is closed.
+                    s.updates.state = Check::Ready(version);
+                    s.updates.dismissed = false;
+                    tx.animated();
+                } else if restart_block(s).is_some() {
+                    // Never restart under a playing video or a writing download: keep it staged
+                    // and let the row offer "Restart to update".
                     s.updates.state = Check::Ready(version);
                     tx.animated();
                 } else {
@@ -573,7 +706,7 @@ fn work(config: &Config, handle: rune::AppHandle<State>) {
                 }
             });
         }
-        Err(e) => post(&handle, Check::Failed(e)),
+        Err(e) => post_failed(&handle, e, automatic),
     }
 }
 
@@ -584,6 +717,81 @@ fn post(handle: &rune::AppHandle<State>, state: Check) {
     });
 }
 
+fn post_current(handle: &rune::AppHandle<State>, version: String) {
+    handle.update(move |s, tx| {
+        s.updates.state = Check::Current(version);
+        s.updates.auto_note = None;
+        tx.animated();
+    });
+}
+
+fn post_failed(handle: &rune::AppHandle<State>, error: String, automatic: bool) {
+    handle.update(move |s, tx| {
+        if automatic {
+            if matches!(s.updates.state, Check::Checking | Check::Downloading { .. }) {
+                s.updates.state = Check::Idle;
+            }
+            s.updates.auto_note = Some(format!("Automatic update check failed · {error}"));
+        } else {
+            s.updates.state = Check::Failed(error);
+        }
+        tx.animated();
+    });
+}
+
+/// Remember the staged bundle on disk so the next app launch can apply it before showing UI.
+fn remember_staged(staged: &Staged) {
+    let pending = Pending {
+        version: staged.version.clone(),
+        new_app: staged.new_app.to_string_lossy().into_owned(),
+        target: staged.target.to_string_lossy().into_owned(),
+    };
+    if let Ok(bytes) = serde_json::to_vec_pretty(&pending) {
+        crate::store::write(PENDING_FILE, &bytes);
+    }
+}
+
+/// Called at the very start of launch, before the window exists. If a verified update was staged
+/// in an earlier session, start the same detached helper, which waits for this process to exit,
+/// swaps the bundle and reopens it.
+pub fn apply_staged_on_launch() {
+    if crate::edition::DEV { return; }
+    let Some(bytes) = crate::store::read(PENDING_FILE) else { return };
+    let Ok(pending) = serde_json::from_slice::<Pending>(&bytes) else {
+        crate::store::remove(PENDING_FILE);
+        return;
+    };
+    let Some(bundle) = running_bundle() else { return };
+    let target = PathBuf::from(&pending.target);
+    let new_app = PathBuf::from(&pending.new_app);
+    if target != bundle {
+        crate::store::remove(PENDING_FILE);
+        return;
+    }
+    if !new_app.is_dir() {
+        // The previous launch already completed the swap (or the staged copy was removed).
+        crate::store::remove(PENDING_FILE);
+        return;
+    }
+    let staged = Staged { version: pending.version, new_app, target };
+    if spawn_helper(&staged).is_ok() {
+        // Exit immediately: no window is created, and the helper swaps and reopens Splice.
+        std::process::exit(0);
+    }
+}
+
+/// Shows the ready toast once the player is closed. Dismissed toasts stay dismissed for the
+/// session; the staged update still applies at the next launch.
+pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
+    let Check::Ready(version) = &s.updates.state else { return false };
+    if s.updates.dismissed || s.updates.staged.is_none() || s.playing.is_some() { return false; }
+    if s.toast.current.is_some() { return false; }
+    let version = version.clone();
+    crate::toast::update_ready(s, version);
+    tx.animated();
+    true
+}
+
 /// Swaps in the staged bundle and quits, so the helper can replace this `.app` and open it. The
 /// "Restarting…" row is given a moment to draw before the process exits.
 fn restart(s: &mut State, tx: &mut Tx) {
@@ -592,6 +800,10 @@ fn restart(s: &mut State, tx: &mut Tx) {
     match spawn_helper(&staged) {
         Ok(()) => {
             s.updates.state = Check::Restarting(version);
+            s.updates.restart_note = None;
+            if matches!(s.toast.current.as_ref().map(|t| t.kind), Some(crate::toast::Kind::UpdateReady)) {
+                s.toast.current = None;
+            }
             tx.animated();
             std::thread::spawn(|| {
                 std::thread::sleep(Duration::from_millis(650));
@@ -600,6 +812,7 @@ fn restart(s: &mut State, tx: &mut Tx) {
         }
         Err(e) => {
             s.updates.state = Check::Failed(format!("couldn't start the install ({e})"));
+            s.updates.restart_note = Some("Couldn't start the install.".into());
             tx.animated();
         }
     }
