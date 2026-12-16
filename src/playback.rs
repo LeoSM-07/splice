@@ -175,6 +175,13 @@ pub struct Prefs {
     /// series-choices lab flag.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remember_choices: Option<bool>,
+    /// Show the Up Next card when an episode reaches its credits. On by default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub up_next_card: Option<bool>,
+    /// Record watch sessions and show the Watch stats page. Off by default; `None` falls back
+    /// to the old watch-stats lab flag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch_stats: Option<bool>,
     /// Show the Sleep Timer in the player's settings menu. On by default; off hides it and
     /// cancels any running timer.
     pub sleep_timer: bool,
@@ -191,6 +198,7 @@ impl Default for Prefs {
             dialogue_boost: false, night_mode: false,
             auto_skip_intro: false, recap_mode: None, play_next_on_credits: true,
             scrub_previews: None, chapter_marks: None, remember_choices: None,
+            up_next_card: None, watch_stats: None,
             sleep_timer: true, volume: 100.0, muted: false,
         }
     }
@@ -200,6 +208,8 @@ impl Prefs {
     pub fn show_scrub_previews(&self) -> bool { self.scrub_previews.unwrap_or(false) }
     pub fn show_chapter_marks(&self) -> bool { self.chapter_marks.unwrap_or(false) }
     pub fn remember_choices(&self) -> bool { self.remember_choices.unwrap_or(false) }
+    pub fn show_up_next_card(&self) -> bool { self.up_next_card.unwrap_or(true) }
+    pub fn watch_stats_enabled(&self) -> bool { self.watch_stats.unwrap_or(false) }
     pub fn recap_mode(&self) -> seg::RecapMode { self.recap_mode.unwrap_or(seg::RecapMode::Button) }
     /// Whether any skip-segments behaviour is switched on (the server setup warning follows this).
     pub fn skip_active(&self) -> bool {
@@ -217,6 +227,13 @@ fn resolve_legacy(p: &mut Prefs) {
     }
     if p.remember_choices.is_none() {
         p.remember_choices = Some(crate::labs::legacy_on("series-choices"));
+    }
+    if p.up_next_card.is_none() {
+        // Up Next is a normal setting now and on by default; an old enabled lab stays on.
+        p.up_next_card = Some(true);
+    }
+    if p.watch_stats.is_none() {
+        p.watch_stats = Some(crate::labs::legacy_on("watch-stats"));
     }
     if p.recap_mode.is_none() {
         // The old lab showed a countdown chip with Cancel (whether or not the old instant
@@ -268,7 +285,7 @@ fn prefs_path() -> std::path::PathBuf { api::support_dir().join("player.json") }
 pub fn prefs() -> Prefs {
     *PREFS.get_or_init(|| {
         let mut p: Prefs = std::fs::read(prefs_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        let migrate = p.recap_mode.is_none();
+        let migrate = p.recap_mode.is_none() || p.up_next_card.is_none() || p.watch_stats.is_none();
         resolve_legacy(&mut p);
         if migrate { save_prefs(&p); }
         std::sync::Mutex::new(p)
@@ -952,7 +969,7 @@ pub fn drag_seek(s: &mut State, x: f32, w: f32, up: bool, cancelled: bool) {
 }
 
 fn on_event(s: &mut State, instance: u64, ev: Event, tx: &mut Tx) {
-    let up_next_on = crate::labs::enabled(s, crate::labs::Lab::UpNext);
+    let up_next_on = prefs().show_up_next_card();
     let Some(p) = s.playing.as_mut().filter(|p| p.instance == instance) else { return };
     match ev {
         Event::Changed(snap) => {
@@ -1606,7 +1623,7 @@ pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
     let mut changed = crate::pip::tick(s, tx);
     let sleep_on = prefs().sleep_timer;
     let lab = seg::enabled(s);
-    let up_next_on = crate::labs::enabled(s, crate::labs::Lab::UpNext);
+    let up_next_on = prefs().show_up_next_card();
     let up_next_blocked = up_next_on && up_next_countdown_blocked(s);
     let now = Instant::now();
     let info_on = s.playback_info;
@@ -1722,7 +1739,7 @@ fn skip_flags(s: &State, recap_auto: bool, recap_known: bool) -> seg::Flags {
         recap_mode: p.recap_mode(),
         next_on_credits: p.play_next_on_credits,
         recap_auto, recap_known,
-        up_next: crate::labs::enabled(s, crate::labs::Lab::UpNext),
+        up_next: p.show_up_next_card(),
         auto_play: s.session.as_ref().is_none_or(|sess| sess.auto_play),
         countdown_blocked: up_next_countdown_blocked(s),
     }
@@ -1741,7 +1758,7 @@ fn up_next_countdown_blocked(s: &State) -> bool {
 }
 
 fn up_next_active(s: &State) -> bool {
-    crate::labs::enabled(s, crate::labs::Lab::UpNext) && s.playing.as_ref().is_some_and(|p| p.skip.up_next_active())
+    prefs().show_up_next_card() && s.playing.as_ref().is_some_and(|p| p.skip.up_next_active())
 }
 
 /// Feeds the playhead to the segment state; seeks over an auto-skipped intro, or starts

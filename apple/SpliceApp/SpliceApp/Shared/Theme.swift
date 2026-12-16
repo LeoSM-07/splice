@@ -1,19 +1,8 @@
-// Design tokens shared by the native Splice app (matches the desktop palette: dark, restrained).
-// Typography rule: Regular for body/labels, Medium for button labels only, Semibold for
-// section headings/wordmark, Bold for page titles/detail hero.
+// Design tokens built on system primitives: semantic system colours and Dynamic Type text styles.
+// Typography follows Splice's weight rule: Regular body/labels, Medium for button labels only,
+// Semibold for section headings/wordmark, Bold for page titles/detail hero.
 
 import UIKit
-
-extension UIColor {
-    convenience init(hex: UInt32, alpha: CGFloat = 1) {
-        self.init(
-            red: CGFloat((hex >> 16) & 0xFF) / 255.0,
-            green: CGFloat((hex >> 8) & 0xFF) / 255.0,
-            blue: CGFloat(hex & 0xFF) / 255.0,
-            alpha: alpha
-        )
-    }
-}
 
 enum Motion {
     /// Reduce Motion (system setting, or the UI-test override to exercise the fallback).
@@ -23,47 +12,29 @@ enum Motion {
 }
 
 enum Theme {
-    static let bg = UIColor(hex: 0x080808)
-    static let surface = UIColor(hex: 0x161616)
-    static let card = UIColor(hex: 0x1E1E1E)
-    static let raised = UIColor(hex: 0x242424)
-    static let divider = UIColor(hex: 0x2E2E2E)
-    static let accent = UIColor(hex: 0x4392F7)
-    static let text = UIColor(hex: 0xF4F4F4)
-    static let secondary = UIColor(hex: 0xA6A6A6)
-    static let tertiary = UIColor(hex: 0x707070)
-    static let danger = UIColor(hex: 0xFF6B6B)
-    static let skeleton = UIColor(hex: 0x1A1A1A)
-    static let track = UIColor(white: 1, alpha: 0.22)
+    // System semantic colours (resolve against the app's dark appearance).
+    static let bg = UIColor.systemBackground
+    static let surface = UIColor.secondarySystemBackground
+    static let card = UIColor.secondarySystemBackground
+    static let raised = UIColor.tertiarySystemBackground
+    static let divider = UIColor.separator
+    static let accent = UIColor.tintColor
+    static let text = UIColor.label
+    static let secondary = UIColor.secondaryLabel
+    static let tertiary = UIColor.tertiaryLabel
+    static let danger = UIColor.systemRed
+    static let skeleton = UIColor.tertiarySystemFill
+    static let placeholder = UIColor.secondarySystemFill
+    // Overlays drawn on top of artwork (not a background colour).
+    static let posterTrack = UIColor(white: 1, alpha: 0.3)
+    static let posterFill = UIColor.white
 
-    // MARK: Fonts (Dynamic Type aware via UIFontMetrics)
-
-    enum Weight {
-        static let regular: UIFont.Weight = .regular
-        static let medium: UIFont.Weight = .medium
-        static let semibold: UIFont.Weight = .semibold
-        static let bold: UIFont.Weight = .bold
-    }
-
-    static func font(
-        _ size: CGFloat,
-        _ weight: UIFont.Weight = .regular,
-        textStyle: UIFont.TextStyle = .body,
-        maxPointSize: CGFloat? = nil
-    ) -> UIFont {
-        let base = UIFont.systemFont(ofSize: size, weight: weight)
+    /// A Dynamic Type font for a system text style, optionally with a weight.
+    static func font(_ textStyle: UIFont.TextStyle, _ weight: UIFont.Weight = .regular) -> UIFont {
+        let base = UIFont.preferredFont(forTextStyle: textStyle)
         let metrics = UIFontMetrics(forTextStyle: textStyle)
-        if let maxPointSize {
-            return metrics.scaledFont(for: base, maximumPointSize: maxPointSize)
-        }
-        return metrics.scaledFont(for: base)
+        return metrics.scaledFont(for: UIFont.systemFont(ofSize: base.pointSize, weight: weight))
     }
-
-    static func scaledValue(_ value: CGFloat, textStyle: UIFont.TextStyle) -> CGFloat {
-        UIFontMetrics(forTextStyle: textStyle).scaledValue(for: value)
-    }
-
-    // MARK: Common styling
 
     static func styleLabel(_ label: UILabel, font: UIFont, color: UIColor = Theme.text, lines: Int = 1) {
         label.font = font
@@ -71,89 +42,6 @@ enum Theme {
         label.numberOfLines = lines
         label.adjustsFontForContentSizeCategory = true
         label.lineBreakMode = lines == 1 ? .byTruncatingTail : .byWordWrapping
-    }
-
-    static func standardNavAppearance() -> UINavigationBarAppearance {
-        let nav = UINavigationBarAppearance()
-        nav.configureWithOpaqueBackground()
-        nav.backgroundColor = Theme.bg
-        nav.shadowColor = .clear
-        nav.titleTextAttributes = [
-            .foregroundColor: Theme.text,
-            .font: UIFont.systemFont(ofSize: 17, weight: .semibold),
-        ]
-        return nav
-    }
-
-    static func largeNavAppearance() -> UINavigationBarAppearance {
-        let large = UINavigationBarAppearance()
-        large.configureWithOpaqueBackground()
-        large.backgroundColor = Theme.bg
-        large.shadowColor = .clear
-        large.titleTextAttributes = [
-            .foregroundColor: Theme.text,
-            .font: UIFont.systemFont(ofSize: 17, weight: .semibold),
-        ]
-        large.largeTitleTextAttributes = [
-            .foregroundColor: Theme.text,
-            .font: UIFont.systemFont(ofSize: 32, weight: .bold),
-        ]
-        return large
-    }
-
-    /// Restores the opaque dark bar used by the tab roots (after the detail page's clear bar).
-    static func applyDefaultNavigation(to navigationController: UINavigationController?) {
-        guard let bar = navigationController?.navigationBar else { return }
-        bar.standardAppearance = standardNavAppearance()
-        bar.compactAppearance = standardNavAppearance()
-        bar.scrollEdgeAppearance = largeNavAppearance()
-        bar.tintColor = Theme.text
-    }
-
-    /// Clear bar over the detail page's backdrop.
-    static func applyTransparentNavigation(to navigationController: UINavigationController?) {
-        guard let bar = navigationController?.navigationBar else { return }
-        let clear = UINavigationBarAppearance()
-        clear.configureWithTransparentBackground()
-        clear.titleTextAttributes = [.foregroundColor: UIColor.clear]
-        clear.shadowColor = .clear
-        bar.standardAppearance = clear
-        bar.compactAppearance = clear
-        bar.scrollEdgeAppearance = clear
-        bar.tintColor = .white
-    }
-
-    static func configureAppearance() {
-        let nav = standardNavAppearance()
-        let large = largeNavAppearance()
-        UINavigationBar.appearance().standardAppearance = nav
-        UINavigationBar.appearance().compactAppearance = nav
-        UINavigationBar.appearance().scrollEdgeAppearance = large
-        UINavigationBar.appearance().prefersLargeTitles = true
-        UINavigationBar.appearance().tintColor = Theme.text
-
-        let tab = UITabBarAppearance()
-        tab.configureWithOpaqueBackground()
-        tab.backgroundColor = Theme.bg
-        tab.shadowColor = Theme.divider
-        let item = tab.stackedLayoutAppearance
-        item.normal.iconColor = Theme.secondary
-        item.normal.titleTextAttributes = [
-            .foregroundColor: Theme.secondary,
-            .font: UIFont.systemFont(ofSize: 10, weight: .regular),
-        ]
-        item.selected.iconColor = Theme.accent
-        item.selected.titleTextAttributes = [
-            .foregroundColor: Theme.accent,
-            .font: UIFont.systemFont(ofSize: 10, weight: .regular),
-        ]
-        UITabBar.appearance().standardAppearance = tab
-        UITabBar.appearance().scrollEdgeAppearance = tab
-        UITabBar.appearance().tintColor = Theme.accent
-        UITabBar.appearance().unselectedItemTintColor = Theme.secondary
-
-        UIRefreshControl.appearance().tintColor = Theme.secondary
-        UIActivityIndicatorView.appearance().color = Theme.secondary
     }
 }
 
@@ -206,7 +94,6 @@ final class FadeImageView: UIImageView {
             return
         }
         if currentSpec == spec, image != nil {
-            // Same item: make sure we aren't loading a different size, but don't flash.
             if let cached = ImagePipeline.shared.memoryImage(url: spec.url, pointSize: pointSize) {
                 if image !== cached { image = cached }
                 return
@@ -252,16 +139,17 @@ final class FadeImageView: UIImageView {
 
 // MARK: - Small view helpers
 
+/// Thin playback progress bar drawn over artwork (manual layout: no Auto Layout in cells).
 final class ProgressBarView: UIView {
     private let fill = UIView()
     private var ratio: CGFloat = 0
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        backgroundColor = Theme.track
+        backgroundColor = Theme.posterTrack
         clipsToBounds = true
         isUserInteractionEnabled = false
-        fill.backgroundColor = Theme.accent
+        fill.backgroundColor = Theme.posterFill
         addSubview(fill)
     }
 
@@ -269,7 +157,6 @@ final class ProgressBarView: UIView {
 
     convenience init() { self.init(frame: .zero) }
 
-    /// Manual layout (no Auto Layout in cells that scroll).
     func setProgress(_ progress: Double?) {
         guard let progress, progress > 0.001 else {
             isHidden = true
@@ -288,26 +175,17 @@ final class ProgressBarView: UIView {
     }
 }
 
+/// Standard filled/gray pill button using UIButton.Configuration.
 final class PillButton: UIButton {
     var onTap: (() -> Void)?
 
     init(title: String, symbol: String? = nil, filled: Bool = true) {
         super.init(frame: .zero)
-        var config = UIButton.Configuration.filled()
-        config.baseBackgroundColor = filled ? Theme.accent : Theme.raised
-        config.baseForegroundColor = filled ? .white : Theme.text
+        var config = filled ? UIButton.Configuration.filled() : UIButton.Configuration.gray()
         config.cornerStyle = .capsule
-        config.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 18, bottom: 0, trailing: 18)
-        var attributed = AttributedString(title)
-        attributed.font = UIFont.systemFont(ofSize: 15, weight: .medium)
-        config.attributedTitle = attributed
-        if let symbol {
-            config.image = UIImage(systemName: symbol, withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold))
-            config.imagePadding = 6
-            config.imagePlacement = .leading
-        }
+        config.contentInsets = NSDirectionalEdgeInsets(top: 10, leading: 18, bottom: 10, trailing: 18)
         configuration = config
-        titleLabel?.adjustsFontForContentSizeCategory = true
+        setTitle(title, symbol: symbol)
         addTarget(self, action: #selector(tapped), for: .touchUpInside)
     }
 
@@ -317,12 +195,11 @@ final class PillButton: UIButton {
 
     func setTitle(_ title: String, symbol: String?) {
         var config = configuration ?? .filled()
-        config.baseBackgroundColor = config.baseBackgroundColor ?? Theme.accent
         var attributed = AttributedString(title)
-        attributed.font = UIFont.systemFont(ofSize: 15, weight: .medium)
+        attributed.font = Theme.font(.body, .medium)
         config.attributedTitle = attributed
         if let symbol {
-            config.image = UIImage(systemName: symbol, withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold))
+            config.image = UIImage(systemName: symbol, withConfiguration: UIImage.SymbolConfiguration(textStyle: .body))
             config.imagePadding = 6
             config.imagePlacement = .leading
         }

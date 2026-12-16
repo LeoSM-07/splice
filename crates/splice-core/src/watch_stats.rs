@@ -1,18 +1,13 @@
-//! Watch stats (Labs): a small, calm page about what you've watched over this week, month or
-//! year.
+//! Watch stats: a small, calm page about what you've watched over this week, month or year.
 //!
-//! Jellyfin core only keeps each item's last-played date and play count, so the page has two
-//! sources:
-//! - Sessions Splice plays while the lab is on are recorded locally (item, series, start, end,
-//!   seconds actually watched) in a compact JSON list per server+user (`watch/<hash>.json` in
-//!   the support directory, or `localStorage` on the web). Recording is hooked into the player's
-//!   own progress and stop reporting; nothing is written while the lab is off.
-//! - Jellyfin's user data (`/Users/{id}/Items?Filters=IsPlayed…`) backfills the rest
-//!   approximately from `LastPlayedDate`, `PlayCount` and runtimes, labelled as estimated. If
-//!   the server has the Playback Reporting plugin, its exact history is read instead
-//!   (`/Plugins` + `/user_usage_stats/submit_custom_query`).
+//! The server's Playback Reporting plugin is the source of play history
+//! (`/Plugins` + `/user_usage_stats/submit_custom_query`). Sessions Splice plays while Watch
+//! stats is on are also recorded locally (item, series, start, end, seconds actually watched)
+//! in a compact JSON list per server+user (`watch/<hash>.json` in the support directory, or
+//! `localStorage` on the web), to cover offline downloads the plugin never saw. Nothing is
+//! estimated: without the plugin the page shows only the missing-plugin state.
 //!
-//! Turning the lab off hides the page and entry points and stops recording, but keeps the
+//! Turning the setting off hides the page and entry points and stops recording, but keeps the
 //! recorded file intact. "Clear watch history" drops this device's recorded sessions only.
 
 use crate::api::{self, Session};
@@ -388,8 +383,6 @@ pub struct MediaMeta {
     pub poster_hash: Option<String>,
     pub genres: Vec<String>,
     pub runtime: f64,
-    pub last_played: Option<i64>,
-    pub play_count: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -406,8 +399,6 @@ pub struct RawData {
     pub metas: HashMap<String, MediaMeta>,
     pub plugin_events: Vec<RawEvent>,
     pub plugin_used: bool,
-    /// Admin-only core playback start/stop entries from `/System/ActivityLog/Entries`.
-    pub activity_events: Vec<RawEvent>,
     pub local: Vec<PlayRecord>,
     pub history_error: Option<String>,
     pub offline: bool,
@@ -445,11 +436,7 @@ pub fn parse_meta(v: &Value) -> Option<MediaMeta> {
     }).unwrap_or_default();
     let runtime = v["RunTimeTicks"].as_u64().or_else(|| v["RunTimeTicks"].as_f64().map(|x| x as u64))
         .unwrap_or(0) as f64 / 10_000_000.0;
-    let ud = &v["UserData"];
-    let last_played = ud["LastPlayedDate"].as_str().and_then(parse_iso_time);
-    let play_count = ud["PlayCount"].as_u64().map(|n| n as u32)
-        .unwrap_or(if ud["Played"].as_bool().unwrap_or(false) { 1 } else { 0 });
-    Some(MediaMeta { id, kind, title, series_id, episode_title, poster, poster_hash, genres, runtime, last_played, play_count })
+    Some(MediaMeta { id, kind, title, series_id, episode_title, poster, poster_hash, genres, runtime })
 }
 
 fn plugin_events(session: &Session) -> Result<Vec<RawEvent>, String> {
@@ -514,72 +501,24 @@ pub fn detect_server_missing(session: &Session) -> Option<bool> {
     Some(!plugins_have_reporting(&v)?)
 }
 
-pub const REPORTING_HINT: &str = "Stats are estimated because Playback Reporting isn't installed on your Jellyfin server. Install it from Dashboard › Plugins › Catalog. Plugin page";
+pub const REPORTING_HINT: &str = "Playback Reporting wasn't detected on your Jellyfin server. Install it from Dashboard › Plugins › Catalog. Plugin page";
+pub const PLUGIN_MISSING_TITLE: &str = "Playback Reporting plugin is missing";
+pub const PLUGIN_MISSING_DETAIL: &str = "Install it on your Jellyfin server from Dashboard › Plugins › Catalog to see your watch stats. Plugin page";
 pub const PLUGIN_PAGE_LABEL: &str = "Plugin page";
 pub const PLUGIN_PAGE_URL: &str = "https://jellyfin.org/docs/general/server/plugins/index.html#playback-reporting";
-
-/// Paired `VideoPlayback` / `VideoPlaybackStopped` entries from Jellyfin's activity log, for an
-/// admin user. Core's log keeps start/stop times (no duration): we pair them per item, filtered
-/// to this user, and treat the interval as the play's duration (estimated: pauses count).
-fn activity_events(session: &Session) -> Result<Vec<RawEvent>, String> {
-    let year_start = range_bounds(Range::Year, now_unix()).0;
-    let p = parts(year_start - 8 * 86400);
-    let min_date = format!("{:04}-{:02}-{:02}T00%3A00%3A00Z", p.year, p.month, p.day);
-    let mut items: Vec<Value> = Vec::new();
-    let mut start = 0usize;
-    loop {
-        let path = format!("/System/ActivityLog/Entries?startIndex={start}&limit=5000&minDate={min_date}&hasUserId=true");
-        let v = api::get(session, &path)?;
-        let list = v["Items"].as_array().cloned().unwrap_or_default();
-        let total = v["TotalRecordCount"].as_u64().unwrap_or(list.len() as u64) as usize;
-        let n = list.len();
-        items.extend(list);
-        start += n;
-        if n == 0 || start >= total || start >= 20000 { break; }
-    }
-    let mut rows: Vec<(i64, i64, String, String, String)> = Vec::new();
-    for it in &items {
-        let typ = it["Type"].as_str().unwrap_or("");
-        if typ != "VideoPlayback" && typ != "VideoPlaybackStopped" { continue; }
-        let user = it["UserId"].as_str().unwrap_or_default();
-        if !user.is_empty() && user != session.user_id { continue; }
-        let Some(ts) = it["Date"].as_str().and_then(parse_iso_time) else { continue };
-        let item_id = it["ItemId"].as_str().unwrap_or_default().to_string();
-        if item_id.is_empty() { continue; }
-        let id = it["Id"].as_i64().unwrap_or(0);
-        let name = it["Name"].as_str().unwrap_or_default().to_string();
-        rows.push((ts, id, typ.to_string(), item_id, name));
-    }
-    rows.sort_by_key(|r| (r.0, r.1));
-    let mut open: HashMap<String, i64> = HashMap::new();
-    let mut out: Vec<RawEvent> = Vec::new();
-    for (ts, _, typ, item_id, name) in rows {
-        if typ == "VideoPlayback" {
-            open.insert(item_id, ts);
-        } else if let Some(begin) = open.remove(&item_id) {
-            let secs = (ts - begin).max(0) as f64;
-            if secs >= 1.0 {
-                out.push(RawEvent { item_id, ts: begin, seconds: secs, kind: String::new(), name });
-            }
-        }
-    }
-    // A still-open play (or one whose stop fell outside the log) gets its runtime filled in by
-    // compute() when seconds is 0.
-    for (item_id, begin) in open {
-        out.push(RawEvent { item_id, ts: begin, seconds: 0.0, kind: String::new(), name: String::new() });
-    }
-    Ok(out)
-}
 
 pub fn fetch_data(session: &Session, offline: bool, plugin_missing: Option<bool>) -> Result<RawData, String> {
     let local = load_records(&session.server, &session.user_id);
     if offline {
         return Ok(RawData { local, offline: true, ..Default::default() });
     }
+    if plugin_missing == Some(true) {
+        return Ok(RawData { local, ..Default::default() });
+    }
     let mut raw = RawData { local, ..Default::default() };
 
     let played = api::get(session, &format!(
-        "/Users/{}/Items?Filters=IsPlayed&Recursive=true&Fields=UserData,RunTimeTicks,SeriesId,Genres,SeriesName&SortBy=DatePlayed",
+        "/Users/{}/Items?Filters=IsPlayed&Recursive=true&Fields=RunTimeTicks,SeriesId,Genres,SeriesName&SortBy=DatePlayed",
         session.user_id
     ));
     match played {
@@ -604,11 +543,6 @@ pub fn fetch_data(session: &Session, offline: bool, plugin_missing: Option<bool>
             }
         }
     }
-    if !raw.plugin_used
-        && let Ok(evs) = activity_events(session)
-    {
-        raw.activity_events = evs;
-    }
 
     // Metadata for local or plugin items Jellyfin didn't list as played (in-progress, or
     // played before the plugin's own filters caught up).
@@ -618,7 +552,6 @@ pub fn fetch_data(session: &Session, offline: bool, plugin_missing: Option<bool>
         if !raw.metas.contains_key(id) && !missing.iter().any(|x| x == id) { missing.push(id.to_string()); }
     };
     for e in &raw.plugin_events { want(&e.item_id, &mut missing); }
-    for e in &raw.activity_events { want(&e.item_id, &mut missing); }
     for r in &raw.local { if r.start >= cutoff { want(&r.item_id, &mut missing); } }
     for chunk in missing.chunks(80) {
         let path = format!(
@@ -730,7 +663,7 @@ pub struct BingeStat {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub enum Source { Plugin, Estimated, Local }
+pub enum Source { Plugin, Local }
 
 impl Source {
     pub fn note(self, raw: &RawData, local_count: usize, session: Option<&Session>) -> String {
@@ -743,8 +676,6 @@ impl Source {
         let mut out = match self {
             Source::Plugin if local_count > 0 => format!("From Playback Reporting on {server}, plus offline Splice sessions"),
             Source::Plugin => format!("From Playback Reporting on {server}"),
-            Source::Estimated if local_count > 0 => "Estimated from your Jellyfin history, plus sessions recorded in Splice".to_string(),
-            Source::Estimated => "Estimated from your Jellyfin history".to_string(),
             Source::Local => "Recorded by Splice on this device".to_string(),
         };
         if offline { out.push_str(" · offline"); }
@@ -770,7 +701,6 @@ pub fn compute(raw: &RawData, range: Range, now: i64) -> Stats {
     let (start, end) = range_bounds(range, now);
     let in_range = |ts: i64| ts >= start && ts <= end + 60;
     let mut events: Vec<Ev> = Vec::new();
-    let mut approx_count = 0usize;
     let mut local_count = 0usize;
 
     if raw.plugin_used {
@@ -793,53 +723,11 @@ pub fn compute(raw: &RawData, range: Range, now: i64) -> Stats {
             local_count += 1;
         }
     } else {
-        let mut local_in_range: Vec<&PlayRecord> = Vec::new();
-        let mut covered_items: HashSet<String> = HashSet::new();
         for r in &raw.local {
             if r.start < start || r.start > end + 60 || r.seconds <= 0.0 { continue; }
             let meta = resolve_meta(raw, &r.item_id, &r.kind, &r.title, Some(r));
             events.push(Ev { item_id: r.item_id.clone(), ts: r.start, seconds: r.seconds, meta });
-            local_in_range.push(r);
-            covered_items.insert(r.item_id.clone());
             local_count += 1;
-        }
-        let mut server_count = 0usize;
-        // Admin-only activity log: playback start/stop pairs, all clients. Pair duration is
-        // estimated playback time (pauses count) but far better than a flat runtime guess.
-        for e in &raw.activity_events {
-            if !in_range(e.ts) { continue; }
-            let covered = local_in_range.iter().any(|r| {
-                r.item_id == e.item_id && e.ts >= r.start - 600 && e.ts <= r.end + 600
-            });
-            if covered { continue; }
-            let meta = resolve_meta(raw, &e.item_id, &e.kind, &e.name, None);
-            let secs = if e.seconds > 0.0 {
-                e.seconds
-            } else {
-                raw.metas.get(&e.item_id).map(|m| m.runtime).unwrap_or(0.0)
-            };
-            if secs <= 0.0 { continue; }
-            covered_items.insert(e.item_id.clone());
-            events.push(Ev { item_id: e.item_id.clone(), ts: e.ts, seconds: secs, meta });
-            server_count += 1;
-        }
-        approx_count = server_count;
-        // Core UserData fills in items the activity log doesn't cover (older plays, non-admin,
-        // or no stop entry): PlayCount plays attributed to LastPlayedDate at full runtime.
-        for m in raw.metas.values() {
-            if m.play_count == 0 || covered_items.contains(&m.id) { continue; }
-            let Some(last) = m.last_played else { continue };
-            if !in_range(last) { continue; }
-            let meta = EvMeta::from_meta(m);
-            for _ in 0..m.play_count {
-                events.push(Ev {
-                    item_id: m.id.clone(),
-                    ts: last,
-                    seconds: m.runtime.max(0.0),
-                    meta: meta.clone(),
-                });
-                approx_count += 1;
-            }
         }
     }
 
@@ -968,15 +856,7 @@ pub fn compute(raw: &RawData, range: Range, now: i64) -> Stats {
         }
     };
 
-    let source = if raw.plugin_used {
-        Source::Plugin
-    } else if raw.offline || (raw.history_error.is_some() && approx_count == 0 && local_count > 0) {
-        Source::Local
-    } else if approx_count == 0 && local_count > 0 {
-        Source::Local
-    } else {
-        Source::Estimated
-    };
+    let source = if raw.plugin_used { Source::Plugin } else { Source::Local };
 
     Stats { watched, episodes, movies, shows, genres, binge, buckets, source, local_count }
 }

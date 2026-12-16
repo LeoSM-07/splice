@@ -36,22 +36,16 @@ final class SearchViewController: UIViewController, UISearchResultsUpdating, UIC
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        navigationController?.interactivePopGestureRecognizer?.isEnabled = true
     }
 
     private func configureSearch() {
         searchController.searchResultsUpdater = self
         searchController.obscuresBackgroundDuringPresentation = false
         searchController.searchBar.placeholder = "Movies, shows, episodes"
-        searchController.searchBar.searchBarStyle = .minimal
         searchController.searchBar.autocapitalizationType = .none
         searchController.searchBar.autocorrectionType = .no
-        searchController.searchBar.keyboardAppearance = .dark
-        searchController.searchBar.searchTextField.textColor = Theme.text
-        searchController.searchBar.searchTextField.font = Theme.font(16, .regular, textStyle: .body)
         searchController.searchBar.searchTextField.accessibilityIdentifier = "search.field"
         navigationItem.searchController = searchController
-        navigationItem.hidesSearchBarWhenScrolling = false
     }
 
     private func configureCollectionView() {
@@ -59,7 +53,7 @@ final class SearchViewController: UIViewController, UISearchResultsUpdating, UIC
         collectionView.backgroundColor = Theme.bg
         collectionView.alwaysBounceVertical = true
         collectionView.keyboardDismissMode = .onDrag
-        collectionView.contentInset.bottom = 24
+        collectionView.contentInsetAdjustmentBehavior = .automatic
         collectionView.prefetchDataSource = self
         collectionView.delegate = self
         collectionView.accessibilityIdentifier = "search.collection"
@@ -236,28 +230,21 @@ final class SearchViewController: UIViewController, UISearchResultsUpdating, UIC
         collectionView.deselectItem(at: indexPath, animated: true)
         searchController.searchBar.resignFirstResponder()
         guard let item = dataSource.itemIdentifier(for: indexPath) else { return }
-        let detail: DetailViewController
-        if item.isEpisode, let seriesID = item.seriesId {
-            detail = DetailViewController(
-                itemID: seriesID,
-                kind: "Series",
-                initialItem: item,
-                sourceViewController: self,
-                preferredSeasonID: item.seasonId
-            )
-        } else {
-            detail = DetailViewController(itemID: item.id, kind: item.kind, initialItem: item, sourceViewController: self)
-        }
-        navigationController?.pushViewController(detail, animated: true)
+        openDetail(for: item, preferredSeasonID: item.seasonId)
+    }
+
+    func collectionView(_ collectionView: UICollectionView, contextMenuConfigurationForItemAt indexPath: IndexPath, point: CGPoint) -> UIContextMenuConfiguration? {
+        guard let item = dataSource.itemIdentifier(for: indexPath) else { return nil }
+        return makeMediaContextMenu(for: item, owner: self)
     }
 }
 
-extension SearchViewController: ZoomTransitionSource {
-    func zoomSourceFrame(itemID: String, in container: UIView) -> (frame: CGRect, cornerRadius: CGFloat)? {
+extension SearchViewController: ZoomSourceProviding {
+    func zoomSourceView(for itemID: String) -> UIView? {
         for indexPath in collectionView.indexPathsForVisibleItems {
             guard let item = dataSource.itemIdentifier(for: indexPath), item.id == itemID,
                   let cell = collectionView.cellForItem(at: indexPath) as? MediaCardCell else { continue }
-            return (cell.imageView.convert(cell.imageView.bounds, to: container), 8)
+            return cell.imageView
         }
         return nil
     }

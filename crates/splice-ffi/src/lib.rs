@@ -330,10 +330,10 @@ pub struct Core {
     hints: Mutex<HashMap<String, splice_core::hints::CachedHints>>,
 }
 
-fn native_lab_available(lab: Lab) -> bool {
-    // Native Swift apps implement skip segments, Up Next and watch stats; they have no
-    // downloads, subtitle search provider UI or PiP lab (AVKit PiP is not a lab).
-    matches!(lab, Lab::UpNext | Lab::WatchStats)
+fn native_lab_available(_lab: Lab) -> bool {
+    // The native Swift app has none of the remaining labs (downloads, subtitle search and
+    // browser/macOS PiP).
+    false
 }
 
 fn lab_info(labs: &Labs, lab: Lab) -> LabInfo {
@@ -792,11 +792,12 @@ pub fn default_playback_options() -> PlaybackOptionsRecord {
         recap_mode: Option<String>,
         play_next_on_credits: Option<bool>,
         remember_choices: Option<bool>,
+        up_next_card: Option<bool>,
+        watch_stats: Option<bool>,
     }
     let saved: Saved = splice_core::store::read("player.json")
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default();
-    let labs = Labs::load();
     let recap_mode = saved.recap_mode.as_deref()
         .and_then(splice_core::skip_segments::RecapMode::from_id)
         .unwrap_or_else(|| if splice_core::labs::legacy_on("skip-recaps-previews") {
@@ -809,11 +810,11 @@ pub fn default_playback_options() -> PlaybackOptionsRecord {
         recap_mode: recap_mode.id().into(),
         auto_intro: saved.auto_skip_intro.unwrap_or(false),
         next_on_credits: saved.play_next_on_credits.unwrap_or(true),
-        up_next: labs.is_on(Lab::UpNext) || splice_core::labs::forced_on(Lab::UpNext),
+        up_next: saved.up_next_card.unwrap_or(true),
         auto_play: true,
         countdown_blocked: false,
         remember_choices: saved.remember_choices.unwrap_or_else(splice_core::series_prefs::remembered_choices_from_disk),
-        watch_stats: labs.is_on(Lab::WatchStats) || splice_core::labs::forced_on(Lab::WatchStats),
+        watch_stats: saved.watch_stats.unwrap_or_else(|| splice_core::labs::legacy_on("watch-stats")),
         max_bitrate: 0,
         max_height: None,
         audio_index: None,
