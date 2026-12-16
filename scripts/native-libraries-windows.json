@@ -1,0 +1,60 @@
+{
+  "source": "Pinned Windows ARM64 libmpv development archive from shinchiro/mpv-winbuild-cmake (tag 20261210, mpv git afd386480c), the Khronos Vulkan loader shipped beside it for libmpv's load-time vulkan-1.dll import, and app-local VCRUNTIME140.dll from the Microsoft Visual C++ Redistributable. Update this file whenever the pinned builds change.",
+  "components": [
+    {
+      "name": "libmpv-2.dll (mpv with FFmpeg and playback libraries)",
+      "version": "mpv git afd386480c (shinchiro winbuild 20261210, windows-arm64)",
+      "license": "GPL-2.0-or-later AND LGPL-2.1-or-later AND GPL-3.0-or-later",
+      "copyright": [
+        "Copyright (c) 2000-2026 mpv/MPlayer/mplayer2 projects",
+        "Copyright (c) 2000-2026 the FFmpeg developers and contributors",
+        "Copyright (c) shinchiro/mpv-winbuild-cmake contributors"
+      ],
+      "files": [
+        "libmpv-2.dll"
+      ],
+      "description": "libmpv playback library for Windows ARM64: mpv with its D3D11 render backend and WASAPI audio, statically bundling FFmpeg and the other playback libraries from the pinned mpv-winbuild-cmake build.",
+      "source": "https://github.com/shinchiro/mpv-winbuild-cmake/releases/tag/20261210 (mpv-dev-aarch64-20261210-git-afd386480c.7z; SHA-256 2d6c2be4386b90a7f93340df0382272b16769849e1002a055a85dbc7a31786d9); upstream mpv https://github.com/mpv-player/mpv/tree/afd386480c; FFmpeg source https://ffmpeg.org/download.html (pinned snapshot in mpv-winbuild-cmake at tag 20261210)",
+      "notes": "The archive is extracted unmodified and libmpv-2.dll is copied beside splice.exe. The shinchiro build uses GPL-enabled FFmpeg and dependencies; Splice dynamically links libmpv-2.dll under lgpl/gpl terms for mpv/FFmpeg. Corresponding source is available from the upstream URLs and the build repository at the pinned tag.",
+      "upstream_url": "https://github.com/shinchiro/mpv-winbuild-cmake/tree/20261210",
+      "source_url": "https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/20261210/mpv-dev-aarch64-20261210-git-afd386480c.7z",
+      "source_sha256": "2d6c2be4386b90a7f93340df0382272b16769849e1002a055a85dbc7a31786d9"
+    },
+    {
+      "name": "vulkan-1.dll (Khronos Vulkan Loader)",
+      "version": "1.4.363.0 (LunarG Vulkan Runtime, Windows ARM64)",
+      "license": "MIT OR Apache-2.0",
+      "copyright": [
+        "Copyright (c) 2015-2026 The Khronos Group Inc.",
+        "Copyright (c) 2015-2026 LunarG, Inc.",
+        "Copyright (c) 2015-2026 Valve Corporation"
+      ],
+      "files": [
+        "vulkan-1.dll"
+      ],
+      "description": "Khronos Vulkan loader runtime for Windows ARM64, shipped beside libmpv-2.dll because libmpv has a load-time import of vulkan-1.dll. The loader finds no Vulkan driver inside a VM and is otherwise idle; D3D11 playback does not depend on Vulkan.",
+      "source": "https://sdk.lunarg.com/sdk/download/1.4.363.0/warm/VulkanRT-ARM64-1.4.363.0-Components.zip (SHA-256 fede2cc8b62e55d3b0607019e1f8ca612bc663ae9301be5de10a52329a552271); upstream Vulkan-Loader https://github.com/KhronosGroup/Vulkan-Loader",
+      "notes": "Extracted unmodified from the LunarG Vulkan Runtime ARM64 components archive; the archive's VulkanRT-License.txt covers the MIT and Apache-2.0 terms. Windows 11 does not guarantee a system vulkan-1.dll without a GPU driver, so the loader is bundled to satisfy libmpv's import table.",
+      "upstream_url": "https://github.com/KhronosGroup/Vulkan-Loader",
+      "source_url": "https://sdk.lunarg.com/sdk/download/1.4.363.0/warm/VulkanRT-ARM64-1.4.363.0-Components.zip",
+      "source_sha256": "fede2cc8b62e55d3b0607019e1f8ca612bc663ae9301be5de10a52329a552271"
+    },
+    {
+      "name": "vcruntime140.dll (Microsoft Visual C++ 2022 ARM64 Runtime)",
+      "version": "14.44.35211.0 (Visual C++ 2015-2022 Redistributable, ARM64)",
+      "license": "LicenseRef-Microsoft-VC-Redistributable",
+      "copyright": [
+        "Copyright (c) Microsoft Corporation"
+      ],
+      "files": [
+        "vcruntime140.dll"
+      ],
+      "description": "Microsoft Visual C++ runtime library required by splice.exe's MSVC C runtime imports (CxxThrowException, exception handling, memcpy).",
+      "source": "https://aka.ms/vs/17/release/vc_redist.arm64.exe (version 14.44.35211.0; SHA-256 5139e1440c3a20b92153a4db561c069a0175aaf76c276c3e5b6f56099edcf4b0)",
+      "notes": "App-local copy of vcruntime140.dll extracted unmodified from the official Microsoft Visual C++ 2015-2022 Redistributable (ARM64) package, redistributable under the Microsoft Visual C++ Runtime licence terms reproduced at the end of this document.",
+      "upstream_url": "https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist",
+      "source_url": "https://aka.ms/vs/17/release/vc_redist.arm64.exe",
+      "source_sha256": "5139e1440c3a20b92153a4db561c069a0175aaf76c276c3e5b6f56099edcf4b0"
+    }
+  ]
+}

@@ -28,6 +28,10 @@ pub(crate) const H2: TextStyle = TextStyle::new(18.0, 600.0);
 const HERO: TextStyle = TextStyle::new(38.0, 700.0);
 
 pub const BAR_H: f32 = 52.0;
+/// Platform-appropriate visible shortcut hints (Rune maps `Key::Command` to Ctrl off Apple).
+pub(crate) const BACK_HELP: &str = if cfg!(target_os = "macos") { "Back (⌘[" } else { "Back (Ctrl+[" };
+pub(crate) const SEARCH_HELP: &str = if cfg!(target_os = "macos") { "Search (⌘F)" } else { "Search (Ctrl+F)" };
+pub(crate) const SEARCH_KEYCAP: &str = if cfg!(target_os = "macos") { "⌘F" } else { "Ctrl+F" };
 /// The titlebar's Back control. The detail page and Settings share this key: only one of them is
 /// mounted at a time, and the same key keeps the same hit target and focus return.
 pub(crate) const TITLEBAR_BACK: &str = "titlebar/back";
@@ -247,7 +251,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     if crate::set_scale(cx.env().scale) { s.scale_changed(); }
     let t = theme(dark);
     let ui = Ui { k: kit(dark, &t), t, dark, w, h, reduced: cx.is_reduced_motion(), focus: cx.focus_color() };
-    let lead = cx.chrome_insets().leading;
+    let insets = cx.chrome_insets();
+    let lead = insets.leading;
+    let trail = insets.trailing;
     // How much room the titlebar's title has before the centred pages control. Measured from
     // last frame's layout (the control and the title both exist then), so it follows the window
     // width and the back chevron coming or going; the first frame uses a conservative estimate.
@@ -259,7 +265,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         Screen::Server | Screen::Login => setup(s, &ui),
         // Settings lives under the main shell's titlebar: the back button and the two-line
         // title animate in exactly as they do for a detail page.
-        Screen::Main | Screen::Settings => main(s, &ui, lead, title_room),
+        Screen::Main | Screen::Settings => main(s, &ui, lead, trail, title_room),
         Screen::Profiles => crate::profiles::who(s, &ui),
         // Only the iOS shell has this screen; `view` is compiled there too but never mounted.
         #[cfg(target_os = "ios")]
@@ -272,7 +278,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     if let Some(p) = &s.playing
         && player_visible
     {
-        root = root.child(crate::player_view::player(s, p, lead, &ui).transition(pop_transition(&ui)));
+        root = root.child(crate::player_view::player(s, p, lead, trail, &ui).transition(pop_transition(&ui)));
     }
     // Picture in Picture's ⌘K palette over the player (only the PiP command is offered
     // there), drawn above the player like the palette is above the page on the other screens.
@@ -324,7 +330,7 @@ pub(crate) fn labelled(glyph: Option<&'static Icon>, label: &str, font: TextStyl
 pub(crate) fn titlebar_back(ui: &Ui, on: impl Fn(&mut State, &mut Tx) + 'static) -> El {
     let enter = if ui.reduced { Transition::opacity().springs(springs()) }
         else { Transition::opacity().combined(Transition::offset(-6.0, 0.0)).springs(springs()) };
-    IconButton::new(&icons::CHEVRON_LEFT).label("Back").help("Back (⌘[)")
+    IconButton::new(&icons::CHEVRON_LEFT).label("Back").help(BACK_HELP)
         .on_press(on).build(&ui.k).key(TITLEBAR_BACK)
         .transition(enter)
 }
@@ -521,7 +527,7 @@ fn episode_download(s: &State, ui: &Ui, info: &Info, season: Option<String>, ep:
 #[cfg(any(target_arch = "wasm32", target_os = "ios"))]
 fn episode_download(_s: &State, _ui: &Ui, _info: &Info, _season: Option<String>, _ep: &Episode) -> Option<El> { None }
 
-fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
+fn main(s: &State, ui: &Ui, lead: f32, trail: f32, title_room: f32) -> El {
     let t = &ui.t;
     let settings = s.screen == Screen::Settings;
     // With the tabs hidden, keep the title's measured room stable across frames.
@@ -590,7 +596,7 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
     let mut band = el().key("titlebar").w_full().h(BAR_H).window_drag()
         // Every child keeps one key, so the chevron coming or going only slides the title over
         // (its layout spring) and never re-creates it; only the subtitle's words crossfade.
-        .child(row().key("titlebar/row").w_full().h_full().pl(16f32.max(lead + 10.0)).pr(12.0).items_center().gap(10.0)
+        .child(row().key("titlebar/row").w_full().h_full().pl(16f32.max(lead + 10.0)).pr(12f32.max(trail + 8.0)).items_center().gap(10.0)
             .children(back)
             // Alone, the app's name centres in the bar; with a detail page's title under it the
             // column is centred as a block, so the name rises. The context line comes and goes
@@ -685,7 +691,7 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
 fn nav_search(s: &State, ui: &Ui) -> El {
     let t = &ui.t;
     if nav_narrow() {
-        return IconButton::new(&icons::SEARCH).label("Search").help("Search (⌘F)")
+        return IconButton::new(&icons::SEARCH).label("Search").help(SEARCH_HELP)
             .on_press(|s: &mut State, tx: &mut Tx| crate::focus_nav_search(s, tx, false))
             .build(&ui.k).key(crate::NAV_INPUT);
     }
@@ -706,7 +712,7 @@ fn nav_search(s: &State, ui: &Ui) -> El {
         .child(icon(&icons::SEARCH, 13.0).color(t.text_secondary).a11y_hidden())
         .child(field)
         .child(el().px(5.0).h(18.0).center().radius(4.0).fill(t.control_off)
-            .child(text("⌘F").font(TextStyle::new(11.0, 400.0)).color(t.text_secondary).a11y_hidden()))
+            .child(text(SEARCH_KEYCAP).font(TextStyle::new(11.0, 400.0)).color(t.text_secondary).a11y_hidden()))
         .on_background_press(|s: &mut State, tx: &mut Tx| crate::focus_nav_search(s, tx, false))
 }
 

@@ -13,10 +13,14 @@ pub(crate) mod thumb;
 
 use ffi::*;
 use rune::NativeSurface;
+#[cfg(target_os = "macos")]
 use rune::native_surface::{ColorGamut, ColorInfo, Matrix, Transfer};
 use serde::Deserialize;
+#[cfg(target_os = "macos")]
 use std::collections::HashMap;
-use std::ffi::{CStr, CString, c_void};
+#[cfg(target_os = "macos")]
+use std::ffi::c_void;
+use std::ffi::{CStr, CString};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -327,6 +331,12 @@ fn event_thread(mpv: Arc<Handle>, quit: Arc<AtomicBool>, on_event: impl Fn(Event
     }
 }
 
+#[cfg(target_os = "windows")]
+mod windows;
+
+#[cfg(target_os = "macos")]
+mod mac_render {
+use super::*;
 // ── Rendering ────────────────────────────────────────────────────────────────────────
 
 unsafe extern "C" fn get_proc_address(ctx: *mut c_void, name: *const std::ffi::c_char) -> *mut c_void {
@@ -406,7 +416,7 @@ fn apply_output_target(mpv: &Handle, target: OutputTarget) {
     }
 }
 
-fn render_thread(
+pub(super) fn render_thread(
     mpv: Arc<Handle>,
     quit: Arc<AtomicBool>,
     wake: Arc<(Mutex<bool>, Condvar)>,
@@ -576,4 +586,26 @@ fn render_thread(
         CGLSetCurrentContext(std::ptr::null_mut());
         CGLDestroyContext(cgl);
     }
+}
+
+}
+
+#[cfg(target_os = "macos")]
+use mac_render::render_thread;
+
+/// Windows render thread: libmpv's software renderer into a Rune `ByteFrame` (see
+/// `windows.rs`). Keeps the same signature as the macOS render thread.
+#[cfg(target_os = "windows")]
+fn render_thread(
+    mpv: Arc<Handle>,
+    quit: Arc<AtomicBool>,
+    wake: Arc<(Mutex<bool>, Condvar)>,
+    surface: NativeSurface,
+    output_hdr: Arc<AtomicBool>,
+    redraw: Arc<AtomicBool>,
+    ready: std::sync::mpsc::Sender<Result<(), String>>,
+) {
+    output_hdr.store(false, Ordering::Relaxed);
+    let _ = redraw;
+    windows::render_thread(mpv, quit, wake, surface, ready);
 }

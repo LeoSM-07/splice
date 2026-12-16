@@ -189,14 +189,23 @@ fn now() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EP
 
 fn root() -> PathBuf { api::support_dir().join("downloads") }
 
-/// The downloads folder shown in Settings (and opened by "Open in Finder").
+/// The downloads folder shown in Settings (and opened in the system file manager).
 pub fn folder() -> PathBuf { root() }
 
-/// Shows the downloads folder in Finder, creating it first so there's always something to show.
+/// Shows the downloads folder in the system file manager (Finder on macOS, Explorer on
+/// Windows), creating it first so there's always something to show.
 pub fn reveal_in_finder() {
     let dir = root();
     let _ = std::fs::create_dir_all(&dir);
-    let _ = std::process::Command::new("open").arg(dir).spawn();
+    #[cfg(target_os = "windows")]
+    {
+        // explorer.exe returns a non-zero exit code even on success; spawning is enough.
+        let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = std::process::Command::new("open").arg(dir).spawn();
+    }
 }
 
 fn user_dir(s: &Session) -> PathBuf {
@@ -644,9 +653,10 @@ pub fn resume(s: &mut State, id: &str) {
 /// Opens the confirmation before deleting `ids`.
 pub fn ask_delete(s: &mut State, ids: Vec<String>, title: String) {
     let done = ids.iter().filter(|id| s.dl.get(id).is_some_and(|e| e.status == Status::Done)).count();
+    let device = if cfg!(target_os = "windows") { "this PC" } else { "this Mac" };
     let detail = if done == 0 { "The partly downloaded file will be removed.".into() }
-        else if ids.len() == 1 { "It will be removed from this Mac. You can download it again later.".into() }
-        else { format!("{} files will be removed from this Mac. You can download them again later.", ids.len()) };
+        else if ids.len() == 1 { format!("It will be removed from {device}. You can download it again later.") }
+        else { format!("{} files will be removed from {device}. You can download them again later.", ids.len()) };
     s.dl.confirm = Some(Confirm { ids, title, detail });
 }
 

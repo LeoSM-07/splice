@@ -230,9 +230,11 @@ fn presentation(s: &State) -> Option<Presentation> {
 pub fn init(handle: rune::AppHandle<State>) {
     #[cfg(target_os = "macos")]
     mac::init(handle);
+    #[cfg(target_os = "windows")]
+    win::init(handle);
     #[cfg(target_arch = "wasm32")]
     web::init(handle);
-    #[cfg(not(any(target_os = "macos", target_arch = "wasm32", target_os = "ios")))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_arch = "wasm32", target_os = "ios")))]
     let _ = handle;
 }
 
@@ -246,6 +248,8 @@ pub fn sync(s: &mut State) {
         let mut pres = presentation(s);
         #[cfg(target_os = "macos")]
         mac::prepare_artwork(&mut pres);
+        #[cfg(target_os = "windows")]
+        win::prepare_artwork(&mut pres);
         #[cfg(target_arch = "wasm32")]
         if let Some(p) = &mut pres { p.artwork_ready = p.artwork_url.is_some(); }
 
@@ -346,6 +350,8 @@ pub fn closed(_s: &mut State) {
         else { platform_close(); }
         #[cfg(target_os = "macos")]
         mac::clear_artwork();
+        #[cfg(target_os = "windows")]
+        win::clear_artwork();
     }
 }
 
@@ -391,9 +397,11 @@ pub fn handle_remote(s: &mut State, name: &str, value: f64, tx: &mut Tx) {
 fn platform_wake(desired: bool) -> bool {
     #[cfg(target_os = "macos")]
     { mac::set_wake(desired) }
+    #[cfg(target_os = "windows")]
+    { win::set_wake(desired) }
     #[cfg(target_arch = "wasm32")]
     { web::set_wake(desired); desired }
-    #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_arch = "wasm32")))]
     { let _ = desired; false }
 }
 
@@ -403,9 +411,11 @@ fn platform_wake(desired: bool) -> bool {
 fn platform_publish(p: Option<&Presentation>) {
     #[cfg(target_os = "macos")]
     mac::publish(p);
+    #[cfg(target_os = "windows")]
+    win::publish(p);
     #[cfg(target_arch = "wasm32")]
     web::publish(p);
-    #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_arch = "wasm32")))]
     let _ = p;
 }
 
@@ -414,6 +424,8 @@ fn platform_publish(p: Option<&Presentation>) {
 fn platform_close() {
     #[cfg(target_os = "macos")]
     mac::close_only();
+    #[cfg(target_os = "windows")]
+    win::close_only();
 }
 
 // ── Web backend: Media Session + Screen Wake Lock, driven from playback_web.js ──────────
@@ -920,6 +932,322 @@ mod mac {
                 let commands = MPRemoteCommandCenter::sharedCommandCenter();
                 disable_all(&commands);
             }
+        }
+    }
+}
+
+
+// ── Windows backend: SMTC Now Playing / media keys + Rune keep-awake ───────────────────
+
+#[cfg(target_os = "windows")]
+mod win {
+    use super::Presentation;
+    use std::sync::Mutex;
+    use windows::core::{HSTRING, factory};
+    use windows::Foundation::{TimeSpan, TypedEventHandler};
+    use windows::Media::{
+        MediaPlaybackStatus, MediaPlaybackType, PlaybackPositionChangeRequestedEventArgs,
+        SystemMediaTransportControls, SystemMediaTransportControlsButton,
+        SystemMediaTransportControlsButtonPressedEventArgs,
+        SystemMediaTransportControlsTimelineProperties,
+    };
+    use windows::Storage::Streams::{InMemoryRandomAccessStream, RandomAccessStreamReference};
+    use windows::Win32::System::WinRT::ISystemMediaTransportControlsInterop;
+
+    static HANDLE: Mutex<Option<rune::AppHandle<crate::State>>> = Mutex::new(None);
+
+    pub fn init(handle: rune::AppHandle<crate::State>) {
+        *HANDLE.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+    }
+
+    // ── Display-sleep hold (Rune's tested SetThreadExecutionState worker) ──────────────
+
+    static WAKE: Mutex<Option<rune::KeepAwakeGuard>> = Mutex::new(None);
+
+    pub fn set_wake(desired: bool) -> bool {
+        let mut held = WAKE.lock().unwrap_or_else(|e| e.into_inner());
+        if desired {
+            if held.is_none() {
+                match rune::KeepAwakeGuard::display("Splice is playing video") {
+                    Ok(guard) => *held = Some(guard),
+                    Err(e) => eprintln!("splice: keep awake unavailable: {e}"),
+                }
+            }
+            held.as_ref().is_some_and(|g| g.is_active())
+        } else {
+            *held = None; // dropping the guard releases the hold
+            false
+        }
+    }
+
+    // ── Artwork from the app's already-cached image ────────────────────────────────────
+
+    struct Artwork {
+        url: Option<String>,
+        attempted: Option<String>,
+        reference: Option<RandomAccessStreamReference>,
+        stream: Option<InMemoryRandomAccessStream>,
+    }
+
+    static ARTWORK: Mutex<Artwork> = Mutex::new(Artwork {
+        url: None,
+        attempted: None,
+        reference: None,
+        stream: None,
+    });
+
+    fn cached_bytes(url: &str) -> Option<Vec<u8>> {
+        crate::cache::image_get(url).or_else(|| crate::downloads::art_get(url))
+    }
+
+    fn make_reference(bytes: &[u8]) -> Option<(RandomAccessStreamReference, InMemoryRandomAccessStream)> {
+        let stream = InMemoryRandomAccessStream::new().ok()?;
+        let writer = windows::Storage::Streams::DataWriter::CreateDataWriter(&stream).ok()?;
+        writer.WriteBytes(bytes).ok()?;
+        writer.StoreAsync().ok()?.join().ok()?;
+        let _ = writer.DetachStream();
+        stream.Seek(0).ok()?;
+        let reference = RandomAccessStreamReference::CreateFromStream(&stream).ok()?;
+        Some((reference, stream))
+    }
+
+    /// Loads the current item's artwork from the image cache (or asks the network for it once)
+    /// and records whether it is ready, so its arrival republishes the SMTC metadata.
+    pub fn prepare_artwork(pres: &mut Option<Presentation>) {
+        let Some(p) = pres.as_mut() else { return };
+        let Some(url) = p.artwork_url.clone() else {
+            clear_artwork();
+            p.artwork_ready = false;
+            return;
+        };
+        let mut art = ARTWORK.lock().unwrap_or_else(|e| e.into_inner());
+        if art.url.as_deref() != Some(url.as_str()) {
+            art.url = Some(url.clone());
+            art.attempted = None;
+            art.reference = None;
+            art.stream = None;
+        }
+        if art.reference.is_none() {
+            let debug = crate::api::env_os("SPLICE_DEBUG").is_some();
+            if let Some(bytes) = cached_bytes(&url) {
+                if debug { eprintln!("splice: artwork cache hit {url} {} bytes", bytes.len()); }
+                match make_reference(&bytes) {
+                    Some((reference, stream)) => {
+                        art.reference = Some(reference);
+                        art.stream = Some(stream);
+                    }
+                    None => {
+                        art.attempted = Some(url.clone());
+                        if debug { eprintln!("splice: artwork stream creation failed for {url}"); }
+                    }
+                }
+            } else if art.attempted.as_deref() != Some(url.as_str()) {
+                art.attempted = Some(url.clone());
+                if debug { eprintln!("splice: artwork cache miss {url}, fetching"); }
+                let handle = HANDLE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let fetch_url = url.clone();
+                std::thread::spawn(move || {
+                    match crate::api::bytes(&fetch_url) {
+                        Ok(bytes) => {
+                            if debug { eprintln!("splice: artwork fetched {fetch_url} {} bytes", bytes.len()); }
+                            crate::cache::image_put(&fetch_url, &bytes);
+                            if let Some(h) = handle {
+                                h.update(|s, _| crate::now_playing::sync(s));
+                            }
+                        }
+                        Err(e) => if debug { eprintln!("splice: artwork fetch failed {fetch_url}: {e}"); },
+                    }
+                });
+            }
+        }
+        p.artwork_ready = art.reference.is_some();
+    }
+
+    pub fn clear_artwork() {
+        let mut art = ARTWORK.lock().unwrap_or_else(|e| e.into_inner());
+        art.url = None;
+        art.attempted = None;
+        art.reference = None;
+        art.stream = None;
+    }
+
+    // ── SMTC instance (created lazily once the window exists) ───────────────────────────
+
+    struct Objects {
+        smtc: Option<SystemMediaTransportControls>,
+    }
+
+    static OBJECTS: Mutex<Objects> = Mutex::new(Objects { smtc: None });
+
+    /// Finds this process's visible top-level window (Splice has one).
+    fn app_hwnd() -> Option<*mut std::ffi::c_void> {
+        use windows_sys::Win32::Foundation::{HWND, LPARAM};
+        use windows_sys::core::BOOL;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            EnumWindows, GetWindowThreadProcessId, IsWindowVisible,
+        };
+        unsafe extern "system" fn find(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            // SAFETY: `lparam` is the `(pid, hwnd)` pair passed by `app_hwnd`.
+            let state = unsafe { &mut *(lparam as *mut (u32, *mut std::ffi::c_void)) };
+            if unsafe { IsWindowVisible(hwnd) } == 0 { return 1; }
+            let mut pid = 0u32;
+            unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+            if pid == state.0 {
+                state.1 = hwnd;
+                return 0; // stop enumeration
+            }
+            1
+        }
+        let mut state: (u32, *mut std::ffi::c_void) = (std::process::id(), std::ptr::null_mut());
+        // SAFETY: `find` only writes through the valid pointer for the duration of the call.
+        unsafe { EnumWindows(Some(find), (&mut state as *mut (u32, *mut std::ffi::c_void)) as isize) };
+        (!state.1.is_null()).then_some(state.1)
+    }
+
+    fn dispatch(name: &'static str, value: f64) {
+        let handle = HANDLE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let Some(handle) = handle else { return };
+        handle.update(move |s, tx| {
+            if crate::api::env_os("SPLICE_DEBUG").is_some() {
+                eprintln!("splice: remote command {} {:.1}", name, value);
+            }
+            super::handle_remote(s, &name, value, tx);
+        });
+    }
+
+    fn ensure_smtc(objects: &mut Objects) -> Option<SystemMediaTransportControls> {
+        if let Some(smtc) = &objects.smtc { return Some(smtc.clone()); }
+        let hwnd = app_hwnd()?;
+        let interop: ISystemMediaTransportControlsInterop =
+            factory::<SystemMediaTransportControls, ISystemMediaTransportControlsInterop>().ok()?;
+        let window = windows::Win32::Foundation::HWND(hwnd);
+        // SAFETY: `window` is a live top-level window of this process.
+        let smtc: SystemMediaTransportControls = unsafe { interop.GetForWindow(window) }.ok()?;
+
+        let buttons = TypedEventHandler::<
+            SystemMediaTransportControls,
+            SystemMediaTransportControlsButtonPressedEventArgs,
+        >::new(|_sender, args| {
+            if let Ok(args) = args.ok()
+                && let Ok(button) = args.Button()
+            {
+                let name = if button == SystemMediaTransportControlsButton::Play {
+                    Some("play")
+                } else if button == SystemMediaTransportControlsButton::Pause {
+                    Some("pause")
+                } else if button == SystemMediaTransportControlsButton::Stop {
+                    Some("toggleplaypause")
+                } else if button == SystemMediaTransportControlsButton::FastForward {
+                    Some("skipforward")
+                } else if button == SystemMediaTransportControlsButton::Rewind {
+                    Some("skipbackward")
+                } else if button == SystemMediaTransportControlsButton::Next {
+                    Some("nexttrack")
+                } else if button == SystemMediaTransportControlsButton::Previous {
+                    Some("previoustrack")
+                } else {
+                    None
+                };
+                if let Some(name) = name { dispatch(name, 0.0); }
+            }
+            Ok(())
+        });
+        let seek = TypedEventHandler::<
+            SystemMediaTransportControls,
+            PlaybackPositionChangeRequestedEventArgs,
+        >::new(|_sender, args| {
+            if let Ok(args) = args.ok()
+                && let Ok(pos) = args.RequestedPlaybackPosition()
+            {
+                dispatch("changeposition", pos.Duration as f64 / 10_000_000.0);
+            }
+            Ok(())
+        });
+        let _ = smtc.ButtonPressed(&buttons);
+        let _ = smtc.PlaybackPositionChangeRequested(&seek);
+        objects.smtc = Some(smtc.clone());
+        Some(smtc)
+    }
+
+    fn ticks(secs: f64) -> TimeSpan {
+        TimeSpan { Duration: (secs.max(0.0) * 10_000_000.0) as i64 }
+    }
+
+    fn publish_inner(
+        objects: &mut Objects,
+        p: &Presentation,
+        art: Option<&RandomAccessStreamReference>,
+    ) -> Option<()> {
+        let smtc = ensure_smtc(objects)?;
+        let _ = smtc.SetIsEnabled(true);
+        let status = if p.error {
+            MediaPlaybackStatus::Stopped
+        } else if p.can_play() {
+            MediaPlaybackStatus::Playing
+        } else {
+            MediaPlaybackStatus::Paused
+        };
+        let _ = smtc.SetPlaybackStatus(status);
+        let _ = smtc.SetIsPlayEnabled(true);
+        let _ = smtc.SetIsPauseEnabled(true);
+        let _ = smtc.SetIsNextEnabled(p.has_next);
+        let _ = smtc.SetIsPreviousEnabled(p.has_prev);
+        let _ = smtc.SetIsStopEnabled(false);
+        let _ = smtc.SetIsFastForwardEnabled(true);
+        let _ = smtc.SetIsRewindEnabled(true);
+        let _ = smtc.SetPlaybackRate(if p.can_play() { p.rate() } else { 0.0 });
+
+        if let Ok(updater) = smtc.DisplayUpdater() {
+            let _ = updater.ClearAll();
+            let _ = updater.SetType(MediaPlaybackType::Video);
+            if let Ok(props) = updater.VideoProperties() {
+                let _ = props.SetTitle(&HSTRING::from(p.title.as_str()));
+                if !p.artist.is_empty() {
+                    let _ = props.SetSubtitle(&HSTRING::from(p.artist.as_str()));
+                }
+            }
+            if let Some(art) = art {
+                let _ = updater.SetThumbnail(art);
+            }
+            let _ = updater.Update();
+        }
+
+        if let Ok(timeline) = SystemMediaTransportControlsTimelineProperties::new() {
+            let total = p.duration.max(0.0);
+            let _ = timeline.SetStartTime(TimeSpan { Duration: 0 });
+            let _ = timeline.SetEndTime(ticks(total));
+            let _ = timeline.SetMinSeekTime(TimeSpan { Duration: 0 });
+            let _ = timeline.SetMaxSeekTime(ticks(total));
+            let _ = timeline.SetPosition(ticks(p.elapsed));
+            let _ = smtc.UpdateTimelineProperties(&timeline);
+        }
+        Some(())
+    }
+
+    pub fn publish(p: Option<&Presentation>) {
+        let mut objects = OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = p {
+            let art = ARTWORK.lock().unwrap_or_else(|e| e.into_inner()).reference.clone();
+            if publish_inner(&mut objects, p, art.as_ref()).is_none() {
+                if crate::api::env_os("SPLICE_DEBUG").is_some() {
+                    eprintln!("splice: SMTC unavailable (no window or WinRT failure)");
+                }
+            }
+        } else if let Some(smtc) = objects.smtc.as_ref() {
+            let _ = smtc.SetPlaybackStatus(MediaPlaybackStatus::Closed);
+            if let Ok(updater) = smtc.DisplayUpdater() {
+                let _ = updater.ClearAll();
+                let _ = updater.Update();
+            }
+            let _ = smtc.SetIsEnabled(false);
+        }
+    }
+
+    pub fn close_only() {
+        let objects = OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(smtc) = objects.smtc.as_ref() {
+            let _ = smtc.SetPlaybackStatus(MediaPlaybackStatus::Closed);
+            let _ = smtc.SetIsEnabled(false);
         }
     }
 }

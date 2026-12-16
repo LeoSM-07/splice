@@ -104,7 +104,7 @@ fn click_bar(s: &mut State, tx: &mut Tx) {
     }
 }
 
-pub fn player(s: &State, p: &Playing, lead: f32, ui: &Ui) -> El {
+pub fn player(s: &State, p: &Playing, lead: f32, trail: f32, ui: &Ui) -> El {
     // A menu holding the subtitle or settings buttons keeps the bar up: its anchor must stay.
     let visible = p.controls_visible() || s.menu.is_some();
     let upnext_on = crate::playback::prefs().show_up_next_card();
@@ -130,7 +130,7 @@ pub fn player(s: &State, p: &Playing, lead: f32, ui: &Ui) -> El {
     } else if p.player.is_none() || !p.snap.loaded || p.snap.buffering {
         stage = stage.child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().child(spinner()));
     }
-    if visible { stage = stage.child(top_bar(p, lead)).child(bottom_bar(s, p)); }
+    if visible { stage = stage.child(top_bar(p, lead, trail)).child(bottom_bar(s, p)); }
     // Labs: the Skip Intro / Recap / Credits button and the Next Episode countdown card. With the
     // Up Next lab on, the credits card replaces the old Next Episode card (the old behaviour
     // stays exactly as it was when the lab is off).
@@ -220,9 +220,9 @@ fn player_return_key(s: &State, p: &Playing) -> String {
     }
 }
 
-fn top_bar(p: &Playing, lead: f32) -> El {
+fn top_bar(p: &Playing, lead: f32, trail: f32) -> El {
     row().key("player/top").pin(Some(0.0), Some(0.0), Some(0.0), None).h(72.0)
-        .pl(16.0f32.max(lead + 8.0)).pr(16.0).gap(14.0).items_center().window_drag()
+        .pl(16.0f32.max(lead + 8.0)).pr(16.0f32.max(trail + 8.0)).gap(14.0).items_center().window_drag()
         .linear_gradient(std::f32::consts::PI, [(0.0, black(0.7)), (1.0, black(0.0))])
         .child(round("player/back", &ic::CHEVRON, "Back", 22.0).fill(white(0.1))
             .on_press(|s: &mut State, tx: &mut Tx| pb::stop(s, Some(tx))))

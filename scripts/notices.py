@@ -8,14 +8,18 @@ Inputs:
   * scripts/native-libraries.json for the pinned Homebrew libraries bundled in the
     macOS app, plus the matching Homebrew recipe copies in
     scripts/third-party-formulae/.
+  * scripts/native-libraries-windows.json for the pinned libmpv-2.dll bundled with
+    the Windows desktop build.
   * scripts/licenses/*.txt for the canonical full licence texts, extracted verbatim
     from the real licence files (see scripts/licenses/PROVENANCE.md).
 
 Outputs (committed so builds never need the registry or Homebrew):
-  THIRD-PARTY-NOTICES.txt       Desktop (macOS) edition — shipped in the app bundle,
-                                beside the DMG and in release assets.
-  THIRD-PARTY-NOTICES.web.txt   Web edition — served as /third-party-notices.txt.
-  THIRD-PARTY-NOTICES.ios.txt   iOS edition — bundled in the iOS app resources.
+  THIRD-PARTY-NOTICES.txt         Desktop (macOS) edition — shipped in the app bundle,
+                                  beside the DMG and in release assets.
+  THIRD-PARTY-NOTICES.windows.txt Desktop (Windows) edition — embedded in splice.exe
+                                  and shipped as THIRD-PARTY-NOTICES.txt in the zip.
+  THIRD-PARTY-NOTICES.web.txt     Web edition — served as /third-party-notices.txt.
+  THIRD-PARTY-NOTICES.ios.txt     iOS edition — bundled in the iOS app resources.
 
 This script fails loudly if a crate selected for an edition has no licence
 expression, a licence with no full text, or no resolvable copyright notice; and if
@@ -37,6 +41,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 LICENSES_DIR = ROOT / "scripts" / "licenses"
 NATIVE_JSON = ROOT / "scripts" / "native-libraries.json"
+NATIVE_WINDOWS_JSON = ROOT / "scripts" / "native-libraries-windows.json"
 FORMULAE_DIR = ROOT / "scripts" / "third-party-formulae"
 REPO_URL = "https://github.com/LeoSM-07/splice"
 RUNE_URL = "https://github.com/anomalyco/rune"
@@ -44,6 +49,7 @@ RUNE_REV = "d81a070ccbb97d4352779c2a7dce3fdb587ee5d2"
 
 EDITIONS = {
     "desktop": {"title": "Desktop / macOS", "triple": "aarch64-apple-darwin", "out": "THIRD-PARTY-NOTICES.txt"},
+    "windows": {"title": "Desktop / Windows", "triple": "aarch64-pc-windows-msvc", "out": "THIRD-PARTY-NOTICES.windows.txt"},
     "web": {"title": "Web / wasm32", "triple": "wasm32-unknown-unknown", "out": "THIRD-PARTY-NOTICES.web.txt"},
     "ios": {"title": "iOS / arm64", "triple": "aarch64-apple-ios", "out": "THIRD-PARTY-NOTICES.ios.txt"},
 }
@@ -132,6 +138,7 @@ FALLBACK_COPYRIGHT = {
     "pin-project-lite": "Copyright (c) Taiki Endo and contributors",
     "portable-atomic": "Copyright (c) Taiki Endo and contributors",
     "raw-window-metal": "Copyright (c) the raw-window-metal authors and contributors",
+    "cargo-platform": "Copyright (c) The Cargo Project Developers",
     "serde_json": "Copyright (c) Serde Developers",
     "webpki-roots": "Copyright (c) the webpki-roots authors and contributors",
 }
@@ -292,7 +299,7 @@ def target_packages(triple: str, meta: dict) -> list[dict]:
         cargo = str(rustup) if rustup.is_file() else "cargo"
     try:
         out = subprocess.check_output(
-            [cargo, "tree", "--locked", "--offline", "--target", triple, "--edges", "normal,build",
+            [cargo, "tree", "--locked", "--offline", "-p", "splice", "--target", triple, "--edges", "normal,build",
              "--prefix", "none", "--format", "{p}"],
             cwd=ROOT, text=True, stderr=subprocess.PIPE,
         )
@@ -363,7 +370,7 @@ def crate_entries(meta: dict, pkgs: list[dict], lock: dict, edition: str) -> tup
     rune_pkgs: list[dict] = []
     third_party: list[dict] = []
     for pkg in pkgs:
-        if pkg["name"] == "splice":
+        if pkg["name"] in ("splice", "splice-core", "splice-ffi"):
             continue
         key = (pkg["name"], pkg["version"])
         if key not in lock_keys:
@@ -459,6 +466,72 @@ def load_native() -> dict:
     if len(expected) != len(set(expected)):
         fail("duplicate dylib in native-libraries.json")
     return data
+
+
+def load_native_windows() -> dict:
+    if not NATIVE_WINDOWS_JSON.is_file():
+        fail(f"missing {NATIVE_WINDOWS_JSON}")
+    data = json.loads(NATIVE_WINDOWS_JSON.read_text(encoding="utf-8"))
+    components = data.get("components") or []
+    if not components:
+        fail("native-libraries-windows.json has no components")
+    for c in components:
+        for lic in license_ids(c["license"]):
+            license_text(lic)
+        if not c.get("copyright"):
+            fail(f"Windows native component {c.get('name')} has no copyright notice")
+        if not c.get("source") or not c.get("files"):
+            fail(f"Windows native component {c.get('name')} missing source/files")
+    return data
+
+
+def windows_native_entries(windows_native: dict) -> list[dict]:
+    entries = []
+    for c in windows_native["components"]:
+        entries.append({
+            "kind": "windows_native", "name": c["name"], "version": c["version"],
+            "license": c["license"], "ids": license_ids(c["license"]),
+            "copyright": c["copyright"], "files": c["files"],
+            "description": c.get("description", ""), "source": c["source"],
+            "notes": c.get("notes", ""),
+        })
+    return entries
+
+
+def windows_source_offer_section(windows_native: dict, version: str) -> str:
+    lines = [
+        "# Source availability for GPL / LGPL components (Windows edition)",
+        "",
+        "The Windows desktop build ships libmpv-2.dll from the pinned mpv-winbuild-cmake build.",
+        "That library is GPL/LGPL-covered free software (mpv, GPL-enabled FFmpeg and their",
+        "statically linked dependencies) and is not relicensed by Splice's MIT licence. Splice's",
+        "own source code is MIT-licensed and is available at",
+        f"{REPO_URL} (tag v{version}); scripts/bundle-windows.ps1 packages the app and copies",
+        "libmpv-2.dll beside splice.exe unmodified.",
+        "",
+        "The corresponding source code for the GPL/LGPL components in this build is available from",
+        "the exact upstream URLs below and from the pinned build repository, together with the",
+        "build scripts that produced the binary. The full GPL/LGPL licence texts are reproduced at",
+        "the end of this document. Anyone redistributing this archive should keep this",
+        "source-availability statement and the licence texts with it and make the corresponding",
+        "source available for the versions they ship.",
+        "",
+        "Upstream source for each copyleft component in this build:",
+        "",
+    ]
+    for c in windows_native["components"]:
+        lines.append(f"  - {c['name']} [{c['license']}]")
+        lines.append(f"      Upstream source: {c['source']}")
+        if c.get("upstream_url"):
+            lines.append(f"      Build repository: {c['upstream_url']}")
+    lines += [
+        "",
+        "Windows system libraries (d3d11.dll, dxgi.dll, user32.dll, etc.) are part of the operating",
+        "system and are not redistributed with Splice; the separately listed vulkan-1.dll loader is",
+        "bundled beside libmpv-2.dll because libmpv imports it at load time. See docs/licensing.md",
+        "and docs/windows.md.",
+    ]
+    return "\n".join(lines)
 
 
 def native_entries(native: dict) -> list[dict]:
@@ -589,6 +662,17 @@ def format_entry(e: dict) -> str:
             lines.append(f"  Copyright: {c}")
         lines.append(f"  Source: {e['source']}")
         return "\n".join(lines)
+    if e["kind"] == "windows_native":
+        lines = [f"{e['name']} {e['version']} — {e['license']}"]
+        if e.get("description"):
+            lines.append(f"  Description: {e['description']}")
+        for c in e["copyright"]:
+            lines.append(f"  Copyright: {c}")
+        lines.append(f"  Bundled files: {', '.join(e['files'])}")
+        lines.append(f"  Source: {e['source']}")
+        if e.get("notes"):
+            lines.append(f"  Note: {e['notes']}")
+        return "\n".join(lines)
     if e["kind"] == "native":
         lines = [f"{e['name']} {e['version']} — {e['license']}"]
         if e.get("description"):
@@ -711,7 +795,7 @@ def source_offer_section(native: dict, version: str) -> str:
     return "\n".join(lines)
 
 
-def render_edition(edition: str, meta: dict, lock: dict, native: dict, version: str) -> tuple[str, dict]:
+def render_edition(edition: str, meta: dict, lock: dict, native: dict, windows_native: dict, version: str) -> tuple[str, dict]:
     cfg = EDITIONS[edition]
     pkgs = target_packages(cfg["triple"], meta)
     crate_entries_, rune_pkgs, rune_names = crate_entries(meta, pkgs, lock, edition)
@@ -734,6 +818,8 @@ def render_edition(edition: str, meta: dict, lock: dict, native: dict, version: 
     web_entries: list[dict] = []
     if edition == "desktop":
         playback_entries = native_entries(native)
+    if edition == "windows":
+        playback_entries = windows_native_entries(windows_native)
     if edition == "web":
         web_entries = [web_entry()]
 
@@ -742,6 +828,8 @@ def render_edition(edition: str, meta: dict, lock: dict, native: dict, version: 
     sections.append(("Splice", [splice_entry]))
     if edition == "desktop":
         sections.append(("Desktop playback (macOS bundled libraries)", playback_entries))
+    if edition == "windows":
+        sections.append(("Desktop playback (Windows bundled libraries)", playback_entries))
     if edition == "web":
         sections.append(("Web playback", web_entries))
     sections.append(("App framework", [rune_entry, cursor_entry]))
@@ -770,9 +858,10 @@ def render_edition(edition: str, meta: dict, lock: dict, native: dict, version: 
     text_keys.sort(key=lambda k: (order.get(k, len(TEXT_ORDER)), TEXT_DISPLAY.get(k, k).lower()))
 
     n_crates = len(crate_entries_)
-    n_formulae = len(native["formulae"]) if edition == "desktop" else 0
+    n_formulae = len(native["formulae"]) if edition == "desktop" else (len(windows_native["components"]) if edition == "windows" else 0)
     n_dylibs = sum(len(f["dylibs"]) for f in native["formulae"]) if edition == "desktop" else 0
     n_embedded = sum(len(f.get("embedded_components", [])) for f in native["formulae"]) if edition == "desktop" else 0
+    n_win_files = sum(len(c["files"]) for c in windows_native["components"]) if edition == "windows" else 0
 
     out: list[str] = []
     out.append(f"# Third-Party Notices — Splice {version} ({cfg['title']} edition)")
@@ -780,12 +869,18 @@ def render_edition(edition: str, meta: dict, lock: dict, native: dict, version: 
     out.append("This document lists the third-party software and assets distributed with this edition of Splice,")
     out.append("with the licence, copyright notice and source for each component; the full licence texts follow")
     out.append("at the end, grouped by licence. It is generated by scripts/notices.py from Cargo.lock, the crate")
-    out.append("sources, scripts/native-libraries.json and scripts/licenses/ — do not edit it by hand.")
+    if edition == "windows":
+        out.append("sources, scripts/native-libraries-windows.json and scripts/licenses/ — do not edit it by hand.")
+    else:
+        out.append("sources, scripts/native-libraries.json and scripts/licenses/ — do not edit it by hand.")
     out.append("")
     if edition == "desktop":
         out.append(f"Edition summary: {n_formulae} Homebrew components shipping {n_dylibs} dylibs, ")
         out.append(f"{n_embedded} statically embedded shaderc components, {n_crates} third-party Rust crates,")
         out.append("2 embedded fonts, and Rune itself.")
+    elif edition == "windows":
+        out.append(f"Edition summary: {n_win_files} bundled Windows playback library file(s) (libmpv / FFmpeg /")
+        out.append(f"playback libraries), {n_crates} third-party Rust crates, 2 embedded fonts, and Rune itself.")
     elif edition == "web":
         out.append(f"Edition summary: hls.js (vendored), {n_crates} third-party Rust crates compiled to wasm32,")
         out.append("embedded Rune fonts (plus full Inter faces served beside app.js), and Rune itself.")
@@ -807,13 +902,20 @@ def render_edition(edition: str, meta: dict, lock: dict, native: dict, version: 
     if edition == "desktop":
         out.append(source_offer_section(native, version))
         out.append("")
+    if edition == "windows":
+        out.append(windows_source_offer_section(windows_native, version))
+        out.append("")
 
     for title, entries in sections:
         out.append(f"# {title}")
         out.append("")
-        if title.startswith("Desktop playback"):
+        if title.startswith("Desktop playback") and edition == "desktop":
             out.append(f"This edition bundles {n_dylibs} Homebrew dylibs (listed in the Bundled files line of each component)")
             out.append("and statically embeds glslang, SPIRV-Tools and SPIRV-Headers in libshaderc_shared.1.dylib.")
+            out.append("")
+        if title.startswith("Desktop playback") and edition == "windows":
+            out.append("This edition bundles libmpv-2.dll from the pinned Windows mpv build (mpv + GPL-enabled")
+            out.append("FFmpeg and other playback libraries statically linked inside the DLL).")
             out.append("")
         for e in entries:
             out.append(format_entry(e))
@@ -842,6 +944,11 @@ def render_edition(edition: str, meta: dict, lock: dict, native: dict, version: 
         for lib in native["all_dylibs"]:
             if lib not in text:
                 fail(f"{cfg['out']} is missing bundled dylib {lib}")
+    if edition == "windows":
+        for c in windows_native["components"]:
+            for lib in c["files"]:
+                if lib not in text:
+                    fail(f"{cfg['out']} is missing bundled Windows file {lib}")
     for k in text_keys:
         if len(license_text(k).strip()) < 200:
             fail(f"licence text {k} looks too short")
@@ -878,6 +985,7 @@ def main() -> None:
 
     native = load_native()
     native["all_dylibs"] = sorted({lib for f in native["formulae"] for lib in f["dylibs"]})
+    windows_native = load_native_windows()
 
     if args.verify_bundle:
         verify_bundle(Path(args.verify_bundle), native)
@@ -890,7 +998,7 @@ def main() -> None:
     editions = args.edition or list(EDITIONS)
     summaries = []
     for ed in editions:
-        text, summary = render_edition(ed, meta, lock, native, version)
+        text, summary = render_edition(ed, meta, lock, native, windows_native, version)
         out_path = ROOT / EDITIONS[ed]["out"]
         if args.check:
             if not out_path.is_file() or out_path.read_text(encoding="utf-8") != text:

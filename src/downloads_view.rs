@@ -236,7 +236,8 @@ pub fn page(s: &State, ui: &Ui) -> El {
     let summary = if entries.is_empty() { String::new() } else {
         let n = entries.len();
         let active = entries.iter().filter(|e| e.status == Status::Downloading).count();
-        let mut t = format!("{n} {} · {} on this Mac", if n == 1 { "item" } else { "items" }, dl::size(s.dl.disk_bytes()));
+        let device = if cfg!(target_os = "windows") { "this PC" } else { "this Mac" };
+        let mut t = format!("{n} {} · {} on {device}", if n == 1 { "item" } else { "items" }, dl::size(s.dl.disk_bytes()));
         if active > 0 { t.push_str(&format!(" · {active} downloading")); }
         t
     };
@@ -256,8 +257,13 @@ pub fn page(s: &State, ui: &Ui) -> El {
     }
     // Where the files are, for dragging them elsewhere or opening them by hand.
     if !entries.is_empty() {
-        head = head.child(button_icon(ui, "downloads/finder", Some(&icons::FOLDER), "Open in Finder", false)
-            .h(34.0).px(14.0).help("Show downloads in Finder")
+        let (open_label, show_help) = if cfg!(target_os = "windows") {
+            ("Open in Explorer", "Show downloads in folder")
+        } else {
+            ("Open in Finder", "Show downloads in Finder")
+        };
+        head = head.child(button_icon(ui, "downloads/finder", Some(&icons::FOLDER), open_label, false)
+            .h(34.0).px(14.0).help(show_help)
             .on_press(|_: &mut State| dl::reveal_in_finder()));
     }
     let mut c = col().gap(28.0).child(head);

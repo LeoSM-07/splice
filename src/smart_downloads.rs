@@ -232,7 +232,30 @@ pub fn after_playback(s: &mut State) {
     request_sync(s, true);
 }
 
-/// Whether the Mac is on AC power (cached briefly; `pmset` missing counts as on power).
+/// Whether the computer is on AC power (cached briefly; a failed query counts as on power).
+#[cfg(target_os = "windows")]
+fn on_power() -> bool {
+    static CACHE: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+    if let Ok(g) = CACHE.lock()
+        && let Some((at, v)) = *g
+        && at.elapsed() < Duration::from_secs(20)
+    {
+        return v;
+    }
+    let ok = {
+        use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+        let mut status: SYSTEM_POWER_STATUS = unsafe { std::mem::zeroed() };
+        // SAFETY: `status` is a valid out-pointer for the call.
+        let got = unsafe { GetSystemPowerStatus(&mut status) } != 0;
+        // ACLineStatus: 0 = offline (battery), 1 = online (AC), 255 = unknown.
+        if got && status.ACLineStatus != 255 { status.ACLineStatus == 1 } else { true }
+    };
+    if let Ok(mut g) = CACHE.lock() { *g = Some((Instant::now(), ok)); }
+    ok
+}
+
+/// Whether the computer is on AC power (cached briefly; `pmset` missing counts as on power).
+#[cfg(not(target_os = "windows"))]
 fn on_power() -> bool {
     static CACHE: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
     if let Ok(g) = CACHE.lock()

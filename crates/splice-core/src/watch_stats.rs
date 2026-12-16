@@ -215,7 +215,7 @@ pub fn now_unix() -> i64 {
 #[derive(Clone, Copy)]
 pub struct Parts { pub year: i32, pub month: u32, pub day: u32, pub hour: u32, pub min: u32, pub sec: u32, pub wday: u32 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), not(target_os = "windows")))]
 pub fn parts(ts: i64) -> Parts {
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     let t = ts as libc::time_t;
@@ -228,6 +228,37 @@ pub fn parts(ts: i64) -> Parts {
         min: tm.tm_min as u32,
         sec: tm.tm_sec as u32,
         wday: tm.tm_wday as u32,
+    }
+}
+
+/// Converts Unix seconds to the local wall-clock time on Windows (SYSTEMTIME).
+#[cfg(target_os = "windows")]
+fn windows_local_time(ts: i64) -> windows_sys::Win32::Foundation::SYSTEMTIME {
+    use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+    let ticks = ((ts as i128 + 11_644_473_600i128).max(0) * 10_000_000) as u64;
+    let file = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+    let mut utc: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    let mut local: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    // SAFETY: all pointers are valid for the calls.
+    let ok = unsafe {
+        FileTimeToSystemTime(&file, &mut utc) != 0
+            && SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) != 0
+    };
+    if ok { local } else { unsafe { std::mem::zeroed() } }
+}
+
+#[cfg(target_os = "windows")]
+pub fn parts(ts: i64) -> Parts {
+    let t = windows_local_time(ts);
+    Parts {
+        year: t.wYear as i32,
+        month: t.wMonth as u32,
+        day: t.wDay as u32,
+        hour: t.wHour as u32,
+        min: t.wMinute as u32,
+        sec: t.wSecond as u32,
+        wday: t.wDayOfWeek as u32,
     }
 }
 
@@ -245,12 +276,20 @@ pub fn parts(ts: i64) -> Parts {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), not(target_os = "windows")))]
 pub fn local_offset(ts: i64) -> i64 {
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     let t = ts as libc::time_t;
     unsafe { libc::localtime_r(&t, &mut tm); }
     tm.tm_gmtoff as i64
+}
+
+#[cfg(target_os = "windows")]
+pub fn local_offset(ts: i64) -> i64 {
+    let t = windows_local_time(ts);
+    let wall = days_from_civil(t.wYear as i64, t.wMonth as i64, t.wDay as i64) * 86400
+        + t.wHour as i64 * 3600 + t.wMinute as i64 * 60 + t.wSecond as i64;
+    wall - ts
 }
 
 #[cfg(target_arch = "wasm32")]

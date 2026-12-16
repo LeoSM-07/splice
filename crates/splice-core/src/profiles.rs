@@ -219,17 +219,26 @@ impl Profiles {
     /// modes; `localStorage` in `store` stands in for the file.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn save(&self) {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let path = file();
         let dir = path.parent().unwrap();
         let _ = std::fs::create_dir_all(dir);
-        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
         let tmp = path.with_extension(format!("tmp{}", std::process::id()));
         let _ = std::fs::remove_file(&tmp);
-        let Ok(mut f) = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp) else { return };
-        let ok = std::io::Write::write_all(&mut f, &serde_json::to_vec_pretty(self).unwrap_or_default()).is_ok();
-        drop(f);
-        if ok { let _ = std::fs::rename(&tmp, &path); } else { let _ = std::fs::remove_file(&tmp); }
+        let bytes = serde_json::to_vec_pretty(self).unwrap_or_default();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+            let Ok(mut f) = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp) else { return };
+            let ok = std::io::Write::write_all(&mut f, &bytes).is_ok();
+            drop(f);
+            if ok { let _ = std::fs::rename(&tmp, &path); } else { let _ = std::fs::remove_file(&tmp); }
+        }
+        #[cfg(not(unix))]
+        {
+            let ok = std::fs::write(&tmp, &bytes).is_ok();
+            if ok { let _ = std::fs::rename(&tmp, &path); } else { let _ = std::fs::remove_file(&tmp); }
+        }
     }
 
     #[cfg(target_arch = "wasm32")]
