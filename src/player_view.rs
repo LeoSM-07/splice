@@ -178,8 +178,11 @@ pub fn player(s: &State, p: &Playing, lead: f32, ui: &Ui) -> El {
             let ring = tx.focus_visible();
             tx.focus_when_shown(key, ring);
         })
-        .on_focus_within_change(|s: &mut State, focused: bool, _: &mut Tx| {
-            if let Some(p) = s.playing.as_mut() { p.keyboard_focus = focused; }
+        .on_focus_within_change(|s: &mut State, focused: bool, tx: &mut Tx| {
+            // Only keyboard-driven (:focus-visible) focus holds the chrome up. The programmatic
+            // focus on play/pause has no ring, so opening the player must not keep the controls
+            // (or the skip prompt that follows them) on screen for the whole item.
+            if let Some(p) = s.playing.as_mut() { p.keyboard_focus = focused && tx.focus_visible(); }
         })
         // Return belongs to the skip prompt/Up Next card until keyboard navigation has moved
         // focus to another control; the programmatic play/pause focus must not capture it.

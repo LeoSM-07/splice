@@ -247,6 +247,9 @@ pub struct Skip {
     /// Segments already skipped or dismissed (indexes into `segments`).
     done: Vec<usize>,
     entered: Option<Entered>,
+    /// The last playhead time fed to [`Skip::observe`], so seeking back into a finished recap or
+    /// preview from outside it counts as a new entry (and starts its five-second window again).
+    last_time: Option<f64>,
     countdown: Option<Countdown>,
     up_next: Option<UpNext>,
     /// The user pressed "Keep watching" (or Escape): no Up Next card or
@@ -265,6 +268,7 @@ impl Skip {
         self.segments = segments;
         self.done.clear();
         self.entered = None;
+        self.last_time = None;
         self.countdown = None;
         self.up_next = None;
         self.kept_watching = false;
@@ -287,6 +291,19 @@ impl Skip {
     /// Advances the state to playhead `time`. Returns a seek (auto-skip) or next-episode action
     /// when a segment starts and the preferences say to act on it.
     pub fn observe(&mut self, time: f64, duration: f64, flags: Flags, next_id: Option<&str>, now: Instant) -> Option<Action> {
+        let prev = self.last_time;
+        self.last_time = Some(time);
+        // A finished recap/preview offers itself again when the playhead comes back into it from
+        // outside: skipping hides the button at the segment's end, then seeking back should give
+        // a fresh five-second window (and an unskipped segment does so through `entered`).
+        if let Some(prev) = prev {
+            let rearm: Vec<usize> = self.done.iter().copied().filter(|&i| {
+                let s = &self.segments[i];
+                matches!(s.kind, Kind::Recap | Kind::Preview)
+                    && s.contains(time, duration) && !s.contains(prev, duration)
+            }).collect();
+            if !rearm.is_empty() { self.done.retain(|i| !rearm.contains(i)); }
+        }
         if flags.up_next {
             return self.observe_up_next(time, duration, flags, next_id, now);
         }
