@@ -222,3 +222,42 @@ fn key_window() -> Option<Retained<AnyObject>> {
         Retained::retain(key)
     }
 }
+
+/// SPIKE (not to be committed): can a snapshot of the Metal-backed RuneView be taken?
+pub fn spike_snapshot() {
+    use objc2_core_foundation::CGRect;
+    let Some((container, rune)) = views() else { return };
+    unsafe {
+        let bounds: CGRect = msg_send![&*rune, bounds];
+        let snap: *mut AnyObject = msg_send![&*rune, snapshotViewAfterScreenUpdates: Bool::NO];
+        let docs = std::env::var("HOME").unwrap_or_default() + "/Documents";
+        let _ = std::fs::create_dir_all(&docs);
+        let mut log = format!("snap null={} bounds={:?}\n", snap.is_null(), bounds);
+        let write = |view: *mut AnyObject, name: &str, after: bool| -> String {
+            let cls = AnyClass::get(c"UIGraphicsImageRenderer").unwrap();
+            let r: *mut AnyObject = msg_send![cls, alloc];
+            let r: *mut AnyObject = msg_send![r, initWithBounds: bounds];
+            let block = block2::RcBlock::new(move |_ctx: *mut AnyObject| {
+                let ok: Bool = msg_send![view, drawViewHierarchyInRect: bounds, afterScreenUpdates: Bool::new(after)];
+                let _ = ok;
+            });
+            let img: *mut AnyObject = msg_send![r, imageWithActions: &*block];
+            unsafe extern "C" { fn UIImagePNGRepresentation(image: *mut AnyObject) -> *mut AnyObject; }
+            let data = UIImagePNGRepresentation(img);
+            let path = objc2_foundation::NSString::from_str(&format!("{docs}/{name}"));
+            let ok: Bool = msg_send![data, writeToFile: &*path, atomically: Bool::YES];
+            format!("{name} written={}\n", ok.as_bool())
+        };
+        log += &write(Retained::as_ptr(&rune).cast_mut(), "spike-rune-dh.png", false);
+        if !snap.is_null() {
+            // Put the replica on screen (top-left quarter, bordered) so it can be captured too.
+            let _: () = msg_send![snap, setFrame: bounds];
+            let _: () = msg_send![&*container, addSubview: snap];
+            log += &write(Retained::as_ptr(&container).cast_mut(), "spike-container-dh.png", true);
+            let _: () = msg_send![snap, removeFromSuperview];
+            // A replica alone, drawn from its own hierarchy.
+            log += &write(snap, "spike-snap-dh.png", true);
+        }
+        let _ = std::fs::write(format!("{docs}/spike.txt"), log);
+    }
+}

@@ -244,6 +244,7 @@ pub fn run() {
             // hierarchy (the container reparents RuneView), then ask Rune for a frame so the
             // measured tab bar inset and the selected item are applied.
             tab_bar::install_soon();
+            rune_core::main_queue::on_main_after(std::time::Duration::from_secs(6), host::spike_snapshot);
             ready.update(|s, _| {
                 if s.tab == BrowseTab::Downloads { s.tab = BrowseTab::Home; }
                 crate::profiles::want_avatars(s);
