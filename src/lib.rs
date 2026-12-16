@@ -2092,13 +2092,21 @@ fn run_desktop() {
     let ready = handle.clone();
     app.init(move || State::new(Some(handle)))
         // After the first frame: load (or revalidate) the current page, leaving open overlays be.
-        .on_ready(move |_| ready.update(|s, _| {
-            profiles::want_avatars(s);
-            if s.screen == Screen::Main {
-                match s.tab { Tab::Home => load_home(s, false), _ => load_libs(s, false) }
-                load_index(s);
+        .on_ready(move |_| {
+            // The page keeps "Loading Splice…" (revealed only when boot takes >300 ms) over the
+            // page until the app has actually presented its first frame.
+            #[cfg(target_arch = "wasm32")]
+            if let Some(el) = web_sys::window().and_then(|w| w.document()).and_then(|d| d.get_element_by_id("status")) {
+                el.remove();
             }
-        }))
+            ready.update(|s, _| {
+                profiles::want_avatars(s);
+                if s.screen == Screen::Main {
+                    match s.tab { Tab::Home => load_home(s, false), _ => load_libs(s, false) }
+                    load_index(s);
+                }
+            });
+        })
         // Coming back to the window from another app: offline, ask at once whether the server is
         // back; online, Home may have changed underneath (resume points, newly added titles).
         // Coalesced by `refresh_home`, and ignored while a detail page or the player covers Home.

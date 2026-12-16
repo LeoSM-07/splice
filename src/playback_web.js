@@ -10,8 +10,10 @@
 // element cannot send an Authorization header.
 
 // `scripts/web-build.sh` vendors the pinned hls.js light build beside the app: same origin, no
-// runtime CDN dependency, and a strict CSP needs no third-party script-src entry.
-const HLS_URL = new URL('hls.light.min.js', document.baseURI).href;
+// runtime CDN dependency, and a strict CSP needs no third-party script-src entry. Resolve it
+// beside this module (`app.js`, which the build places in its content-hashed `/v/<hash>/`
+// directory), not at the page root.
+const HLS_URL = new URL('hls.light.min.js', import.meta.url).href;
 
 const players = new Map();
 let nextId = 1;
