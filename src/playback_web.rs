@@ -60,7 +60,7 @@ pub struct Playing {
     /// A single click waiting out the double-click window before it pauses (None if cancelled).
     pending_click: Option<Instant>,
     pub full_screen: bool,
-    /// Labs Picture in Picture is showing the browser's PiP window; the player screen is hidden
+    /// Picture in Picture is showing the browser's PiP window; the player screen is hidden
     /// and the library underneath is usable.
     pub pip: bool,
     /// Favourite flag, chapters and trickplay, once fetched.
@@ -1680,7 +1680,7 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.playing.as_ref().is_some_and(|p| p.pip) {
         if let Key::Text(t) = &ev.key
             && !ev.mods.shift && t.eq_ignore_ascii_case("p")
-            && crate::pip::enabled(s)
+            && crate::pip::supported()
         {
             crate::pip::toggle(s, tx);
             tx.instant();
@@ -1725,7 +1725,7 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             "d" => set_speed(s, speed + 0.5),
             "r" => set_speed(s, 1.0),
             "q" => toggle_queue(s, tx),
-            "p" if !ev.mods.shift && crate::pip::enabled(s) => crate::pip::toggle(s, tx),
+            "p" if !ev.mods.shift && crate::pip::supported() => crate::pip::toggle(s, tx),
             "n" if ev.mods.shift => play_next(s),
             "p" if ev.mods.shift => play_prev(s),
             _ => return false,

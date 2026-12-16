@@ -122,7 +122,7 @@ Jellyfin shows as the device name and what `PlaybackInfo` advertises.
   `core.setServerUrl`.
 - `core.labsList() -> [LabInfo]`, `core.labsSet(id:on:) throws -> [LabInfo]` — `LabInfo { id,
   title, description, available, enabled }`. Native availability: Up Next (`up-next`) and Watch
-  Stats (`watch-stats`) are available; Smart Downloads/Subtitle Search/PiP are not exposed.
+  Stats (`watch-stats`) are available; Smart Downloads/Subtitle Search are not exposed.
   Recaps & previews is now an ordinary playback setting (`recapMode` = `off`/`button`/`auto`),
   not a lab.
 - `core.cachedHints(sessionJson:) -> HintsRecord?`, `core.refreshHints(sessionJson:) throws ->

@@ -331,8 +331,7 @@ pub struct Core {
 }
 
 fn native_lab_available(_lab: Lab) -> bool {
-    // The native Swift app has none of the remaining labs (downloads, subtitle search and
-    // browser/macOS PiP).
+    // The native Swift app has none of the remaining labs (downloads and subtitle search).
     false
 }
 

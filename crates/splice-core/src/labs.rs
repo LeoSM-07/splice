@@ -13,17 +13,16 @@
 const KEY: &str = "labs";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Lab { SmartDownloads, SubtitleSearch, PictureInPicture, ServerAdmin }
+pub enum Lab { SmartDownloads, SubtitleSearch, ServerAdmin }
 
 impl Lab {
-    pub const ALL: [Lab; 4] = [Lab::SmartDownloads, Lab::SubtitleSearch, Lab::PictureInPicture, Lab::ServerAdmin];
+    pub const ALL: [Lab; 3] = [Lab::SmartDownloads, Lab::SubtitleSearch, Lab::ServerAdmin];
 
     /// Stable persisted key.
     pub fn id(self) -> &'static str {
         match self {
             Lab::SmartDownloads => "smart-downloads",
             Lab::SubtitleSearch => "subtitle-search",
-            Lab::PictureInPicture => "picture-in-picture",
             Lab::ServerAdmin => "server-admin",
         }
     }
@@ -32,7 +31,6 @@ impl Lab {
         match self {
             Lab::SmartDownloads => "Smart downloads",
             Lab::SubtitleSearch => "Subtitle search",
-            Lab::PictureInPicture => "Picture in Picture",
             Lab::ServerAdmin => "Server administration",
         }
     }
@@ -41,7 +39,6 @@ impl Lab {
         match self {
             Lab::SmartDownloads => "Keep the next few episodes of shows you're watching downloaded and remove watched ones. Includes a travel mode that fills a size you choose.",
             Lab::SubtitleSearch => "Search online subtitle providers from the player and add a subtitle without leaving playback.",
-            Lab::PictureInPicture => "Pop the video into a floating Picture in Picture window and keep browsing or use other apps while it plays.",
             Lab::ServerAdmin => "Manage your Jellyfin server from Splice's settings.",
         }
     }
@@ -50,7 +47,7 @@ impl Lab {
     #[allow(dead_code)]
     pub fn hint(self) -> Option<&'static str> {
         match self {
-            Lab::SmartDownloads | Lab::SubtitleSearch | Lab::PictureInPicture | Lab::ServerAdmin => None,
+            Lab::SmartDownloads | Lab::SubtitleSearch | Lab::ServerAdmin => None,
         }
     }
 
@@ -60,7 +57,6 @@ impl Lab {
         match self {
             Lab::SmartDownloads => native_desktop,
             Lab::SubtitleSearch => !cfg!(target_os = "ios"),
-            Lab::PictureInPicture => cfg!(any(target_os = "macos", target_arch = "wasm32")),
             Lab::ServerAdmin => !cfg!(target_os = "ios"),
         }
     }
