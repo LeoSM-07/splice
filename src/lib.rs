@@ -50,6 +50,7 @@ mod player_view;
 mod popover;
 mod profiles;
 mod servers;
+mod segmented;
 mod settings;
 mod skip_segments;
 mod subtitle_search;

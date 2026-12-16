@@ -12,7 +12,6 @@ use crate::switch;
 use crate::view::{Ui, SMALL};
 use crate::{Screen, State};
 use rune::{Align, Color, El, GrowthSpec, HasPopup, Icon, Link, ScrollSpec, Side, Span, Spring, TextEdit, Transition, Tx, col, el, icon, row, text, text_input};
-use rune_kit_core::SegmentedControl;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -183,8 +182,13 @@ pub struct Admin {
     empty_input: TextEdit,
     /// Generic selected tab per page (`page.key()` -> index).
     pub tabs: HashMap<String, usize>,
+    /// The side the last tab switch came from (`page.key()` -> +1 later, -1 earlier), so the
+    /// incoming sub-page slides in from the newly picked tab's side.
+    tab_dirs: HashMap<String, f32>,
     pub users_detail: Option<String>,
     pub user_tab: usize,
+    /// The side the last user-detail tab switch came from (+1 later, -1 earlier).
+    user_tab_dir: f32,
     pub user_prefs: bool,
     pub library_detail: Option<String>,
     pub task_detail: Option<String>,
@@ -217,7 +221,8 @@ impl Default for Admin {
             loaded: false, cache: CacheFile::default(), key: String::new(), is_admin: None, live_tv: None,
             identity_fresh: false, fresh: HashSet::new(), errors: HashMap::new(), busy: HashSet::new(),
             inputs: HashMap::new(), empty_input: TextEdit::new(""), tabs: HashMap::new(),
-            users_detail: None, user_tab: 0, user_prefs: false, library_detail: None, task_detail: None,
+            tab_dirs: HashMap::new(), users_detail: None, user_tab: 0, user_tab_dir: 1.0,
+            user_prefs: false, library_detail: None, task_detail: None,
             log_open: None, log_page: 0, log_data: HashMap::new(), log_fresh: HashSet::new(),
             confirm: None, revealed: None, activity_severity: None, activity_page: 0,
             adding_user: false, adding_key: false, adding_repo: false, adding_tuner: false, adding_provider: false,
@@ -250,7 +255,25 @@ impl Admin {
 
     pub fn tab(&self, page: AdminPage) -> usize { *self.tabs.get(page.key()).unwrap_or(&0) }
 
-    pub fn set_tab(&mut self, page: AdminPage, tab: usize) { self.tabs.insert(page.key().to_string(), tab); }
+    pub fn set_tab(&mut self, page: AdminPage, tab: usize) {
+        let old = self.tab(page);
+        if tab != old {
+            self.tab_dirs.insert(page.key().to_string(), if tab > old { 1.0 } else { -1.0 });
+        }
+        self.tabs.insert(page.key().to_string(), tab);
+    }
+
+    /// The side the last switch on `page` came from: +1 for a later tab, -1 for an earlier one.
+    pub fn tab_dir(&self, page: AdminPage) -> f32 { *self.tab_dirs.get(page.key()).unwrap_or(&1.0) }
+
+    pub fn set_user_tab(&mut self, tab: usize) {
+        if tab != self.user_tab {
+            self.user_tab_dir = if tab > self.user_tab { 1.0 } else { -1.0 };
+        }
+        self.user_tab = tab;
+    }
+
+    pub fn user_tab_dir(&self) -> f32 { self.user_tab_dir }
 
     pub fn error(&self, key: &str) -> Option<&str> { self.errors.get(key).map(String::as_str) }
 }
@@ -1790,14 +1813,7 @@ pub fn segmented_tabs(
     on_pick: impl Fn(&mut State, usize, &mut Tx) + 'static,
 ) -> El {
     let selected = (active < tabs.len()).then_some(active);
-    let on_pick = std::rc::Rc::new(on_pick);
-    let control = SegmentedControl::new(tabs, selected)
-        .label(label)
-        .as_tabs()
-        .fit()
-        .on_pick(move |s: &mut State, i: usize, tx: &mut Tx| on_pick(s, i, tx))
-        .build(&crate::view::segmented_pill_kit(ui));
-    crate::view::segmented_track(ui).key(key.into()).child(control)
+    crate::segmented::picker(ui, key, label, tabs, selected, true, on_pick)
 }
 
 pub fn tab_row(ui: &Ui, prefix: &str, tabs: &[&str], active: usize, on_pick: impl Fn(&mut State, usize, &mut Tx) + 'static) -> El {
@@ -2353,7 +2369,7 @@ pub fn content(s: &State, ui: &Ui, page: AdminPage) -> (String, String, Option<E
 pub fn scene_open_user(s: &mut State, uid: &str, tab: usize) {
     open_page(s, AdminPage::Users);
     s.admin.users_detail = Some(uid.to_string());
-    s.admin.user_tab = tab;
+    s.admin.set_user_tab(tab);
     s.admin.user_prefs = false;
     s.admin.errors.clear();
     ensure_user(s, uid);
