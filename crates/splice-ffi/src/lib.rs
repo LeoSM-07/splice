@@ -640,6 +640,13 @@ pub fn search(session_json: String, term: String) -> Result<String, CoreError> {
     json(&api::search(&s, &term)?)
 }
 
+/// Movies, series and episodes matching `term` as JSON (`[Item]`); the native Search tab.
+#[uniffi::export]
+pub fn search_media(session_json: String, term: String) -> Result<String, CoreError> {
+    let s = session(&session_json)?;
+    json(&api::search_media(&s, &term)?)
+}
+
 #[uniffi::export]
 pub fn item_info(session_json: String, item_id: String) -> Result<String, CoreError> {
     let s = session(&session_json)?;

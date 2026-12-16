@@ -3147,6 +3147,18 @@ public func search(sessionJson: String, term: String)throws  -> String  {
     )
 })
 }
+/**
+ * Movies, series and episodes matching `term` as JSON (`[Item]`); the native Search tab.
+ */
+public func searchMedia(sessionJson: String, term: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeCoreError_lift) {
+        uniffiCallStatus in
+    uniffi_splice_ffi_fn_func_search_media(
+        FfiConverterString.lower(sessionJson),
+        FfiConverterString.lower(term),uniffiCallStatus
+    )
+})
+}
 public func seasons(sessionJson: String, seriesId: String)throws  -> String  {
     return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeCoreError_lift) {
         uniffiCallStatus in
@@ -3268,6 +3280,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_splice_ffi_checksum_func_search() != 8461) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_splice_ffi_checksum_func_search_media() != 30346) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_splice_ffi_checksum_func_seasons() != 6001) {
