@@ -41,7 +41,7 @@ import threading
 import time
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, unquote
 
 # A 1×1 transparent PNG, sized by the client's layout anyway.
 PNG = base64.b64decode(
@@ -649,6 +649,11 @@ BROKEN_ITEMS = {"m12"}
 # Fake containers: these need a remux for AVPlayer (HLS); everything else is an MP4.
 MKV_ITEMS = {"m2", "m13"} | {e["Id"] for e in ALL_EPISODES["s3"]}
 LOCK = threading.Lock()
+# Remote-search subtitle downloads: item id -> list of {"show_at": wall time, "stream": MediaStream}.
+# Jellyfin saves the subtitle synchronously, then adds the stream on its next metadata refresh;
+# the server also numbers all streams afresh, shifting embedded tracks to higher indices.
+DOWNLOADED_SUBS = {}
+SUBTITLE_DOWNLOAD_DELAY = 1.5
 # Favourites/watchlist for travel mode's third priority (Movies and Series ids).
 FAVORITES = {"m3", "m9", "s2"}
 # Multiplier for the MediaSource Size PlaybackInfo reports (--scale-sizes), so travel-mode
@@ -1288,6 +1293,8 @@ def add_fields(out, item_id, query):
         out["Chapters"] = chapters_meta(item_id)
     if "trickplay" in fields:
         out["Trickplay"] = trickplay_meta(item_id)
+    if "mediastreams" in fields and (item_id == "m13" or item_id in DOWNLOADED_SUBS):
+        out["MediaStreams"] = item_streams(item_id)
     return out
 
 def direct_plays(profile, container):
@@ -1382,6 +1389,96 @@ def get_subtitle_profile(profiles, stream, play_method, output_container, sub_pr
                 return method, fmt
     return "Encode", stream.get("Codec") or ""
 
+def m13_base_streams():
+    """m13's realistic Jellyfin stream order: sidecar subtitles first, then video/audio and the
+    embedded tracks, so adding another sidecar shifts every later index."""
+    return [
+        {"Index": 0, "Type": "Subtitle", "Codec": "subrip", "Language": "eng", "Title": "English (external SRT)",
+         "IsTextSubtitleStream": True, "IsExternal": True, "SupportsExternalStream": True,
+         "Path": "/media/m13.eng.srt", "_file": "external.srt"},
+        {"Index": 1, "Type": "Video", "Codec": "h264", "Width": 1280, "Height": 720, "IsDefault": True},
+        {"Index": 2, "Type": "Audio", "Codec": "aac", "Channels": 2, "Language": "eng", "IsDefault": True},
+        {"Index": 3, "Type": "Subtitle", "Codec": "ass", "Language": "eng", "Title": "English ASS",
+         "IsTextSubtitleStream": True, "IsExternal": False, "_file": "m13.ass"},
+        {"Index": 4, "Type": "Subtitle", "Codec": "pgssub", "Language": "eng", "Title": "English PGS",
+         "IsTextSubtitleStream": False, "IsExternal": False, "_file": "m13.sup"},
+    ]
+
+def base_streams(item_id):
+    if item_id == "m13":
+        return m13_base_streams()
+    if item_id in MULTI_ITEMS:
+        return multi_streams(item_id)
+    return [
+        {"Index": 0, "Type": "Video", "Codec": "h264", "Width": 1280, "Height": 720, "IsDefault": True},
+        {"Index": 1, "Type": "Audio", "Codec": "aac", "Channels": 2, "Language": "eng", "IsDefault": True},
+        {"Index": 2, "Type": "Subtitle", "Codec": "subrip", "Language": "eng", "Title": "English",
+         "IsTextSubtitleStream": True, "IsExternal": True, "SupportsExternalStream": True},
+    ]
+
+def item_streams(item_id, include_private=False):
+    """The item's media streams with any remote-search subtitle the delay has released."""
+    streams = [dict(s) for s in base_streams(item_id)]
+    with LOCK:
+        extras = [dict(e["stream"]) for e in DOWNLOADED_SUBS.get(item_id, [])
+                  if time.time() >= e["show_at"]]
+    if extras:
+        # Jellyfin lists sidecar subtitles before the media's own streams.
+        prefix = 0
+        while prefix < len(streams) and streams[prefix].get("Type") == "Subtitle" and streams[prefix].get("IsExternal"):
+            prefix += 1
+        streams = streams[:prefix] + extras + streams[prefix:]
+    for i, st in enumerate(streams):
+        st["Index"] = i
+    if not include_private:
+        for st in streams:
+            for key in [k for k in st if k.startswith("_")]:
+                del st[key]
+    return streams
+
+def srt_text_for_download(text):
+    out = []
+    for i, t in enumerate(range(0, CLIP_SECONDS, 10), 1):
+        a, b = t + 1, t + 6
+        out.append(f"{i}\n00:{a // 60:02d}:{a % 60:02d},000 --> 00:{b // 60:02d}:{b % 60:02d},000\n{text} at {t // 60}:{t % 60:02d}\n")
+    return "\n".join(out)
+
+def remote_subtitle_results(lang, perfect_only):
+    all_results = [
+        {"Id": "srt-eng-101", "Name": "Subtitle Test (2024) 1080p WEB-DL", "ProviderName": "Open Subtitles",
+         "Format": "srt", "DownloadCount": 48231, "CommunityRating": 8.6, "IsHashMatch": True,
+         "HearingImpaired": False, "Forced": False},
+        {"Id": "srt-eng-102", "Name": "Subtitle Test (2024) 1080p BluRay", "ProviderName": "Open Subtitles",
+         "Format": "srt", "DownloadCount": 12450, "CommunityRating": 7.9, "IsHashMatch": False,
+         "HearingImpaired": True, "Forced": False},
+        {"Id": "ass-eng-103", "Name": "Subtitle Test (2024) Forced", "ProviderName": "Subtitlecat",
+         "Format": "ass", "DownloadCount": 980, "CommunityRating": 6.8, "IsHashMatch": False,
+         "HearingImpaired": False, "Forced": True},
+    ]
+    return [r for r in all_results if not perfect_only or r["IsHashMatch"]]
+
+def schedule_downloaded_subtitle(item_id, subtitle_id):
+    with LOCK:
+        existing = DOWNLOADED_SUBS.setdefault(item_id, [])
+        count = len(existing)
+    filename = f"downloaded-{re.sub(r'[^A-Za-z0-9]+', '_', item_id)}-{count}.srt"
+    if MEDIA:
+        os.makedirs(MEDIA, exist_ok=True)
+        with open(os.path.join(MEDIA, filename), "w") as f:
+            f.write(srt_text_for_download(f"Splice downloaded subtitle ({subtitle_id})"))
+    stream = {
+        "Index": 0, "Type": "Subtitle", "Codec": "subrip", "Language": "eng", "Title": None,
+        "IsTextSubtitleStream": True, "IsExternal": True, "SupportsExternalStream": True,
+        "IsHearingImpaired": False, "IsForced": False,
+        "Path": f"/media/{item_id}.eng.srt", "_file": filename, "_id": subtitle_id,
+    }
+    with LOCK:
+        DOWNLOADED_SUBS.setdefault(item_id, []).append({
+            "show_at": time.time() + SUBTITLE_DOWNLOAD_DELAY,
+            "stream": stream,
+        })
+    print(f"subtitle-download {item_id} id={subtitle_id} scheduled in {SUBTITLE_DOWNLOAD_DELAY:.2f}s -> {filename}", flush=True)
+
 def playback_info(item_id, body):
     x = find(item_id)
     if not x or x["Type"] not in ("Movie", "Episode"):
@@ -1400,27 +1497,11 @@ def playback_info(item_id, body):
     clip = os.path.join(MEDIA or "", "clip.mp4")
     if item_id == "m13":
         media_file = os.path.join(MEDIA or "", "m13.mkv")
-        streams = [
-            {"Index": 0, "Type": "Video", "Codec": "h264", "Width": 1280, "Height": 720, "IsDefault": True},
-            {"Index": 1, "Type": "Audio", "Codec": "aac", "Channels": 2, "Language": "eng", "IsDefault": True},
-            {"Index": 2, "Type": "Subtitle", "Codec": "ass", "Language": "eng", "Title": "English ASS",
-             "IsTextSubtitleStream": True, "IsExternal": False},
-            {"Index": 3, "Type": "Subtitle", "Codec": "pgssub", "Language": "eng", "Title": "English PGS",
-             "IsTextSubtitleStream": False, "IsExternal": False},
-            {"Index": 4, "Type": "Subtitle", "Codec": "subrip", "Language": "eng", "Title": "English (external SRT)",
-             "IsTextSubtitleStream": True, "IsExternal": True, "SupportsExternalStream": True},
-        ]
     elif multi:
         media_file = os.path.join(MEDIA or "", multi_file(item_id))
-        streams = multi_streams(item_id)
     else:
         media_file = clip
-        streams = [
-            {"Index": 0, "Type": "Video", "Codec": "h264", "Width": 1280, "Height": 720, "IsDefault": True},
-            {"Index": 1, "Type": "Audio", "Codec": "aac", "Channels": 2, "Language": "eng", "IsDefault": True},
-            {"Index": 2, "Type": "Subtitle", "Codec": "subrip", "Language": "eng", "Title": "English",
-             "IsTextSubtitleStream": True, "IsExternal": True, "SupportsExternalStream": True},
-        ]
+    streams = item_streams(item_id)
     source = {
         "Id": item_id, "Name": x["Name"], "Container": container, "Protocol": "File",
         "RunTimeTicks": CLIP_TICKS, "Size": int((os.path.getsize(media_file) if os.path.exists(media_file) else 0) * SIZE_SCALE),
@@ -1443,7 +1524,7 @@ def playback_info(item_id, body):
     elif multi:
         selected_sub = None if direct else multi_full_sub(item_id)
     elif item_id == "m13":
-        selected_sub = 4  # external SRT
+        selected_sub = 0  # external SRT
     elif not direct:
         selected_sub = 2
     else:
@@ -1581,16 +1662,25 @@ class Handler(BaseHTTPRequestHandler):
             auth = "api_key=" in query or "apikey=" in query
             print(f"subtitle {item_id} index={idx} format={fmt} auth={auth}", flush=True)
             rel = None
-            if item_id == "m13":
-                if idx == 2:
-                    rel = "m13.ass" if fmt in ("ass", "ssa") else ("hls/subs.vtt" if fmt in ("vtt", "webvtt") else "clip.srt")
-                elif idx == 3:
-                    rel = "m13.sup"
-                elif idx == 4:
-                    rel = "hls/subs.vtt" if fmt in ("vtt", "webvtt") else "external.srt"
-            elif idx == 2:
-                rel = ("hls/subs.vtt" if fmt in ("vtt", "webvtt") else
-                       "m13.ass" if fmt in ("ass", "ssa") else "clip.srt")
+            streams = item_streams(item_id, include_private=True)
+            target = next((s for s in streams if s.get("Type") == "Subtitle" and s.get("Index") == idx), None)
+            if target is not None:
+                rel = target.get("_file")
+                if target.get("IsExternal") and fmt in ("vtt", "webvtt") and rel not in (None,):
+                    # Text sidecars can be requested as WebVTT too; serve a VTT file if one exists.
+                    if os.path.exists(os.path.join(MEDIA or "", "hls/subs.vtt")):
+                        rel = "hls/subs.vtt"
+            if rel is None:
+                if item_id == "m13":
+                    if idx == 0:
+                        rel = "hls/subs.vtt" if fmt in ("vtt", "webvtt") else "external.srt"
+                    elif idx == 3:
+                        rel = "m13.ass" if fmt in ("ass", "ssa") else ("hls/subs.vtt" if fmt in ("vtt", "webvtt") else "clip.srt")
+                    elif idx == 4:
+                        rel = "m13.sup"
+                elif idx == 2:
+                    rel = ("hls/subs.vtt" if fmt in ("vtt", "webvtt") else
+                           "m13.ass" if fmt in ("ass", "ssa") else "clip.srt")
             if rel:
                 ctype = {"srt": "application/x-subrip", "subrip": "application/x-subrip",
                          "ass": "text/x-ssa", "ssa": "text/x-ssa", "sup": "application/octet-stream",
@@ -1706,6 +1796,11 @@ class Handler(BaseHTTPRequestHandler):
         m = re.match(r"^/Items/([^/]+)/PlaybackInfo$", path)
         if m:
             return self.send_json(playback_info(m.group(1), body))
+        m = re.match(r"^/Items/([^/]+)/RemoteSearch/Subtitles/([^/]+)$", path)
+        if m:
+            item_id, subtitle_id = m.group(1), unquote(m.group(2))
+            schedule_downloaded_subtitle(item_id, subtitle_id)
+            return self.send_empty(204)
         if path in ("/Sessions/Playing", "/Sessions/Playing/Progress", "/Sessions/Playing/Stopped"):
             reported(path, body)
             return self.send_empty()
@@ -2107,6 +2202,13 @@ class Handler(BaseHTTPRequestHandler):
             season = (query.get("seasonId") or [None])[0]
             eps = [ud(e) for e in ALL_EPISODES.get(m.group(1), []) if season is None or e.get("SeasonId") == season]
             return self.send_json({"Items": eps, "TotalRecordCount": len(eps)})
+        m = re.match(r"^/Items/([^/]+)/RemoteSearch/Subtitles/([^/]+)$", path, re.I)
+        if m:
+            lang = unquote(m.group(2)).lower()
+            if lang not in ("eng", "en"):
+                return self.send_json([])
+            perfect = (query.get("isPerfectMatch") or [""])[0].lower() == "true"
+            return self.send_json(remote_subtitle_results(lang, perfect))
         m = re.match(r"^/Items/([^/]+)$", path)
         if m:
             wanted = m.group(1)
@@ -2198,6 +2300,8 @@ if __name__ == "__main__":
                         help="serve generated, request-sized PNGs through one shared KB/s bandwidth cap")
     parser.add_argument("--real-images", action="store_true",
                         help="serve generated, request-sized coloured PNGs instead of the 1x1 placeholder")
+    parser.add_argument("--subtitle-delay-ms", type=int, default=1500, metavar="MS",
+                        help="delay before a RemoteSearch subtitle download appears in PlaybackInfo/MediaStreams")
     args = parser.parse_args()
     MEDIA = args.media
     IMAGE_DELAY_MS = max(0, args.image_delay)
@@ -2210,6 +2314,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     MEDIA = args.media
     SIZE_SCALE = args.scale_sizes
+    SUBTITLE_DOWNLOAD_DELAY = max(0, args.subtitle_delay_ms) / 1000.0
     make_media(MEDIA)
     try:
         loopback = ipaddress.ip_address(args.bind).is_loopback

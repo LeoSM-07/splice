@@ -76,6 +76,9 @@ pub struct Playing {
     pub quality: u32,
     /// The server's subtitle delivery has been applied (external tracks added, pick selected).
     subs_applied: bool,
+    /// Provider names for subtitles downloaded in this playback (stream index → provider),
+    /// used only to disambiguate menu labels.
+    subtitle_providers: std::collections::HashMap<i64, String>,
     /// Media segments (Labs): Skip Intro / Recap / Credits and the next-episode countdown.
     pub skip: seg::Skip,
     /// Remembered per-series/per-movie audio, subtitle and speed choices (Labs).
@@ -111,6 +114,18 @@ impl Playing {
     pub fn chapter_at(&self, secs: f64) -> Option<&str> {
         let ch = &self.meta.as_ref()?.chapters;
         crate::trickplay::chapter_at(ch, secs).map(|c| c.name.as_str()).filter(|n| !n.is_empty())
+    }
+
+    /// The player's subtitle menu rows: clean labels from Jellyfin's stream metadata, with
+    /// duplicates removed and same-language tracks disambiguated without ever showing a URL.
+    pub fn subtitle_tracks(&self) -> Vec<papi::SubTrack> {
+        let streams = self.pb.as_ref().map(|pb| pb.streams.as_slice()).unwrap_or(&[]);
+        let subs: Vec<&crate::player_state::Track> = self.snap.tracks.iter().filter(|t| t.kind == "sub").collect();
+        let mapped: Vec<Option<&api::MediaStream>> = subs.iter()
+            .map(|t| subtitle_index(streams, &self.snap.tracks, t)
+                .and_then(|i| streams.iter().find(|s| s.index == i)))
+            .collect();
+        papi::subtitle_rows(subs.into_iter().zip(mapped), &self.subtitle_providers)
     }
 
     /// Direct play, direct stream (repackaging) or transcode, refined by the live session once
@@ -408,7 +423,7 @@ fn start(
         speed_notice: None, sub_notice: None, mode_notice: None,
         transcode_state: TranscodeState::default(), info: PlaybackInfoState::default(), audio_af: String::new(),
         last_scrub_seek: Instant::now(), sheets: Vec::new(),        started: false, last_report: Instant::now(), last_paused: false, local: local.is_some(),
-        transcode: false, quality: cap.bits, subs_applied: false, skip, prefs, sleep, watch,
+        transcode: false, quality: cap.bits, subs_applied: false, subtitle_providers: std::collections::HashMap::new(), skip, prefs, sleep, watch,
     });
     crate::now_playing::sync(s);
     if lab && !seeded { load_segments(s, instance, item_id.clone()); }
@@ -633,8 +648,15 @@ fn apply_startup_subtitles(p: &mut Playing) {
     for s in &external {
         let Some(url) = s.delivery_url.as_deref() else { continue };
         let select = selected.is_some_and(|sel| sel.index == s.index);
-        if debug { eprintln!("splice: sub-add stream={} url={url} select={select}", s.index); }
-        if select { player.command(&["sub-add", url, "select"]); } else { player.command(&["sub-add", url]); }
+        if debug {
+            eprintln!("splice: sub-add stream={} url={} select={select}", s.index, api::redact_url(url));
+        }
+        let label = papi::subtitle_stream_label(s);
+        if select {
+            player.command(&["sub-add", url, "select", &label]);
+        } else {
+            player.command(&["sub-add", url, "auto", &label]);
+        }
     }
     let Some(sel) = selected else { return };
     if debug {
@@ -729,7 +751,8 @@ fn begin(s: &mut State, instance: u64, r: Result<Playback, String>, sub_files: V
                     if api::env_os("SPLICE_DEBUG").is_some() {
                         for s in pb.streams.iter().filter(|s| s.kind.eq_ignore_ascii_case("Subtitle")) {
                             eprintln!("splice: subtitle stream {} codec={:?} delivery={:?} url={}",
-                                s.index, s.codec, s.delivery, s.delivery_url.as_deref().unwrap_or("-"));
+                                s.index, s.codec, s.delivery,
+                                s.delivery_url.as_deref().map(api::redact_url).unwrap_or_else(|| "-".into()));
                         }
                         eprintln!("splice: play {} default_subtitle={:?}",
                             if pb.transcode { "transcode" } else { "direct" }, pb.default_subtitle);
@@ -1289,9 +1312,10 @@ pub fn set_track(s: &mut State, kind: &str, id: &str) {
     })
 }
 
-/// Stream request matching the current playback, plus the stream indices it already knows, for
-/// refreshing the item's streams after a Labs subtitle-search download.
-pub fn subtitle_refresh_context(s: &State) -> Option<(api::StreamOpts, Vec<i64>)> {
+/// Stream request matching the current playback, plus the streams it already knows, for
+/// refreshing the item's streams after a Labs subtitle-search download. The old stream list is
+/// kept rather than its indices: Jellyfin renumbers every stream when a sidecar subtitle is added.
+pub fn subtitle_refresh_context(s: &State) -> Option<(api::StreamOpts, Vec<api::MediaStream>)> {
     let p = s.playing.as_ref()?;
     let pb = p.pb.as_ref()?;
     let (audio, sub) = picks(p);
@@ -1303,32 +1327,40 @@ pub fn subtitle_refresh_context(s: &State) -> Option<(api::StreamOpts, Vec<i64>)
         subtitle_index: sub,
         source_id: Some(pb.media_source_id.clone()),
     };
-    Some((opts, pb.streams.iter().map(|s| s.index).collect()))
+    Some((opts, pb.streams.clone()))
 }
 
 /// Adds the newly downloaded external subtitle to the running mpv through `sub-add` with the
 /// server's delivery URL, selects it, and keeps the refreshed stream list for track mapping.
-pub fn apply_downloaded_subtitle(s: &mut State, new_pb: api::Playback, stream: api::MediaStream) -> Result<(), String> {
+pub fn apply_downloaded_subtitle(
+    s: &mut State, new_pb: api::Playback, stream: api::MediaStream, provider: &str,
+) -> Result<(), String> {
+    let session = s.session.clone();
     let Some(p) = s.playing.as_mut() else {
         return Err("Playback ended before the subtitle could be added.".into());
     };
     if p.item_id != new_pb.item_id {
         return Err("Playback changed before the subtitle could be added.".into());
     }
-    let Some(url) = stream.delivery_url.clone().filter(|u| !u.is_empty()) else {
-        return Err("The server didn't offer a playable URL for the new subtitle.".into());
-    };
+    let url = session.as_ref()
+        .and_then(|session| api::subtitle_delivery_url(session, &new_pb.item_id, &new_pb.media_source_id, &stream))
+        .or_else(|| stream.delivery_url.clone().filter(|u| !u.is_empty()))
+        .ok_or_else(|| "The subtitle downloaded, but the player couldn't load it. Search online again in a moment.".to_string())?;
     let Some(player) = &p.player else {
         return Err("The player isn't ready for the new subtitle yet.".into());
     };
+    let label = papi::subtitle_stream_label(&stream);
+    let stream_index = stream.index;
+    p.prefs.record_sub_stream(&stream);
     if let Some(pb) = &mut p.pb {
         pb.streams = new_pb.streams;
-        pb.default_subtitle = Some(stream.index);
+        pb.default_subtitle = Some(stream_index);
     }
-    player.command(&["sub-add", &url, "select"]);
+    p.subtitle_providers.clear();
+    let provider = provider.trim();
+    if !provider.is_empty() { p.subtitle_providers.insert(stream_index, provider.to_string()); }
+    player.command(&["sub-add", &url, "select", &label]);
     p.active = Instant::now();
-    let label = stream.title.as_deref().filter(|t| !t.trim().is_empty()).map(String::from)
-        .or_else(|| stream.language.clone()).unwrap_or_else(|| "Subtitle".into());
     p.sub_notice = Some(Notice::new(format!("Subtitles: {label}")));
     Ok(())
 }
@@ -1351,8 +1383,7 @@ pub fn toggle_subtitles(s: &mut State) {
     let Some(p) = s.playing.as_mut() else { return };
     p.active = Instant::now();
     let item_id = p.item_id.clone();
-    let tracks: Vec<papi::SubTrack> = p.snap.tracks.iter().filter(|t| t.kind == "sub")
-        .map(|t| papi::SubTrack { id: t.id, label: t.label(), selected: t.selected }).collect();
+    let tracks = p.subtitle_tracks();
     let action = papi::subtitle_toggle(&tracks, papi::last_subtitle(&item_id), preferred_subtitle_id(p));
     match action {
         papi::SubtitleToggle::NoTracks => {

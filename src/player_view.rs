@@ -777,9 +777,10 @@ fn scrub_volume(s: &mut State, d: &mut Drag, tx: &mut Tx) {
 /// Subtitles: Off and mpv's subtitle tracks, as one themed in-app menu.
 fn subs_menu(s: &mut State, tx: &mut Tx) {
     let Some(p) = s.playing.as_ref() else { return };
-    let mut rows = vec![popover::Item::new("no", "Off").checked(!p.snap.tracks.iter().any(|t| t.kind == "sub" && t.selected))];
-    for t in p.snap.tracks.iter().filter(|t| t.kind == "sub") {
-        rows.push(popover::Item::new(t.id.to_string(), t.label()).checked(t.selected));
+    let tracks = p.subtitle_tracks();
+    let mut rows = vec![popover::Item::new("no", "Off").checked(!tracks.iter().any(|t| t.selected))];
+    for t in &tracks {
+        rows.push(popover::Item::new(t.id.to_string(), t.label.clone()).checked(t.selected));
     }
     let menu = popover::Menu::new("Subtitles", 240.0,
         popover::Anchor::Element { key: "player/subs".into(), side: Side::Top, align: Align::End }, rows).instant();
@@ -817,12 +818,13 @@ fn settings_menu_model(s: &State) -> Option<popover::Menu> {
     let fwd = SKIPS.iter().map(|n| item(format!("fwd:{n}"), format!("{n} seconds"), *n == prefs.skip_forward)).collect();
     // Subtitles: the track picker, then the style options nested under their own rows.
     // The browser burns subtitles into the transcode, so mpv's size and position don't apply.
-    let has_subs = p.snap.tracks.iter().any(|t| t.kind == "sub");
+    let sub_tracks = p.subtitle_tracks();
+    let has_subs = !sub_tracks.is_empty();
     let mut subtitles: Vec<popover::Item> = Vec::new();
     if cfg!(not(target_arch = "wasm32")) || has_subs {
-        subtitles.push(item("sid:no".into(), "Off".into(), !p.snap.tracks.iter().any(|t| t.kind == "sub" && t.selected)));
-        for t in p.snap.tracks.iter().filter(|t| t.kind == "sub") {
-            subtitles.push(item(format!("sid:{}", t.id), t.label(), t.selected));
+        subtitles.push(item("sid:no".into(), "Off".into(), !sub_tracks.iter().any(|t| t.selected)));
+        for t in &sub_tracks {
+            subtitles.push(item(format!("sid:{}", t.id), t.label.clone(), t.selected));
         }
     }
     if crate::labs::enabled(s, crate::labs::Lab::SubtitleSearch) {

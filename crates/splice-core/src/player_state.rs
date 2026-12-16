@@ -281,7 +281,9 @@ pub struct Track {
 impl Track {
     pub fn label(&self) -> String {
         let mut parts: Vec<String> = Vec::new();
-        if let Some(t) = &self.title { parts.push(t.clone()); }
+        if let Some(t) = self.title.as_deref().and_then(crate::player_api::safe_metadata_text) {
+            parts.push(t);
+        }
         if let Some(l) = &self.lang { parts.push(l.to_uppercase()); }
         if let Some(c) = &self.codec { parts.push(c.to_uppercase()); }
         if let Some(n) = self.channels { parts.push(format!("{n}ch")); }

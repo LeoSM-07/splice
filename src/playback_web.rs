@@ -108,10 +108,24 @@ pub struct Playing {
     pub sleep: crate::sleep_timer::Timer,
     /// Labs watch stats: records watched seconds locally while that lab is on.
     pub watch: crate::watch_stats::Recorder,
+    /// Provider names for subtitles downloaded in this playback (stream index → provider),
+    /// used only to disambiguate menu labels.
+    subtitle_providers: std::collections::HashMap<i64, String>,
 }
 
 impl Playing {
     pub fn local(&self) -> bool { false }
+
+    /// The player's subtitle menu rows: clean labels from Jellyfin's stream metadata, with
+    /// duplicates removed and same-language tracks disambiguated without ever showing a URL.
+    pub fn subtitle_tracks(&self) -> Vec<papi::SubTrack> {
+        let streams = self.pb.as_ref().map(|pb| pb.streams.as_slice()).unwrap_or(&[]);
+        let subs: Vec<&Track> = self.snap.tracks.iter().filter(|t| t.kind == "sub").collect();
+        let mapped: Vec<Option<&api::MediaStream>> = subs.iter()
+            .map(|t| streams.iter().find(|s| s.kind.eq_ignore_ascii_case("Subtitle") && s.index == t.id))
+            .collect();
+        papi::subtitle_rows(subs.into_iter().zip(mapped), &self.subtitle_providers)
+    }
 
     pub fn controls_visible(&self) -> bool {
         self.keyboard_focus
@@ -481,7 +495,8 @@ fn start(
         speed_notice: None, sub_notice: None, mode_notice: None,
         transcode_state: TranscodeState::default(), info: PlaybackInfoState::default(), audio_applied: (false, false),
         last_scrub_seek: Instant::now(), sheets: Vec::new(),        started: false, last_report: Instant::now(), last_paused: false,
-        transcode: false, quality: cap.bits, audio, sub, hls: caps.hls, skip, prefs, sleep, watch,
+        transcode: false, quality: cap.bits, audio, sub, hls: caps.hls,
+        subtitle_providers: std::collections::HashMap::new(), skip, prefs, sleep, watch,
     });
     crate::now_playing::sync(s);
     if lab && !seeded { load_segments(s, instance, item_id.clone()); }
@@ -534,12 +549,19 @@ fn caps() -> api::BrowserCaps {
 
 /// The audio and subtitle rows the shared chrome draws, from the media source's streams.
 fn tracks_from(pb: &Playback, audio: Option<i64>, sub: Option<i64>) -> Vec<Track> {
+    let mut seen_indices = std::collections::HashSet::new();
+    let mut seen_urls = std::collections::HashSet::new();
     pb.streams.iter().filter_map(|s| {
         let kind = match s.kind.as_str() {
             "Audio" => "audio",
             "Subtitle" if s.text => "sub",
             _ => return None,
         };
+        if !seen_indices.insert(s.index) { return None; }
+        if let Some(url) = s.delivery_url.as_deref() {
+            let key = url.split_once('?').map(|(base, _)| base).unwrap_or(url);
+            if !key.is_empty() && !seen_urls.insert(key.to_string()) { return None; }
+        }
         Some(Track {
             id: s.index,
             kind: kind.into(),
@@ -547,7 +569,7 @@ fn tracks_from(pb: &Playback, audio: Option<i64>, sub: Option<i64>) -> Vec<Track
             lang: s.language.clone(),
             codec: s.codec.clone(),
             selected: if kind == "audio" { audio == Some(s.index) } else { sub == Some(s.index) },
-            external: false,
+            external: s.is_external,
             forced: s.forced,
             hearing_impaired: s.hearing_impaired,
             channels: None,
@@ -1168,9 +1190,10 @@ pub fn set_track(s: &mut State, kind: &str, id: &str) {
     restart(s, audio, sub);
 }
 
-/// Stream request matching the current browser playback, plus the stream indices it already
-/// knows, for refreshing the item's streams after a Labs subtitle-search download.
-pub fn subtitle_refresh_context(s: &State) -> Option<(api::StreamOpts, Vec<i64>)> {
+/// Stream request matching the current browser playback, plus the streams it already knows, for
+/// refreshing the item's streams after a Labs subtitle-search download. The old stream list is
+/// kept rather than its indices: Jellyfin renumbers every stream when a sidecar subtitle is added.
+pub fn subtitle_refresh_context(s: &State) -> Option<(api::StreamOpts, Vec<api::MediaStream>)> {
     let p = s.playing.as_ref()?;
     let pb = p.pb.as_ref()?;
     let cap = quality(p.quality);
@@ -1182,14 +1205,17 @@ pub fn subtitle_refresh_context(s: &State) -> Option<(api::StreamOpts, Vec<i64>)
         subtitle_index: p.sub,
         source_id: Some(pb.media_source_id.clone()),
     };
-    Some((opts, pb.streams.iter().map(|s| s.index).collect()))
+    Some((opts, pb.streams.clone()))
 }
 
 /// Selects the newly downloaded subtitle stream in the browser player. The browser burns text
 /// subtitles into the transcode, so this takes the same path as picking a subtitle track: restart
 /// at the current position with the new SubtitleStreamIndex.
-pub fn apply_downloaded_subtitle(s: &mut State, new_pb: api::Playback, stream: api::MediaStream) -> Result<(), String> {
+pub fn apply_downloaded_subtitle(
+    s: &mut State, new_pb: api::Playback, stream: api::MediaStream, provider: &str,
+) -> Result<(), String> {
     let index = stream.index;
+    let label = papi::subtitle_stream_label(&stream);
     let audio = {
         let Some(p) = s.playing.as_mut() else {
             return Err("Playback ended before the subtitle could be added.".into());
@@ -1200,11 +1226,12 @@ pub fn apply_downloaded_subtitle(s: &mut State, new_pb: api::Playback, stream: a
         p.sub = Some(index);
         papi::remember_subtitle(&p.item_id.clone(), index);
         p.prefs.record_sub_stream(&stream);
+        p.subtitle_providers.clear();
+        let provider = provider.trim();
+        if !provider.is_empty() { p.subtitle_providers.insert(index, provider.to_string()); }
         p.snap.tracks = tracks_from(&new_pb, p.audio, Some(index));
         p.audio
     };
-    let label = stream.title.clone().filter(|t| !t.trim().is_empty())
-        .or_else(|| stream.language.clone()).unwrap_or_else(|| "Subtitle".into());
     restart_with_notice(s, audio, Some(index), Some(Notice::new(format!("Subtitles: {label}"))));
     Ok(())
 }
@@ -1216,8 +1243,7 @@ pub fn apply_downloaded_subtitle(s: &mut State, new_pb: api::Playback, stream: a
 pub fn toggle_subtitles(s: &mut State) {
     let Some(p) = s.playing.as_ref() else { return };
     let item_id = p.item_id.clone();
-    let tracks: Vec<papi::SubTrack> = p.snap.tracks.iter().filter(|t| t.kind == "sub")
-        .map(|t| papi::SubTrack { id: t.id, label: t.label(), selected: t.selected }).collect();
+    let tracks = p.subtitle_tracks();
     let preferred = p.pb.as_ref().and_then(|pb| pb.default_subtitle);
     let action = papi::subtitle_toggle(&tracks, papi::last_subtitle(&item_id), preferred);
     match action {

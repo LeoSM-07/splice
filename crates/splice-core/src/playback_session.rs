@@ -232,7 +232,7 @@ fn prepare(
         queue = eps;
     }
     let _ = title;
-    if debug() { eprintln!("splice: {} {}", if pb.transcode { "transcode" } else { "direct" }, pb.url); }
+    if debug() { eprintln!("splice: {} {}", if pb.transcode { "transcode" } else { "direct" }, crate::api::redact_url(&pb.url)); }
     Ok(Prepared { item_id: item_id.to_string(), playback: pb, meta, artwork: art, queue, segments, next_segments })
 }
 

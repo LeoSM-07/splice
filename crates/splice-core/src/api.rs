@@ -735,6 +735,8 @@ pub struct MediaStream {
     pub color_transfer: Option<String>,
     /// A text subtitle (mpv's own tracks, and the ones the server can burn in).
     pub text: bool,
+    /// A sidecar subtitle file beside the media (`IsExternal`), as opposed to one embedded in it.
+    pub is_external: bool,
     /// A forced subtitle stream (`IsForced`).
     pub forced: bool,
     /// An SDH / hearing-impaired subtitle stream (`IsHearingImpaired`, or a title saying so).
@@ -746,6 +748,8 @@ pub struct MediaStream {
     /// Where an `External` subtitle is served, with the API token attached (mpv's `sub-add`).
     #[cfg_attr(any(target_os = "ios", target_arch = "wasm32"), allow(dead_code))]
     pub delivery_url: Option<String>,
+    /// The sidecar file's basename (`Path`), only for safe disambiguation in menus.
+    pub file_name: Option<String>,
 }
 
 /// How the server is delivering a stream: direct play (the original file), direct stream (the
@@ -1205,12 +1209,28 @@ fn playback_info(s: &Session, item: &str, o: &StreamOpts, profile: Value) -> Res
         hdr10_plus: x["Hdr10PlusPresentFlag"].as_bool().unwrap_or(false),
         color_transfer: x["ColorTransfer"].as_str().filter(|t| !t.is_empty()).map(String::from),
         text: x["IsTextSubtitleStream"].as_bool().unwrap_or(false),
+        is_external: x["IsExternal"].as_bool().unwrap_or(false),
         forced: x["IsForced"].as_bool().unwrap_or(false),
         hearing_impaired: x["IsHearingImpaired"].as_bool().unwrap_or(false),
         delivery: x["DeliveryMethod"].as_str().map(String::from),
-        delivery_url: x["DeliveryUrl"].as_str().filter(|u| !u.is_empty())
-            .map(|u| with_auth(s, absolute(s, u))),
+        delivery_url: x["DeliveryUrl"].as_str().filter(|u| !u.is_empty()).map(String::from),
+        file_name: x["Path"].as_str()
+            .and_then(|p| p.rsplit(['/', '\\']).next())
+            .filter(|n| !n.is_empty()).map(String::from),
     })).collect();
+    let mut streams: Vec<MediaStream> = streams;
+    // Jellyfin sometimes omits DeliveryUrl on an External subtitle (or hands back a server-side
+    // file path); every external text subtitle is still served at the standard subtitle route.
+    for stream in &mut streams {
+        if stream.kind.eq_ignore_ascii_case("Subtitle") {
+            stream.delivery_url = subtitle_delivery_url(s, item, &ms, stream);
+        }
+    }
+    // A stream index is unique in a media source; keep the first if the server repeats one.
+    {
+        let mut seen = std::collections::HashSet::new();
+        streams.retain(|st| seen.insert(st.index));
+    }
     let pick = |k: &str| source[k].as_i64().filter(|i| *i >= 0);
     let (default_audio, default_subtitle) = (pick("DefaultAudioStreamIndex"), pick("DefaultSubtitleStreamIndex"));
     let direct = source["SupportsDirectPlay"].as_bool().unwrap_or(false);
@@ -1621,6 +1641,53 @@ pub fn file_url(s: &Session, item: &str, ms: &str) -> String {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn subtitle_url(s: &Session, item: &str, ms: &str, index: i64, ext: &str) -> String {
     format!("{}/Videos/{item}/{ms}/Subtitles/{index}/Stream.{ext}", s.server)
+}
+
+/// Whether a server-supplied subtitle URL is an HTTP address or an API path we can use directly
+/// (not a local file path on the server).
+fn usable_delivery_url(url: &str) -> bool {
+    let u = url.trim();
+    !u.is_empty() && (u.starts_with("http://") || u.starts_with("https://")
+        || u.contains("/Videos/") || u.contains("/Subtitles/"))
+}
+
+/// The extension Jellyfin's subtitle route expects for a stream's codec.
+fn subtitle_route_format(codec: Option<&str>) -> String {
+    let c = codec.unwrap_or("").trim().to_ascii_lowercase();
+    match c.as_str() {
+        "" => "srt".into(),
+        "webvtt" => "vtt".into(),
+        "ssa" => "ass".into(),
+        _ => c,
+    }
+}
+
+/// The playable URL for an external subtitle stream: the server's `DeliveryUrl` when it is a
+/// URL we can fetch, else Jellyfin's standard `/Videos/{item}/{source}/Subtitles/{index}/0/Stream.{format}`
+/// route with the session token attached. Only `External` (or undecided, for a sidecar) streams
+/// get one, so embedded tracks stay on the decoder's own tracks.
+pub fn subtitle_delivery_url(s: &Session, item: &str, ms: &str, stream: &MediaStream) -> Option<String> {
+    if !stream.kind.eq_ignore_ascii_case("Subtitle") { return None; }
+    if let Some(raw) = stream.delivery_url.as_deref().filter(|u| usable_delivery_url(u)) {
+        return Some(with_auth(s, absolute(s, raw)));
+    }
+    match stream.delivery.as_deref() {
+        Some(d) if d.eq_ignore_ascii_case("External") => {}
+        None if stream.is_external => {}
+        _ => return None,
+    }
+    let fmt = subtitle_route_format(stream.codec.as_deref());
+    let path = format!("/Videos/{item}/{ms}/Subtitles/{}/0/Stream.{fmt}", stream.index);
+    Some(with_auth(s, absolute(s, &path)))
+}
+
+/// A URL safe to put in a debug log: everything from the query string on is dropped, so API
+/// tokens (`ApiKey`/`api_key`) never reach the console.
+pub fn redact_url(url: &str) -> String {
+    match url.split_once('?') {
+        Some((base, _)) => format!("{base}?…"),
+        None => url.to_string(),
+    }
 }
 
 pub fn bytes(url: &str) -> Result<Vec<u8>, String> {

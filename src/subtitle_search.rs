@@ -19,8 +19,9 @@ pub use splice_core::hints::{
 };
 pub use splice_core::hints::SubtitleSetup as ServerSetup;
 const LANG_KEY: &str = "subtitle_language";
-const RETRIES: usize = 8;
-const RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(400);
+/// How long to keep checking for Jellyfin to list a just-downloaded subtitle: 250 ms, 400 ms,
+/// 600 ms, 800 ms, then 1 s steps, about 10 s in all.
+const REFRESH_DELAYS_MS: &[u64] = &[250, 400, 600, 800, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000];
 
 /// A subtitle search language: Spice's short key, Jellyfin's ISO 639-2/B code and its name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -132,7 +133,8 @@ pub struct Panel {
     pub results: Vec<RemoteSubtitle>,
     pub status: Status,
     pub perfect_only: bool,
-    pub downloading: Option<String>,
+    /// Index into `results` of the row being downloaded, if any.
+    pub downloading: Option<usize>,
     pub download_error: Option<String>,
     generation: u64,
 }
@@ -309,12 +311,41 @@ fn failure_message(f: &Failure) -> String {
     }
 }
 
-fn find_new_subtitle(old: &[i64], new: &[MediaStream], lang: Language) -> Option<MediaStream> {
-    new.iter()
-        .filter(|s| s.kind.eq_ignore_ascii_case("Subtitle") && !old.contains(&s.index))
+/// A stream's identity across a PlaybackInfo refresh, ignoring `Index` because Jellyfin
+/// renumbers every stream when a sidecar subtitle is added.
+fn stream_identity(s: &MediaStream) -> String {
+    let norm = |v: Option<&str>| v.unwrap_or_default().trim().to_ascii_lowercase();
+    format!("{}|{}|{}|{}|{}|{}|{}|{}",
+        norm(Some(&s.kind)), norm(s.language.as_deref()), norm(s.title.as_deref()),
+        norm(s.codec.as_deref()), s.is_external, s.forced, s.hearing_impaired,
+        norm(s.file_name.as_deref()))
+}
+
+/// Picks the subtitle stream the download just added. A sidecar is matched by its metadata,
+/// not by a stream index diff: adding one shifts every later stream's index, which used to make
+/// the old embedded subtitle that slipped onto a new index look like the download. Only an
+/// external subtitle (the kind the provider just added) is ever returned.
+fn find_new_subtitle(old: &[MediaStream], new: &[MediaStream], lang: Language) -> Option<MediaStream> {
+    let mut old_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for s in old { *old_counts.entry(stream_identity(s)).or_default() += 1; }
+    let mut candidates: Vec<&MediaStream> = Vec::new();
+    for s in new {
+        let key = stream_identity(s);
+        if let Some(count) = old_counts.get_mut(&key)
+            && *count > 0
+        {
+            *count -= 1;
+            continue;
+        }
+        if !s.kind.eq_ignore_ascii_case("Subtitle") { continue; }
+        let external = s.is_external || s.delivery.as_deref().is_some_and(|d| d.eq_ignore_ascii_case("External"));
+        if external { candidates.push(s); }
+    }
+    candidates.into_iter()
         .max_by_key(|s| {
             let mut score = 0i32;
-            if s.delivery.as_deref().is_some_and(|d| d.eq_ignore_ascii_case("External")) { score += 4; }
+            if s.is_external { score += 4; }
+            if s.delivery.as_deref().is_some_and(|d| d.eq_ignore_ascii_case("External")) { score += 2; }
             if s.delivery_url.is_some() { score += 2; }
             if s.language.as_deref().is_some_and(|l| crate::series_prefs::lang_key(l) == lang.key) { score += 3; }
             score
@@ -339,12 +370,12 @@ fn refresh_playback(session: &Session, item_id: &str, opts: &api::StreamOpts) ->
 
 fn download_and_refresh(
     session: &Session, item_id: &str, subtitle_id: &str, lang: Language,
-    opts: api::StreamOpts, old: Vec<i64>,
+    opts: api::StreamOpts, old: Vec<MediaStream>,
 ) -> Result<Completed, Failure> {
     download_remote(session, item_id, subtitle_id)?;
     let mut last_error: Option<String> = None;
-    for attempt in 0..RETRIES {
-        if attempt > 0 { rune::task::sleep(RETRY_DELAY); }
+    for delay_ms in REFRESH_DELAYS_MS {
+        rune::task::sleep(std::time::Duration::from_millis(*delay_ms));
         match refresh_playback(session, item_id, &opts) {
             Ok(pb) => {
                 if let Some(stream) = find_new_subtitle(&old, &pb.streams, lang) {
@@ -355,8 +386,8 @@ fn download_and_refresh(
         }
     }
     Err(Failure::Failed(match last_error {
-        Some(e) => format!("The subtitle downloaded, but the server couldn't refresh the item's streams ({e})."),
-        None => "The subtitle downloaded, but the server hasn't listed the new track yet. Try opening Subtitles again.".into(),
+        Some(_) => "The subtitle downloaded, but the server couldn't refresh the item's streams. Search online again in a moment.".into(),
+        None => "The subtitle downloaded, but it didn't appear in the player in time. Search online again in a moment.".into(),
     }))
 }
 
@@ -551,7 +582,8 @@ fn pick_result(s: &mut State, index: usize, tx: &mut Tx) {
     let item_id = s.subsearch.item_id.clone();
     let lang = s.subsearch.language;
     let generation = s.subsearch.generation;
-    s.subsearch.downloading = Some(remote.name.clone());
+    let provider = remote.provider.clone();
+    s.subsearch.downloading = Some(index);
     s.subsearch.download_error = None;
     s.subsearch.lit = Some(2 + index);
     spawn_work(s, "subtitle-download", move || {
@@ -560,7 +592,7 @@ fn pick_result(s: &mut State, index: usize, tx: &mut Tx) {
         if !s.subsearch.open || s.subsearch.generation != generation { return; }
         s.subsearch.downloading = None;
         match result {
-            Ok(done) => match crate::playback::apply_downloaded_subtitle(s, done.playback, done.stream) {
+            Ok(done) => match crate::playback::apply_downloaded_subtitle(s, done.playback, done.stream, &provider) {
                 Ok(()) => {
                     if let Some(tx) = tx {
                         crate::menu::close(s, tx);
@@ -730,10 +762,6 @@ fn panel_body(s: &State, ui: &Ui) -> El {
         .child(language_row(s, ui))
         .child(perfect_row(s, ui))
         .child(popover::divider(t));
-    if let Some(name) = &p.downloading {
-        body = body.child(note_row(ui, "subsearch/downloading", &format!("Downloading “{name}”…"), t.text_secondary));
-        return body;
-    }
     if let Some(err) = &p.download_error {
         body = body.child(note_row(ui, "subsearch/download-error", err, ui.danger()));
     }
@@ -820,13 +848,13 @@ fn results_list(s: &State, ui: &Ui) -> El {
     for (i, item) in p.results.iter().enumerate() {
         let lit = p.lit == Some(2 + i);
         let key = format!("subsearch/result/{i}");
-        list = list.child(result_row(ui, i, item, lit, key));
+        list = list.child(result_row(ui, i, item, lit, p.downloading == Some(i), key));
     }
     col().key("subsearch/results-scroll").w_full().max_h(LIST_MAX_H).scroll(ScrollSpec::default()).scroll_margin(4.0).child(list)
 }
 
 #[cfg(not(target_os = "ios"))]
-fn result_row(ui: &Ui, index: usize, item: &RemoteSubtitle, lit: bool, key: String) -> El {
+fn result_row(ui: &Ui, index: usize, item: &RemoteSubtitle, lit: bool, downloading: bool, key: String) -> El {
     let t = &ui.t;
     let mut meta: Vec<String> = Vec::new();
     if !item.provider.is_empty() { meta.push(item.provider.clone()); }
@@ -842,11 +870,15 @@ fn result_row(ui: &Ui, index: usize, item: &RemoteSubtitle, lit: bool, key: Stri
     if item.perfect { a11y.push("perfect match".into()); }
     if item.hearing_impaired { a11y.push("hearing impaired".into()); }
     if item.forced { a11y.push("forced".into()); }
+    if downloading { a11y.push("downloading".into()); }
     let a11y = a11y.join(", ");
     let mut body = col().w_full().gap(2.0)
         .child(text(item.name.as_str()).font(popover::LABEL).color(popover::menu_text(t)).wrap().max_lines(2));
     if !meta.is_empty() {
         body = body.child(text(meta).font(META).color(t.text_secondary).truncate());
+    }
+    if downloading {
+        body = body.child(text("Downloading…").font(META).color(t.text_secondary).truncate());
     }
     let mut flags = row().gap(5.0).flex_wrap();
     if item.perfect { flags = flags.child(badge(ui, "Perfect match", crate::view::gold())); }
