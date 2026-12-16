@@ -60,17 +60,6 @@ fn simple_input(s: &State, ui: &Ui, input_key: &str, placeholder: &str) -> El {
         .fill(settings::select_fill(ui)).border(1.0, settings::select_border(ui))
 }
 
-fn chip(ui: &Ui, key: String, label: &str, on: bool, press: impl Fn(&mut State, &mut Tx) + 'static) -> El {
-    let t = &ui.t;
-    el().key(key).role("tab").label(label.to_owned()).checked(on).focusable(true)
-        .h(28.0).px(12.0).center().radius(14.0)
-        .fill(if on { t.text } else { t.control_off })
-        .hover_fill(if on { t.text.alpha(0.9) } else { t.control_track })
-        .cursor(rune::Cursor::Pointer)
-        .on_press(press)
-        .child(text(label.to_owned()).font(TextStyle::new(12.5, 400.0)).color(if on { t.bg } else { t.text_secondary }))
-}
-
 fn tabs(s: &State, ui: &Ui, page: AdminPage, names: &[&str]) -> El {
     let active = s.admin.tab(page);
     admin::tab_row(ui, &format!("admin/{}", page.key()), names, active, move |s, i, tx| {
@@ -147,7 +136,8 @@ pub fn devices_page(s: &State, ui: &Ui) -> El {
     let tab = s.admin.tab(page);
     let t_row = tabs(s, ui, page, &["Devices", "Activity"]);
     let content = if tab == 0 { devices_tab(s, ui, &data) } else { activity_tab(s, ui, &data) };
-    col().key(format!("admin/devices/tab/{tab}")).w_full().gap(20.0).child(t_row).child(content)
+    col().key("admin/devices/page").w_full().gap(28.0).child(t_row)
+        .child(content.key(format!("admin/devices/tab/{tab}")))
 }
 
 fn devices_tab(s: &State, ui: &Ui, data: &Value) -> El {
@@ -217,16 +207,17 @@ fn activity_tab(s: &State, ui: &Ui, data: &Value) -> El {
         users_arr.iter().find(|u| admin::jstr(u, "Id") == id).map(|u| admin::jstr(u, "Name")).unwrap_or_else(|| id.to_string())
     };
     let severity = s.admin.activity_severity.clone().unwrap_or_default();
-    let mut filter_row = row().key("admin/activity/filters").w_full().gap(6.0).items_center();
-    for (i, (label, value)) in [("All", ""), ("Information", "Information"), ("Warning", "Warning"), ("Error", "Error")].into_iter().enumerate() {
-        let on = severity == value;
-        let v = value.to_string();
-        filter_row = filter_row.child(chip(ui, format!("admin/activity/filter/{i}"), label, on, move |s, tx| {
-            s.admin.activity_severity = if v.is_empty() { None } else { Some(v.clone()) };
+    let severities = ["All", "Information", "Warning", "Error"];
+    let active_filter = severities.iter().position(|label| {
+        matches!((*label, severity.as_str()), ("All", "") | ("Information", "Information") | ("Warning", "Warning") | ("Error", "Error"))
+    }).unwrap_or(0);
+    let filter_row = row().key("admin/activity/filters").w_full().items_center()
+        .child(admin::segmented_tabs(ui, "admin/activity/filter", "Severity", &severities, active_filter, move |s, i, tx| {
+            let value = match i { 0 => "", 1 => "Information", 2 => "Warning", _ => "Error" };
+            s.admin.activity_severity = if value.is_empty() { None } else { Some(value.to_string()) };
             s.admin.activity_page = 0;
             tx.instant();
         }));
-    }
     let filtered: Vec<Value> = items.into_iter().filter(|it| {
         severity.is_empty() || admin::jstr(it, "Severity").eq_ignore_ascii_case(&severity)
     }).collect();
@@ -261,7 +252,7 @@ fn activity_tab(s: &State, ui: &Ui, data: &Value) -> El {
         }));
     }
     rows.push(nav);
-    let mut all = col().w_full().gap(12.0).child(filter_row).child(group(ui, "Activity", rows));
+    let mut all = col().w_full().gap(16.0).child(filter_row).child(group(ui, "Activity", rows));
     all = all.child(muted(ui, "admin/activity/note", "Showing the latest 50 entries from the server. Refresh by reopening this page."));
     all
 }
@@ -289,7 +280,8 @@ pub fn plugins_page(s: &State, ui: &Ui) -> El {
         1 => plugins_catalog_tab(s, ui, &data),
         _ => plugins_repos_tab(s, ui, &data),
     };
-    col().key(format!("admin/plugins/tab/{tab}")).w_full().gap(20.0).child(t_row).child(content)
+    col().key("admin/plugins/page").w_full().gap(28.0).child(t_row)
+        .child(content.key(format!("admin/plugins/tab/{tab}")))
 }
 
 fn packages(data: &Value) -> Vec<Value> {
@@ -692,16 +684,15 @@ fn task_detail_page(s: &State, ui: &Ui, id: &str) -> El {
         let v = s.admin.input("trigger-type").text.clone();
         if v.is_empty() { "Interval".into() } else { v }
     };
-    let mut type_row = row().key("admin/tasks/detail/trigger-type").w_full().gap(6.0).items_center();
-    for (i, (label, value)) in [("Interval", "Interval"), ("Daily", "Daily"), ("Weekly", "Weekly"), ("On startup", "Startup")].into_iter().enumerate() {
-        let on = trigger_type == value;
-        let v = value.to_string();
-        type_row = type_row.child(chip(ui, format!("admin/tasks/detail/trigger-type/{i}"), label, on, move |s, tx| {
-            s.admin.set_input("trigger-type", &v);
-            s.admin.errors.remove("row/trigger-add");
-            tx.animated();
-        }));
-    }
+    let trigger_types = ["Interval", "Daily", "Weekly", "On startup"];
+    let trigger_values = ["Interval", "Daily", "Weekly", "Startup"];
+    let active_trigger = trigger_values.iter().position(|v| *v == trigger_type).unwrap_or(0);
+    let type_row = admin::segmented_tabs(ui, "admin/tasks/detail/trigger-type", "Trigger type", &trigger_types, active_trigger, move |s, i, tx| {
+        let v = trigger_values.get(i).copied().unwrap_or("Interval");
+        s.admin.set_input("trigger-type", v);
+        s.admin.errors.remove("row/trigger-add");
+        tx.animated();
+    });
     trows.push(row().w_full().px(settings::CARD_PX).py(10.0).gap(8.0).items_center()
         .child(text("Add trigger").font(settings::ROW_TEXT).color(ui.t.text)).child(type_row));
     if trigger_type == "Interval" {

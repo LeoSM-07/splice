@@ -62,7 +62,7 @@ mod watch_stats;
 #[cfg(target_os = "ios")]
 mod ios;
 
-pub(crate) use splice_core::{api, cache, http, player_api, player_state, series_prefs, sleep_timer, store, task};
+pub(crate) use splice_core::{api, cache, http, playback_session, player_api, player_state, series_prefs, sleep_timer, store, task};
 
 use api::{Episode, Info, Item, Library, Season, Session};
 use rune::{App, AppHandle, AppSpec, ColorScheme, Image, ImageCache, TextEdit, Waker};
@@ -471,7 +471,7 @@ impl State {
             smart: smart_downloads::Smart::default(),
             offline: false,
             toast: toast::Notices::default(),
-            updates: update::Updates::default(),
+            updates: update::Updates::load(),
             whats_new: changelog::launch(),
             labs: labs::Labs::load(),
             offline_return: None,
@@ -1524,6 +1524,8 @@ pub fn palette_back(s: &mut State, tx: &mut rune::Tx) {
 fn poll(s: &mut State, _: f64, tx: &mut rune::Tx) -> bool {
     // The toast's own deadlines and the player's speed pill both expire on the app clock.
     let mut changed = toast::tick(s, tx);
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+    { changed |= update::tick(s, tx); }
     changed |= playback::tick(s, tx);
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
     { changed |= crate::smart_downloads::tick(s, tx); }
@@ -2242,6 +2244,12 @@ pub fn nav_hover(s: &mut State, i: usize) {
 fn choose(s: &mut State, pick: Pick, tx: &mut rune::Tx) {
     // A check keeps the palette open, so its row can show Checking…, then the answer.
     if matches!(pick, Pick::CheckUpdates) {
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+        match s.updates.state {
+            update::Check::Ready(_) => update::install(s, tx),
+            _ => update::check(s, tx),
+        }
+        #[cfg(any(target_arch = "wasm32", target_os = "ios"))]
         update::check(s, tx);
         return;
     }
@@ -2407,6 +2415,9 @@ fn scene_session(s: &mut State) {
 
 fn run_app() {
     crate::paths::init();
+    // A verified update staged in an earlier session is applied before any window is created.
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+    update::apply_staged_on_launch();
     // The iOS edition has its own native shell (bottom tabs, pushed detail pages, sheets) and a
     // plain `App` without a titlebar or traffic lights. The desktop spec stays untouched.
     #[cfg(target_os = "ios")]
@@ -2912,13 +2923,14 @@ fn run_desktop() {
     let ready = handle.clone();
     app.init(move || State::new(Some(handle)))
         // After the first frame: load (or revalidate) the current page, leaving open overlays be.
-        .on_ready(move |_| ready.update(|s, _| {
+        .on_ready(move |_| ready.update(|s, tx| {
             profiles::want_avatars(s);
             admin::on_profile_changed(s);
             if s.screen == Screen::Main {
                 match s.tab { Tab::Home => load_home(s, false), _ => load_libs(s, false) }
                 load_index(s);
             }
+            update::auto_launch(s, tx);
         }))
         // Coming back to the window from another app: offline, ask at once whether the server is
         // back; online, Home may have changed underneath (resume points, newly added titles).

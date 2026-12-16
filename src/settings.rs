@@ -132,12 +132,12 @@ impl Section {
             Section::Profile => "profile account avatar name user sign out current",
             Section::Accounts => "servers profiles users jellyfin connection address url rename remove add switch sign out account",
             Section::WatchStats => "watch stats statistics history hours episodes movies shows genres binge playback reporting",
-            Section::Playback => "player video quality streaming bitrate skip back forward segments intros recaps credits auto-skip next episode trickplay scrub previews thumbnails chapters chapter marks sleep timer",
+            Section::Playback => "player video quality streaming bitrate skip back forward segments intros recap preview recaps previews credits auto-skip next episode trickplay scrub thumbnails chapters chapter marks sleep timer",
             Section::SubtitlesAudio => "subtitles captions audio size position dialogue boost night mode audio modes per-show choices remember choices series show forget",
             Section::Downloads => "offline storage files folder finder location downloads",
             Section::Storage => "storage cache clear image api cached data",
-            Section::Updates => "version build commit updates check release what's new",
-            Section::Labs => "experimental labs features flags smart downloads travel skip recaps previews watch stats",
+            Section::Updates => "version build commit updates automatic auto background check release what's new",
+            Section::Labs => "experimental labs features flags smart downloads travel subtitle search watch stats",
             Section::About => "version build commit credits licence license updates what's new trademark",
             Section::Admin(p) => p.keywords(),
         }
@@ -246,55 +246,16 @@ pub struct Settings {
     pub saved_names_loading: bool,
 }
 
-/// One persisted detection result: `value` carries the last answer (`None` means detection was
-/// impossible — non-admin, offline — so the UI shows nothing rather than nagging), and `at` is
-/// the Unix second it was last revalidated (0 = never checked).
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-pub struct Hint<T> {
-    #[serde(default)]
-    pub value: Option<T>,
-    #[serde(default)]
-    pub at: i64,
-}
-
-impl<T> Default for Hint<T> {
-    fn default() -> Self { Hint { value: None, at: 0 } }
-}
-
-/// Cached server detection for one server/account, persisted in the app's store.
-#[derive(Clone, Copy, Default, Serialize, Deserialize)]
-pub struct CachedHints {
-    #[serde(default)]
-    pub trickplay: Hint<bool>,
-    #[serde(default)]
-    pub skip: Hint<bool>,
-    #[serde(default)]
-    pub reporting: Hint<bool>,
-    #[serde(default)]
-    pub subtitle: Hint<crate::subtitle_search::ServerSetup>,
-}
-
-const HINTS_FILE: &str = "server-hints.json";
-
-/// The cache key for a session: per server and signed-in user (admin rights differ by user).
-pub(crate) fn hint_key(session: &crate::api::Session) -> String {
-    format!("{}|{}", session.server, session.user_id)
-}
+pub use splice_core::hints::{Hint, CachedHints, hint_key};
 
 fn ensure_hints_loaded(s: &mut State) {
     if s.settings.hints_loaded { return; }
     s.settings.hints_loaded = true;
-    if let Some(bytes) = crate::store::read(HINTS_FILE)
-        && let Ok(map) = serde_json::from_slice(&bytes)
-    {
-        s.settings.hints = map;
-    }
+    s.settings.hints = splice_core::hints::load_hints();
 }
 
 fn persist_hints(s: &State) {
-    if let Ok(bytes) = serde_json::to_vec(&s.settings.hints) {
-        crate::store::write(HINTS_FILE, &bytes);
-    }
+    splice_core::hints::save_hints(&s.settings.hints);
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -505,14 +466,11 @@ fn refresh_playback_hints(s: &mut State) {
     }
 }
 
-/// Asks the server about the Labs features that depend on it: the Skip recaps and previews
-/// segment-provider warning, and the Subtitle search provider/permission check.
+/// Asks the server about the Labs features that depend on it: the Watch stats reporting check
+/// and the Subtitle search provider/permission check.
 fn refresh_labs_hint(s: &mut State) {
     #[cfg(not(target_os = "ios"))]
     {
-        if labs::enabled(s, labs::Lab::SkipRecaps) {
-            crate::skip_segments::refresh_server_hint(s);
-        }
         if labs::enabled(s, labs::Lab::WatchStats) {
             crate::watch_stats::refresh_server_hint(s);
         } else {
@@ -904,6 +862,10 @@ pub fn pick_menu(s: &mut State, id: &str, tx: &mut Tx) {
         "skipforward" => if let Ok(n) = value.parse::<u32>() {
             crate::playback::set_prefs(s, |p| p.skip_forward = n);
         },
+        "recaps" => if let Some(mode) = crate::skip_segments::RecapMode::from_id(value) {
+            crate::playback::set_prefs(s, |p| p.recap_mode = Some(mode));
+            after_skip_toggle(s);
+        },
         "subsize" => if let Ok(x) = value.parse::<f64>() {
             crate::playback::set_prefs(s, |p| p.sub_scale = x);
         },
@@ -993,7 +955,24 @@ fn playback_section(s: &State, ui: &Ui) -> El {
             prefs.sleep_timer, |s, on| crate::playback::set_prefs(s, |p| p.sleep_timer = on)),
     ], None);
 
-    let skip_warning = (prefs.skip_active() && s.settings.skip_hint == Some(true)).then(|| {
+    let recap_mode = prefs.recap_mode();
+    let recap_items = [crate::skip_segments::RecapMode::Off, crate::skip_segments::RecapMode::Button,
+        crate::skip_segments::RecapMode::Auto].into_iter()
+        .map(|mode| popover::Item::new(format!("recaps:{}", mode.id()), mode.label().to_string()).checked(recap_mode == mode))
+        .collect();
+    let recap_select = select_control(ui, "settings/playback/select/recaps", "Recaps & previews",
+        recap_mode.label().to_string(), recap_items);
+    let recap_warning = (recap_mode != crate::skip_segments::RecapMode::Off && s.settings.skip_hint == Some(true)).then(|| {
+        let warning = ui.k.c.warning.fg;
+        warning_block(ui, "settings/playback/hint/recaps",
+            skip_hint_widget(ui, crate::skip_segments::NO_RECAPS_HINT, warning))
+    });
+    let recap_row = setting_row_padded(ui, "settings/playback/recaps/row", "Recaps & previews",
+        "What to do when a “Previously on…” recap or an end-of-episode preview starts.", Some(recap_select), 0.0);
+    let recap_setting = col().key("settings/playback/recaps").w_full().pb(15.0)
+        .child(recap_row).children(recap_warning);
+
+    let skip_warning = ((prefs.auto_skip_intro || prefs.play_next_on_credits) && s.settings.skip_hint == Some(true)).then(|| {
         let warning = ui.k.c.warning.fg;
         warning_block(ui, "settings/playback/hint/skip", skip_hint_widget(ui, crate::skip_segments::NO_SEGMENTS_HINT, warning))
     });
@@ -1004,12 +983,7 @@ fn playback_section(s: &State, ui: &Ui) -> El {
                 crate::playback::set_prefs(s, |p| p.auto_skip_intro = on);
                 after_skip_toggle(s);
             }),
-        toggle_row(ui, "settings/playback/auto-skip-recap", "settings/playback/toggle/auto-skip-recap",
-            "Auto-skip recaps", "Jump past the “previously on” recap as soon as it starts.", prefs.auto_skip_recap,
-            |s, on| {
-                crate::playback::set_prefs(s, |p| p.auto_skip_recap = on);
-                after_skip_toggle(s);
-            }),
+        recap_setting,
         toggle_row_with_hint(ui, "settings/playback/play-next-on-credits", "settings/playback/toggle/play-next-on-credits",
             "Play next episode after credits", "Start the next episode when the credits roll, after a short countdown.",
             prefs.play_next_on_credits,
@@ -1271,17 +1245,34 @@ fn updates_section(s: &State, ui: &Ui) -> El {
         detail.push(' ');
         detail.push_str(&s.updates.info());
     }
+    if let Some(note) = &s.updates.restart_note {
+        detail.push(' ');
+        detail.push_str(note);
+    }
     let control = if available && !working {
         let label = if ready { "Restart to update" } else { "Check Now" };
-        Some(action_link(ui, "settings/updates/check", label, ui.accent(), |s: &mut State, tx: &mut Tx| {
-            crate::update::check(s, tx);
+        Some(action_link(ui, "settings/updates/check", label, ui.accent(), move |s: &mut State, tx: &mut Tx| {
+            if ready { crate::update::install(s, tx); } else { crate::update::check(s, tx); }
         }))
     } else if checking {
         Some(text("Working…").key("settings/updates/working").font(ACTION).color(ui.t.text_secondary))
     } else {
         None
     };
-    let rows = vec![
+    let auto_hint = s.updates.auto_note.as_ref().map(|note| {
+        row().key("settings/updates/auto-note-row").w_full().px(CARD_PX).pb(12.0)
+            .child(text(note.clone()).key("settings/updates/auto-note").font(SMALL).color(ui.t.text_secondary).wrap())
+    });
+    let mut rows = Vec::new();
+    if available {
+        rows.push(toggle_row_with_hint(ui, "settings/updates/auto", "settings/updates/auto/toggle",
+            "Update automatically",
+            "Check for updates when Splice opens, download them in the background, and install them the next time Splice starts.",
+            s.updates.automatic,
+            |s: &mut State, on: bool| crate::update::set_automatic(s, on),
+            auto_hint));
+    }
+    rows.extend([
         setting_row(ui, "settings/updates/version", "Current version",
             &about_version(), None),
         setting_row(ui, "settings/updates/check-row", "Check for updates",
@@ -1290,7 +1281,7 @@ fn updates_section(s: &State, ui: &Ui) -> El {
             "Read the release notes for this version.",
             Some(action_link(ui, "settings/updates/whats-new/open", "Open", ui.accent(),
                 |s: &mut State, _: &mut Tx| crate::changelog::open(s)))),
-    ];
+    ]);
     grouped(ui, "Updates", rows, None)
 }
 
@@ -1321,11 +1312,6 @@ fn labs_section(s: &State, ui: &Ui) -> El {
     for lab in available {
         let on = labs::enabled(s, lab);
         let hint = match lab {
-            labs::Lab::SkipRecaps if on && s.settings.skip_hint == Some(true) => {
-                let warning = ui.k.c.warning.fg;
-                Some(warning_block(ui, "labs/hint/skip-recaps",
-                    skip_hint_widget(ui, crate::skip_segments::NO_RECAPS_HINT, warning)))
-            }
             labs::Lab::SubtitleSearch if on => {
                 s.settings.subtitle_hint.filter(|h| h.warns())
                     .map(|h| warning_block(ui, "settings/labs/hint/subtitle-search", subtitle_hint_widget(ui, h)))
@@ -1338,11 +1324,6 @@ fn labs_section(s: &State, ui: &Ui) -> El {
             lab.title(), lab.description(), on,
             move |s: &mut State, on: bool| {
                 labs::set(s, lab, on);
-                if lab == labs::Lab::SkipRecaps {
-                    if on { crate::skip_segments::refresh_server_hint(s); }
-                    else if crate::playback::prefs().skip_active() { crate::skip_segments::refresh_server_hint(s); }
-                    else { s.settings.skip_hint = None; }
-                }
                 if lab == labs::Lab::SubtitleSearch {
                     if on { crate::subtitle_search::refresh_server_hint(s); }
                     else { s.settings.subtitle_hint = None; }

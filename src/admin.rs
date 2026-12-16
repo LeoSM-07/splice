@@ -11,8 +11,8 @@ use crate::settings;
 use crate::switch;
 use crate::view::{Ui, SMALL};
 use crate::{Screen, State};
-use rune::tok::TextStyle;
-use rune::{Align, Color, El, GrowthSpec, HasPopup, Icon, Link, ScrollSpec, Side, Span, Spring, TextEdit, Transition, Tx, col, el, icon, row, text, text_input};
+use rune::{Align, Color, El, GrowthSpec, HasPopup, Icon, Link, ScrollSpec, Side, Span, Spring, TextEdit, Transition, Tx, col, icon, row, text, text_input};
+use rune_kit_core::SegmentedControl;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -1732,28 +1732,26 @@ pub fn action_btn(
     settings::action_link(_ui, key, label, color, press)
 }
 
-pub fn tab_row(ui: &Ui, prefix: &str, tabs: &[&str], active: usize, on_pick: impl Fn(&mut State, usize, &mut Tx) + 'static) -> El {
+/// A Settings/admin tab control: the same kit `SegmentedControl` as the show-detail season
+/// picker, on the same recessed track and raised pill, with WAI-ARIA tab semantics (arrow keys
+/// roving, one tab stop). `key` stays stable across tab switches so focus and the pill survive.
+pub fn segmented_tabs(
+    ui: &Ui, key: impl Into<String>, label: &str, tabs: &[&str], active: usize,
+    on_pick: impl Fn(&mut State, usize, &mut Tx) + 'static,
+) -> El {
+    let selected = (active < tabs.len()).then_some(active);
     let on_pick = std::rc::Rc::new(on_pick);
-    let t = &ui.t;
-    let mut row_el = row().key(format!("{prefix}/tabs")).w_full().gap(2.0).items_center();
-    for (i, label) in tabs.iter().enumerate() {
-        let on = i == active;
-        let key = format!("{prefix}/tab/{i}");
-        let lab = label.to_string();
-        row_el = row_el.child(
-            el().key(key).role("tab").label(lab.clone()).checked(on).focusable(true)
-                .h(28.0).px(12.0).center().radius(14.0)
-                .fill(if on { t.text } else { t.control_off })
-                .hover_fill(if on { t.text.alpha(0.9) } else { t.control_track })
-                .cursor(rune::Cursor::Pointer)
-                .on_press({
-                    let on_pick = on_pick.clone();
-                    move |s: &mut State, tx: &mut Tx| on_pick(s, i, tx)
-                })
-                .child(text(lab).font(TextStyle::new(12.5, 400.0)).color(if on { t.bg } else { t.text_secondary }))
-        );
-    }
-    row_el
+    let control = SegmentedControl::new(tabs, selected)
+        .label(label)
+        .as_tabs()
+        .fit()
+        .on_pick(move |s: &mut State, i: usize, tx: &mut Tx| on_pick(s, i, tx))
+        .build(&crate::view::segmented_pill_kit(ui));
+    crate::view::segmented_track(ui).key(key.into()).child(control)
+}
+
+pub fn tab_row(ui: &Ui, prefix: &str, tabs: &[&str], active: usize, on_pick: impl Fn(&mut State, usize, &mut Tx) + 'static) -> El {
+    segmented_tabs(ui, format!("{prefix}/tabs"), "Sections", tabs, active, on_pick)
 }
 
 pub fn notice(s: &State, ui: &Ui, key: &str, text_value: &str, color: Color) -> El {

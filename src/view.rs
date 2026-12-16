@@ -1215,7 +1215,7 @@ const MORE_SIZE: f32 = 40.0;
 /// The season picker sits in a recessed track of the window's deep background (`Theme::bg`,
 /// what the titlebar band uses): 4 pt of it around the kit's control, with corners that follow
 /// the selected pill's (its radius plus the padding) so the roundings stay concentric.
-const SEASON_TRACK_PAD: f32 = 4.0;
+pub(crate) const SEGMENT_TRACK_PAD: f32 = 4.0;
 const STILL_W: f32 = 240.0;
 const STILL_H: f32 = 135.0;
 const EP_ROW_H: f32 = STILL_H + 12.0;
@@ -1558,20 +1558,35 @@ fn shown_episodes(d: &Detail) -> (Option<&Vec<Episode>>, bool) {
 }
 
 /// The kit's segmented metrics, with the built-in box when the kit doesn't override them.
-fn season_segmented_metrics(k: &Kit) -> SegmentedMetrics {
+pub(crate) fn segmented_metrics(k: &Kit) -> SegmentedMetrics {
     k.metrics.segmented.unwrap_or_else(|| SegmentedMetrics::kit(k))
 }
 
 /// The recessed track's corner radius: the kit pill's own radius (`radius - inset`, the pill
 /// sits inside the control's groove) plus the track padding, so the roundings are concentric.
-fn season_track_radius(k: &Kit) -> f32 {
-    let m = season_segmented_metrics(k);
-    (m.radius - m.inset).max(0.0) + SEASON_TRACK_PAD
+pub(crate) fn segmented_track_radius(k: &Kit) -> f32 {
+    let m = segmented_metrics(k);
+    (m.radius - m.inset).max(0.0) + SEGMENT_TRACK_PAD
+}
+
+/// The recessed track shared by the season picker and Settings tab controls: the window's
+/// deep background, padding around the kit control, and corners concentric with its pill.
+pub(crate) fn segmented_track(ui: &Ui) -> El {
+    let radius = segmented_track_radius(&ui.k);
+    row().max_w_full().padding(SEGMENT_TRACK_PAD).radius(radius).clip_rounded(radius).fill(ui.t.bg)
+}
+
+/// The kit tuned for a segmented control on [`segmented_track`]: its selected pill uses the
+/// recessed track's raised grey instead of the titlebar pill token.
+pub(crate) fn segmented_pill_kit(ui: &Ui) -> Kit {
+    let mut k = ui.k.clone();
+    k.c.bg_base = segmented_pill_fill(ui.dark);
+    k
 }
 
 /// The picker's reserved height: the control plus the track's padding, whatever the kit's
 /// segment height is, so the episodes below never move when seasons arrive or the track is added.
-fn season_track_height(k: &Kit) -> f32 { season_segmented_metrics(k).height + 2.0 * SEASON_TRACK_PAD }
+fn season_track_height(k: &Kit) -> f32 { segmented_metrics(k).height + 2.0 * SEGMENT_TRACK_PAD }
 
 /// The kit's inner scroll viewport key for the season picker (`SegmentedControl` keys its
 /// chevroned viewport `segments` inside `ScrollOverflow`'s `segments-overflow` wrapper, under
@@ -1583,7 +1598,7 @@ const SEASON_SCROLL_KEY: &str = "seasons/list/segments-overflow/segments";
 /// each equal segment's width (the widest label plus its padding), the gap between segments and
 /// the total content width. Mirrors the kit's `resolve_width` + `control` for plain text segments.
 fn season_segment_geometry(k: &Kit, names: &[&str]) -> (f32, f32, f32, f32) {
-    let m = season_segmented_metrics(k);
+    let m = segmented_metrics(k);
     let font = TextStyle { line_height: k.text_size(13.0), ..k.ty.ui };
     let inset = m.inset.min(m.height / 2.0);
     let seg_w = names.iter().map(|l| {
@@ -1606,7 +1621,7 @@ fn season_picker_offset(inset: f32, seg_w: f32, gap: f32, content_w: f32, n: usi
 
 /// The picked season's pill on the recessed #080808 track: one clear but quiet step above the
 /// titlebar pill, opaque so its grey renders as authored.
-fn season_pill_fill(dark: bool) -> Color {
+pub(crate) fn segmented_pill_fill(dark: bool) -> Color {
     if dark { Color::srgb(0x2c2c2c) } else { Color::srgb(0xbfbfbf) }
 }
 
@@ -1627,7 +1642,7 @@ fn seasons(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
     let picker = el().key("detail/seasons").w_full().min_h(track_h).child(match &d.seasons {
         // A bar of the control's own height, centred in the track's reserved row.
         None | Some(Load::Loading) => swap("seasons/wait".into(), row().h(track_h).items_center()
-            .child(bar(ui, 92.0, track_h - 2.0 * SEASON_TRACK_PAD))),
+            .child(bar(ui, 92.0, track_h - 2.0 * SEGMENT_TRACK_PAD))),
         Some(Load::Failed(e)) => swap("seasons/failed".into(), row().h(track_h).gap(10.0).items_center()
             .child(text(e.as_str()).font(SMALL).color(ui.danger()))
             .child(button(ui, "seasons-retry", "Retry", false).h(26.0).on_press(|s: &mut State| crate::retry_detail(s)))),
@@ -1645,12 +1660,11 @@ fn seasons(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
             // The detail panel's picker track is the window minus the panel inset and the
             // section's 32 pt side padding; its inner scroll viewport minus the track padding.
             // The layout callback below corrects this from the real rect on first layout/resize.
-            let viewport_est = (ui.w - 2.0 * (INSET + 32.0 + SEASON_TRACK_PAD)).max(0.0);
+            let viewport_est = (ui.w - 2.0 * (INSET + 32.0 + SEGMENT_TRACK_PAD)).max(0.0);
             // The kit paints the picked segment's raised pill in `bg_base`; point just this
             // control's copy at the season pill grey on the recessed track, leaving the rest of
             // the page's kit on the titlebar pill token.
-            let mut pill_kit = ui.k.clone();
-            pill_kit.c.bg_base = season_pill_fill(ui.dark);
+            let pill_kit = segmented_pill_kit(ui);
             let control = SegmentedControl::new(&names, at).label("Seasons").fit().scrolls(true)
                 .on_pick(move |s: &mut State, i: usize, _: &mut Tx| {
                     if let Some(id) = ids.get(i) {
@@ -1662,7 +1676,6 @@ fn seasons(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
                     }
                 })
                 .build(&pill_kit);
-            let radius = season_track_radius(&ui.k);
             // Align the picked chip on mount and whenever the selection changes (an external pick,
             // or the picker opening after seasons arrive): instant on open, gliding on a pick.
             let align = el().key(format!("seasons/align/{at:?}/{picked_id}"))
@@ -1682,14 +1695,13 @@ fn seasons(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
                     }
                     tx.live_only();
                 });
-            let track = row().key("seasons/track").max_w_full().padding(SEASON_TRACK_PAD)
-                .radius(radius).clip_rounded(radius).fill(t.bg)
+            let track = segmented_track(ui).key("seasons/track")
                 .child(control)
                 .child(align)
                 // A new viewport width (first layout, window resize) re-centres the picked chip
                 // from the real rect; moves alone (the page scrolling) keep the user's offset.
                 .on_layout_tx(move |s: &mut State, r: [f32; 4], tx: &mut Tx| {
-                    let viewport_w = (r[2] - 2.0 * SEASON_TRACK_PAD).max(0.0);
+                    let viewport_w = (r[2] - 2.0 * SEGMENT_TRACK_PAD).max(0.0);
                     let changed = s.detail.as_mut().is_some_and(|d| {
                         let changed = d.season_scroll_w != Some(viewport_w);
                         d.season_scroll_w = Some(viewport_w);

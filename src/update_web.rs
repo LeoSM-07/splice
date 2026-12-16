@@ -14,9 +14,15 @@ pub enum Check {
 #[derive(Default)]
 pub struct Updates {
     pub state: Check,
+    pub automatic: bool,
+    pub auto_note: Option<String>,
+    pub dismissed: bool,
+    pub restart_note: Option<String>,
 }
 
 impl Updates {
+    pub fn load() -> Self { Self::default() }
+
     /// The second line of the palette's "Check for Updates…" row.
     pub fn info(&self) -> String {
         if cfg!(target_os = "ios") { "Not available on iOS".into() } else { "Not available on the web".into() }
@@ -26,3 +32,12 @@ impl Updates {
 pub fn enabled() -> bool { false }
 
 pub fn check(_s: &mut State, _tx: &mut Tx) {}
+#[allow(dead_code)]
+pub fn install(_s: &mut State, _tx: &mut Tx) {}
+pub fn auto_launch(_s: &mut State, _tx: &mut Tx) {}
+#[allow(dead_code)]
+pub fn apply_staged_on_launch() {}
+#[allow(dead_code)]
+pub fn set_automatic(_s: &mut State, _on: bool) {}
+#[allow(dead_code)]
+pub fn tick(_s: &mut State, _tx: &mut Tx) -> bool { false }

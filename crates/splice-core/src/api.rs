@@ -699,7 +699,7 @@ pub fn ticks(v: &Value) -> f64 { v.as_f64().unwrap_or(0.0) / 10_000_000.0 }
 /// A media source's streams, enough to map mpv's selected tracks back to Jellyfin's indices, for
 /// the browser player to build its audio and subtitle menus, and to describe what the server is
 /// converting.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct MediaStream {
     pub index: i64,
     /// "Video", "Audio" or "Subtitle", as Jellyfin spells it.
@@ -736,7 +736,7 @@ pub struct MediaStream {
 
 /// How the server is delivering a stream: direct play (the original file), direct stream (the
 /// container is repackaged around the same video and audio), or a full transcode.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub enum PlayMethod {
     #[default]
     DirectPlay,
@@ -745,7 +745,7 @@ pub enum PlayMethod {
 }
 
 /// What the server told us about a converted stream when it answered `PlaybackInfo`.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct TranscodeInfo {
     /// Jellyfin's `TranscodeReasons`, by name (from the source, the URL or the live session).
     pub reasons: Vec<String>,
@@ -796,7 +796,7 @@ pub struct StreamOpts {
 }
 
 /// What playing an item needs: the URL to hand mpv and the ids reports name.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Playback {
     pub item_id: String,
     pub url: String,
@@ -1117,7 +1117,7 @@ pub enum DeviceProfile {
 
 /// The profile used by [`playback`] for the current build target, matching the existing
 /// desktop/web/iOS editions.
-fn default_device_profile() -> DeviceProfile {
+pub fn default_device_profile() -> DeviceProfile {
     #[cfg(target_os = "ios")]
     { DeviceProfile::AppleMobile }
     #[cfg(target_os = "tvos")]
