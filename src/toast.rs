@@ -199,13 +199,13 @@ fn update_toast(s: &State, t: &Toast, ui: &Ui) -> El {
     }
     let restart = row().key("toast/update-ready/restart").role("button")
         .label(format!("Restart to update to Splice {version}")).help("Restart to update")
-        .focusable(true).h(44.0).min_w(108.0).px(18.0).gap(7.0).items_center().center()
-        .radius(10.0).fill(theme.text).hover_fill(theme.text.alpha(0.85))
+        .focusable(true).h(28.0).px(12.0).center().radius(7.0)
+        .fill(theme.text).hover_fill(theme.text.alpha(0.85))
         .cursor(rune::Cursor::Pointer).press_brightness(1.08)
         .on_press(|s: &mut State, tx: &mut Tx| crate::update::install(s, tx))
-        .child(text("Restart").font(crate::view::BUTTON).color(theme.bg));
+        .child(text("Restart").font(TextStyle::new(13.0, 500.0)).color(theme.bg));
     let dismiss = el().key("toast/update-ready/dismiss").role("button").label("Dismiss update notice")
-        .help("Dismiss").focusable(true).size(36.0, 36.0).center().radius(8.0)
+        .help("Dismiss").focusable(true).size(28.0, 28.0).center().radius(7.0)
         .fill(Color::TRANSPARENT).hover_fill(theme.control_off).cursor(rune::Cursor::Pointer)
         .on_press(|s: &mut State, tx: &mut Tx| {
             s.updates.dismissed = true;
@@ -214,7 +214,7 @@ fn update_toast(s: &State, t: &Toast, ui: &Ui) -> El {
             tx.animated();
         })
         .child(icon(&rune_kit_core::glyphs::CLOSE, 14.0).color(theme.text_secondary).a11y_hidden());
-    let card = row().key("toast/update-ready").min_h(64.0).max_w(540.0).pl(16.0).pr(10.0).py(10.0)
+    let card = row().key("toast/update-ready").max_w(540.0).pl(16.0).pr(10.0).py(8.0)
         .gap(12.0).items_center().radius(16.0).fill(crate::popover::menu_bg(theme))
         .border(1.0, theme.card_border)
         .child(copy).child(restart).child(dismiss);
