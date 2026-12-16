@@ -167,10 +167,11 @@ mod ui {
         let url = sheet_url(s, secs)?;
         let img = s.images.get(&url).filter(|i| i.is_ready())?;
         let tp = active(p)?;
-        let (sheet, c, r) = tp.locate(secs);
+        let (_, c, r) = tp.locate(secs);
         let th = tw * tp.height as f32 / tp.width as f32;
         let sheet_w = tw * tp.cols as f32;
-        let sheet_h = th * tp.rows_in(sheet) as f32;
+        let (iw, ih) = img.pixels().size();
+        let sheet_h = sheet_w * ih.max(1) as f32 / iw.max(1) as f32;
         Some(el().w(tw).h(th).radius(radius).clip_rounded(radius).fill(black(1.0))
             .child(el().absolute(-(c as f32) * tw, -(r as f32) * th).w(sheet_w).h(sheet_h)
                 .pixels_fit(img.pixels(), SurfaceFit::Fill)))
