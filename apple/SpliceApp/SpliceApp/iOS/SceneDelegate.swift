@@ -11,8 +11,6 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         guard let windowScene = scene as? UIWindowScene else { return }
         let window = UIWindow(windowScene: windowScene)
         window.backgroundColor = Theme.bg
-        window.overrideUserInterfaceStyle = .dark
-        window.tintColor = Theme.accent
         self.window = window
         window.rootViewController = SplashViewController()
         window.makeKeyAndVisible()
@@ -54,14 +52,14 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     }
 }
 
-/// Dark launch screen shown while the core boots and the active session loads.
+/// Launch screen shown while the core boots and the active session loads.
 final class SplashViewController: UIViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = Theme.bg
         let wordmark = UILabel()
         wordmark.text = "Splice"
-        Theme.styleLabel(wordmark, font: Theme.font(30, .semibold, textStyle: .title1))
+        Theme.styleLabel(wordmark, font: Theme.font(.largeTitle, .bold))
         wordmark.textAlignment = .center
         wordmark.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(wordmark)

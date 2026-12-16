@@ -1,4 +1,6 @@
 // First-run sign-in: server URL + username/password, plus saved profiles from the core.
+// Also presented as a standard sheet ("Add Account") inside a navigation controller with a
+// system Cancel bar button.
 
 import UIKit
 import SpliceCore
@@ -15,46 +17,33 @@ final class SignInViewController: UIViewController, UITextFieldDelegate {
     private let passwordField = PaddedTextField()
     private let errorLabel = UILabel()
     private let signInButton = UIButton(type: .system)
-    private let spinner = UIActivityIndicatorView(style: .medium)
     private var savedProfiles: [ProfileChoice] = []
     private var isWorking = false
 
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = Theme.bg
+        if showsCancel {
+            navigationItem.largeTitleDisplayMode = .never
+            navigationItem.leftBarButtonItem = UIBarButtonItem(
+                systemItem: .cancel,
+                primaryAction: UIAction { [weak self] _ in self?.dismiss(animated: true) }
+            )
+        }
         buildUI()
         loadSavedProfiles()
         NotificationCenter.default.addObserver(self, selector: #selector(keyboardChanged(_:)), name: UIResponder.keyboardWillChangeFrameNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(keyboardChanged(_:)), name: UIResponder.keyboardWillHideNotification, object: nil)
     }
 
-    override func viewWillAppear(_ animated: Bool) {
-        super.viewWillAppear(animated)
-        navigationController?.setNavigationBarHidden(true, animated: animated)
-    }
-
     private func buildUI() {
-        if showsCancel {
-            let cancel = UIButton(type: .system)
-            cancel.setTitle("Cancel", for: .normal)
-            cancel.setTitleColor(Theme.secondary, for: .normal)
-            cancel.titleLabel?.font = Theme.font(16, .regular)
-            cancel.addTarget(self, action: #selector(cancelTapped), for: .touchUpInside)
-            cancel.accessibilityLabel = "Cancel"
-            cancel.translatesAutoresizingMaskIntoConstraints = false
-            view.addSubview(cancel)
-            NSLayoutConstraint.activate([
-                cancel.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8),
-                cancel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
-            ])
-        }
-
         scrollView.alwaysBounceVertical = true
         scrollView.keyboardDismissMode = .interactive
+        scrollView.contentInsetAdjustmentBehavior = .automatic
         scrollView.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(scrollView)
         NSLayoutConstraint.activate([
-            scrollView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            scrollView.topAnchor.constraint(equalTo: view.topAnchor),
             scrollView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             scrollView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             scrollView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
@@ -66,7 +55,7 @@ final class SignInViewController: UIViewController, UITextFieldDelegate {
         stack.translatesAutoresizingMaskIntoConstraints = false
         scrollView.addSubview(stack)
         NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: scrollView.contentLayoutGuide.topAnchor, constant: 64),
+            stack.topAnchor.constraint(equalTo: scrollView.contentLayoutGuide.topAnchor, constant: 48),
             stack.bottomAnchor.constraint(equalTo: scrollView.contentLayoutGuide.bottomAnchor, constant: -32),
             stack.leadingAnchor.constraint(equalTo: scrollView.frameLayoutGuide.leadingAnchor, constant: 24),
             stack.trailingAnchor.constraint(equalTo: scrollView.frameLayoutGuide.trailingAnchor, constant: -24),
@@ -74,17 +63,17 @@ final class SignInViewController: UIViewController, UITextFieldDelegate {
 
         let wordmark = UILabel()
         wordmark.text = "Splice"
-        Theme.styleLabel(wordmark, font: Theme.font(36, .bold, textStyle: .largeTitle))
+        Theme.styleLabel(wordmark, font: Theme.font(.largeTitle, .bold))
         stack.addArrangedSubview(wordmark)
 
         let tagline = UILabel()
         tagline.text = "Sign in to your Jellyfin server"
-        Theme.styleLabel(tagline, font: Theme.font(15, .regular, textStyle: .subheadline), color: Theme.secondary, lines: 0)
+        Theme.styleLabel(tagline, font: Theme.font(.subheadline), color: Theme.secondary, lines: 0)
         stack.addArrangedSubview(tagline)
-        stack.setCustomSpacing(36, after: tagline)
+        stack.setCustomSpacing(32, after: tagline)
 
         // Saved profiles (from the core's profiles.json).
-        Theme.styleLabel(profilesHeading, font: Theme.font(12, .semibold, textStyle: .caption1), color: Theme.secondary)
+        Theme.styleLabel(profilesHeading, font: Theme.font(.footnote, .semibold), color: Theme.secondary)
         profilesHeading.text = "SAVED PROFILES"
         profilesHeading.accessibilityTraits = .header
         stack.addArrangedSubview(profilesHeading)
@@ -95,10 +84,10 @@ final class SignInViewController: UIViewController, UITextFieldDelegate {
 
         let formHeading = UILabel()
         formHeading.text = "ADD ACCOUNT"
-        Theme.styleLabel(formHeading, font: Theme.font(12, .semibold, textStyle: .caption1), color: Theme.secondary)
+        Theme.styleLabel(formHeading, font: Theme.font(.footnote, .semibold), color: Theme.secondary)
         formHeading.accessibilityTraits = .header
         stack.addArrangedSubview(formHeading)
-        stack.setCustomSpacing(16, after: formHeading)
+        stack.setCustomSpacing(8, after: formHeading)
 
         configure(field: serverField, placeholder: "Server URL", keyboard: .URL, contentType: .URL)
         configure(field: usernameField, placeholder: "Username", keyboard: .default, contentType: .username)
@@ -117,31 +106,22 @@ final class SignInViewController: UIViewController, UITextFieldDelegate {
         passwordField.text = env["SPLICE_E2E_PASS"] ?? env["SPLICE_PREFILL_PASS"] ?? ""
 
         errorLabel.numberOfLines = 0
-        errorLabel.font = Theme.font(14, .regular, textStyle: .footnote)
+        errorLabel.font = Theme.font(.footnote)
+        errorLabel.adjustsFontForContentSizeCategory = true
         errorLabel.textColor = Theme.danger
         errorLabel.isHidden = true
         stack.addArrangedSubview(errorLabel)
-        stack.setCustomSpacing(16, after: passwordField)
+        stack.setCustomSpacing(12, after: passwordField)
 
-        signInButton.setTitle("Sign In", for: .normal)
-        signInButton.setTitleColor(.white, for: .normal)
-        signInButton.titleLabel?.font = Theme.font(16, .medium, textStyle: .headline)
-        signInButton.backgroundColor = Theme.accent
-        signInButton.layer.cornerRadius = 12
-        signInButton.layer.cornerCurve = .continuous
-        signInButton.heightAnchor.constraint(equalToConstant: 50).isActive = true
+        var config = UIButton.Configuration.filled()
+        config.contentInsets = NSDirectionalEdgeInsets(top: 14, leading: 20, bottom: 14, trailing: 20)
+        var title = AttributedString("Sign In")
+        title.font = Theme.font(.body, .medium)
+        config.attributedTitle = title
+        signInButton.configuration = config
         signInButton.addTarget(self, action: #selector(signInTapped), for: .touchUpInside)
         signInButton.accessibilityLabel = "Sign In"
         stack.addArrangedSubview(signInButton)
-
-        spinner.color = .white
-        spinner.hidesWhenStopped = true
-        spinner.translatesAutoresizingMaskIntoConstraints = false
-        signInButton.addSubview(spinner)
-        NSLayoutConstraint.activate([
-            spinner.centerYAnchor.constraint(equalTo: signInButton.centerYAnchor),
-            spinner.trailingAnchor.constraint(equalTo: signInButton.trailingAnchor, constant: -18),
-        ])
 
         let tap = UITapGestureRecognizer(target: self, action: #selector(dismissKeyboard))
         tap.cancelsTouchesInView = false
@@ -149,23 +129,22 @@ final class SignInViewController: UIViewController, UITextFieldDelegate {
     }
 
     private func configure(field: PaddedTextField, placeholder: String, keyboard: UIKeyboardType, contentType: UITextContentType?) {
-        field.attributedPlaceholder = NSAttributedString(string: placeholder, attributes: [.foregroundColor: Theme.tertiary])
+        field.attributedPlaceholder = NSAttributedString(string: placeholder, attributes: [.foregroundColor: UIColor.placeholderText])
         field.textColor = Theme.text
         field.tintColor = Theme.accent
-        field.font = Theme.font(16, .regular, textStyle: .body)
+        field.font = Theme.font(.body)
         field.adjustsFontForContentSizeCategory = true
         field.backgroundColor = Theme.surface
-        field.layer.cornerRadius = 12
+        field.layer.cornerRadius = 10
         field.layer.cornerCurve = .continuous
         field.autocapitalizationType = .none
         field.autocorrectionType = .no
         field.spellCheckingType = .no
         field.keyboardType = keyboard
         field.textContentType = contentType
-        field.keyboardAppearance = .dark
         field.returnKeyType = .done
         field.delegate = self
-        field.heightAnchor.constraint(greaterThanOrEqualToConstant: 50).isActive = true
+        field.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
         field.accessibilityLabel = placeholder
         stack.addArrangedSubview(field)
     }
@@ -201,10 +180,6 @@ final class SignInViewController: UIViewController, UITextFieldDelegate {
         }
     }
 
-    @objc private func cancelTapped() {
-        dismiss(animated: true)
-    }
-
     @objc private func dismissKeyboard() {
         view.endEditing(true)
     }
@@ -233,9 +208,12 @@ final class SignInViewController: UIViewController, UITextFieldDelegate {
     private func setWorking(_ working: Bool, title: String) {
         isWorking = working
         signInButton.isEnabled = !working
-        signInButton.alpha = working ? 0.7 : 1
-        signInButton.setTitle(title, for: .normal)
-        if working { spinner.startAnimating() } else { spinner.stopAnimating() }
+        var config = signInButton.configuration ?? .filled()
+        config.showsActivityIndicator = working
+        var attributed = AttributedString(title)
+        attributed.font = Theme.font(.body, .medium)
+        config.attributedTitle = attributed
+        signInButton.configuration = config
         serverField.isEnabled = !working
         usernameField.isEnabled = !working
         passwordField.isEnabled = !working
@@ -276,7 +254,7 @@ final class SignInViewController: UIViewController, UITextFieldDelegate {
 
 /// Text field with a comfortable left inset.
 final class PaddedTextField: UITextField {
-    private let padding = UIEdgeInsets(top: 0, left: 16, bottom: 0, right: 16)
+    private let padding = UIEdgeInsets(top: 0, left: 14, bottom: 0, right: 14)
 
     override func textRect(forBounds bounds: CGRect) -> CGRect {
         bounds.inset(by: padding)
@@ -304,7 +282,7 @@ final class ProfileRowView: UIControl {
         avatar.text = String(choice.profile.name.prefix(1)).uppercased()
         avatar.textAlignment = .center
         avatar.textColor = Theme.text
-        avatar.font = UIFont.systemFont(ofSize: 18, weight: .semibold)
+        avatar.font = Theme.font(.headline, .semibold)
         avatar.backgroundColor = Theme.raised
         avatar.layer.cornerRadius = 18
         avatar.clipsToBounds = true
@@ -312,12 +290,12 @@ final class ProfileRowView: UIControl {
 
         let name = UILabel()
         name.text = choice.profile.name
-        Theme.styleLabel(name, font: Theme.font(16, .regular, textStyle: .body))
+        Theme.styleLabel(name, font: Theme.font(.body))
         let server = UILabel()
         server.text = "\(choice.server.name) · \(choice.server.url)"
-        Theme.styleLabel(server, font: Theme.font(12, .regular, textStyle: .caption1), color: Theme.secondary)
+        Theme.styleLabel(server, font: Theme.font(.caption1), color: Theme.secondary)
 
-        let chevron = UIImageView(image: UIImage(systemName: "chevron.right", withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold)))
+        let chevron = UIImageView(image: UIImage(systemName: "chevron.right", withConfiguration: UIImage.SymbolConfiguration(textStyle: .footnote)))
         chevron.tintColor = Theme.tertiary
         chevron.translatesAutoresizingMaskIntoConstraints = false
 

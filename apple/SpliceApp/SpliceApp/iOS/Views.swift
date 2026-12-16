@@ -18,8 +18,8 @@ final class MediaCardCell: UICollectionViewCell {
         contentView.clipsToBounds = false
         imageView.layer.cornerRadius = 8
         contentView.addSubview(imageView)
-        Theme.styleLabel(titleLabel, font: Theme.font(13, .regular, textStyle: .subheadline), lines: 2)
-        Theme.styleLabel(subLabel, font: Theme.font(11, .regular, textStyle: .caption1), color: Theme.secondary, lines: 1)
+        Theme.styleLabel(titleLabel, font: Theme.font(.footnote), lines: 2)
+        Theme.styleLabel(subLabel, font: Theme.font(.caption2), color: Theme.secondary, lines: 1)
         contentView.addSubview(titleLabel)
         contentView.addSubview(subLabel)
         contentView.addSubview(progressBar)
@@ -40,8 +40,8 @@ final class MediaCardCell: UICollectionViewCell {
     /// Lays out and configures the card for a fixed width. `cardWidth` comes from the layout.
     func configure(item: Item, server: String, cardWidth: CGFloat, actionHint: String = "Shows details") {
         let posterHeight = ceil(cardWidth * 1.5)
-        let titleLine = ceil(Theme.scaledValue(13, textStyle: .subheadline) * 1.25)
-        let subLine = ceil(Theme.scaledValue(11, textStyle: .caption1) * 1.3)
+        let titleLine = ceil(CardMetrics.titleFont().lineHeight)
+        let subLine = ceil(CardMetrics.subFont().lineHeight)
         imageView.frame = CGRect(x: 0, y: 0, width: cardWidth, height: posterHeight)
         let titleHeight = min(titleLine * 2, 64)
         titleLabel.frame = CGRect(x: 0, y: posterHeight + 8, width: cardWidth, height: titleHeight)
@@ -79,12 +79,12 @@ final class MediaCardCell: UICollectionViewCell {
 /// Section title for shelves and search result groups.
 final class ShelfHeaderView: UICollectionReusableView {
     static let reuseIdentifier = "ShelfHeaderView"
-    static let height: CGFloat = 46
+    static var height: CGFloat { max(44, ceil(Theme.font(.title3, .semibold).lineHeight) + 18) }
     private let label = UILabel()
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        Theme.styleLabel(label, font: Theme.font(20, .semibold, textStyle: .title3), lines: 1)
+        Theme.styleLabel(label, font: Theme.font(.title3, .semibold), lines: 1)
         label.accessibilityTraits = .header
         addSubview(label)
     }
@@ -93,7 +93,7 @@ final class ShelfHeaderView: UICollectionReusableView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        let height = min(bounds.height - 6, ceil(label.font.lineHeight * 1.4) + 10)
+        let height = min(bounds.height - 6, ceil(label.font.lineHeight) + 10)
         label.frame = CGRect(x: 16, y: max(0, bounds.height - height - 4), width: bounds.width - 32, height: height)
     }
 
@@ -118,16 +118,16 @@ final class StatusView: UIView {
 
         label.text = message
         label.textAlignment = .center
-        Theme.styleLabel(label, font: Theme.font(15, .regular, textStyle: .body), color: Theme.secondary, lines: 0)
+        Theme.styleLabel(label, font: Theme.font(.body), color: Theme.secondary, lines: 0)
 
         let stack = UIStackView(arrangedSubviews: [spinner, label])
         stack.axis = .vertical
         stack.alignment = .center
         stack.spacing = 12
         if let retryTitle {
-            button.setTitle(retryTitle, for: .normal)
-            button.setTitleColor(Theme.accent, for: .normal)
-            button.titleLabel?.font = Theme.font(15, .medium, textStyle: .body)
+            var config = UIButton.Configuration.plain()
+            config.title = retryTitle
+            button.configuration = config
             button.addTarget(self, action: #selector(retryTapped), for: .touchUpInside)
             stack.addArrangedSubview(button)
         }
