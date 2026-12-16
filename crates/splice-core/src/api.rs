@@ -488,6 +488,20 @@ pub fn search(s: &Session, term: &str) -> Result<Vec<Item>, String> {
     Ok(items(&v))
 }
 
+/// Movies, series and episodes whose names match `term` (the native Search tab). Same query as
+/// [`search`] plus episodes, which the desktop palette leaves out.
+pub fn search_media(s: &Session, term: &str) -> Result<Vec<Item>, String> {
+    let q: String = term.bytes().map(|b| match b {
+        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+        _ => format!("%{b:02X}"),
+    }).collect();
+    let v = get(s, &format!(
+        "/Items?userId={}&searchTerm={q}&IncludeItemTypes=Movie,Series,Episode&Recursive=true&Limit=40&Fields=PrimaryImageAspectRatio,Status,EndDate,OriginalTitle&EnableImageTypes=Primary,Backdrop,Logo&ImageTypeLimit=1",
+        s.user_id
+    ))?;
+    Ok(items(&v))
+}
+
 pub fn libraries(s: &Session) -> Result<Vec<Library>, String> {
     let v = get(s, &format!("/UserViews?userId={}", s.user_id))?;
     Ok(v["Items"].as_array().cloned().unwrap_or_default().iter().filter_map(|l| {
