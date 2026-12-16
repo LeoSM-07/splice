@@ -853,7 +853,7 @@ fn languages_list(s: &State, ui: &Ui) -> El {
         }
         list = list.child(r);
     }
-    col().key("subsearch/languages-scroll").w_full().max_h(LIST_MAX_H).scroll(ScrollSpec::default()).child(list)
+    col().key("subsearch/languages-scroll").w_full().max_h(LIST_MAX_H).scroll(ScrollSpec::default()).scroll_margin(4.0).child(list)
 }
 
 #[cfg(not(target_os = "ios"))]
@@ -866,7 +866,7 @@ fn results_list(s: &State, ui: &Ui) -> El {
         let key = format!("subsearch/result/{i}");
         list = list.child(result_row(ui, i, item, lit, key));
     }
-    col().key("subsearch/results-scroll").w_full().max_h(LIST_MAX_H).scroll(ScrollSpec::default()).child(list)
+    col().key("subsearch/results-scroll").w_full().max_h(LIST_MAX_H).scroll(ScrollSpec::default()).scroll_margin(4.0).child(list)
 }
 
 #[cfg(not(target_os = "ios"))]

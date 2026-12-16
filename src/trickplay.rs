@@ -39,6 +39,7 @@ mod ui {
     use crate::State;
     use crate::playback::Playing;
     use crate::player_icons as ic;
+    use crate::view::{FocusInset, Ui};
     use rune::tok::TextStyle;
     use rune::{Color, Cursor, GrowthSpec, Icon, ScrollSpec, SurfaceFit, el, icon, row, text};
 
@@ -213,7 +214,8 @@ mod ui {
 
     /// The chapters drawer: a right-hand list like the queue, each row a thumbnail, time and
     /// chapter name; clicking jumps there.
-    pub fn chapters_panel(s: &State, p: &Playing, accent: Color) -> rune::El {
+    pub fn chapters_panel(s: &State, p: &Playing, ui: &Ui) -> rune::El {
+        let accent = ui.accent();
         let chapters = p.meta.as_ref().map(|m| m.chapters.as_slice()).unwrap_or(&[]);
         let current = chapter_index_at(chapters, p.position());
         let rows = rune::col().key("player/chapters-rows").w_full().gap(2.0).px(8.0).py(8.0)
@@ -245,6 +247,7 @@ mod ui {
                 .role("button").label(label).focusable(true).cursor(Cursor::Pointer)
                 .fill(if active { white(0.1) } else { black(0.0) })
                 .hover_fill(white(if active { 0.12 } else { 0.06 })).press_fill(white(0.14))
+                .focus_inset(ui)
                 .child(thumb)
                 .child(meta)
                 .on_press(move |s: &mut State, tx: &mut rune::Tx| {
@@ -254,7 +257,7 @@ mod ui {
             rows = rows.child(r);
         }
         let scroll = rune::col().key(format!("player/chapters-scroll/{}", p.item_id))
-            .w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(rows);
+            .w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).scroll_margin(4.0).child(rows);
         let content = rune::col().w(CHAPTERS_W).h_full().fill(Color::srgb(0x141414))
             .border_sides([0.0, 0.0, 0.0, 1.0], white(0.08))
             .child(row().h(56.0).pl(18.0).pr(8.0).items_center().window_drag()

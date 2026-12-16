@@ -1485,7 +1485,7 @@ fn panel_body(s: &State, ui: &Ui, lib: &Library, lf: &LibraryFilters, panel: Pan
     // A column viewport: Rune measures a vertical scroll range from a column child's own
     // height, not a row's, so the list scrolls by wheel/trackpad while the search field above
     // stays put.
-    let list_scroll = col().key("filter/scroll").w_full().max_h(LIST_MAX_H).scroll(ScrollSpec::default()).child(list);
+    let list_scroll = col().key("filter/scroll").w_full().max_h(LIST_MAX_H).scroll(ScrollSpec::default()).scroll_margin(4.0).child(list);
     body = body.child(list_scroll);
     // Keep only a quiet, right-aligned Clear for a group with a selection (no divider, no hint).
     if panel != Panel::Sort && group_active(&lf.filter, panel) {

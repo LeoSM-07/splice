@@ -166,8 +166,43 @@ fn kit(dark: bool, t: &Theme) -> Kit {
     k
 }
 
+/// The width of the default keyboard focus ring and of the inset rings drawn inside clipped
+/// controls and scroll viewports. The default ring sits just outside the control's box; inside
+/// a scroll/clip container that clips the ring at the edges, the same width and focus colour
+/// are drawn flush inside the control instead, so the full outline stays visible.
+pub(crate) const FOCUS_RING_W: f32 = 3.0;
+
+/// Inset focus rings for controls that live flush against a scroll viewport or clip edge.
+pub(crate) trait FocusInset {
+    /// Draw this control's keyboard-only focus ring flush inside its border box, in the window's
+    /// focus colour (the same width and colour as Rune's default ring), so a scroll viewport or
+    /// rounded card clip cannot cut its sides off.
+    fn focus_inset(self, ui: &Ui) -> Self;
+}
+
+impl FocusInset for El {
+    fn focus_inset(self, ui: &Ui) -> Self {
+        inset_focus_ring(self, ui.focus)
+    }
+}
+
+/// [`FocusInset::focus_inset`] with the focus colour already at hand (for closures that cannot
+/// borrow `Ui` past the frame, such as virtual-row builders).
+pub(crate) fn inset_focus_ring(el: El, focus: Color) -> El {
+    el.focus_ring(FOCUS_RING_W, -FOCUS_RING_W, focus)
+}
+
 /// The theme plus what the view needs from the window.
-pub(crate) struct Ui { pub t: Theme, pub k: Kit, pub dark: bool, pub w: f32, pub h: f32, pub reduced: bool }
+pub(crate) struct Ui {
+    pub t: Theme,
+    pub k: Kit,
+    pub dark: bool,
+    pub w: f32,
+    pub h: f32,
+    pub reduced: bool,
+    /// The window's keyboard focus-ring colour (`Cx::focus_color`).
+    pub focus: Color,
+}
 
 impl Ui {
     pub fn danger(&self) -> Color { if self.dark { Color::srgb(0xff6b6b) } else { Color::srgb(0xd92d20) } }
@@ -211,7 +246,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     NAV_NARROW.store(w < 860.0, Ordering::Relaxed);
     if crate::set_scale(cx.env().scale) { s.scale_changed(); }
     let t = theme(dark);
-    let ui = Ui { k: kit(dark, &t), t, dark, w, h, reduced: cx.is_reduced_motion() };
+    let ui = Ui { k: kit(dark, &t), t, dark, w, h, reduced: cx.is_reduced_motion(), focus: cx.focus_color() };
     let lead = cx.chrome_insets().leading;
     // How much room the titlebar's title has before the centred pages control. Measured from
     // last frame's layout (the control and the title both exist then), so it follows the window
@@ -587,11 +622,11 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
     let mut browse = match s.tab {
         // The rows bare the page's left/right inset themselves (so they can bleed to the panel
         // edges); only the top and bottom inset stays on the page.
-        Tab::Home => crate::images::with_root("scroll/home", || page_scroll(ui, col().key("scroll/home").w_full().h_full().scroll(ScrollSpec::default())
+        Tab::Home => crate::images::with_root("scroll/home", || page_scroll(ui, col().key("scroll/home").w_full().h_full().scroll(ScrollSpec::default()).scroll_margin(4.0)
             .on_scroll_offset(|pos| crate::images::note_scroll_y(pos.offset[1]))
             .child(home(s, ui).w_full().py(PAD)))),
         #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
-        Tab::Downloads => crate::images::with_root("scroll/downloads", || page_scroll(ui, col().key("scroll/downloads").w_full().h_full().scroll(ScrollSpec::default())
+        Tab::Downloads => crate::images::with_root("scroll/downloads", || page_scroll(ui, col().key("scroll/downloads").w_full().h_full().scroll(ScrollSpec::default()).scroll_margin(4.0)
             .on_scroll_offset(|pos| crate::images::note_scroll_y(pos.offset[1]))
             .child(crate::downloads_view::page(s, ui).w_full().padding(PAD)))),
         _ => {
@@ -713,7 +748,7 @@ fn nav_search_popover(s: &State, ui: &Ui) -> El {
             .child(input)
     });
 
-    let body = col().w_full().px(6.0).pt(0.0).pb(6.0).max_h(ui.h * 0.55).scroll(ScrollSpec::default()).child(rows);
+    let body = col().w_full().px(6.0).pt(0.0).pb(6.0).max_h(ui.h * 0.55).scroll(ScrollSpec::default()).scroll_margin(4.0).child(rows);
     // The surface keeps the field focused on a press anywhere inside it, so a result's click
     // reaches its release (`on_press`) instead of blurring the field and unmounting the popover
     // first. The scrim under it still takes presses outside.
@@ -895,7 +930,7 @@ fn palette(s: &State, ui: &Ui) -> El {
         .w(560.0).radius(14.0).fill(t.card).border(1.0, t.card_border)
         .shadow(18.0, 48.0, t.shadow).clip_rounded(14.0)
         .child(head)
-        .child(col().w_full().px(6.0).max_h(ui.h * 0.6).scroll(ScrollSpec::default()).child(rows));
+        .child(col().w_full().px(6.0).max_h(ui.h * 0.6).scroll(ScrollSpec::default()).scroll_margin(4.0).child(rows));
     el().key("palette").role("presentation").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .fill(Color::srgb(0).alpha(if ui.dark { 0.35 } else { 0.12 }))
         .transition(pop_transition(ui))
@@ -965,7 +1000,7 @@ fn page_scroll(ui: &Ui, viewport: El) -> El {
 }
 
 fn library(s: &State, ui: &Ui) -> El {
-    let shell = |key: String, body: El| col().key(key).w_full().h_full().scroll(ScrollSpec::default())
+    let shell = |key: String, body: El| col().key(key).w_full().h_full().scroll(ScrollSpec::default()).scroll_margin(4.0)
         .on_scroll_offset(|pos| crate::images::note_scroll_y(pos.offset[1]))
         .child(body.w_full().padding(PAD));
     let kind = crate::kind(s.tab);
@@ -1139,6 +1174,12 @@ fn poster(s: &State, ui: &Ui, scope: &str, it: &Item, w: f32, page: Option<&str>
         .on_hover(move |s: &mut State| crate::prefetch(s, &hover))
         .on_press(move |s: &mut State, tx: &mut Tx| crate::open_from(s, &card, source.clone(), Some(tx)))
         .on_secondary_press(move |s: &mut State, press: rune::PointerPress, tx: &mut Tx| crate::card_menu::open(s, target.clone(), place, press, tx))
+        // A shelf viewport is exactly as tall as its cards, so the default outside ring is cut
+        // top and bottom (and at the edges while a shelf scrolls). Draw the ring inset on the
+        // poster art instead: a visual child painted last, so the picture never covers it and
+        // the card's text keeps its focus look untouched.
+        .child(el().absolute(0.0, 0.0).size(w, w * 1.5).radius(8.0)
+            .focus_ring(FOCUS_RING_W, -FOCUS_RING_W, ui.focus).inert().a11y_hidden())
 }
 
 /// A picture's progress bar (partly watched) or watched check, in its corner and foot.
@@ -1229,7 +1270,7 @@ fn detail(s: &State, ui: &Ui, d: &Detail) -> El {
         detail.inert()
     };
     detail
-        .child(col().key("detail/scroll").w_full().h_full().scroll(ScrollSpec::default())
+        .child(col().key("detail/scroll").w_full().h_full().scroll(ScrollSpec::default()).scroll_margin(4.0)
             .on_scroll_offset(|pos| crate::images::note_scroll_y(pos.offset[1]))
             .child(body.pb(40.0)))
 }
@@ -1765,7 +1806,7 @@ fn episode(s: &State, ui: &Ui, e: &Episode, info: &Info, season_id: Option<Strin
     let (id, series, name, resume) = (e.id.clone(), series.to_string(), e.title.clone(), if e.played { 0.0 } else { e.resume });
     let target = crate::card_menu::Target::episode(e, info, season_id.clone());
     row().key(format!("episode/{}", e.id)).role("button").label(title.as_str()).focusable(true).w_full().h(EP_ROW_H).gap(16.0)
-        .padding(6.0).radius(10.0).hover_fill(t.hover)
+        .padding(6.0).radius(10.0).hover_fill(t.hover).focus_inset(ui)
         .cursor(rune::Cursor::Pointer)
         .on_press(move |s: &mut State| crate::playback::play(s, id.clone(), series.clone(), name.clone(), resume))
         .on_secondary_press(move |s: &mut State, press: rune::PointerPress, tx: &mut Tx| crate::card_menu::open(s, target.clone(), crate::card_menu::Place::Episode, press, tx))

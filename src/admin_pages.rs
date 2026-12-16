@@ -5,7 +5,7 @@ use crate::admin::{self, AdminPage, CfgTarget, ConfirmTarget, LibTarget, PolicyT
 use crate::icons;
 use crate::popover;
 use crate::settings;
-use crate::view::{Ui, SMALL};
+use crate::view::{FocusInset, Ui, SMALL};
 use crate::State;
 use rune::{El, GrowthSpec, Tx, col, el, icon, row, text, text_input};
 use serde_json::{Value, json};
@@ -208,6 +208,7 @@ fn check_box(ui: &Ui, on: bool) -> El {
 fn check_row(ui: &Ui, key: String, label: &str, checked: bool, press: impl Fn(&mut State, &mut Tx) + 'static) -> El {
     let t = &ui.t;
     row().key(key).role("checkbox").label(label.to_owned()).checked(checked).focusable(true)
+        .focus_inset(ui).focus_ring_radius(8.0)
         .w_full().px(settings::CARD_PX).py(8.0).gap(10.0).items_center().cursor(rune::Cursor::Pointer)
         .hover_fill(t.control_off)
         .on_press(press)

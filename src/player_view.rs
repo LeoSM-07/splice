@@ -6,7 +6,7 @@
 
 use crate::State;
 use crate::player_icons as ic;
-use crate::view::Ui;
+use crate::view::{inset_focus_ring, Ui};
 use crate::playback::{self as pb, Playing, SKIPS, SPEEDS, clock};
 use rune::tok::TextStyle;
 use crate::popover;
@@ -189,8 +189,8 @@ pub fn player(s: &State, p: &Playing, lead: f32, ui: &Ui) -> El {
             true
         })
         .focus_return(player_return_key(s, p));
-    if !p.queue.is_empty() { root = root.child(queue_panel(p, ui.accent())); }
-    if crate::trickplay::has_chapters(s) { root = root.child(crate::trickplay::chapters_panel(s, p, ui.accent())); }
+    if !p.queue.is_empty() { root = root.child(queue_panel(p, ui)); }
+    if crate::trickplay::has_chapters(s) { root = root.child(crate::trickplay::chapters_panel(s, p, ui)); }
     root
 }
 
@@ -660,7 +660,9 @@ fn queue_items(p: &Playing) -> Vec<QueueItem> {
 /// The queue panel's rows, built lazily: a series can hold hundreds of episodes, so only the
 /// window around the viewport is laid out and the rows in it are built. Rows are 84 points plus
 /// the list's 2-point gap; season headers measure themselves.
-fn queue_panel(p: &Playing, accent: Color) -> El {
+fn queue_panel(p: &Playing, ui: &Ui) -> El {
+    let accent = ui.accent();
+    let focus = ui.focus;
     let items = Rc::new(queue_items(p));
     let count = items.len();
     let row_h = 86.0;
@@ -684,14 +686,14 @@ fn queue_panel(p: &Playing, accent: Color) -> El {
                 let Some(p) = s.playing.as_ref() else { return el() };
                 match build_items[i] {
                     QueueItem::Season(season) => queue_season(season),
-                    QueueItem::Ep(j) => p.queue.get(j).map_or_else(el, |e| queue_row(s, p, e, accent)),
+                    QueueItem::Ep(j) => p.queue.get(j).map_or_else(el, |e| queue_row(s, p, e, accent, focus)),
                 }
             });
     // The list is remounted when the item changes so `on_mount` lands it on the new current
     // episode. Only while the panel is open: the first open (and every reopen) asks for the same
     // from `pb::toggle_queue`, which also keeps a closed panel from measuring an unread list.
     let mut scroll = col().key(format!("player/queue-scroll/{}", p.item_id))
-        .w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(list);
+        .w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).scroll_margin(4.0).child(list);
     if p.queue_open && let Some(key) = current {
         scroll = scroll.on_mount(move |_: &mut State, tx: &mut Tx| tx.scroll_key_to(key.clone(), 0.0));
     }
@@ -712,7 +714,7 @@ fn queue_season(season: u64) -> El {
         .child(text(format!("Season {season}")).font(TINY).color(white(0.6)))
 }
 
-fn queue_row(s: &State, p: &Playing, e: &crate::player_api::QueueEp, accent: Color) -> El {
+fn queue_row(s: &State, p: &Playing, e: &crate::player_api::QueueEp, accent: Color, focus: Color) -> El {
     let current = e.id == p.item_id;
     let still = el().w(120.0).h(68.0).radius(6.0).clip_rounded(6.0).fill(white(0.08));
     let mut still = match s.still_url_w(e.still.as_ref(), 120.0).and_then(|u| s.images.get(&u)) {
@@ -745,6 +747,7 @@ fn queue_row(s: &State, p: &Playing, e: &crate::player_api::QueueEp, accent: Col
         .child(col().gap(3.0).grow(1.0).min_w(0.0)
             .child(text(meta).font(TINY).color(white(if current { 0.9 } else { 0.6 })))
             .child(text(e.title.as_str()).font(LABEL).color(white(1.0)).wrap().max_lines(2)));
+    let r = inset_focus_ring(r, focus);
     if current { r } else { r.on_press(move |s: &mut State, tx: &mut Tx| { tx.instant(); pb::jump(s, &id) }) }
 }
 

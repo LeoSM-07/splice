@@ -15,7 +15,7 @@ use crate::popover;
 use crate::profiles::{self, Profile};
 use crate::servers;
 use crate::switch;
-use crate::view::{BODY, SMALL, Ui};
+use crate::view::{FocusInset, BODY, SMALL, Ui};
 use crate::{Screen, State};
 use rune::tok::TextStyle;
 use rune::{Align, Color, El, GrowthSpec, HasPopup, Icon, Link, ScrollSpec, Side, Span, Spring, SurfaceFit, TextEdit, Transition, Tx, col, el, icon, rich, row, text, text_input};
@@ -591,7 +591,7 @@ pub fn page(s: &State, ui: &Ui) -> El {
     let current = effective_section(s);
     let left = col().key("settings/sidebar").w(SIDEBAR).h_full().pl(18.0).pr(12.0).pt(12.0).pb(12.0).gap(14.0)
         .child(search_field(s, ui))
-        .child(col().key("settings/nav").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default())
+        .child(col().key("settings/nav").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).scroll_margin(4.0)
             .child(nav_rows(s, ui, &visible)));
     let content = if visible.is_empty() { no_results(s, ui) } else { content(s, ui, current) };
     // Each pane is its own node. Without this a title or card at the same position would be the
@@ -652,6 +652,7 @@ fn nav_row(ui: &Ui, section: Section, selected: bool) -> El {
     row().key(format!("settings/nav/{}", section.key()))
         .role("button").label(section.label()).checked(selected).focusable(true)
         .h(30.0).px(9.0).gap(9.0).items_center().radius(6.0)
+        .focus_inset(ui)
         .fill(if selected { sidebar_selected(ui) } else { Color::TRANSPARENT })
         .hover_fill(t.control_off).cursor(rune::Cursor::Pointer)
         .on_press(move |s: &mut State, tx: &mut Tx| select(s, section, tx))
@@ -698,7 +699,7 @@ fn content_shell(ui: &Ui, title: &str, subtitle: &str, action: Option<El>, body:
     col().w_full().h_full()
         .child(head)
         .child(el().w_full().h(1.0).fill(divider_color(ui)))
-        .child(col().w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default())
+        .child(col().w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).scroll_margin(4.0)
             .child(col().w_full().items_center().px(28.0)
                 .child(col().w_full().max_w(CONTENT_W).pt(28.0).pb(36.0).child(body.w_full()))))
 }
@@ -1094,7 +1095,7 @@ fn subtitle_hint_widget(ui: &Ui, setup: crate::subtitle_search::ServerSetup) -> 
             let start = hint.rfind(label).unwrap_or(hint.len());
             let span = Span::new(start, start + label.len()).color(ui.accent()).underline(ui.accent());
             rich(hint, vec![span]).font(SMALL).color(warning).wrap()
-                .focus_within_ring(1.5, 2.0, ui.accent())
+                .focus_visible_within_ring(1.5, 2.0, ui.accent())
                 .link(Link::new(start..start + label.len(), url).href(url))
                 .on_link(|_: &mut State, url: &str, tx: &mut Tx| { let _ = tx.open_url(url); })
         }
@@ -1358,7 +1359,7 @@ fn labs_section(s: &State, ui: &Ui) -> El {
 // ── About ───────────────────────────────────────────────────────────────────────────
 
 fn about_page(s: &State, ui: &Ui) -> El {
-    col().w_full().h_full().scroll(ScrollSpec::default())
+    col().w_full().h_full().scroll(ScrollSpec::default()).scroll_margin(4.0)
         .child(about(s, ui).w_full().padding(36.0).pt(56.0).pb(72.0))
 }
 
@@ -1628,6 +1629,7 @@ fn add_account_row(ui: &Ui, server: &profiles::Server) -> El {
     let url = server.url.clone();
     row().key(format!("settings/account/add/{}", server.url)).role("button")
         .label(format!("Add account on {}", server.name)).focusable(true)
+        .focus_inset(ui).focus_ring_radius(8.0)
         .w_full().px(CARD_PX).py(12.0).gap(8.0).items_center().cursor(rune::Cursor::Pointer)
         .hover_fill(t.control_off)
         .on_press(move |s: &mut State, tx: &mut Tx| profiles::add_on(s, &url, Some(tx)))
