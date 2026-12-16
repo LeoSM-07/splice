@@ -1,6 +1,6 @@
 [workspace]
-members = [".", "crates/splice-core"]
-default-members = [".", "crates/splice-core"]
+members = [".", "crates/splice-core", "crates/splice-ffi"]
+default-members = [".", "crates/splice-core", "crates/splice-ffi"]
 exclude = ["third_party/rune", "third_party/rune/*", "third_party/rune/crates/*"]
 resolver = "3"
 

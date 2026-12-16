@@ -1,0 +1,4 @@
+[bindings.swift]
+module_name = "SpliceCore"
+ffi_module_name = "SpliceCoreFFI"
+ffi_module_filename = "SpliceCoreFFI"
