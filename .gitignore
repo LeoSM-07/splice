@@ -9,3 +9,7 @@ macos/*.iconset/
 # Python bytecode from scripts/ helpers
 __pycache__/
 *.pyc
+
+# Generated Apple staticlib slices (rebuild with scripts/build-apple-core.sh)
+apple/SpliceCore/SpliceCoreFFI.xcframework/
+apple/SpliceCore/Build/
