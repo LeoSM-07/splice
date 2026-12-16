@@ -33,6 +33,7 @@ heading (optionally with a date) and a `- ` bullet for each user-facing change.
 
 ### New Labs Features
 
+- Server administration. Manage your Jellyfin server from Splice's settings: overview, users, libraries, playback, devices, plugins, scheduled tasks, networking, API keys, backups, logs and Live TV. On by default for server administrators; turn it off in Labs to hide those pages.
 - Up Next card. When an episode reaches its credits, a small Up Next card shows the next episode with a countdown, Play now and Keep watching.
 - Picture in Picture. Pop the video into a floating window and keep browsing or use other apps while it plays.
 - Watch stats. A page in Settings shows hours watched, top shows and genres, and your longest binge for this week, month or year.

@@ -1306,7 +1306,10 @@ fn unavailable_page(ui: &Ui) -> El {
 
 fn labs_section(s: &State, ui: &Ui) -> El {
     let t = &ui.t;
-    let available: Vec<labs::Lab> = labs::Lab::ALL.into_iter().filter(|lab| lab.available()).collect();
+    let available: Vec<labs::Lab> = labs::Lab::ALL.into_iter()
+        .filter(|lab| lab.available())
+        .filter(|lab| *lab != labs::Lab::ServerAdmin || crate::admin::is_admin(s))
+        .collect();
     if available.is_empty() {
         return col().w_full()
             .child(text("No labs are available on this platform.").font(BODY).color(t.text_secondary));
@@ -1334,6 +1337,9 @@ fn labs_section(s: &State, ui: &Ui) -> El {
                 if lab == labs::Lab::WatchStats {
                     if on { crate::watch_stats::refresh_server_hint(s); }
                     else { s.settings.reporting_hint = None; }
+                }
+                if lab == labs::Lab::ServerAdmin {
+                    crate::admin::on_lab_changed(s);
                 }
             }, hint));
     }

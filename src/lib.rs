@@ -2763,6 +2763,18 @@ fn run_desktop() {
                 scene_session(s);
                 settings::open_at(s, settings::Section::Labs);
             }),
+            ("settings-labs-admin-off", |s| {
+                scene_session(s);
+                crate::labs::set(s, crate::labs::Lab::ServerAdmin, false);
+                crate::admin::on_lab_changed(s);
+                settings::open_at(s, settings::Section::Labs);
+            }),
+            ("settings-admin-lab-off", |s| {
+                scene_session(s);
+                settings::open_at(s, settings::Section::Admin(admin::AdminPage::General));
+                crate::labs::set(s, crate::labs::Lab::ServerAdmin, false);
+                crate::admin::on_lab_changed(s);
+            }),
             ("watch-stats", |s| {
                 scene_session(s);
                 settings::open_at(s, settings::Section::WatchStats);

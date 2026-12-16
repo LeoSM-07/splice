@@ -1,9 +1,10 @@
 //! Labs: experimental features behind per-installation flags.
 //!
 //! Flags are stored in `labs.json` next to `profiles.json` (a file under the support directory on
-//! the desktop/iOS, `localStorage` on the web) and loaded into [`State`] at startup. All labs are
-//! off by default. `SPLICE_LABS=all` or `SPLICE_LABS=smart-downloads` forces labs on
-//! for headless scenes and tests regardless of what was saved.
+//! the desktop/iOS, `localStorage` on the web) and loaded into [`State`] at startup. Labs are off
+//! by default, except Server administration which is on until turned off.
+//! `SPLICE_LABS=all` or `SPLICE_LABS=smart-downloads` forces labs on for headless scenes and tests
+//! regardless of what was saved.
 //!
 //! Most of the original labs have been promoted to ordinary settings (Playback, Subtitles &
 //! Audio). Their old ids are kept in `labs.json` harmlessly, and [`legacy_on`] lets the new
@@ -12,10 +13,10 @@
 const KEY: &str = "labs";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Lab { UpNext, SmartDownloads, SubtitleSearch, WatchStats, PictureInPicture }
+pub enum Lab { UpNext, SmartDownloads, SubtitleSearch, WatchStats, PictureInPicture, ServerAdmin }
 
 impl Lab {
-    pub const ALL: [Lab; 5] = [Lab::UpNext, Lab::SmartDownloads, Lab::SubtitleSearch, Lab::WatchStats, Lab::PictureInPicture];
+    pub const ALL: [Lab; 6] = [Lab::UpNext, Lab::SmartDownloads, Lab::SubtitleSearch, Lab::WatchStats, Lab::PictureInPicture, Lab::ServerAdmin];
 
     /// Stable persisted key.
     pub fn id(self) -> &'static str {
@@ -25,6 +26,7 @@ impl Lab {
             Lab::SubtitleSearch => "subtitle-search",
             Lab::WatchStats => "watch-stats",
             Lab::PictureInPicture => "picture-in-picture",
+            Lab::ServerAdmin => "server-admin",
         }
     }
 
@@ -35,6 +37,7 @@ impl Lab {
             Lab::SubtitleSearch => "Subtitle search",
             Lab::WatchStats => "Watch stats",
             Lab::PictureInPicture => "Picture in Picture",
+            Lab::ServerAdmin => "Server administration",
         }
     }
 
@@ -45,6 +48,7 @@ impl Lab {
             Lab::SubtitleSearch => "Search online subtitle providers from the player and add a subtitle without leaving playback.",
             Lab::WatchStats => "A quiet page of hours watched, top shows and genres, and your longest binge. Records sessions on this device and estimates the rest from Jellyfin's history.",
             Lab::PictureInPicture => "Pop the video into a floating Picture in Picture window and keep browsing or use other apps while it plays.",
+            Lab::ServerAdmin => "Manage your Jellyfin server from Splice's settings.",
         }
     }
 
@@ -52,7 +56,7 @@ impl Lab {
     #[allow(dead_code)]
     pub fn hint(self) -> Option<&'static str> {
         match self {
-            Lab::UpNext | Lab::SmartDownloads | Lab::SubtitleSearch | Lab::WatchStats | Lab::PictureInPicture => None,
+            Lab::UpNext | Lab::SmartDownloads | Lab::SubtitleSearch | Lab::WatchStats | Lab::PictureInPicture | Lab::ServerAdmin => None,
         }
     }
 
@@ -66,8 +70,16 @@ impl Lab {
             Lab::SubtitleSearch => !cfg!(target_os = "ios"),
             Lab::WatchStats => native_desktop || has_web,
             Lab::PictureInPicture => cfg!(any(target_os = "macos", target_arch = "wasm32")),
+            Lab::ServerAdmin => !cfg!(target_os = "ios"),
         }
     }
+
+    /// Labs that are on until the user turns them off.
+    pub fn default_on(self) -> bool {
+        matches!(self, Lab::ServerAdmin)
+    }
+
+    fn off_marker(self) -> String { format!("!{}", self.id()) }
 
     fn from_id(id: &str) -> Option<Lab> {
         Lab::ALL.into_iter().find(|lab| lab.id() == id)
@@ -89,6 +101,10 @@ impl Labs {
             .map(|bytes| decode_raw(&String::from_utf8_lossy(&bytes)))
             .unwrap_or_default();
         let mut on: Vec<Lab> = raw.iter().filter_map(|id| Lab::from_id(id)).collect();
+        for lab in Lab::ALL {
+            let off = lab.off_marker();
+            if lab.default_on() && !raw.iter().any(|x| x == &off) && !on.contains(&lab) { on.push(lab); }
+        }
         for lab in env_forced() {
             if !on.contains(&lab) { on.push(lab); }
         }
@@ -106,8 +122,11 @@ impl Labs {
         if on && !has { self.on.push(lab); }
         if !on && has { self.on.retain(|l| *l != lab); }
         let id = lab.id();
+        let off = lab.off_marker();
         if on && !self.raw.iter().any(|x| x == id) { self.raw.push(id.to_string()); }
+        if on { self.raw.retain(|x| x != &off); }
         if !on { self.raw.retain(|x| x != id); }
+        if !on && lab.default_on() && !self.raw.iter().any(|x| x == &off) { self.raw.push(off); }
         crate::store::write(KEY, &self.encode());
     }
 }
