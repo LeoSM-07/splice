@@ -9,9 +9,12 @@
 // No tokens travel through here: the Rust side puts api_key= into every URL, since a media
 // element cannot send an Authorization header.
 
-// `scripts/web-build.sh` vendors the pinned hls.js light build beside the app: same origin, no
-// runtime CDN dependency, and a strict CSP needs no third-party script-src entry.
-const HLS_URL = new URL('hls.light.min.js', document.baseURI).href;
+// `scripts/web-build.sh` vendors the pinned hls.js light build beside the app in its
+// content-hashed directory: same origin, no runtime CDN dependency, and a strict CSP needs no
+// third-party script-src entry. Resolve it against the asset directory the page advertises
+// (the snippet itself lives under /v/<hash>/snippets/, not beside app.js).
+const ASSET_BASE = new URL(globalThis.__SPLICE_ASSET_BASE__ || './', document.baseURI).href;
+const HLS_URL = new URL('hls.light.min.js', ASSET_BASE).href;
 
 const players = new Map();
 let nextId = 1;
