@@ -729,7 +729,7 @@ fn nav_search(s: &State, ui: &Ui) -> El {
         .w(if collapsed { SEARCH_ICON_W } else { SEARCH_FIELD_W }).h(28.0).radius(7.0)
         .border(1.0, t.card_border).fill(t.control_track).hover_fill(t.control_off).clip_rounded(7.0)
         .frame_motion(if ui.reduced { Anim::INSTANT } else { MOVE.into() })
-        .focus_ring(FOCUS_RING_W, -FOCUS_RING_W, ui.focus)
+        .focus_visible_within_ring(FOCUS_RING_W, -FOCUS_RING_W, ui.focus)
         .items_center();
     if collapsed {
         box_ = box_.role("button").label("Search (⌘F)").help("Search (⌘F)")

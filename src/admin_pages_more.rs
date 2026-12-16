@@ -974,7 +974,7 @@ pub fn backups_page(s: &State, ui: &Ui) -> El {
         let on = *s.admin.backup_opts.get(key).unwrap_or(&false);
         let k = key.to_string();
         create_rows.push(row().key(format!("admin/backups/opt/{key}")).role("checkbox").label(label.to_owned()).checked(on).focusable(true)
-            .focus_inset(ui).focus_ring_radius(8.0)
+            .radius(8.0).focus_inset(ui)
             .w_full().px(settings::CARD_PX).py(8.0).gap(10.0).items_center().cursor(rune::Cursor::Pointer)
             .hover_fill(ui.t.control_off)
             .on_press(move |s: &mut State, tx: &mut Tx| {
