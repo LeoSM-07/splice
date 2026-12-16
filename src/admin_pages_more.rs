@@ -1122,10 +1122,13 @@ fn log_viewer(s: &State, ui: &Ui, page: AdminPage, name: &str) -> El {
     let mut groups = Vec::new();
     match s.admin.log_data.get(name) {
         None => {
-            groups.push(group(ui, "Contents", vec![
-                row().w_full().px(settings::CARD_PX).py(16.0)
-                    .child(text("Loading log…").key("admin/log/loading").font(SMALL).color(ui.t.text_secondary)),
-            ]));
+            let mut lines = col().key("admin/log/loading").w_full().px(settings::CARD_PX).py(14.0).gap(9.0);
+            for i in 0..7usize {
+                let w = [0.86, 0.64, 0.92, 0.48, 0.78, 0.58, 0.7][i];
+                lines = lines.child(el().key(format!("admin/log/loading/line/{i}")).w_full().h(10.0)
+                    .child(el().w_frac(w).h(10.0).radius(5.0).fill(ui.t.control_track)));
+            }
+            groups.push(group(ui, "Contents", vec![row().w_full().child(lines)]));
         }
         Some(view) if view.error.is_some() => {
             groups.push(group(ui, "Contents", vec![

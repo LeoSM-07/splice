@@ -952,12 +952,30 @@ pub(crate) fn status(ui: &Ui, msg: &str, error: bool, retry: fn(&mut State)) -> 
     c
 }
 
+/// A full Home page of muted placeholders, at the rows' own sizes: nothing says "Loading" and
+/// the cached rows that replace it land in the same shape.
+fn home_skeleton(ui: &Ui) -> El {
+    let t = &ui.t;
+    let mut c = col().key("home/skeleton").gap(32.0).transition(Transition::none());
+    for i in 0..3 {
+        let strip = (0..6).fold(row().gap(16.0), |r, k| r.child(
+            col().key(format!("home/skeleton/{i}/{k}")).w(POSTER_W).gap(6.0)
+                .child(el().size(POSTER_W, POSTER_W * 1.5).radius(8.0).fill(t.control_track))
+                .child(row().h(20.0).items_center().child(bar(ui, POSTER_W * 0.82, 11.0)))
+                .child(row().h(18.0).items_center().child(bar(ui, POSTER_W * 0.5, 9.0)))));
+        c = c.child(col().key(format!("home/skeleton/row/{i}")).w_full().gap(12.0)
+            .child(row().h(25.0).px(PAD).items_center().child(bar(ui, 124.0, 15.0)))
+            .child(el().key(format!("home/skeleton/strip/{i}")).w_full().scroll_x().child(strip.px(PAD))));
+    }
+    c.instant_entrances()
+}
+
 fn home(s: &State, ui: &Ui) -> El {
     // The loading/empty note and the rows are separate keyed nodes: an unkeyed note in the same
     // slot as the rows would lend its centred rect to the first row, which would then slide in
     // from the middle of the page.
     let rows = match &s.home {
-        None | Some(Load::Loading) => return status(ui, "Loading…", false, crate::retry).key("home/status").transition(Transition::none()),
+        None | Some(Load::Loading) => return home_skeleton(ui),
         Some(Load::Failed(e)) => return failed(s, ui, e, crate::retry).key("home/status").transition(Transition::none()),
         Some(Load::Ready(rows)) => rows,
     };
@@ -999,14 +1017,46 @@ fn page_scroll(ui: &Ui, viewport: El) -> El {
     viewport.scroll_bar_styled(bar)
 }
 
+/// Muted poster cards filling the same auto-fill grid as the real library, so a grid that has
+/// no cached page yet never shows a "Loading" screen or moves its header and columns when the
+/// first page lands.
+fn poster_grid_skeleton(ui: &Ui, key: &str, rows: usize) -> El {
+    let t = &ui.t;
+    let avail = ui.w - 2.0 * (PAD + INSET);
+    let cols = ((avail + GAP) / (POSTER_W + GAP)).floor().max(2.0);
+    let card_w = ((avail - (cols - 1.0) * GAP) / cols).floor();
+    let mut cards = row().key(format!("grid/skeleton-cards/{key}")).w_full().gap(GAP).flex_wrap();
+    let count = (cols as usize * rows).max(6);
+    for i in 0..count {
+        cards = cards.child(col().key(format!("grid/skeleton/{key}/{i}")).w(card_w).gap(6.0)
+            .child(el().size(card_w, card_w * 1.5).radius(8.0).fill(t.control_track))
+            .child(row().h(20.0).items_center().child(bar(ui, card_w * 0.84, 11.0)))
+            .child(row().h(18.0).items_center().child(bar(ui, card_w * 0.5, 9.0))));
+    }
+    col().key(format!("grid/loading/{key}")).w_full().gap(20.0)
+        .transition(Transition::none()).instant_entrances().child(cards)
+}
+
+fn library_page_skeleton(ui: &Ui) -> El {
+    let t = &ui.t;
+    col().key("library/skeleton").w_full().gap(20.0).transition(Transition::none()).instant_entrances()
+        .child(col().key("library/skeleton/header").w_full().gap(15.0)
+            .child(col().gap(3.0)
+                .child(row().h(25.0).items_center().child(bar(ui, 172.0, 18.0)))
+                .child(row().h(18.0).items_center().child(bar(ui, 84.0, 10.0))))
+            .child(row().gap(8.0).items_center()
+                .children((0..4).map(|i| el().key(format!("library/skeleton/filter/{i}")).h(30.0)
+                    .w(if i == 0 { 126.0 } else { 82.0 }).radius(8.0).fill(t.control_track)))))
+        .child(poster_grid_skeleton(ui, "library", 2))
+}
+
 fn library(s: &State, ui: &Ui) -> El {
     let shell = |key: String, body: El| col().key(key).w_full().h_full().scroll(ScrollSpec::default()).scroll_margin(4.0)
         .on_scroll_offset(|pos| crate::images::note_scroll_y(pos.offset[1]))
         .child(body.w_full().padding(PAD));
     let kind = crate::kind(s.tab);
     match &s.libs {
-        None | Some(Load::Loading) => return shell(format!("scroll/{kind}"),
-            status(ui, "Loading…", false, crate::retry).key("library/status").transition(Transition::none())),
+        None | Some(Load::Loading) => return shell(format!("scroll/{kind}"), library_page_skeleton(ui)),
         Some(Load::Failed(e)) => return shell(format!("scroll/{kind}"),
             failed(s, ui, e, crate::retry).key("library/status").transition(Transition::none())),
         Some(Load::Ready(_)) => {}
@@ -1053,8 +1103,7 @@ fn library(s: &State, ui: &Ui) -> El {
     // Each state below the header is its own keyed node, so a status never lends its layout to
     // the grid that replaces it.
     let body = match s.grids.get(&current.id) {
-        None | Some(Load::Loading) => status(ui, "Loading…", false, crate::retry)
-            .key(format!("grid/loading/{}", current.id)).transition(Transition::none()),
+        None | Some(Load::Loading) => poster_grid_skeleton(ui, &current.id, 2),
         Some(Load::Failed(e)) => failed(s, ui, e, crate::retry).key(format!("grid/failed/{}", current.id)),
         Some(Load::Ready(g)) => grid(s, ui, &current, g),
     };
