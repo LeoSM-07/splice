@@ -384,7 +384,7 @@ fn start(
     let skip = seed.map(seg::Skip::seeded).unwrap_or_default();
     let choices = prefs().remember_choices();
     let prefs = crate::series_prefs::Session::new(choices, &session, &item_id, &title);
-    let watch = crate::watch_stats::Recorder::begin(s, &session, &item_id);
+    let watch = crate::watch_stats::Recorder::begin(crate::watch_stats::enabled(s), &session, &item_id);
     s.playing = Some(Playing {
         instance, item_id: item_id.clone(), title, subtitle, resume, surface, player: None, pb: None,
         snap: Snapshot { paused: false, speed: 1.0, volume: gp.volume, muted: gp.muted, ..Default::default() },
@@ -1049,7 +1049,7 @@ pub fn stop(s: &mut State, tx: Option<&mut Tx>) {
     crate::local_trickplay::cancel();
     crate::now_playing::closed(s);
     let watch = std::mem::take(&mut p.watch);
-    watch.finish(s, p.meta.as_ref(), &p.title, &p.subtitle);
+    watch.finish(p.meta.as_ref(), &p.title, &p.subtitle);
     for u in p.sheets.drain(..) { s.forget_image(&u); }
     if p.full_screen && let Some(tx) = tx { tx.set_full_screen(false); }
     let (session, player) = (s.session.clone(), p.player.take());
