@@ -16,7 +16,7 @@ pub const INSTALL_URL: &str = "https://github.com/intro-skipper/intro-skipper/wi
 /// The clickable part at the end of the segment hints.
 pub const INSTALL_LABEL: &str = "Install guide";
 
-pub const REPORTING_HINT: &str = "Stats are estimated because Playback Reporting isn't installed on your Jellyfin server. Install it from Dashboard › Plugins › Catalog. Plugin page";
+pub const REPORTING_HINT: &str = "Playback Reporting wasn't detected on your Jellyfin server. Install it from Dashboard › Plugins › Catalog. Plugin page";
 pub const PLUGIN_PAGE_LABEL: &str = "Plugin page";
 pub const PLUGIN_PAGE_URL: &str = "https://jellyfin.org/docs/general/server/plugins/index.html#playback-reporting";
 

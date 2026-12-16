@@ -2119,7 +2119,7 @@ pub fn palette_results(s: &State) -> Vec<Row> {
         };
         commands.push((label, Pick::PictureInPicture));
     }
-    if crate::labs::enabled(s, crate::labs::Lab::WatchStats) {
+    if crate::watch_stats::enabled(s) {
         commands.push(("Watch stats", Pick::WatchStats));
     }
     // Dev builds have no updater at all, so they do not even offer the row.
@@ -2765,14 +2765,22 @@ fn run_desktop() {
             }),
             ("watch-stats", |s| {
                 scene_session(s);
+                crate::watch_stats::set_pref(s, true);
                 settings::open_at(s, settings::Section::WatchStats);
                 crate::watch_stats::seed_demo(s);
+            }),
+            ("settings-profile-watch-stats", |s| {
+                scene_session(s);
+                crate::watch_stats::set_pref(s, true);
+                settings::open_at(s, settings::Section::Profile);
+                s.settings.reporting_hint = Some(true);
             }),
             // Watch stats opened for real with async loads (run with --realtime): the cold
             // skeleton or the cached page shows first, then the server answer lands behind it.
             ("watch-stats-live", |s| {
                 scene_session(s);
                 s.sync = false;
+                crate::watch_stats::set_pref(s, true);
                 crate::watch_stats::seed_demo_records(s);
                 settings::open_at(s, settings::Section::WatchStats);
             }),

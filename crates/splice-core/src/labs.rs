@@ -12,38 +12,32 @@
 const KEY: &str = "labs";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Lab { UpNext, SmartDownloads, SubtitleSearch, WatchStats, PictureInPicture }
+pub enum Lab { SmartDownloads, SubtitleSearch, PictureInPicture }
 
 impl Lab {
-    pub const ALL: [Lab; 5] = [Lab::UpNext, Lab::SmartDownloads, Lab::SubtitleSearch, Lab::WatchStats, Lab::PictureInPicture];
+    pub const ALL: [Lab; 3] = [Lab::SmartDownloads, Lab::SubtitleSearch, Lab::PictureInPicture];
 
     /// Stable persisted key.
     pub fn id(self) -> &'static str {
         match self {
-            Lab::UpNext => "up-next",
             Lab::SmartDownloads => "smart-downloads",
             Lab::SubtitleSearch => "subtitle-search",
-            Lab::WatchStats => "watch-stats",
             Lab::PictureInPicture => "picture-in-picture",
         }
     }
 
     pub fn title(self) -> &'static str {
         match self {
-            Lab::UpNext => "Up Next card",
             Lab::SmartDownloads => "Smart downloads",
             Lab::SubtitleSearch => "Subtitle search",
-            Lab::WatchStats => "Watch stats",
             Lab::PictureInPicture => "Picture in Picture",
         }
     }
 
     pub fn description(self) -> &'static str {
         match self {
-            Lab::UpNext => "When an episode reaches its credits, show a small Up next card for the next episode.",
             Lab::SmartDownloads => "Keep the next few episodes of shows you're watching downloaded and remove watched ones. Includes a travel mode that fills a size you choose.",
             Lab::SubtitleSearch => "Search online subtitle providers from the player and add a subtitle without leaving playback.",
-            Lab::WatchStats => "A quiet page of hours watched, top shows and genres, and your longest binge. Records sessions on this device and estimates the rest from Jellyfin's history.",
             Lab::PictureInPicture => "Pop the video into a floating Picture in Picture window and keep browsing or use other apps while it plays.",
         }
     }
@@ -52,19 +46,16 @@ impl Lab {
     #[allow(dead_code)]
     pub fn hint(self) -> Option<&'static str> {
         match self {
-            Lab::UpNext | Lab::SmartDownloads | Lab::SubtitleSearch | Lab::WatchStats | Lab::PictureInPicture => None,
+            Lab::SmartDownloads | Lab::SubtitleSearch | Lab::PictureInPicture => None,
         }
     }
 
     /// False where a lab can't work (platform); hidden in UI.
     pub fn available(self) -> bool {
         let native_desktop = !cfg!(any(target_arch = "wasm32", target_os = "ios"));
-        let has_web = cfg!(target_arch = "wasm32");
         match self {
-            Lab::UpNext => native_desktop || has_web,
             Lab::SmartDownloads => native_desktop,
             Lab::SubtitleSearch => !cfg!(target_os = "ios"),
-            Lab::WatchStats => native_desktop || has_web,
             Lab::PictureInPicture => cfg!(any(target_os = "macos", target_arch = "wasm32")),
         }
     }

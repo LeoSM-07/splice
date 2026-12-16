@@ -129,15 +129,15 @@ impl Section {
     /// of Labs into it.
     fn keywords(self) -> &'static str {
         match self {
-            Section::Profile => "profile account avatar name user sign out current",
+            Section::Profile => "profile account avatar name user sign out current watch stats statistics history hours playback reporting",
             Section::Accounts => "servers profiles users jellyfin connection address url rename remove add switch sign out account",
             Section::WatchStats => "watch stats statistics history hours episodes movies shows genres binge playback reporting",
-            Section::Playback => "player video quality streaming bitrate skip back forward segments intros recap preview recaps previews credits auto-skip next episode trickplay scrub thumbnails chapters chapter marks sleep timer",
+            Section::Playback => "player video quality streaming bitrate skip back forward segments intros recap preview recaps previews credits auto-skip next episode up next card trickplay scrub thumbnails chapters chapter marks sleep timer",
             Section::SubtitlesAudio => "subtitles captions audio size position dialogue boost night mode audio modes per-show choices remember choices series show forget",
             Section::Downloads => "offline storage files folder finder location downloads",
             Section::Storage => "storage cache clear image api cached data",
             Section::Updates => "version build commit updates automatic auto background check release what's new",
-            Section::Labs => "experimental labs features flags smart downloads travel subtitle search watch stats",
+            Section::Labs => "experimental labs features flags smart downloads travel subtitle search picture in picture pip",
             Section::About => "version build commit credits licence license updates what's new trademark",
             Section::Admin(p) => p.keywords(),
         }
@@ -164,7 +164,7 @@ fn labs_shown() -> bool {
 /// sidebar; their content is still gated in code where it exists.
 fn all(s: &State) -> Vec<Section> {
     let mut out = vec![Section::Profile, Section::Accounts];
-    if labs::enabled(s, labs::Lab::WatchStats) { out.push(Section::WatchStats); }
+    if crate::watch_stats::enabled(s) { out.push(Section::WatchStats); }
     out.extend([Section::Playback, Section::SubtitlesAudio]);
     if crate::DOWNLOADS { out.push(Section::Downloads); }
     out.push(Section::Storage);
@@ -205,7 +205,7 @@ pub fn query_changed(s: &mut State) -> bool {
     s.settings.notices = false;
     s.settings.cache_cleared = false;
     if next == Section::Accounts { servers::refresh_reach(s); profiles::want_all_avatars(s); }
-    if next == Section::Profile { profiles::want_avatars(s); }
+    if next == Section::Profile { profiles::want_avatars(s); refresh_profile_hints(s); }
     if next == Section::Playback { refresh_playback_hints(s); }
     if next == Section::Labs { refresh_labs_hint(s); }
     if next == Section::SubtitlesAudio { refresh_saved_names(s); }
@@ -398,8 +398,8 @@ pub fn open_on(s: &mut State, section: Section, tx: Option<&mut Tx>) {
 /// Opens Settings on `section` (the palette's "Settings…", server menus, and scene entries).
 pub fn open_at(s: &mut State, section: Section) {
     let mut section = section;
-    // Watch stats is a Labs page: without the lab it doesn't exist, so fall back quietly.
-    if section == Section::WatchStats && !labs::enabled(s, labs::Lab::WatchStats) { section = Section::Profile; }
+    // Without Watch stats turned on the page doesn't exist, so fall back quietly.
+    if section == Section::WatchStats && !crate::watch_stats::enabled(s) { section = Section::Profile; }
     if let Section::Admin(page) = section {
         crate::admin::on_settings_open(s);
         if !crate::admin::allowed(s, page) { section = Section::Profile; }
@@ -419,6 +419,7 @@ pub fn open_at(s: &mut State, section: Section) {
     s.screen = Screen::Settings;
     match section {
         Section::Accounts => servers::refresh_reach(s),
+        Section::Profile => refresh_profile_hints(s),
         Section::WatchStats => crate::watch_stats::on_open(s),
         Section::Playback => refresh_playback_hints(s),
         Section::Labs => refresh_labs_hint(s),
@@ -466,17 +467,18 @@ fn refresh_playback_hints(s: &mut State) {
     }
 }
 
-/// Asks the server about the Labs features that depend on it: the Watch stats reporting check
-/// and the Subtitle search provider/permission check.
-fn refresh_labs_hint(s: &mut State) {
-    #[cfg(not(target_os = "ios"))]
-    {
-        if labs::enabled(s, labs::Lab::WatchStats) {
-            crate::watch_stats::refresh_server_hint(s);
-        } else {
-            s.settings.reporting_hint = None;
-        }
+/// Asks the server about the Profile page's Watch stats prerequisite when it's on.
+fn refresh_profile_hints(s: &mut State) {
+    if crate::watch_stats::enabled(s) {
+        crate::watch_stats::refresh_server_hint(s);
+    } else {
+        s.settings.reporting_hint = None;
     }
+}
+
+/// Asks the server about the Labs features that depend on it: the Subtitle search
+/// provider/permission check.
+fn refresh_labs_hint(s: &mut State) {
     if labs::enabled(s, labs::Lab::SubtitleSearch) {
         crate::subtitle_search::refresh_server_hint(s);
     } else {
@@ -517,7 +519,7 @@ fn refresh_saved_names(s: &mut State) {
 
 fn select(s: &mut State, section: Section, tx: &mut Tx) {
     if s.settings.section == section { return; }
-    if section == Section::WatchStats && !labs::enabled(s, labs::Lab::WatchStats) { return; }
+    if section == Section::WatchStats && !crate::watch_stats::enabled(s) { return; }
     if let Section::Admin(page) = section {
         crate::admin::on_settings_open(s);
         if !crate::admin::allowed(s, page) { return; }
@@ -529,7 +531,7 @@ fn select(s: &mut State, section: Section, tx: &mut Tx) {
     s.settings.confirm_forget_all = false;
     crate::admin::on_close(s);
     if section == Section::Accounts { servers::refresh_reach(s); profiles::want_all_avatars(s); }
-    if section == Section::Profile { profiles::want_avatars(s); }
+    if section == Section::Profile { profiles::want_avatars(s); refresh_profile_hints(s); }
     if section == Section::WatchStats { crate::watch_stats::on_open(s); }
     if section == Section::Playback { refresh_playback_hints(s); }
     if section == Section::Labs { refresh_labs_hint(s); }
@@ -632,8 +634,7 @@ fn content(s: &State, ui: &Ui, section: Section) -> El {
     let body = match section {
         Section::Profile => profile_section(s, ui),
         Section::Accounts => accounts_section(s, ui),
-        Section::WatchStats if labs::enabled(s, labs::Lab::WatchStats) => crate::watch_stats::page(s, ui),
-        Section::WatchStats => text("Turn on Watch stats in Labs to see this page.").font(BODY).color(ui.t.text_secondary).wrap(),
+        Section::WatchStats => crate::watch_stats::page(s, ui),
         Section::Playback => playback_section(s, ui),
         Section::SubtitlesAudio => subtitles_section(s, ui),
         Section::Downloads => downloads_content(s, ui),
@@ -914,8 +915,21 @@ fn profile_section(s: &State, ui: &Ui) -> El {
             &format!("Sign out {name} on {server_name}. You'll need to sign in again to use it."),
             Some(sign_out)),
     ], None);
+    let watch_on = crate::watch_stats::pref_on();
+    let watch_warning = (watch_on && s.settings.reporting_hint == Some(true)).then(|| {
+        warning_block(ui, "settings/profile/hint/watch-stats", crate::watch_stats::hint_widget(ui))
+    });
+    let watch_stats = toggle_row_with_hint(ui, "settings/profile/watch-stats", "settings/profile/toggle/watch-stats",
+        "Watch stats", "See hours watched, top shows and genres, and your longest binge.",
+        watch_on,
+        |s: &mut State, on: bool| {
+            crate::watch_stats::set_pref(s, on);
+            if on { crate::watch_stats::refresh_server_hint(s); }
+            else { s.settings.reporting_hint = None; }
+        }, watch_warning);
     col().w_full().gap(20.0)
         .child(grouped(ui, "Profile", vec![identity], None))
+        .child(grouped(ui, "Watch stats", vec![watch_stats], None))
         .child(session_group)
 }
 
@@ -994,6 +1008,10 @@ fn playback_section(s: &State, ui: &Ui) -> El {
                 crate::playback::set_prefs(s, |p| p.play_next_on_credits = on);
                 after_skip_toggle(s);
             }, skip_warning),
+        toggle_row(ui, "settings/playback/up-next-card", "settings/playback/toggle/up-next-card",
+            "Up Next card", "When an episode reaches its credits, show a card for the next episode.",
+            prefs.show_up_next_card(),
+            |s, on| crate::playback::set_prefs(s, |p| p.up_next_card = Some(on))),
     ];
     let skip_group = grouped(ui, "Skip segments", skip_rows, None);
 
@@ -1319,8 +1337,6 @@ fn labs_section(s: &State, ui: &Ui) -> El {
                 s.settings.subtitle_hint.filter(|h| h.warns())
                     .map(|h| warning_block(ui, "settings/labs/hint/subtitle-search", subtitle_hint_widget(ui, h)))
             }
-            labs::Lab::WatchStats if on && s.settings.reporting_hint == Some(true) => Some(warning_block(
-                ui, "labs/hint/watch-stats", crate::watch_stats::labs_hint_widget(ui))),
             _ => None,
         };
         rows.push(toggle_row_with_hint(ui, format!("labs/{}", lab.id()), format!("labs/toggle/{}", lab.id()),
@@ -1330,10 +1346,6 @@ fn labs_section(s: &State, ui: &Ui) -> El {
                 if lab == labs::Lab::SubtitleSearch {
                     if on { crate::subtitle_search::refresh_server_hint(s); }
                     else { s.settings.subtitle_hint = None; }
-                }
-                if lab == labs::Lab::WatchStats {
-                    if on { crate::watch_stats::refresh_server_hint(s); }
-                    else { s.settings.reporting_hint = None; }
                 }
             }, hint));
     }
