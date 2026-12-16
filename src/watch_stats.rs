@@ -2,7 +2,6 @@
 
 pub use splice_core::watch_stats::*;
 use crate::api::Session;
-use crate::labs::{self, Lab};
 use crate::view::{SMALL, Ui};
 use crate::State;
 use rune::tok::TextStyle;
@@ -16,9 +15,19 @@ const BIG: TextStyle = TextStyle::new(24.0, 400.0).tracking(-0.02);
 const TINY: TextStyle = TextStyle::new(10.5, 400.0);
 fn accent() -> Color { Color::srgb(0x4392f7) }
 
-// ── Lab gate ─────────────────────────────────────────────────────────────────────────
+// ── Preference gate ─────────────────────────────────────────────────────────────────
 
-pub fn enabled(s: &State) -> bool { labs::enabled(s, Lab::WatchStats) }
+#[cfg(not(target_os = "ios"))]
+pub fn pref_on() -> bool { crate::playback::prefs().watch_stats_enabled() }
+#[cfg(target_os = "ios")]
+pub fn pref_on() -> bool { false }
+
+pub fn enabled(_s: &State) -> bool { pref_on() }
+
+#[cfg(not(target_os = "ios"))]
+pub fn set_pref(s: &mut State, on: bool) { crate::playback::set_prefs(s, |p| p.watch_stats = Some(on)); }
+#[cfg(target_os = "ios")]
+pub fn set_pref(_s: &mut State, _on: bool) {}
 
 fn clear_history(s: &mut State) {
     if !enabled(s) { return; }
@@ -45,9 +54,29 @@ fn reporting_hint_widget(ui: &Ui, color: Color) -> El {
         .on_link(|_: &mut State, url: &str, tx: &mut Tx| { let _ = tx.open_url(url); })
 }
 
-/// Hint used inside the Labs warning row (same warning tone as the skip/trickplay hints).
-pub fn labs_hint_widget(ui: &Ui) -> El {
+/// Yellow warning shown under the Watch stats toggle when the server lacks the plugin.
+pub fn hint_widget(ui: &Ui) -> El {
     reporting_hint_widget(ui, ui.k.c.warning.fg)
+}
+
+/// The plugin-missing page state: no placeholders, numbers or recorded sessions, just the
+/// missing-plugin note and the official plugin page link.
+pub fn missing_state(ui: &Ui) -> El {
+    let t = &ui.t;
+    card(ui, vec![
+        col().key("stats/plugin-missing").w_full().px(18.0).py(32.0).gap(6.0).items_center()
+            .child(text(PLUGIN_MISSING_TITLE).key("stats/plugin-missing-title").font(ROW).color(t.text))
+            .child(plugin_link_widget(ui, PLUGIN_MISSING_DETAIL, t.text_secondary)),
+    ]).key("stats/plugin-missing-card").transition(Transition::none())
+}
+
+fn plugin_link_widget(ui: &Ui, copy: &'static str, color: Color) -> El {
+    let start = copy.rfind(PLUGIN_PAGE_LABEL).unwrap_or(copy.len());
+    let span = Span::new(start, start + PLUGIN_PAGE_LABEL.len()).color(ui.accent()).underline(ui.accent());
+    rich(copy, vec![span]).font(SMALL).color(color).wrap().center()
+        .focus_visible_within_ring(1.5, 2.0, ui.accent())
+        .link(Link::new(start..start + PLUGIN_PAGE_LABEL.len(), PLUGIN_PAGE_URL).href(PLUGIN_PAGE_URL))
+        .on_link(|_: &mut State, url: &str, tx: &mut Tx| { let _ = tx.open_url(url); })
 }
 
 /// Asks the server whether Playback Reporting is missing and caches the answer per account.
@@ -61,8 +90,8 @@ pub fn refresh_server_hint(s: &mut crate::State) {
 }
 
 /// A background revalidation changed the Playback Reporting answer. If Watch stats is open,
-/// reload its data on the new source: installing the plugin switches from estimated history to
-/// the plugin's exact events (and removes the warning); losing it switches back.
+/// reload its data on the new source: installing the plugin loads its exact events and hides
+/// the missing-plugin state; losing it switches to the missing-plugin state.
 pub fn on_reporting_changed(s: &mut crate::State, old: Option<bool>, new: Option<bool>) {
     if old == new || !enabled(s) { return; }
     if s.screen != crate::Screen::Settings || s.settings.section != crate::settings::Section::WatchStats { return; }
@@ -437,7 +466,7 @@ fn skeleton_note(ui: &Ui) -> El {
 pub fn page(s: &State, ui: &Ui) -> El {
     if !enabled(s) { return el(); }
     let t = &ui.t;
-    let show_hint = s.settings.reporting_hint == Some(true);
+    if s.settings.reporting_hint == Some(true) { return missing_state(ui); }
     let range = s.watch_stats.range;
     let now = now_unix();
     let server = s.session.as_ref().map(|x| x.server_name.as_str());
@@ -466,13 +495,6 @@ pub fn page(s: &State, ui: &Ui) -> El {
     // skeleton when there's no cache yet), so data arriving updates the same keyed elements in
     // place instead of mounting new rows that grow or spread from the middle.
     let mut body = col().key("stats/page").w_full().gap(18.0).instant_entrances();
-    if show_hint {
-        body = body.child(card(ui, vec![
-            row().key("stats/reporting-hint").w_full().px(18.0).py(14.0).items_center()
-                .child(col().w_full().grow(1.0).shrink().min_w(0.0)
-                    .child(reporting_hint_widget(ui, ui.k.c.warning.fg))),
-        ]).key("stats/hint").transition(Transition::opacity().springs(crate::view::springs())));
-    }
     body = body.child(range_bar(s, ui));
     if let Some(error) = error {
         return body.child(error_card(s, ui, &error));
@@ -523,7 +545,7 @@ fn demo_meta(id: &str, kind: &str, title: &str, series_id: Option<&str>, ep: &st
         series_id: series_id.map(String::from), episode_title: ep.to_string(),
         poster: Some((poster_id.to_string(), format!("{poster_id}-tag"))), poster_hash: None,
         genres: genres.iter().map(|g| g.to_string()).collect(),
-        runtime, last_played: None, play_count: 0,
+        runtime,
     }
 }
 
@@ -576,12 +598,6 @@ fn demo_data() -> (HashMap<String, MediaMeta>, Vec<PlayRecord>) {
     }
     demo_record(&mut local, &metas, "m1", (base - 5 * 2800).max(today), 6960.0);
     // Earlier in the month/year for the other ranges.
-    // One item only in Jellyfin's approximate UserData (no local session): exercises the
-    // estimated-history path in the demo.
-    if let Some(m) = metas.get_mut("m3") {
-        m.last_played = Some(now - 9 * 86400);
-        m.play_count = 1;
-    }
     demo_record(&mut local, &metas, "s4-1-2", now - 11 * 86400, 2700.0);
     demo_record(&mut local, &metas, "m4", now - 20 * 86400, 6300.0);
     demo_record(&mut local, &metas, "s2-1-1", now - 36 * 86400, 2700.0);

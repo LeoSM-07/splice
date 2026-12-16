@@ -263,7 +263,7 @@ fn set_tab(s: &mut State, page: AdminPage, i: usize, tx: &mut Tx) {
     if s.admin.tab(page) == i { return; }
     s.admin.set_tab(page, i);
     s.admin.errors.clear();
-    tx.instant();
+    tx.animated();
 }
 
 fn page_heading(s: &State, page: AdminPage) -> (String, String) {
@@ -608,10 +608,10 @@ fn users_page(s: &State, ui: &Ui) -> El {
         let mut head = col().key("admin/users/detail/head").w_full().gap(14.0).child(back);
         if !s.admin.user_prefs {
             head = head.child(admin::segmented_tabs(ui, "admin/users/detail/tabs", "User sections", &tabs, active_tab, move |s, i, tx| {
-                s.admin.user_tab = i;
+                s.admin.set_user_tab(i);
                 s.admin.user_prefs = false;
                 s.admin.errors.clear();
-                tx.instant();
+                tx.animated();
             }));
         }
         groups.push(head);
@@ -626,7 +626,8 @@ fn users_page(s: &State, ui: &Ui) -> El {
             _ => user_password_tab(s, ui, &uid, &user),
         };
         let _ = name;
-        groups.push(content.key(format!("admin/users/detail/tab/{active_tab}")));
+        groups.push(crate::segmented::swipe_page(ui, "admin/users/detail/swipe",
+            format!("admin/users/detail/tab/{active_tab}"), s.admin.user_tab_dir(), content));
         return col().key(format!("admin/users/detail/{uid}")).w_full().gap(24.0).children(groups);
     }
 
@@ -652,7 +653,7 @@ fn users_page(s: &State, ui: &Ui) -> El {
             let uid_edit = id.clone();
             let edit = settings::action_link(ui, format!("admin/users/{i}/edit"), "Edit", ui.accent(), move |s: &mut State, tx: &mut Tx| {
                 s.admin.users_detail = Some(uid_edit.clone());
-                s.admin.user_tab = 0;
+                s.admin.set_user_tab(0);
                 s.admin.user_prefs = false;
                 s.admin.errors.clear();
                 admin::ensure_user_public(s, &uid_edit);
@@ -1129,7 +1130,8 @@ fn libraries_page(s: &State, ui: &Ui) -> El {
         _ => libraries_nfo_tab(s, ui, page),
     };
     col().key("admin/libraries/page").w_full().gap(28.0).child(tabs)
-        .child(content.key(format!("admin/libraries/tab/{tab}")))
+        .child(crate::segmented::swipe_page(ui, "admin/libraries/swipe",
+            format!("admin/libraries/tab/{tab}"), s.admin.tab_dir(page), content))
 }
 
 fn libraries_list_tab(s: &State, ui: &Ui, page: AdminPage) -> El {
@@ -1500,7 +1502,8 @@ fn playback_page(s: &State, ui: &Ui) -> El {
         _ => playback_trickplay_tab(s, ui, page),
     };
     col().key("admin/playback/page").w_full().gap(28.0).child(tabs)
-        .child(content.key(format!("admin/playback/tab/{tab}")))
+        .child(crate::segmented::swipe_page(ui, "admin/playback/swipe",
+            format!("admin/playback/tab/{tab}"), s.admin.tab_dir(page), content))
 }
 
 fn enc_t(field: &'static str) -> CfgTarget {
@@ -1738,11 +1741,14 @@ pub fn content(s: &State, ui: &Ui, page: AdminPage) -> (String, String, Option<E
     };
     let notices = admin::page_header_notices(s, ui);
     // Reduced motion: notices appear/disappear in place with their height changing at once.
+    // The growth stack holds only the notices, so the page body below is not inside a growth
+    // row (whose contents snap layout); its sub-pages' pill and height springs run normally.
     let spec = if ui.reduced {
         GrowthSpec { spring: rune::Spring::NONE, ..GrowthSpec::default() }
     } else { GrowthSpec::default() };
-    let mut all = col().key("admin/notices").w_full().gap(12.0).growth(spec);
-    all = all.children(notices);
-    let body = all.child(body.key("admin/page-body"));
+    let has_notices = !notices.is_empty();
+    let mut stack = col().key("admin/notices").w_full().gap(12.0).growth(spec).children(notices);
+    if has_notices { stack = stack.pb(12.0); }
+    let body = col().key("admin/notices-body").w_full().child(stack).child(body.key("admin/page-body"));
     (title, subtitle, action, body)
 }

@@ -107,7 +107,7 @@ fn click_bar(s: &mut State, tx: &mut Tx) {
 pub fn player(s: &State, p: &Playing, lead: f32, ui: &Ui) -> El {
     // A menu holding the subtitle or settings buttons keeps the bar up: its anchor must stay.
     let visible = p.controls_visible() || s.menu.is_some();
-    let upnext_on = crate::labs::enabled(s, crate::labs::Lab::UpNext);
+    let upnext_on = crate::playback::prefs().show_up_next_card();
     let upnext = upnext_on && p.skip.up_next_active() && p.next().is_some();
     let video = el().key("player/video-box").w_full().h_full();
     // The video is named for assistive technology, but has no hover tooltip: the pointer rests

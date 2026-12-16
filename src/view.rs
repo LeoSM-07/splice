@@ -12,7 +12,7 @@ use crate::popover;
 use crate::{Detail, Grid, Load, Screen, State, Tab};
 use rune::tok::{self, TextStyle, Theme};
 use rune::{Align, Anim, AutoComplete, Color, Cx, El, HasPopup, Icon, IntersectionSpec, PixelsWrap, ScrollSpec, Side, Span, Spring, SpringPair, SurfaceFit, Transition, Tx, col, el, icon, row, text, text_input};
-use rune_kit_core::{IconButton, Kit, Palette, ScrollBar, ScrollBarStyle, SegmentedControl, SegmentedMetrics};
+use rune_kit_core::{IconButton, Kit, Palette, ScrollBar, ScrollBarStyle, SegmentedControl};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -1261,10 +1261,6 @@ const PLAY_H: f32 = 40.0;
 /// The action row's "…" button: square, the Download button's height and corner.
 const MORE_KEY: &str = "detail/more";
 const MORE_SIZE: f32 = 40.0;
-/// The season picker sits in a recessed track of the window's deep background (`Theme::bg`,
-/// what the titlebar band uses): 4 pt of it around the kit's control, with corners that follow
-/// the selected pill's (its radius plus the padding) so the roundings stay concentric.
-pub(crate) const SEGMENT_TRACK_PAD: f32 = 4.0;
 const STILL_W: f32 = 240.0;
 const STILL_H: f32 = 135.0;
 const EP_ROW_H: f32 = STILL_H + 12.0;
@@ -1606,37 +1602,6 @@ fn shown_episodes(d: &Detail) -> (Option<&Vec<Episode>>, bool) {
     }
 }
 
-/// The kit's segmented metrics, with the built-in box when the kit doesn't override them.
-pub(crate) fn segmented_metrics(k: &Kit) -> SegmentedMetrics {
-    k.metrics.segmented.unwrap_or_else(|| SegmentedMetrics::kit(k))
-}
-
-/// The recessed track's corner radius: the kit pill's own radius (`radius - inset`, the pill
-/// sits inside the control's groove) plus the track padding, so the roundings are concentric.
-pub(crate) fn segmented_track_radius(k: &Kit) -> f32 {
-    let m = segmented_metrics(k);
-    (m.radius - m.inset).max(0.0) + SEGMENT_TRACK_PAD
-}
-
-/// The recessed track shared by the season picker and Settings tab controls: the window's
-/// deep background, padding around the kit control, and corners concentric with its pill.
-pub(crate) fn segmented_track(ui: &Ui) -> El {
-    let radius = segmented_track_radius(&ui.k);
-    row().self_start().max_w_full().padding(SEGMENT_TRACK_PAD).radius(radius).clip_rounded(radius).fill(ui.t.bg)
-}
-
-/// The kit tuned for a segmented control on [`segmented_track`]: its selected pill uses the
-/// recessed track's raised grey instead of the titlebar pill token.
-pub(crate) fn segmented_pill_kit(ui: &Ui) -> Kit {
-    let mut k = ui.k.clone();
-    k.c.bg_base = segmented_pill_fill(ui.dark);
-    k
-}
-
-/// The picker's reserved height: the control plus the track's padding, whatever the kit's
-/// segment height is, so the episodes below never move when seasons arrive or the track is added.
-fn season_track_height(k: &Kit) -> f32 { segmented_metrics(k).height + 2.0 * SEGMENT_TRACK_PAD }
-
 /// The kit's inner scroll viewport key for the season picker (`SegmentedControl` keys its
 /// chevroned viewport `segments` inside `ScrollOverflow`'s `segments-overflow` wrapper, under
 /// this picker's `seasons/list` swap), scoped so it never resolves the titlebar tabs' own
@@ -1647,7 +1612,7 @@ const SEASON_SCROLL_KEY: &str = "seasons/list/segments-overflow/segments";
 /// each equal segment's width (the widest label plus its padding), the gap between segments and
 /// the total content width. Mirrors the kit's `resolve_width` + `control` for plain text segments.
 fn season_segment_geometry(k: &Kit, names: &[&str]) -> (f32, f32, f32, f32) {
-    let m = segmented_metrics(k);
+    let m = crate::segmented::metrics(k);
     let font = TextStyle { line_height: k.text_size(13.0), ..k.ty.ui };
     let inset = m.inset.min(m.height / 2.0);
     let seg_w = names.iter().map(|l| {
@@ -1668,12 +1633,6 @@ fn season_picker_offset(inset: f32, seg_w: f32, gap: f32, content_w: f32, n: usi
     (chip_mid - viewport_w * 0.5).clamp(0.0, max)
 }
 
-/// The picked season's pill on the recessed #080808 track: one clear but quiet step above the
-/// titlebar pill, opaque so its grey renders as authored.
-pub(crate) fn segmented_pill_fill(dark: bool) -> Color {
-    if dark { Color::srgb(0x2c2c2c) } else { Color::srgb(0xbfbfbf) }
-}
-
 fn seasons(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
     let t = &ui.t;
     // Offline, the seasons and episodes below come from the downloads. A show with nothing
@@ -1687,11 +1646,11 @@ fn seasons(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
                 .child(text("This show's episodes appear here when you download them; until then they're on the Downloads page.").font(SMALL).color(t.text_secondary).wrap());
         }
     }
-    let track_h = season_track_height(&ui.k);
+    let track_h = crate::segmented::track_height(&ui.k);
     let picker = el().key("detail/seasons").w_full().min_h(track_h).child(match &d.seasons {
         // A bar of the control's own height, centred in the track's reserved row.
         None | Some(Load::Loading) => swap("seasons/wait".into(), row().h(track_h).items_center()
-            .child(bar(ui, 92.0, track_h - 2.0 * SEGMENT_TRACK_PAD))),
+            .child(bar(ui, 92.0, track_h - 2.0 * crate::segmented::TRACK_PAD))),
         Some(Load::Failed(e)) => swap("seasons/failed".into(), row().h(track_h).gap(10.0).items_center()
             .child(text(e.as_str()).font(SMALL).color(ui.danger()))
             .child(button(ui, "seasons-retry", "Retry", false).h(26.0).on_press(|s: &mut State| crate::retry_detail(s)))),
@@ -1709,13 +1668,9 @@ fn seasons(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
             // The detail panel's picker track is the window minus the panel inset and the
             // section's 32 pt side padding; its inner scroll viewport minus the track padding.
             // The layout callback below corrects this from the real rect on first layout/resize.
-            let viewport_est = (ui.w - 2.0 * (INSET + 32.0 + SEGMENT_TRACK_PAD)).max(0.0);
-            // The kit paints the picked segment's raised pill in `bg_base`; point just this
-            // control's copy at the season pill grey on the recessed track, leaving the rest of
-            // the page's kit on the titlebar pill token.
-            let pill_kit = segmented_pill_kit(ui);
-            let control = SegmentedControl::new(&names, at).label("Seasons").fit().scrolls(true)
-                .on_pick(move |s: &mut State, i: usize, _: &mut Tx| {
+            let viewport_est = (ui.w - 2.0 * (INSET + 32.0 + crate::segmented::TRACK_PAD)).max(0.0);
+            let mut track = crate::segmented::picker(ui, "seasons/track", "Seasons", &names, at, false,
+                move |s: &mut State, i: usize, _: &mut Tx| {
                     if let Some(id) = ids.get(i) {
                         if s.detail.as_ref().and_then(|d| d.season.as_ref()) != Some(id)
                             && let Some(d) = s.detail.as_mut() {
@@ -1723,8 +1678,7 @@ fn seasons(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
                         }
                         crate::pick_season(s, id.clone());
                     }
-                })
-                .build(&pill_kit);
+                });
             // Align the picked chip on mount and whenever the selection changes (an external pick,
             // or the picker opening after seasons arrive): instant on open, gliding on a pick.
             let align = el().key(format!("seasons/align/{at:?}/{picked_id}"))
@@ -1744,13 +1698,12 @@ fn seasons(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
                     }
                     tx.live_only();
                 });
-            let track = segmented_track(ui).key("seasons/track")
-                .child(control)
+            track = track
                 .child(align)
                 // A new viewport width (first layout, window resize) re-centres the picked chip
                 // from the real rect; moves alone (the page scrolling) keep the user's offset.
                 .on_layout_tx(move |s: &mut State, r: [f32; 4], tx: &mut Tx| {
-                    let viewport_w = (r[2] - 2.0 * SEGMENT_TRACK_PAD).max(0.0);
+                    let viewport_w = (r[2] - 2.0 * crate::segmented::TRACK_PAD).max(0.0);
                     let changed = s.detail.as_mut().is_some_and(|d| {
                         let changed = d.season_scroll_w != Some(viewport_w);
                         d.season_scroll_w = Some(viewport_w);
@@ -1767,21 +1720,22 @@ fn seasons(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
     });
     let (shown, stale) = shown_episodes(d);
     let failed = match d.season.as_ref().and_then(|id| d.episodes.get(id)) { Some(Load::Failed(e)) => Some(e.clone()), _ => None };
-    let eps = match (shown, failed) {
-        (_, Some(e)) => swap("eps/failed".into(), col().w_full().h(EP_ROW_H).center().gap(10.0)
+    let (eps_key, eps) = match (shown, failed) {
+        (_, Some(e)) => ("eps/failed".to_string(), col().w_full().h(EP_ROW_H).center().gap(10.0)
             .child(text(e).font(SMALL).color(ui.danger()))
             .child(button(ui, "eps-retry", "Retry", false).h(30.0).on_press(|s: &mut State| crate::retry_detail(s)))),
-        (Some(list), None) if list.is_empty() => swap(format!("eps/empty/{}", d.season.clone().unwrap_or_default()), el().w_full().h(EP_ROW_H).center()
-            .child(text("No episodes.").font(SMALL).color(t.text_secondary))),
+        (Some(list), None) if list.is_empty() => (format!("eps/empty/{}", d.season.clone().unwrap_or_default()),
+            el().w_full().h(EP_ROW_H).center()
+                .child(text("No episodes.").font(SMALL).color(t.text_secondary))),
         (Some(list), None) => {
             // The season before stays, dimmed and still, until the picked one arrives.
             let key = if stale { d.prev_season.clone() } else { d.season.clone() }.unwrap_or_default();
             let season = if stale { d.prev_season.clone() } else { d.season.clone() };
             let mut c = list.iter().fold(col().w_full().gap(18.0), |c, e| c.child(episode(s, ui, e, info, season.clone())));
             if stale { c = c.opacity(0.45).inert(); }
-            c.key(format!("eps/{key}"))
+            (format!("eps/{key}"), c)
         }
-        (None, None) => swap("eps/wait".into(), (0..3).fold(col().w_full().gap(18.0), |c, i| c.child(episode_placeholder(ui, i)))),
+        (None, None) => ("eps/wait".to_string(), (0..3).fold(col().w_full().gap(18.0), |c, i| c.child(episode_placeholder(ui, i)))),
     };
     // Downloading seasons needs the server; offline the downloaded ones are already here.
     // The web build has no downloads at all, so the control isn't offered there either.
@@ -1827,21 +1781,7 @@ fn seasons(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
             .child(season_button)
             .children(offline))
         .child(picker)
-        .child(season_slide(ui, d, eps))
-}
-
-/// Seasons turn like pages: a later one slides in from the right as the old list leaves to the
-/// left (an earlier one the other way), on the pages' spring. The parent sets the exit, so the
-/// leaving list goes the way of the switch that removed it. Reduce Motion: at once.
-fn season_slide(ui: &Ui, d: &Detail, eps: El) -> El {
-    let by = 48.0 * d.season_dir;
-    let (enter, exit) = if ui.reduced {
-        (Transition::none(), Transition::none())
-    } else {
-        (Transition::offset(by, 0.0).combined(Transition::opacity()).springs(springs()),
-         Transition::offset(-by, 0.0).combined(Transition::opacity()).springs(springs()))
-    };
-    el().key("detail/episodes").w_full().clip_rounded(0.0).child_exit(exit).child(eps.transition(enter))
+        .child(crate::segmented::swipe_page(ui, "detail/episodes", eps_key, d.season_dir, eps))
 }
 
 /// An episode row's shape, with grey where its picture and words will be.
