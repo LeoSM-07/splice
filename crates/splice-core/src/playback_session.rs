@@ -11,7 +11,7 @@
 use crate::api::{self, DeviceProfile, Playback, Session, StreamOpts};
 use crate::player_api::{self as papi, Meta, QueueEp};
 use crate::series_prefs::{self, SubPick};
-use crate::skip_segments::{self as seg, Flags, Segment, Skip};
+use crate::skip_segments::{self as seg, Flags, RecapMode, Segment, Skip};
 use crate::time::Instant;
 use crate::watch_stats::Recorder;
 use serde_json::json;
@@ -29,10 +29,9 @@ pub const REPORT_EVERY: Duration = Duration::from_secs(10);
 pub struct PlaybackOptions {
     /// Master switch for skip-segment logic (labs / Playback setting).
     pub skip_enabled: bool,
-    /// Whether Recap/Preview segments (the "Skip recaps and previews" lab) are active.
-    pub recaps: bool,
+    /// The "Recaps & previews" setting: off, show Skip button, or auto-skip countdown.
+    pub recap_mode: RecapMode,
     pub auto_intro: bool,
-    pub auto_recap: bool,
     pub next_on_credits: bool,
     /// Labs Up Next card: credits trigger a countdown with the next-episode card.
     pub up_next: bool,
@@ -57,9 +56,8 @@ impl Default for PlaybackOptions {
     fn default() -> Self {
         PlaybackOptions {
             skip_enabled: true,
-            recaps: false,
+            recap_mode: RecapMode::Off,
             auto_intro: false,
-            auto_recap: false,
             next_on_credits: true,
             up_next: false,
             auto_play: true,
@@ -338,9 +336,8 @@ impl PlaybackSession {
     fn flags(&self) -> Flags {
         Flags {
             auto_intro: self.options.auto_intro,
-            auto_recap: self.options.auto_recap,
+            recap_mode: self.options.recap_mode,
             next_on_credits: self.options.next_on_credits,
-            recaps: self.options.recaps,
             recap_auto: self.prefs.auto_skip_recaps(),
             recap_known: self.prefs.is_resolved(),
             up_next: self.options.up_next,
