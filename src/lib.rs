@@ -62,7 +62,7 @@ mod watch_stats;
 #[cfg(target_os = "ios")]
 mod ios;
 
-pub(crate) use splice_core::{api, cache, http, player_api, player_state, series_prefs, sleep_timer, store, task};
+pub(crate) use splice_core::{api, cache, http, playback_session, player_api, player_state, series_prefs, sleep_timer, store, task};
 
 use api::{Episode, Info, Item, Library, Season, Session};
 use rune::{App, AppHandle, AppSpec, ColorScheme, Image, ImageCache, TextEdit, Waker};

@@ -2,11 +2,12 @@
 //! trickplay tiles, the series' episodes for the queue, and the favourite toggle.
 
 use crate::api::{LiveTranscode, MediaStream, PlayMethod, Playback, Session, auth, describe, get, tag, ticks};
+use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 pub use crate::trickplay::{Chapter, Trickplay, TrickplaySet};
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct Meta {
     pub favorite: bool,
     pub series_id: Option<String>,
@@ -25,7 +26,7 @@ pub struct Meta {
     pub chapters: Vec<Chapter>,
     pub trickplay: Option<TrickplaySet>,}
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct QueueEp {
     pub id: String,
     pub season: Option<u64>,
