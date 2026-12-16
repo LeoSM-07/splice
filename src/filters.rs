@@ -15,7 +15,7 @@
 
 use crate::api::{self, Item, Library, LibraryFacets, LibIndex};
 use crate::popover;
-use crate::view::{self, Ui};
+use crate::view::{self, FOCUS_RING_W, Ui};
 use crate::{Grid, GridCache, Load, State, Tab};
 use rune::tok::TextStyle;
 use rune::{Align, AutoComplete, Color, Cursor, El, HasPopup, Icon, Key, KeyEvent, ScrollSpec, Side, Spring, SpringPair, TextEdit, Transition, Tx, col, el, icon, row, text, text_input};
@@ -771,14 +771,17 @@ fn filter_chip(ui: &Ui, lib: &Library, lf: &LibraryFilters, panel: Panel) -> El 
     let chev = if active { t.bg.alpha(0.65) } else { t.text_secondary };
     let (lib_open, lib_clear) = (lib.clone(), lib.clone());
     let access = if active { format!("{} filter, {} selected", panel.title(), full) } else { format!("{} filter", panel.title()) };
-    let trigger = row().key(panel.anchor_key()).role("button").label(access).has_popup(HasPopup::Menu).focusable(true)
-        .h(30.0).pl(11.0).pr(if active { 4.0 } else { 9.0 }).gap(5.0).items_center()
+    let trigger_key = panel.anchor_key();
+    let trigger = row().key(trigger_key.clone()).role("button").label(access).has_popup(HasPopup::Menu).focusable(true)
+        .h(30.0).pl(11.0).pr(if active { 4.0 } else { 9.0 }).gap(5.0).items_center().radius(15.0)
+        .no_focus_ring()
         .cursor(Cursor::Pointer)
         .child(text(label).font(FILTER_LABEL).color(ink).max_w(190.0).truncate())
         .child(icon(&CHEVRON_DOWN, 12.0).color(chev).a11y_hidden())
         .on_press(move |s: &mut State, tx: &mut Tx| open_panel(s, tx, lib_open.clone(), panel));
     let mut outer = row().key(format!("filters/chip/{}/box", panel.id())).h(30.0).radius(15.0).items_center()
         .fill(bg).hover_fill(if active { t.text.alpha(0.9) } else { t.hover })
+        .focus_ring_for(trigger_key, FOCUS_RING_W, 0.0, ui.focus)
         .motion(if ui.reduced { Spring::NONE } else { Spring::new(0.18, 0.0) })
         .child(trigger);
     if active {
@@ -799,7 +802,8 @@ fn favorites_chip(ui: &Ui, lib: &Library, lf: &LibraryFilters) -> El {
     let (lib_toggle, lib_clear) = (lib.clone(), lib.clone());
     let trigger = row().key("filter/chip/favorites").role("button")
         .label(if active { "Favorites filter, active" } else { "Favorites filter" }).focusable(true).checked(active)
-        .h(30.0).pl(10.0).pr(if active { 4.0 } else { 11.0 }).gap(5.0).items_center()
+        .h(30.0).pl(10.0).pr(if active { 4.0 } else { 11.0 }).gap(5.0).items_center().radius(15.0)
+        .no_focus_ring()
         .cursor(Cursor::Pointer)
         .child(icon(if active { &STAR_FILLED } else { &STAR }, 13.0).color(if active { ink } else { t.text_secondary }).a11y_hidden())
         .child(text("Favorites").font(FILTER_LABEL).color(ink))
@@ -811,6 +815,7 @@ fn favorites_chip(ui: &Ui, lib: &Library, lf: &LibraryFilters) -> El {
         });
     let mut outer = row().key("filters/chip/favorites/box").h(30.0).radius(15.0).items_center()
         .fill(bg).hover_fill(if active { t.text.alpha(0.9) } else { t.hover })
+        .focus_ring_for("filter/chip/favorites", FOCUS_RING_W, 0.0, ui.focus)
         .motion(if ui.reduced { Spring::NONE } else { Spring::new(0.18, 0.0) })
         .child(trigger);
     if active {
@@ -833,7 +838,7 @@ fn sort_button(ui: &Ui, lib: &Library, lf: &LibraryFilters) -> El {
     let label = lf.sort.summary();
     let lib_open = lib.clone();
     let trigger = row().key("filter/sort").role("button").label(format!("{label}, choose sort order")).has_popup(HasPopup::Menu).focusable(true)
-        .h_full().px(10.0).gap(6.0).items_center().cursor(Cursor::Pointer)
+        .h_full().px(10.0).gap(6.0).items_center().radius(8.0).cursor(Cursor::Pointer)
         .child(icon(&SORT_ICON, 14.0).color(if active { t.text } else { t.text_secondary }).a11y_hidden())
         .child(text(label).font(FILTER_LABEL).color(t.text))
         .child(icon(&CHEVRON_DOWN, 12.0).color(t.text_secondary).a11y_hidden())
