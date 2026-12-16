@@ -1622,7 +1622,7 @@ pub(crate) fn segmented_track_radius(k: &Kit) -> f32 {
 /// deep background, padding around the kit control, and corners concentric with its pill.
 pub(crate) fn segmented_track(ui: &Ui) -> El {
     let radius = segmented_track_radius(&ui.k);
-    row().max_w_full().padding(SEGMENT_TRACK_PAD).radius(radius).clip_rounded(radius).fill(ui.t.bg)
+    row().self_start().max_w_full().padding(SEGMENT_TRACK_PAD).radius(radius).clip_rounded(radius).fill(ui.t.bg)
 }
 
 /// The kit tuned for a segmented control on [`segmented_track`]: its selected pill uses the
