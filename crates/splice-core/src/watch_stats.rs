@@ -200,6 +200,13 @@ pub fn clear_records(server: &str, user_id: &str) {
     store::remove(&store_key(server, user_id));
 }
 
+/// Replaces the locally recorded sessions for one server+user (used by headless scenes).
+pub fn save_records(server: &str, user_id: &str, records: &[PlayRecord]) {
+    if let Ok(bytes) = serde_json::to_vec(records) {
+        store::write(&store_key(server, user_id), &bytes);
+    }
+}
+
 // ── Time helpers ──────────────────────────────────────────────────────────────────────
 
 #[cfg(target_arch = "wasm32")]
@@ -698,10 +705,10 @@ fn resolve_meta(raw: &RawData, item_id: &str, fallback_kind: &str, fallback_name
     EvMeta { kind, title, episode_title, series_id, series_key, poster: None, poster_hash: None, genres: Vec::new() }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Bucket { pub label: String, pub secs: f64 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ShowStat {
     pub title: String,
     pub poster: Option<(String, String)>,
@@ -710,10 +717,10 @@ pub struct ShowStat {
     pub episodes: usize,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GenreStat { pub name: String, pub seconds: f64, pub ratio: f32 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BingeStat {
     pub title: String,
     pub poster: Option<(String, String)>,
@@ -722,12 +729,17 @@ pub struct BingeStat {
     pub day_label: String,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum Source { Plugin, Estimated, Local }
 
 impl Source {
     pub fn note(self, raw: &RawData, local_count: usize, session: Option<&Session>) -> String {
-        let server = session.map(|x| x.server_name.as_str()).filter(|n| !n.is_empty()).unwrap_or("your server");
+        let server = session.map(|x| x.server_name.as_str());
+        self.note_parts(local_count, server, raw.offline, raw.history_error.as_deref())
+    }
+
+    pub fn note_parts(self, local_count: usize, server: Option<&str>, offline: bool, history_error: Option<&str>) -> String {
+        let server = server.filter(|n| !n.is_empty()).unwrap_or("your server");
         let mut out = match self {
             Source::Plugin if local_count > 0 => format!("From Playback Reporting on {server}, plus offline Splice sessions"),
             Source::Plugin => format!("From Playback Reporting on {server}"),
@@ -735,12 +747,13 @@ impl Source {
             Source::Estimated => "Estimated from your Jellyfin history".to_string(),
             Source::Local => "Recorded by Splice on this device".to_string(),
         };
-        if raw.offline { out.push_str(" · offline"); }
-        if let Some(e) = &raw.history_error { out.push_str(&format!(" · Jellyfin history unavailable ({e})")); }
+        if offline { out.push_str(" · offline"); }
+        if let Some(e) = history_error { out.push_str(&format!(" · Jellyfin history unavailable ({e})")); }
         out
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Stats {
     pub watched: f64,
     pub episodes: usize,
@@ -968,3 +981,52 @@ pub fn compute(raw: &RawData, range: Range, now: i64) -> Stats {
     Stats { watched, episodes, movies, shows, genres, binge, buckets, source, local_count }
 }
 
+
+// ── Persisted per-account stats cache ─────────────────────────────────────────────────
+
+/// The last computed stats for one range, kept per server+user in the app store so the page
+/// renders them on the first frame when it opens, then revalidates in the background.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CachedStats {
+    pub stats: Stats,
+    #[serde(default)]
+    pub offline: bool,
+    #[serde(default)]
+    pub history_error: Option<String>,
+}
+
+fn cache_file_key(server: &str, user_id: &str) -> String {
+    let id = blake3::hash(format!("{server}\n{user_id}").as_bytes()).to_hex();
+    format!("watch-stats/{}.json", &id[..16])
+}
+
+/// Loads an account's stats cache (week/month/year together) from the app store.
+pub fn load_cached_stats(server: &str, user_id: &str) -> HashMap<String, CachedStats> {
+    let file = cache_file_key(server, user_id);
+    store::read(&file)
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+/// Saves an account's stats cache to the app store.
+pub fn save_cached_stats(server: &str, user_id: &str, cache: &HashMap<String, CachedStats>) {
+    let file = cache_file_key(server, user_id);
+    if let Ok(bytes) = serde_json::to_vec(cache) {
+        store::write(&file, &bytes);
+    }
+}
+
+/// Computes every range from fresh raw data in one go, so switching ranges and the next visit
+/// are instant.
+pub fn cached_ranges(raw: &RawData, now: i64) -> HashMap<String, CachedStats> {
+    let mut cache = HashMap::new();
+    for range in Range::ALL {
+        let stats = compute(raw, range, now);
+        cache.insert(range.key().to_string(), CachedStats {
+            stats,
+            offline: raw.offline,
+            history_error: raw.history_error.clone(),
+        });
+    }
+    cache
+}

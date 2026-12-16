@@ -2765,6 +2765,14 @@ fn run_desktop() {
                 settings::open_at(s, settings::Section::WatchStats);
                 crate::watch_stats::seed_demo(s);
             }),
+            // Watch stats opened for real with async loads (run with --realtime): the cold
+            // skeleton or the cached page shows first, then the server answer lands behind it.
+            ("watch-stats-live", |s| {
+                scene_session(s);
+                s.sync = false;
+                crate::watch_stats::seed_demo_records(s);
+                settings::open_at(s, settings::Section::WatchStats);
+            }),
             ("settings-profile", |s| {
                 scene_session(s);
                 settings::open_at(s, settings::Section::Profile);
