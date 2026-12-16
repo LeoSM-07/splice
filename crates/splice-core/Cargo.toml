@@ -18,6 +18,7 @@ blake3 = { version = "1", features = ["pure"] }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 ureq = { version = "2", features = ["json"] }
 base64 = "0.22"
+libc = "0.2"
 
 # On the web the blocking-looking HTTP layer waits on Rune's JSPI task fiber. `rune-core` is
 # Rune's headless subset (no UI/GPU/windowing) and is the only Rune dependency the core has,

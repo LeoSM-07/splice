@@ -246,55 +246,16 @@ pub struct Settings {
     pub saved_names_loading: bool,
 }
 
-/// One persisted detection result: `value` carries the last answer (`None` means detection was
-/// impossible — non-admin, offline — so the UI shows nothing rather than nagging), and `at` is
-/// the Unix second it was last revalidated (0 = never checked).
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-pub struct Hint<T> {
-    #[serde(default)]
-    pub value: Option<T>,
-    #[serde(default)]
-    pub at: i64,
-}
-
-impl<T> Default for Hint<T> {
-    fn default() -> Self { Hint { value: None, at: 0 } }
-}
-
-/// Cached server detection for one server/account, persisted in the app's store.
-#[derive(Clone, Copy, Default, Serialize, Deserialize)]
-pub struct CachedHints {
-    #[serde(default)]
-    pub trickplay: Hint<bool>,
-    #[serde(default)]
-    pub skip: Hint<bool>,
-    #[serde(default)]
-    pub reporting: Hint<bool>,
-    #[serde(default)]
-    pub subtitle: Hint<crate::subtitle_search::ServerSetup>,
-}
-
-const HINTS_FILE: &str = "server-hints.json";
-
-/// The cache key for a session: per server and signed-in user (admin rights differ by user).
-pub(crate) fn hint_key(session: &crate::api::Session) -> String {
-    format!("{}|{}", session.server, session.user_id)
-}
+pub use splice_core::hints::{Hint, CachedHints, hint_key};
 
 fn ensure_hints_loaded(s: &mut State) {
     if s.settings.hints_loaded { return; }
     s.settings.hints_loaded = true;
-    if let Some(bytes) = crate::store::read(HINTS_FILE)
-        && let Ok(map) = serde_json::from_slice(&bytes)
-    {
-        s.settings.hints = map;
-    }
+    s.settings.hints = splice_core::hints::load_hints();
 }
 
 fn persist_hints(s: &State) {
-    if let Ok(bytes) = serde_json::to_vec(&s.settings.hints) {
-        crate::store::write(HINTS_FILE, &bytes);
-    }
+    splice_core::hints::save_hints(&s.settings.hints);
 }
 
 #[cfg(target_arch = "wasm32")]

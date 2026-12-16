@@ -13,13 +13,11 @@ use crate::view::Ui;
 use crate::State;
 use serde_json::Value;
 
-pub const INSTALL_URL: &str = "https://jellyfin.org/docs/general/server/plugins/open-subtitles/";
-pub const INSTALL_LABEL: &str = "Install guide";
-pub const NO_PROVIDER_HINT: &str = "No subtitle provider was detected on your Jellyfin server. Install Open Subtitles from Dashboard › Plugins › Catalog, add your OpenSubtitles.com account in its settings, and enable it for your library. Install guide";
-pub const NO_PERMISSION_HINT: &str = "Your Jellyfin account can't manage subtitles. Ask a server admin to enable subtitle management for your account.";
-
-/// The official Open Subtitles plugin's id, matched in `/Plugins` alongside its name.
-const OPEN_SUBTITLES_ID: &str = "4b9ed42f-5185-48b5-9803-6ff2989014c4";
+pub use splice_core::hints::{
+    NO_PROVIDER_HINT, NO_PERMISSION_HINT,
+    SUBTITLE_INSTALL_URL as INSTALL_URL, SUBTITLE_INSTALL_LABEL as INSTALL_LABEL,
+};
+pub use splice_core::hints::SubtitleSetup as ServerSetup;
 const LANG_KEY: &str = "subtitle_language";
 const RETRIES: usize = 8;
 const RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(400);
@@ -90,20 +88,6 @@ pub fn english() -> Language {
 pub fn language_for(raw: &str) -> Language {
     let key = crate::series_prefs::lang_key(raw);
     LANGUAGES.iter().copied().find(|l| l.key == key).unwrap_or_else(english)
-}
-
-/// What `/Users/Me` and `/Plugins` say about subtitle search on this server.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum ServerSetup {
-    Ready,
-    NoProvider,
-    NoPermission,
-    #[default]
-    Unknown,
-}
-
-impl ServerSetup {
-    pub fn warns(self) -> bool { matches!(self, ServerSetup::NoProvider | ServerSetup::NoPermission) }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -205,37 +189,9 @@ fn enc(s: &str) -> String {
     out
 }
 
-fn plugin_is_subtitle_provider(p: &Value) -> bool {
-    let id = p.get("Id").and_then(Value::as_str).unwrap_or_default();
-    if id.eq_ignore_ascii_case(OPEN_SUBTITLES_ID) { return true; }
-    let text = format!("{} {}",
-        p.get("Name").and_then(Value::as_str).unwrap_or_default(),
-        p.get("Description").and_then(Value::as_str).unwrap_or_default(),
-    ).to_ascii_lowercase();
-    ["subtitle", "opensub", "open subtitles", "subscene", "subf2m", "addic7ed",
-     "podnapisi", "shooter", "subsource", "assrt", "jimaku", "bazarr", "subtitlecat"]
-        .iter().any(|k| text.contains(k))
-}
-
-fn plugins_have_subtitle_provider(v: &Value) -> Option<bool> {
-    let list = v.as_array()?;
-    Some(list.iter().any(plugin_is_subtitle_provider))
-}
-
 /// Cheap server setup check: user policy first, then the installed plugin list for admins.
 pub fn detect_server(session: &Session) -> ServerSetup {
-    let Ok(me) = get_json(session, "/Users/Me") else { return ServerSetup::Unknown };
-    let Some(policy) = me.get("Policy").filter(|p| p.is_object()) else { return ServerSetup::Unknown };
-    let admin = policy.get("IsAdministrator").and_then(Value::as_bool).unwrap_or(false);
-    let can_manage = policy.get("EnableSubtitleManagement").and_then(Value::as_bool).unwrap_or(false);
-    if !can_manage { return ServerSetup::NoPermission; }
-    if !admin { return ServerSetup::Unknown; }
-    let Ok(plugins) = get_json(session, "/Plugins") else { return ServerSetup::Unknown };
-    match plugins_have_subtitle_provider(&plugins) {
-        Some(true) => ServerSetup::Ready,
-        Some(false) => ServerSetup::NoProvider,
-        None => ServerSetup::Unknown,
-    }
+    splice_core::hints::detect_subtitle_server(session)
 }
 
 fn apply_subtitle_hint(s: &mut State, _old: Option<ServerSetup>, new: Option<ServerSetup>) -> bool {

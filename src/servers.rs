@@ -29,16 +29,7 @@ const ROW_H: f32 = 28.0;
 const ROW_H_SUB: f32 = 40.0;
 const LABEL: TextStyle = TextStyle::new(13.0, 400.0).lh(16.0).tracking(-0.04);
 
-/// Whether a server answered the last time it was checked. Kept in memory only: it is about the
-/// network now, not something to trust from last launch.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum Reach {
-    #[default]
-    Unknown,
-    Checking,
-    Online,
-    Offline,
-}
+pub use splice_core::servers::Reach;
 
 /// The open server picker: which row is lit (pointer or arrow keys), none at first.
 pub struct Menu { pub lit: Option<usize> }

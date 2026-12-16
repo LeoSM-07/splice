@@ -3,10 +3,11 @@
 //! The whole feature is behind the `trickplay` lab: when it is off nothing is fetched or drawn.
 
 use crate::api::Session;
+use serde::Serialize;
 use serde_json::Value;
 
 /// Trickplay tiles at one width: sheets of `cols × rows` thumbnails, one every `interval` s.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Trickplay {
     pub source: String,
     pub width: u32,
@@ -44,7 +45,7 @@ impl Trickplay {
 }
 
 /// All trickplay resolutions the server offers for one media source.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct TrickplaySet {
     pub source: String,
     pub variants: Vec<Trickplay>,
@@ -87,7 +88,7 @@ impl TrickplaySet {
 }
 
 /// One chapter marker and where its thumbnail lives in Jellyfin.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct Chapter {
     pub start: f64,
     pub end: Option<f64>,
