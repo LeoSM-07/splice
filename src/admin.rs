@@ -436,7 +436,11 @@ where
 
 // ── Gating ──────────────────────────────────────────────────────────────────────────
 
-pub fn is_allowed(s: &State) -> bool { s.admin.is_admin == Some(true) }
+pub fn lab_on(s: &State) -> bool { crate::labs::enabled(s, crate::labs::Lab::ServerAdmin) }
+
+pub fn is_admin(s: &State) -> bool { s.admin.is_admin == Some(true) }
+
+pub fn is_allowed(s: &State) -> bool { is_admin(s) && lab_on(s) }
 
 pub fn allowed(s: &State, page: AdminPage) -> bool {
     is_allowed(s) && (page != AdminPage::LiveTv || s.admin.live_tv == Some(true))
@@ -495,8 +499,18 @@ fn fallback_if_hidden(s: &mut State) {
                 s.admin.library_detail = None;
                 s.admin.task_detail = None;
                 s.admin.log_open = None;
+                s.admin.backup_info = None;
+                s.admin.status = None;
+                s.admin.restarting = None;
             }
         }
+    }
+
+    if !lab_on(s) {
+        s.admin.confirm = None;
+        s.admin.backup_info = None;
+        s.admin.status = None;
+        s.admin.restarting = None;
     }
 }
 
@@ -504,10 +518,11 @@ fn fallback_if_hidden(s: &mut State) {
 pub fn refresh_identity(s: &mut State) {
     ensure_loaded(s);
     sync_current(s);
-    if s.session.is_none() || s.admin.identity_fresh { return; }
+    if !lab_on(s) || s.session.is_none() || s.admin.identity_fresh { return; }
     s.admin.identity_fresh = true;
     let key = s.admin.key.clone();
-    task(s, "admin-identity", |session| {
+    let live_tv_lab = lab_on(s);
+    task(s, "admin-identity", move |session| {
         let admin = match get(session, "/Users/Me") {
             Ok(v) => {
                 let is_admin = v.get("Policy").and_then(|p| p.get("IsAdministrator")).and_then(Value::as_bool).unwrap_or(false);
@@ -516,7 +531,9 @@ pub fn refresh_identity(s: &mut State) {
             Err(e) if matches!(e.status, Some(401 | 403)) => Some((true, false)),
             Err(_) => None,
         };
-        let live = if admin.is_some_and(|(_, a)| a) {
+        let live = if !live_tv_lab {
+            None
+        } else if admin.is_some_and(|(_, a)| a) {
             let info = get(session, "/LiveTv/Info").ok();
             let cfg = get(session, "/System/Configuration/livetv").ok();
             match (info, cfg) {
@@ -564,6 +581,22 @@ pub fn on_profile_changed(s: &mut State) {
     sync_current(s);
     fallback_if_hidden(s);
     refresh_identity(s);
+}
+
+/// Turning the Server administration lab off hides every admin page and clears its transient
+/// state; turning it back on rechecks identity and availability.
+pub fn on_lab_changed(s: &mut State) {
+    if lab_on(s) { refresh_identity(s); return; }
+    s.admin.confirm = None;
+    s.admin.backup_info = None;
+    s.admin.status = None;
+    s.admin.restarting = None;
+    s.admin.users_detail = None;
+    s.admin.user_prefs = false;
+    s.admin.library_detail = None;
+    s.admin.task_detail = None;
+    s.admin.log_open = None;
+    fallback_if_hidden(s);
 }
 
 pub fn on_close(s: &mut State) {
@@ -663,6 +696,7 @@ fn load_named(session: &Session, name: &str) -> Result<Value, AdminError> {
 }
 
 fn ensure_named(s: &mut State, name: &'static str, loader: fn(&Session, &str) -> Result<Value, AdminError>) {
+    if !lab_on(s) { return; }
     let Some(key) = snap_key(s, name) else { return };
     if s.admin.fresh.contains(&key) { return; }
     if s.session.is_none() { return; }
@@ -686,7 +720,7 @@ fn ensure_named(s: &mut State, name: &'static str, loader: fn(&Session, &str) ->
                 s.admin.cache.snapshots.insert(key2.clone(), Snapshot { at: now(), value: v });
                 persist(s);
                 s.admin.errors.remove(&key2);
-                if is_current {
+                if is_current && lab_on(s) {
                     if let Some(page) = s.admin.last_page { prepare_inputs(s, page); }
                     if let Some(tx) = tx { tx.animated(); }
                 }
@@ -700,6 +734,7 @@ fn ensure_named(s: &mut State, name: &'static str, loader: fn(&Session, &str) ->
 }
 
 fn ensure_page(s: &mut State, page: AdminPage) {
+    if !lab_on(s) { return; }
     let Some(key) = snap_key(s, page.loader_key()) else { return };
     if s.admin.fresh.contains(&key) { return; }
     s.admin.fresh.insert(key.clone());
@@ -713,7 +748,7 @@ fn ensure_page(s: &mut State, page: AdminPage) {
                 s.admin.cache.snapshots.insert(key2.clone(), Snapshot { at: now(), value: v });
                 persist(s);
                 s.admin.errors.remove(&key2);
-                if is_current {
+                if is_current && lab_on(s) {
                     if let Some(p) = s.admin.last_page { prepare_inputs(s, p); }
                     if let Some(tx) = tx { tx.animated(); }
                 }
@@ -1781,6 +1816,7 @@ pub fn notice(s: &State, ui: &Ui, key: &str, text_value: &str, color: Color) -> 
 }
 
 pub fn restart_notice(s: &State, ui: &Ui) -> Option<El> {
+    if !lab_on(s) { return None; }
     let server = s.session.as_ref()?.server.clone();
     let pending = s.admin.cache.pending_restart.get(&server).and_then(|h| h.value)
         .or_else(|| snapshot(s, "system").and_then(|info| info.get("HasPendingRestart").and_then(Value::as_bool)));
@@ -1791,6 +1827,7 @@ pub fn restart_notice(s: &State, ui: &Ui) -> Option<El> {
 
 pub fn page_header_notices(s: &State, ui: &Ui) -> Vec<El> {
     let mut out = Vec::new();
+    if !lab_on(s) { return out; }
     if let Some(n) = restart_notice(s, ui) { out.push(n); }
     if let Some(msg) = &s.admin.restarting {
         out.push(notice(s, ui, "admin/server-control", msg, ui.t.text_secondary));
@@ -1954,6 +1991,7 @@ pub fn confirm_meta(c: &ConfirmTarget) -> (String, String, String, &'static str)
 }
 
 pub fn dialog(s: &State, ui: &Ui, layer: &mut Vec<El>) {
+    if !is_allowed(s) { return; }
     if let Some(name) = &s.admin.backup_info {
         use rune_kit_core::{Button, ButtonVariant, Dialog};
         let backup = snapshot(s, AdminPage::Backups.loader_key()).cloned().unwrap_or(json!({}));
