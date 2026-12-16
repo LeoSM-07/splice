@@ -4,7 +4,7 @@
 
 use crate::api::{LiveTranscode, PlayMethod, Playback};
 use crate::player_api::{self, TranscodeDetails};
-use rune::time::Instant;
+use crate::time::Instant;
 use std::time::Duration;
 
 /// How long the speed pill stays up after S, D or R.

@@ -10,6 +10,6 @@ pub fn spawn(name: &str, work: impl FnOnce() + Send + 'static) -> bool {
     }
     #[cfg(target_arch = "wasm32")]
     {
-        rune::task::spawn(name, work).is_ok()
+        rune_core::task::spawn(name, work).is_ok()
     }
 }

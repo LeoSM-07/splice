@@ -1,10 +1,8 @@
 mod admin;
 mod admin_pages;
 mod admin_pages_more;
-mod api;
 #[cfg(not(target_os = "ios"))]
 mod audio_modes;
-mod cache;
 mod card_menu;
 mod changelog;
 mod dialog_modal;
@@ -21,8 +19,6 @@ mod downloads_view;
 mod smart_downloads;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 mod local_trickplay;
-#[cfg_attr(target_arch = "wasm32", path = "http_web.rs")]
-mod http;
 mod icons;
 mod images;
 mod labs;
@@ -37,30 +33,24 @@ mod now_playing;
 mod pip;
 #[cfg(target_os = "macos")]
 mod pip_macos;
+mod paths;
 // macOS plays through libmpv (`playback.rs`), iOS through AVKit (`playback_ios.rs`), the web
 // through the browser's `<video>` (`playback_web.rs`). The player screen is shared by macOS and
 // web; iOS has its own native chrome.
 #[cfg_attr(target_arch = "wasm32", path = "playback_web.rs")]
 #[cfg_attr(target_os = "ios", path = "playback_ios.rs")]
 mod playback;
-mod player_api;
 #[cfg(not(target_os = "ios"))]
 mod player_icons;
-mod player_state;
 #[cfg(not(target_os = "ios"))]
 mod player_view;
 mod popover;
 mod profiles;
-mod series_prefs;
 mod servers;
 mod settings;
 mod skip_segments;
-#[cfg(not(target_os = "ios"))]
-mod sleep_timer;
-mod store;
 mod subtitle_search;
 mod switch;
-mod task;
 mod toast;
 mod trickplay;
 #[cfg_attr(any(target_arch = "wasm32", target_os = "ios"), path = "update_web.rs")]
@@ -71,6 +61,8 @@ mod watch_stats;
 // `view.rs`; this module only exists when building for iOS.
 #[cfg(target_os = "ios")]
 mod ios;
+
+pub(crate) use splice_core::{api, cache, http, player_api, player_state, series_prefs, sleep_timer, store, task};
 
 use api::{Episode, Info, Item, Library, Season, Session};
 use rune::{App, AppHandle, AppSpec, ColorScheme, Image, ImageCache, TextEdit, Waker};
@@ -2414,6 +2406,7 @@ fn scene_session(s: &mut State) {
 }
 
 fn run_app() {
+    crate::paths::init();
     // The iOS edition has its own native shell (bottom tabs, pushed detail pages, sheets) and a
     // plain `App` without a titlebar or traffic lights. The desktop spec stays untouched.
     #[cfg(target_os = "ios")]
