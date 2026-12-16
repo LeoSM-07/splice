@@ -137,7 +137,7 @@ impl Section {
             Section::Downloads => "offline storage files folder finder location downloads",
             Section::Storage => "storage cache clear image api cached data",
             Section::Updates => "version build commit updates automatic auto background check release what's new",
-            Section::Labs => "experimental labs features flags smart downloads travel subtitle search picture in picture pip",
+            Section::Labs => "experimental labs features flags smart downloads travel subtitle search",
             Section::About => "version build commit credits licence license updates what's new trademark",
             Section::Admin(p) => p.keywords(),
         }

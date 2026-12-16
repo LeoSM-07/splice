@@ -27,7 +27,7 @@ mod menu;
 mod mpv;
 mod notices;
 mod now_playing;
-// Labs Picture in Picture: shared toggling/state plus the macOS AVKit backend. The web build
+// Picture in Picture: shared toggling/state plus the macOS AVKit backend. The web build
 // uses the browser's native PiP on its <video>; iOS has no PiP here, so it compiles neither.
 #[cfg(not(target_os = "ios"))]
 mod pip;
@@ -425,7 +425,7 @@ pub struct State {
 }
 
 impl State {
-    /// Whether the player screen is covering the app right now. While Labs Picture in Picture
+    /// Whether the player screen is covering the app right now. While Picture in Picture
     /// is showing the library stays usable even though `playing` is still alive.
     pub fn player_visible(&self) -> bool {
         #[cfg(not(target_os = "ios"))]
@@ -1390,9 +1390,9 @@ fn load_index(s: &mut State) {
 // ── Search: the ⌘K palette and the titlebar field ────────────────────────────────────
 
 pub fn toggle_palette(s: &mut State, tx: &mut rune::Tx) {
-    // The player keeps the palette closed, except that the Labs Picture in Picture command
+    // The player keeps the palette closed, except that the Picture in Picture command
     // is reachable over it (the palette then offers only that command).
-    if s.screen != Screen::Main || (s.player_visible() && !crate::pip::enabled(s)) { return; }
+    if s.screen != Screen::Main || (s.player_visible() && !crate::pip::supported()) { return; }
     if s.palette.take().is_none() {
         // Only one search is open at a time; the titlebar field keeps its query for later.
         s.nav_search.open = false;
@@ -2081,9 +2081,9 @@ pub fn palette_results(s: &State) -> Vec<Row> {
     let Some(p) = &s.palette else { return vec![] };
     let q = p.search.term().to_lowercase();
     if p.page == PalettePage::Developer { return developer_rows(&q, s.playback_info); }
-    // Over the player the only command is Labs Picture in Picture.
+    // Over the player the only command is Picture in Picture.
     if s.player_visible() {
-        if crate::pip::enabled(s) && s.playing.is_some()
+        if crate::pip::supported() && s.playing.is_some()
             && (q.is_empty() || fuzzy_score("Picture in Picture", &q).is_some())
         {
             return vec![Row {
@@ -2111,8 +2111,8 @@ pub fn palette_results(s: &State) -> Vec<Row> {
         ("Settings…", Pick::Settings),
         ("Developer Tools", Pick::Developer),
     ]);
-    // Labs Picture in Picture: only offered while the lab is on and something is playing.
-    if crate::pip::enabled(s) && s.playing.is_some() {
+    // Picture in Picture: offered whenever something is playing.
+    if crate::pip::supported() && s.playing.is_some() {
         let label = if s.playing.as_ref().is_some_and(|p| p.pip) {
             "Exit Picture in Picture"
         } else {

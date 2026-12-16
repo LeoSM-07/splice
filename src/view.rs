@@ -274,10 +274,10 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     {
         root = root.child(crate::player_view::player(s, p, lead, &ui).transition(pop_transition(&ui)));
     }
-    // Labs Picture in Picture's ⌘K palette over the player (only the PiP command is offered
+    // Picture in Picture's ⌘K palette over the player (only the PiP command is offered
     // there), drawn above the player like the palette is above the page on the other screens.
     #[cfg(not(target_os = "ios"))]
-    if s.palette.is_some() && player_visible && crate::pip::enabled(s) {
+    if s.palette.is_some() && player_visible && crate::pip::supported() {
         root = root.child(palette(s, &ui));
     }
     let mut layer = Vec::new();

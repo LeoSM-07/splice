@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub struct Playing {
     #[allow(dead_code)]
     pub item_id: String,
-    /// Shared UI fields kept for the legacy Rune iOS shell (no PiP lab / playback-info overlay).
+    /// Shared UI fields kept for the legacy Rune iOS shell (no Rune PiP control / playback-info overlay).
     pub pip: bool,
     pub info: crate::player_state::PlaybackInfoState,
     pub transcode_state: crate::player_state::TranscodeState,

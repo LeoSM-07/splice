@@ -47,7 +47,7 @@ pub struct Player {
     /// Published by the render thread: whether frames are currently presented to a true
     /// HDR/EDR target (16-bit float PQ/BT.2020) rather than the 8-bit SDR surface.
     output_hdr: Arc<AtomicBool>,
-    /// Set when a paused/steady surface should be re-rendered into a fresh frame (Labs PiP).
+    /// Set when a paused/steady surface should be re-rendered into a fresh frame (Picture in Picture).
     redraw: Arc<AtomicBool>,
     pub surface: NativeSurface,
 }
@@ -478,7 +478,7 @@ fn render_thread(
             // HDR sources on an EDR-capable display render into a 16-bit float PQ/BT.2020
             // surface; SDR sources (and SDR-only displays) keep the original 8-bit path.
             let src = source_hdr(&mpv);
-            // Labs PiP: AVSampleBufferDisplayLayer takes the 8-bit BGRA SDR path; while PiP is
+            // Picture in Picture: AVSampleBufferDisplayLayer takes the 8-bit BGRA SDR path; while PiP is
             // active mpv tone-maps HDR sources to SDR, and normal HDR returns when it ends.
             #[cfg(target_os = "macos")]
             let pip_on = crate::pip_macos::active();

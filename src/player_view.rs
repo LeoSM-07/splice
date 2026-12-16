@@ -555,7 +555,7 @@ fn bottom_bar(s: &State, p: &Playing) -> El {
             .fill(if p.queue_open { white(0.16) } else { black(0.0) })
             .on_press(|s: &mut State, tx: &mut Tx| pb::toggle_queue(s, tx)));
     }
-    if crate::pip::enabled(s) {
+    if crate::pip::supported() {
         right = right.child(round("player/pip", &ic::PICTURE_IN_PICTURE, "Picture in Picture (P)", 22.0)
             .on_press(|s: &mut State, tx: &mut Tx| crate::pip::toggle(s, tx)));
     }
