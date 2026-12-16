@@ -1,4 +1,4 @@
-# Third-Party Notices — Splice 0.6.0 (iOS / arm64 edition)
+# Third-Party Notices — Splice 0.7.0 (iOS / arm64 edition)
 
 This document lists the third-party software and assets distributed with this edition of Splice,
 with the licence, copyright notice and source for each component; the full licence texts follow
@@ -18,9 +18,9 @@ Contents:
 
 # Splice
 
-Splice 0.6.0 — MIT
+Splice 0.7.0 — MIT
   Copyright: Copyright (c) 2026 Léo Mindlin
-  Source: https://github.com/LeoSM-07/splice (tag v0.6.0)
+  Source: https://github.com/LeoSM-07/splice (tag v0.7.0)
   Note: Splice's own source code and assets are released under the MIT License (LICENSE in the repository and bundled with the app).
 
 # App framework

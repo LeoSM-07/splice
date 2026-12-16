@@ -4,6 +4,30 @@ What changed in each Splice release, newest first. This file is the source of tr
 in-app "What's new" sheet and, at release time, the GitHub release notes: add a `## X.Y.Z`
 heading (optionally with a date) and a `- ` bullet for each user-facing change.
 
+## 0.7.0 — 2026-12-15
+
+### New features
+
+- Server administration for Jellyfin admins: Settings now has pages for Overview, General, Users, Libraries, Playback & Transcoding, Devices & Activity, Plugins, Scheduled Tasks, Networking, API Keys, Backups, Logs and Live TV & DVR. It's a Lab, on by default for admins, and can be turned off.
+- Optional automatic updates, off by default. Turn on Update automatically in Settings › Updates and Splice downloads updates in the background and installs them the next time it opens. When one is ready, a small notice offers to restart once you're done watching.
+- Recaps & previews is now a Playback setting: Off, Show Skip button or Auto-skip. The Skip button hides after five seconds if you'd rather watch.
+- Watch stats is now a Profile setting, off by default. See hours watched, top shows and genres, and your longest binge. Requires the Playback Reporting plugin on your server.
+- The Up Next card is now a Playback setting, on by default.
+- Picture in Picture is now a standard feature.
+
+### Improvements
+
+- Downloading a subtitle now turns it on right away, and subtitle menus show clean track names.
+- Pickers in Settings fit their contents and animate smoothly, and admin pages slide when you switch tabs.
+- The update notice is more compact.
+- Pages you've visited open instantly, with no loading screen. New pages show their layout straight away while content loads.
+- The web app loads faster, and refreshes are instant.
+
+### Fixes
+
+- Fixed cut-off preview thumbnails when scrubbing near the end of an episode.
+- Fixed focus outlines being cut off at the edges of lists.
+
 ## 0.6.0 — 2026-12-15
 
 ### New features
@@ -11,7 +35,6 @@ heading (optionally with a date) and a `- ` bullet for each user-facing change.
 - New Settings (⌘,) with a sidebar: Profile, Accounts & Servers, Playback, Subtitles & Audio, Downloads, Storage & Cache, Updates, Labs and About, with grouped cards and a cleaner layout. Adding a server slides into place, and the Profile card no longer shows a redundant Current badge.
 - The Labs features you used before are now ordinary settings in Playback and Subtitles & Audio: skip intros and credits, scrub previews and chapters, audio modes, and per-show choices. Any Labs switches you already turned on carry over.
 - Sleep timer is now a normal Playback setting. Turn it on, then choose a duration from the player's settings menu; playback fades out and pauses when the timer runs out.
-- Picture in Picture. Pop the video into a floating window and keep browsing or use other apps while it plays, with no setting needed.
 - Saved shows in Subtitles & Audio are now a named list behind a Show/Hide button, with a Forget all action. Saving a show's choices no longer shows a toast, and resetting this show also resets its remembered speed.
 - Playback info in ⌘K › Developer Tools shows live player stats, including the play method, resolution, codecs, bitrates, dropped frames, buffering, and whether the display is actually showing HDR.
 - HDR video now plays in HDR on Macs with an HDR-capable display. SDR videos and SDR displays are unchanged.
@@ -34,8 +57,8 @@ heading (optionally with a date) and a `- ` bullet for each user-facing change.
 
 ### New Labs Features
 
-- Server administration. Manage your Jellyfin server from Splice's settings: overview, users, libraries, playback, devices, plugins, scheduled tasks, networking, API keys, backups, logs and Live TV. On by default for server administrators; turn it off in Labs to hide those pages.
 - Up Next card. When an episode reaches its credits, a small Up Next card shows the next episode with a countdown, Play now and Keep watching.
+- Picture in Picture. Pop the video into a floating window and keep browsing or use other apps while it plays.
 - Watch stats. A page in Settings shows hours watched, top shows and genres, and your longest binge for this week, month or year.
 - Subtitle search. Search online subtitle providers from the player's Subtitles menu and add a subtitle without leaving playback.
 - Skip recaps and previews. Splice auto-skips "Previously on…" recaps after a short countdown and offers a Skip button for next-episode previews; cancel once to stop auto-skipping recaps for that show. The Labs page warns when your server has no recap or preview segments.
