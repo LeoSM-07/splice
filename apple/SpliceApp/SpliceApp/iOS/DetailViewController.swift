@@ -1,6 +1,6 @@
-// Detail page: backdrop + blurred poster hand-off, title/metadata/overview, Play/Resume,
-// seasons picker and episode list for shows (tapping an episode plays it).
-// Works as the destination of the shared-element zoom transition (`ZoomTransitionSource`).
+// Detail page: backdrop + poster, title/metadata/overview, Play/Resume, seasons picker and
+// episode list for shows (tapping an episode plays it). Pushed with the standard navigation
+// controller; iOS 18+ uses the system zoom transition from the tapped card.
 
 import UIKit
 import SpliceCore
@@ -10,8 +10,6 @@ final class DetailViewController: UIViewController {
     let initialKind: String
     let preferredSeasonID: String?
     let transitionItemID: String
-    weak var sourceViewController: UIViewController?
-    let posterCornerRadius: CGFloat = 10
 
     private let initialItem: Item?
     private let initialInfo: Info?
@@ -48,24 +46,28 @@ final class DetailViewController: UIViewController {
     private var episodesTask: Task<Void, Never>?
     private var infoGeneration = 0
     private var episodesGeneration = 0
-    private var lastBackdropWidth: CGFloat = 0
 
     init(
         itemID: String,
         kind: String,
         initialItem: Item?,
-        sourceViewController: UIViewController?,
         preferredSeasonID: String? = nil
     ) {
         self.itemID = itemID
         self.initialKind = kind
         self.initialItem = initialItem
-        self.sourceViewController = sourceViewController
         self.preferredSeasonID = preferredSeasonID
         self.transitionItemID = initialItem?.id ?? itemID
         self.initialInfo = DetailViewController.cachedInfo[itemID]
         super.init(nibName: nil, bundle: nil)
         hidesBottomBarWhenPushed = true
+        navigationItem.largeTitleDisplayMode = .never
+        if #available(iOS 18.0, *) {
+            preferredTransition = .zoom { [weak self] context in
+                guard let self, let source = context.sourceViewController as? ZoomSourceProviding else { return nil }
+                return source.zoomSourceView(for: self.transitionItemID)
+            }
+        }
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -76,42 +78,23 @@ final class DetailViewController: UIViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = Theme.bg
-        navigationItem.largeTitleDisplayMode = .never
+        title = initialItem?.title.isEmpty == false ? initialItem?.title : (initialInfo?.title ?? "")
         buildUI()
         populateFromInitial()
-        setupEdgePan()
         load()
     }
 
-    override func viewWillAppear(_ animated: Bool) {
-        super.viewWillAppear(animated)
-        Theme.applyTransparentNavigation(to: navigationController)
-        navigationController?.interactivePopGestureRecognizer?.isEnabled = false
+    override var supportedInterfaceOrientations: UIInterfaceOrientationMask {
+        UIDevice.current.userInterfaceIdiom == .pad ? .all : .allButUpsideDown
     }
-
-    override func viewDidAppear(_ animated: Bool) {
-        super.viewDidAppear(animated)
-        navigationController?.interactivePopGestureRecognizer?.isEnabled = false
-        Theme.applyTransparentNavigation(to: navigationController)
-    }
-
-    override func viewWillDisappear(_ animated: Bool) {
-        super.viewWillDisappear(animated)
-        if isMovingFromParent || navigationController?.topViewController !== self {
-            Theme.applyDefaultNavigation(to: navigationController)
-            navigationController?.interactivePopGestureRecognizer?.isEnabled = true
-        }
-    }
-
-    override var supportedInterfaceOrientations: UIInterfaceOrientationMask { .portrait }
 
     // MARK: Build UI
 
     private func buildUI() {
-        scrollView.contentInsetAdjustmentBehavior = .never
+        scrollView.contentInsetAdjustmentBehavior = .automatic
         scrollView.alwaysBounceVertical = true
-        scrollView.showsVerticalScrollIndicator = true
         scrollView.translatesAutoresizingMaskIntoConstraints = false
+        scrollView.accessibilityIdentifier = "detail.scroll"
         view.addSubview(scrollView)
 
         contentView.translatesAutoresizingMaskIntoConstraints = false
@@ -126,21 +109,26 @@ final class DetailViewController: UIViewController {
         backdropView.translatesAutoresizingMaskIntoConstraints = false
         backdropContainer.addSubview(backdropView)
 
+        let background = Theme.bg
         let gradient = GradientOverlayView(
-            colors: [UIColor(hex: 0x080808, alpha: 0).cgColor, UIColor(hex: 0x080808, alpha: 0.35).cgColor, Theme.bg.cgColor],
+            colors: [
+                background.withAlphaComponent(0).cgColor,
+                background.withAlphaComponent(0.35).cgColor,
+                background.cgColor,
+            ],
             locations: [0.25, 0.62, 1.0]
         )
         gradient.translatesAutoresizingMaskIntoConstraints = false
         backdropContainer.addSubview(gradient)
 
-        posterImageView.layer.cornerRadius = posterCornerRadius
+        posterImageView.layer.cornerRadius = 10
         posterImageView.layer.cornerCurve = .continuous
         posterImageView.translatesAutoresizingMaskIntoConstraints = false
         posterImageView.accessibilityLabel = "Poster"
 
-        Theme.styleLabel(titleLabel, font: Theme.font(22, .bold, textStyle: .title2), lines: 2)
-        Theme.styleLabel(metaLabel, font: Theme.font(13, .regular, textStyle: .footnote), color: Theme.secondary, lines: 2)
-        Theme.styleLabel(genresLabel, font: Theme.font(12, .regular, textStyle: .caption1), color: Theme.tertiary, lines: 2)
+        Theme.styleLabel(titleLabel, font: Theme.font(.title2, .bold), lines: 2)
+        Theme.styleLabel(metaLabel, font: Theme.font(.footnote), color: Theme.secondary, lines: 2)
+        Theme.styleLabel(genresLabel, font: Theme.font(.caption1), color: Theme.tertiary, lines: 2)
 
         let textStack = UIStackView(arrangedSubviews: [titleLabel, metaLabel, genresLabel])
         textStack.axis = .vertical
@@ -155,14 +143,13 @@ final class DetailViewController: UIViewController {
         headerRow.translatesAutoresizingMaskIntoConstraints = false
         contentView.addSubview(headerRow)
 
-        Theme.styleLabel(overviewLabel, font: Theme.font(15, .regular, textStyle: .body), color: Theme.text.withAlphaComponent(0.86), lines: 0)
+        Theme.styleLabel(overviewLabel, font: Theme.font(.body), color: Theme.text, lines: 0)
         overviewLabel.isHidden = true
 
         playButton.onTap = { [weak self] in self?.playPrimary() }
         playButton.accessibilityIdentifier = "detail.play"
-        startOverButton.accessibilityIdentifier = "detail.startOver"
-        scrollView.accessibilityIdentifier = "detail.scroll"
         startOverButton.onTap = { [weak self] in self?.playStartOver() }
+        startOverButton.accessibilityIdentifier = "detail.startOver"
         startOverButton.isHidden = true
         actionsRow.axis = .horizontal
         actionsRow.alignment = .fill
@@ -172,7 +159,7 @@ final class DetailViewController: UIViewController {
         actionsRow.addArrangedSubview(startOverButton)
         actionsRow.isHidden = true
 
-        Theme.styleLabel(seasonsHeading, font: Theme.font(18, .semibold, textStyle: .title3), lines: 1)
+        Theme.styleLabel(seasonsHeading, font: Theme.font(.title3, .semibold), lines: 1)
         seasonsHeading.text = "Seasons"
         seasonsHeading.accessibilityTraits = .header
 
@@ -243,19 +230,13 @@ final class DetailViewController: UIViewController {
 
             headerRow.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 16),
             headerRow.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -16),
-            headerRow.topAnchor.constraint(equalTo: backdropContainer.bottomAnchor, constant: -74),
+            headerRow.topAnchor.constraint(equalTo: backdropContainer.bottomAnchor, constant: 12),
 
             bodyStack.topAnchor.constraint(equalTo: headerRow.bottomAnchor, constant: 18),
             bodyStack.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 16),
             bodyStack.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -16),
             bodyStack.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -36),
         ])
-    }
-
-    private func setupEdgePan() {
-        let edge = UIScreenEdgePanGestureRecognizer(target: self, action: #selector(handleEdgePan(_:)))
-        edge.edges = .left
-        view.addGestureRecognizer(edge)
     }
 
     // MARK: Placeholder from the tapped card
@@ -331,6 +312,7 @@ final class DetailViewController: UIViewController {
     private func apply(info: Info, reloadImages: Bool) {
         let server = AppState.shared.server
         titleLabel.text = info.title
+        title = info.title
         metaLabel.text = Self.metaLine(info)
         genresLabel.text = info.genres.joined(separator: " · ")
         genresLabel.isHidden = info.genres.isEmpty
@@ -341,7 +323,7 @@ final class DetailViewController: UIViewController {
             paragraph.lineSpacing = 3
             overviewLabel.attributedText = NSAttributedString(
                 string: info.overview,
-                attributes: [.paragraphStyle: paragraph, .font: overviewLabel.font as Any, .foregroundColor: Theme.text.withAlphaComponent(0.86)]
+                attributes: [.paragraphStyle: paragraph, .font: overviewLabel.font as Any, .foregroundColor: Theme.text]
             )
             overviewLabel.isHidden = false
         }
@@ -393,8 +375,8 @@ final class DetailViewController: UIViewController {
         seasonChips.arrangedSubviews.forEach { $0.removeFromSuperview() }
         for season in seasons {
             let chip = SeasonChip(title: season.name)
-            chip.accessibilityIdentifier = "season.\(season.id)"
             chip.isSelected = season.id == selectedSeasonID
+            chip.accessibilityIdentifier = "season.\(season.id)"
             chip.addAction(UIAction { [weak self] _ in self?.selectSeason(season.id) }, for: .touchUpInside)
             seasonChips.addArrangedSubview(chip)
         }
@@ -444,7 +426,7 @@ final class DetailViewController: UIViewController {
         spinner.startAnimating()
         let label = UILabel()
         label.text = "Loading episodes…"
-        Theme.styleLabel(label, font: Theme.font(14, .regular, textStyle: .subheadline), color: Theme.secondary)
+        Theme.styleLabel(label, font: Theme.font(.subheadline), color: Theme.secondary)
         let row = UIStackView(arrangedSubviews: [spinner, label])
         row.axis = .horizontal
         row.spacing = 10
@@ -456,13 +438,13 @@ final class DetailViewController: UIViewController {
         episodesStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
         let label = UILabel()
         label.text = message
-        Theme.styleLabel(label, font: Theme.font(14, .regular, textStyle: .subheadline), color: Theme.secondary, lines: 0)
+        Theme.styleLabel(label, font: Theme.font(.subheadline), color: Theme.secondary, lines: 0)
         episodesStack.addArrangedSubview(label)
         if retry {
-            let button = UIButton(type: .system)
-            button.setTitle("Retry", for: .normal)
-            button.setTitleColor(Theme.accent, for: .normal)
-            button.titleLabel?.font = Theme.font(15, .medium, textStyle: .body)
+            var config = UIButton.Configuration.plain()
+            config.title = "Retry"
+            config.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0)
+            let button = UIButton(configuration: config)
             button.contentHorizontalAlignment = .leading
             button.addAction(UIAction { [weak self] _ in self?.retryEpisodes() }, for: .touchUpInside)
             episodesStack.addArrangedSubview(button)
@@ -474,7 +456,7 @@ final class DetailViewController: UIViewController {
         guard !episodes.isEmpty else {
             let label = UILabel()
             label.text = "No episodes in this season."
-            Theme.styleLabel(label, font: Theme.font(14, .regular, textStyle: .subheadline), color: Theme.secondary, lines: 0)
+            Theme.styleLabel(label, font: Theme.font(.subheadline), color: Theme.secondary, lines: 0)
             episodesStack.addArrangedSubview(label)
             return
         }
@@ -553,40 +535,7 @@ final class DetailViewController: UIViewController {
 
     private func play(itemID: String, title: String, subtitle: String, resume: Double) {
         guard let sessionJSON = AppState.shared.sessionJSON else { return }
-        let player = PlayerViewController(sessionJSON: sessionJSON, itemID: itemID, title: title, subtitle: subtitle, resume: resume)
-        present(player, animated: true)
-    }
-
-    // MARK: Zoom transition support
-
-    func posterFrame(in container: UIView) -> CGRect {
-        posterImageView.layoutIfNeeded()
-        return posterImageView.convert(posterImageView.bounds, to: container)
-    }
-
-    func setTransitionOverlayHidden(_ hidden: Bool) {}
-
-    @objc private func handleEdgePan(_ gesture: UIScreenEdgePanGestureRecognizer) {
-        guard let nav = navigationController else { return }
-        let coordinator = ZoomTransitionCoordinator.shared
-        switch gesture.state {
-        case .began:
-            coordinator.beginInteractivePop(in: nav)
-        case .changed:
-            let translation = max(0, gesture.translation(in: view).x)
-            coordinator.update(progress: translation / max(1, view.bounds.width))
-        case .ended, .cancelled:
-            let translation = gesture.translation(in: view).x
-            let velocity = gesture.velocity(in: view).x
-            let progress = translation / max(1, view.bounds.width)
-            if progress > 0.32 || (velocity > 700 && progress > 0.06) {
-                coordinator.finish()
-            } else {
-                coordinator.cancel()
-            }
-        default:
-            break
-        }
+        presentPlayer(sessionJSON: sessionJSON, itemID: itemID, title: title, subtitle: subtitle, resume: resume)
     }
 }
 
@@ -609,13 +558,10 @@ final class GradientOverlayView: UIView {
 }
 
 final class SeasonChip: UIButton {
-    private let labelText: String
-
     init(title: String) {
-        labelText = title
         super.init(frame: .zero)
         setTitle(title, for: .normal)
-        titleLabel?.font = Theme.font(14, .regular, textStyle: .subheadline)
+        titleLabel?.font = Theme.font(.subheadline)
         titleLabel?.adjustsFontForContentSizeCategory = true
         layer.cornerCurve = .continuous
         clipsToBounds = true
@@ -644,7 +590,7 @@ final class SeasonChip: UIButton {
             accessibilityTraits = [.button, .selected]
         } else {
             backgroundColor = Theme.surface
-            setTitleColor(Theme.secondary, for: .normal)
+            setTitleColor(Theme.text, for: .normal)
             accessibilityTraits = .button
         }
     }
@@ -677,7 +623,7 @@ final class EpisodeRowView: UIControl {
 
         let title = UILabel()
         title.text = episode.title
-        Theme.styleLabel(title, font: Theme.font(14, .regular, textStyle: .subheadline), lines: 2)
+        Theme.styleLabel(title, font: Theme.font(.subheadline), lines: 2)
 
         var subParts: [String] = []
         if let code = episode.codeLabel { subParts.append(code) }
@@ -685,7 +631,7 @@ final class EpisodeRowView: UIControl {
         if episode.played { subParts.append("Watched") }
         let sub = UILabel()
         sub.text = subParts.joined(separator: " · ")
-        Theme.styleLabel(sub, font: Theme.font(12, .regular, textStyle: .caption1), color: Theme.secondary, lines: 1)
+        Theme.styleLabel(sub, font: Theme.font(.caption1), color: Theme.secondary, lines: 1)
 
         let textStack = UIStackView(arrangedSubviews: [title, sub])
         textStack.axis = .vertical
@@ -694,7 +640,7 @@ final class EpisodeRowView: UIControl {
         if !episode.overview.isEmpty {
             let overview = UILabel()
             overview.text = episode.overview
-            Theme.styleLabel(overview, font: Theme.font(12, .regular, textStyle: .caption1), color: Theme.secondary.withAlphaComponent(0.86), lines: 2)
+            Theme.styleLabel(overview, font: Theme.font(.caption1), color: Theme.secondary, lines: 2)
             textStack.addArrangedSubview(overview)
             textStack.setCustomSpacing(4, after: sub)
         }

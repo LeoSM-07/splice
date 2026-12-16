@@ -1,6 +1,8 @@
-// Full-screen AVPlayerViewController wrapper driven by the core's PlaybackHandle:
+// Full-screen system AVPlayerViewController driven by the core's PlaybackHandle:
 // PlaybackInfo → direct MP4 or HLS, resume seek, track picks, skip intro/credits + Up Next
 // countdown, next-episode autoplay in the same controller, Now Playing and remote commands.
+// Presented full screen with `present(_:animated:)`; AVKit supplies the transport controls and
+// the close button, and the skip / Up Next controls live in AVKit's `contentOverlayView`.
 
 import AVFoundation
 import AVKit
@@ -8,15 +10,14 @@ import MediaPlayer
 import UIKit
 import SpliceCore
 
-final class PlayerViewController: UIViewController, AVPlayerViewControllerDelegate {
+final class SplicePlayerViewController: AVPlayerViewController {
     private let sessionJSON: String
     private let itemID: String
     private let titleText: String
     private let subtitleText: String
     private let resume: Double
 
-    private let player = AVPlayer()
-    private let playerVC = AVPlayerViewController()
+    private let avPlayer = AVPlayer()
     private var engine: PlaybackEngine?
 
     private var snapshotTimer: Timer?
@@ -37,18 +38,15 @@ final class PlayerViewController: UIViewController, AVPlayerViewControllerDelega
     private var artworkImage: UIImage?
     private var remoteTokens: [Any] = []
 
-    // Chrome
-    private let closeButton = UIButton(type: .system)
-    private let loadingCard = UIView()
-    private let loadingSpinner = UIActivityIndicatorView(style: .medium)
+    // Overlay (AVKit contentOverlayView: between video and system controls)
+    private let loadingIndicator = UIActivityIndicatorView(style: .large)
     private let loadingLabel = UILabel()
     private let skipButton = UIButton(type: .system)
-    private let upNextCard = UIView()
+    private let upNextCard = UIVisualEffectView(effect: UIBlurEffect(style: .systemThickMaterialDark))
     private let upNextTitle = UILabel()
     private let upNextDetail = UILabel()
-    private let upNextProgress = ProgressBarView()
+    private let upNextProgress = UIProgressView(progressViewStyle: .default)
     private let upNextWatch = UIButton(type: .system)
-    private var lastPrompt: SkipPromptRecord?
     private var lastNowPlayingUpdate: CFTimeInterval = 0
 
     init(sessionJSON: String, itemID: String, title: String, subtitle: String, resume: Double) {
@@ -59,8 +57,6 @@ final class PlayerViewController: UIViewController, AVPlayerViewControllerDelega
         self.resume = resume
         super.init(nibName: nil, bundle: nil)
         modalPresentationStyle = .fullScreen
-        modalTransitionStyle = .crossDissolve
-        modalPresentationCapturesStatusBarAppearance = true
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -68,7 +64,6 @@ final class PlayerViewController: UIViewController, AVPlayerViewControllerDelega
     override var prefersStatusBarHidden: Bool { true }
     override var prefersHomeIndicatorAutoHidden: Bool { true }
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask { .allButUpsideDown }
-    override var preferredInterfaceOrientationForPresentation: UIInterfaceOrientation { .landscapeRight }
 
     // MARK: Lifecycle
 
@@ -76,7 +71,7 @@ final class PlayerViewController: UIViewController, AVPlayerViewControllerDelega
         super.viewDidLoad()
         view.backgroundColor = .black
         configurePlayer()
-        configureChrome()
+        configureOverlay()
         configureAudioSession()
         configureRemoteCommands()
         showLoading("Preparing playback…")
@@ -87,17 +82,17 @@ final class PlayerViewController: UIViewController, AVPlayerViewControllerDelega
         startIfNeeded()
     }
 
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        if isBeingDismissed || isMovingFromParent || navigationController?.isBeingDismissed == true {
+            cleanup(reportStop: true, completion: nil)
+        }
+    }
+
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
         snapshotTimer?.invalidate()
         snapshotTimer = nil
-    }
-
-    override func viewWillDisappear(_ animated: Bool) {
-        super.viewWillDisappear(animated)
-        if isBeingDismissed, !isClosing {
-            closeAndDismiss()
-        }
     }
 
     deinit {
@@ -115,89 +110,57 @@ final class PlayerViewController: UIViewController, AVPlayerViewControllerDelega
     // MARK: Setup
 
     private func configurePlayer() {
-        player.automaticallyWaitsToMinimizeStalling = true
-        addChild(playerVC)
-        playerVC.view.frame = view.bounds
-        playerVC.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        view.addSubview(playerVC.view)
-        playerVC.didMove(toParent: self)
-        playerVC.player = player
-        playerVC.showsPlaybackControls = true
-        playerVC.allowsPictureInPicturePlayback = true
-        playerVC.canStartPictureInPictureAutomaticallyFromInline = true
-        playerVC.videoGravity = .resizeAspect
-        playerVC.updatesNowPlayingInfoCenter = false
-        playerVC.delegate = self
+        avPlayer.automaticallyWaitsToMinimizeStalling = true
+        self.player = avPlayer
+        showsPlaybackControls = true
+        allowsPictureInPicturePlayback = true
+        videoGravity = .resizeAspect
+        updatesNowPlayingInfoCenter = false
     }
 
-    private func configureChrome() {
-        closeButton.setImage(UIImage(systemName: "xmark", withConfiguration: UIImage.SymbolConfiguration(pointSize: 14, weight: .semibold)), for: .normal)
-        closeButton.tintColor = .white
-        closeButton.backgroundColor = UIColor(white: 0, alpha: 0.55)
-        closeButton.layer.cornerRadius = 18
-        closeButton.translatesAutoresizingMaskIntoConstraints = false
-        closeButton.accessibilityLabel = "Close player"
-        closeButton.accessibilityIdentifier = "player.close"
-        closeButton.addTarget(self, action: #selector(closeTapped), for: .touchUpInside)
-        view.addSubview(closeButton)
+    private func configureOverlay() {
+        guard let overlay = contentOverlayView else { return }
 
-        loadingCard.backgroundColor = UIColor(white: 0.07, alpha: 0.86)
-        loadingCard.layer.cornerRadius = 14
-        loadingCard.layer.cornerCurve = .continuous
-        loadingCard.translatesAutoresizingMaskIntoConstraints = false
-        loadingCard.isAccessibilityElement = true
-        loadingCard.accessibilityLabel = "Loading"
-        loadingCard.accessibilityIdentifier = "player.loading"
-        view.addSubview(loadingCard)
-
-        loadingSpinner.color = .white
-        loadingSpinner.translatesAutoresizingMaskIntoConstraints = false
-        loadingLabel.textColor = Theme.text
-        loadingLabel.font = Theme.font(14, .regular, textStyle: .subheadline)
+        loadingIndicator.color = .white
+        loadingIndicator.translatesAutoresizingMaskIntoConstraints = false
+        loadingLabel.textColor = .label
+        loadingLabel.font = Theme.font(.subheadline)
+        loadingLabel.adjustsFontForContentSizeCategory = true
         loadingLabel.translatesAutoresizingMaskIntoConstraints = false
-        loadingCard.addSubview(loadingSpinner)
-        loadingCard.addSubview(loadingLabel)
+        overlay.addSubview(loadingIndicator)
+        overlay.addSubview(loadingLabel)
 
-        skipButton.backgroundColor = Theme.accent
-        skipButton.setTitleColor(.white, for: .normal)
-        skipButton.titleLabel?.font = Theme.font(14, .medium, textStyle: .subheadline)
-        skipButton.titleLabel?.adjustsFontForContentSizeCategory = true
-        skipButton.contentEdgeInsets = UIEdgeInsets(top: 0, left: 18, bottom: 0, right: 18)
-        skipButton.layer.cornerRadius = 20
-        skipButton.layer.cornerCurve = .continuous
+        var skipConfig = UIButton.Configuration.filled()
+        skipConfig.cornerStyle = .capsule
+        skipConfig.contentInsets = NSDirectionalEdgeInsets(top: 10, leading: 18, bottom: 10, trailing: 18)
+        skipButton.configuration = skipConfig
         skipButton.translatesAutoresizingMaskIntoConstraints = false
         skipButton.isHidden = true
-        skipButton.accessibilityHint = "Skips this segment"
         skipButton.accessibilityIdentifier = "player.skip"
+        skipButton.accessibilityHint = "Skips this segment"
         skipButton.addTarget(self, action: #selector(skipTapped), for: .touchUpInside)
-        view.addSubview(skipButton)
+        overlay.addSubview(skipButton)
 
-        upNextCard.backgroundColor = UIColor(hex: 0x161616, alpha: 0.94)
         upNextCard.layer.cornerRadius = 14
         upNextCard.layer.cornerCurve = .continuous
-        upNextCard.layer.borderWidth = 1
-        upNextCard.layer.borderColor = Theme.divider.cgColor
+        upNextCard.clipsToBounds = true
         upNextCard.translatesAutoresizingMaskIntoConstraints = false
         upNextCard.isHidden = true
         upNextCard.accessibilityIdentifier = "player.upnext"
-        view.addSubview(upNextCard)
+        overlay.addSubview(upNextCard)
 
         upNextTitle.text = "Next episode"
-        Theme.styleLabel(upNextTitle, font: Theme.font(14, .semibold, textStyle: .subheadline))
+        Theme.styleLabel(upNextTitle, font: Theme.font(.subheadline, .semibold))
         upNextDetail.textColor = Theme.secondary
-        upNextDetail.font = Theme.font(13, .regular, textStyle: .footnote)
+        upNextDetail.font = Theme.font(.footnote)
         upNextDetail.adjustsFontForContentSizeCategory = true
-        upNextProgress.translatesAutoresizingMaskIntoConstraints = false
-        upNextProgress.heightAnchor.constraint(equalToConstant: 4).isActive = true
-        upNextProgress.setProgress(0.02)
-
-        upNextWatch.setTitle("Watch credits", for: .normal)
-        upNextWatch.setTitleColor(Theme.accent, for: .normal)
-        upNextWatch.titleLabel?.font = Theme.font(13, .medium, textStyle: .footnote)
-        upNextWatch.contentHorizontalAlignment = .leading
+        upNextDetail.numberOfLines = 0
+        upNextProgress.progressTintColor = Theme.accent
+        upNextWatch.configuration = .plain()
+        updateWatchCreditsTitle()
         upNextWatch.addTarget(self, action: #selector(watchCreditsTapped), for: .touchUpInside)
-        upNextWatch.accessibilityHint = "Dismisses the next episode card"
         upNextWatch.accessibilityIdentifier = "player.watchCredits"
+        upNextWatch.accessibilityHint = "Dismisses the next episode card"
 
         let stack = UIStackView(arrangedSubviews: [upNextTitle, upNextDetail, upNextProgress, upNextWatch])
         stack.axis = .vertical
@@ -205,35 +168,35 @@ final class PlayerViewController: UIViewController, AVPlayerViewControllerDelega
         stack.spacing = 8
         stack.setCustomSpacing(4, after: upNextTitle)
         stack.translatesAutoresizingMaskIntoConstraints = false
-        upNextCard.addSubview(stack)
+        upNextCard.contentView.addSubview(stack)
 
         NSLayoutConstraint.activate([
-            closeButton.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 6),
-            closeButton.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 12),
-            closeButton.widthAnchor.constraint(equalToConstant: 36),
-            closeButton.heightAnchor.constraint(equalToConstant: 36),
+            loadingIndicator.centerXAnchor.constraint(equalTo: overlay.centerXAnchor),
+            loadingIndicator.centerYAnchor.constraint(equalTo: overlay.centerYAnchor, constant: -20),
+            loadingLabel.topAnchor.constraint(equalTo: loadingIndicator.bottomAnchor, constant: 10),
+            loadingLabel.centerXAnchor.constraint(equalTo: overlay.centerXAnchor),
 
-            loadingCard.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            loadingCard.centerYAnchor.constraint(equalTo: view.centerYAnchor),
-            loadingSpinner.leadingAnchor.constraint(equalTo: loadingCard.leadingAnchor, constant: 16),
-            loadingSpinner.centerYAnchor.constraint(equalTo: loadingCard.centerYAnchor),
-            loadingLabel.leadingAnchor.constraint(equalTo: loadingSpinner.trailingAnchor, constant: 10),
-            loadingLabel.trailingAnchor.constraint(equalTo: loadingCard.trailingAnchor, constant: -18),
-            loadingLabel.topAnchor.constraint(equalTo: loadingCard.topAnchor, constant: 14),
-            loadingLabel.bottomAnchor.constraint(equalTo: loadingCard.bottomAnchor, constant: -14),
+            skipButton.trailingAnchor.constraint(equalTo: overlay.safeAreaLayoutGuide.trailingAnchor, constant: -16),
+            skipButton.bottomAnchor.constraint(equalTo: overlay.safeAreaLayoutGuide.bottomAnchor, constant: -92),
 
-            skipButton.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -16),
-            skipButton.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -100),
-            skipButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 40),
-
-            upNextCard.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -16),
-            upNextCard.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -100),
-            upNextCard.widthAnchor.constraint(equalToConstant: 236),
-            stack.topAnchor.constraint(equalTo: upNextCard.topAnchor, constant: 12),
-            stack.leadingAnchor.constraint(equalTo: upNextCard.leadingAnchor, constant: 14),
-            stack.trailingAnchor.constraint(equalTo: upNextCard.trailingAnchor, constant: -14),
-            stack.bottomAnchor.constraint(equalTo: upNextCard.bottomAnchor, constant: -10),
+            upNextCard.trailingAnchor.constraint(equalTo: overlay.safeAreaLayoutGuide.trailingAnchor, constant: -16),
+            upNextCard.bottomAnchor.constraint(equalTo: overlay.safeAreaLayoutGuide.bottomAnchor, constant: -92),
+            upNextCard.widthAnchor.constraint(equalToConstant: 240),
+            stack.topAnchor.constraint(equalTo: upNextCard.contentView.topAnchor, constant: 12),
+            stack.leadingAnchor.constraint(equalTo: upNextCard.contentView.leadingAnchor, constant: 14),
+            stack.trailingAnchor.constraint(equalTo: upNextCard.contentView.trailingAnchor, constant: -14),
+            stack.bottomAnchor.constraint(equalTo: upNextCard.contentView.bottomAnchor, constant: -10),
         ])
+    }
+
+    private func updateWatchCreditsTitle() {
+        var config = UIButton.Configuration.plain()
+        config.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0)
+        var title = AttributedString("Watch credits")
+        title.font = Theme.font(.footnote, .medium)
+        config.attributedTitle = title
+        upNextWatch.configuration = config
+        upNextWatch.contentHorizontalAlignment = .leading
     }
 
     private func configureAudioSession() {
@@ -248,19 +211,19 @@ final class PlayerViewController: UIViewController, AVPlayerViewControllerDelega
         center.pauseCommand.isEnabled = true
         center.togglePlayPauseCommand.isEnabled = true
         let play = center.playCommand.addTarget { [weak self] _ in
-            self?.player.play()
+            self?.avPlayer.play()
             return .success
         }
         let pause = center.pauseCommand.addTarget { [weak self] _ in
-            self?.player.pause()
+            self?.avPlayer.pause()
             return .success
         }
         let toggle = center.togglePlayPauseCommand.addTarget { [weak self] _ in
             guard let self else { return .commandFailed }
-            if self.player.timeControlStatus == .playing || self.player.rate > 0 {
-                self.player.pause()
+            if self.avPlayer.timeControlStatus == .playing || self.avPlayer.rate > 0 {
+                self.avPlayer.pause()
             } else {
-                self.player.play()
+                self.avPlayer.play()
             }
             return .success
         }
@@ -312,25 +275,25 @@ final class PlayerViewController: UIViewController, AVPlayerViewControllerDelega
     }
 
     private func buildSnapshot() -> PlayerSnapshotState {
-        let current = player.currentTime().seconds
-        let rawDuration = player.currentItem?.duration.seconds ?? 0
-        let item = player.currentItem
+        let current = avPlayer.currentTime().seconds
+        let rawDuration = avPlayer.currentItem?.duration.seconds ?? 0
+        let item = avPlayer.currentItem
         var error: String?
         if let itemFailure {
             error = itemFailure
         } else if let e = item?.error {
             error = e.localizedDescription
-        } else if player.status == .failed {
-            error = player.error?.localizedDescription ?? "Playback failed."
+        } else if avPlayer.status == .failed {
+            error = avPlayer.error?.localizedDescription ?? "Playback failed."
         }
         let ready = item?.status == .readyToPlay
         return PlayerSnapshotState(
             time: current.isFinite ? max(0, current) : 0,
             duration: rawDuration.isFinite ? max(0, rawDuration) : 0,
-            paused: player.rate == 0,
-            muted: player.isMuted,
-            volume: Double(player.volume),
-            rate: Double(player.rate > 0 ? player.rate : 1),
+            paused: avPlayer.rate == 0,
+            muted: avPlayer.isMuted,
+            volume: Double(avPlayer.volume),
+            rate: Double(avPlayer.rate > 0 ? avPlayer.rate : 1),
             ready: ready,
             ended: didPlayToEnd,
             closed: false,
@@ -345,7 +308,6 @@ final class PlayerViewController: UIViewController, AVPlayerViewControllerDelega
         if let ready = pendingSeek, snap.ready, !seekInFlight {
             tryApplyPending()
         }
-        // Refresh the Now Playing elapsed time about once a second.
         let now = CACurrentMediaTime()
         if now - lastNowPlayingUpdate >= 1.0 {
             lastNowPlayingUpdate = now
@@ -386,7 +348,7 @@ final class PlayerViewController: UIViewController, AVPlayerViewControllerDelega
             tryApplyPending()
         case .pause:
             playWhenReady = false
-            player.pause()
+            avPlayer.pause()
             updateNowPlaying()
         case .selectAudio(let index, let language, let title):
             _ = index
@@ -395,7 +357,7 @@ final class PlayerViewController: UIViewController, AVPlayerViewControllerDelega
             _ = index
             selectMedia(characteristic: .legible, language: language, title: title)
         case .disableSubtitles:
-            if let item = player.currentItem, let group = item.asset.mediaSelectionGroup(forMediaCharacteristic: .legible) {
+            if let item = avPlayer.currentItem, let group = item.asset.mediaSelectionGroup(forMediaCharacteristic: .legible) {
                 item.select(nil, in: group)
             }
         case .clearEnded:
@@ -407,11 +369,11 @@ final class PlayerViewController: UIViewController, AVPlayerViewControllerDelega
 
     private func tryApplyPending() {
         guard !seekInFlight else { return }
-        if let seconds = pendingSeek, player.currentItem != nil {
+        if let seconds = pendingSeek, avPlayer.currentItem != nil {
             pendingSeek = nil
             seekInFlight = true
             let target = CMTime(seconds: seconds, preferredTimescale: 600)
-            player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            avPlayer.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
                 DispatchQueue.main.async {
                     self?.seekInFlight = false
                     self?.tryApplyPending()
@@ -419,15 +381,15 @@ final class PlayerViewController: UIViewController, AVPlayerViewControllerDelega
             }
             return
         }
-        if playWhenReady, player.currentItem != nil, pendingSeek == nil {
+        if playWhenReady, avPlayer.currentItem != nil, pendingSeek == nil {
             playWhenReady = false
-            player.play()
+            avPlayer.play()
             updateNowPlaying()
         }
     }
 
     private func selectMedia(characteristic: AVMediaCharacteristic, language: String?, title: String?) {
-        guard let item = player.currentItem,
+        guard let item = avPlayer.currentItem,
               let group = item.asset.mediaSelectionGroup(forMediaCharacteristic: characteristic) else { return }
         let options = group.options
         var match: AVMediaSelectionOption?
@@ -453,7 +415,6 @@ final class PlayerViewController: UIViewController, AVPlayerViewControllerDelega
         }
         currentTitle = ready.title
         currentSubtitle = ready.subtitle
-        titleTextFallback(ready)
 
         if let old = itemEndObserver {
             NotificationCenter.default.removeObserver(old)
@@ -491,7 +452,7 @@ final class PlayerViewController: UIViewController, AVPlayerViewControllerDelega
         seekInFlight = false
         playWhenReady = false
         hideLoading()
-        player.replaceCurrentItem(with: item)
+        avPlayer.replaceCurrentItem(with: item)
         itemEndObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main
         ) { [weak self] _ in
@@ -500,21 +461,15 @@ final class PlayerViewController: UIViewController, AVPlayerViewControllerDelega
         updateNowPlaying()
     }
 
-    private func titleTextFallback(_ ready: ReadyInfoRecord) {
-        if currentTitle.isEmpty { currentTitle = ready.title }
-        if currentSubtitle.isEmpty { currentSubtitle = ready.subtitle }
-    }
-
-    // MARK: Skip prompt
+    // MARK: Skip prompt (system controls in AVKit's content overlay)
 
     private func updateSkipPrompt(_ prompt: SkipPromptRecord) {
-        lastPrompt = prompt
         if prompt.countingDown {
             skipButton.isHidden = true
             upNextCard.isHidden = false
             let secs = prompt.countdown ?? 0
             upNextDetail.text = "Next episode in \(secs)s"
-            upNextProgress.setProgress(Double(prompt.upNextLeft ?? 0))
+            upNextProgress.progress = Float(max(0, min(1, prompt.upNextLeft ?? 0)))
         } else if prompt.visible, let label = prompt.label {
             upNextCard.isHidden = true
             skipButton.isHidden = false
@@ -522,7 +477,11 @@ final class PlayerViewController: UIViewController, AVPlayerViewControllerDelega
             if let countdown = prompt.countdown, countdown > 0 {
                 title = "\(label) · \(countdown)s"
             }
-            skipButton.setTitle(title, for: .normal)
+            var config = skipButton.configuration ?? .filled()
+            var attributed = AttributedString(title)
+            attributed.font = Theme.font(.subheadline, .medium)
+            config.attributedTitle = attributed
+            skipButton.configuration = config
             skipButton.accessibilityLabel = title
         } else {
             skipButton.isHidden = true
@@ -536,7 +495,7 @@ final class PlayerViewController: UIViewController, AVPlayerViewControllerDelega
         engine?.skipPrompt(time: snap.time, duration: snap.duration) { [weak self] target in
             guard let self, let target, !self.isClosing else { return }
             let time = CMTime(seconds: max(0, target), preferredTimescale: 600)
-            self.player.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero) { _ in }
+            self.avPlayer.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero) { _ in }
         }
     }
 
@@ -549,36 +508,45 @@ final class PlayerViewController: UIViewController, AVPlayerViewControllerDelega
 
     private func showLoading(_ text: String) {
         loadingLabel.text = text
-        loadingCard.isHidden = false
-        loadingSpinner.startAnimating()
+        loadingIndicator.isHidden = false
+        loadingIndicator.startAnimating()
     }
 
     private func hideLoading() {
-        loadingCard.isHidden = true
-        loadingSpinner.stopAnimating()
-    }
-
-    @objc private func closeTapped() {
-        closeAndDismiss()
+        loadingIndicator.stopAnimating()
+        loadingIndicator.isHidden = true
+        loadingLabel.isHidden = true
     }
 
     private func closeAndDismiss() {
         guard !isClosing else { return }
         isClosing = true
+        cleanup(reportStop: true) { [weak self] in
+            self?.dismiss(animated: true)
+        }
+    }
+
+    /// Stops the engine (Sends Stopped / stops the HLS transcode once), clears Now Playing and
+    /// deactivates the audio session. Safe to call from the system close button path too.
+    private func cleanup(reportStop: Bool, completion: (() -> Void)?) {
         snapshotTimer?.invalidate()
         snapshotTimer = nil
         skipButton.isHidden = true
         upNextCard.isHidden = true
-        player.pause()
-        let snap = buildSnapshotRecord()
+        avPlayer.pause()
         let finish = { [weak self] in
             MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
-            DispatchQueue.main.async {
-                self?.dismiss(animated: true)
-            }
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            DispatchQueue.main.async { completion?() }
         }
+        if isClosing, engine == nil {
+            finish()
+            return
+        }
+        isClosing = true
+        let snap = buildSnapshotRecord()
         if let engine {
-            engine.stop(snapshot: snap, completion: finish)
+            engine.stop(snapshot: reportStop ? snap : nil, completion: finish)
         } else {
             finish()
         }
@@ -594,11 +562,11 @@ final class PlayerViewController: UIViewController, AVPlayerViewControllerDelega
 
     private func handleFailure(_ message: String) {
         guard !isClosing else { return }
-        isClosing = true
         snapshotTimer?.invalidate()
         snapshotTimer = nil
         hideLoading()
-        player.pause()
+        avPlayer.pause()
+        isClosing = true
         engine?.stop(snapshot: nil) {}
         let alert = UIAlertController(title: "Couldn't Play", message: message, preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: "Close", style: .default) { [weak self] _ in
@@ -617,7 +585,7 @@ final class PlayerViewController: UIViewController, AVPlayerViewControllerDelega
             MPMediaItemPropertyTitle: currentTitle.isEmpty ? titleText : currentTitle,
             MPMediaItemPropertyArtist: currentSubtitle.isEmpty ? subtitleText : currentSubtitle,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: snap.time,
-            MPNowPlayingInfoPropertyPlaybackRate: player.timeControlStatus == .playing ? 1.0 : 0.0,
+            MPNowPlayingInfoPropertyPlaybackRate: avPlayer.timeControlStatus == .playing ? 1.0 : 0.0,
         ]
         if snap.duration > 0 {
             info[MPMediaItemPropertyPlaybackDuration] = snap.duration
@@ -627,8 +595,4 @@ final class PlayerViewController: UIViewController, AVPlayerViewControllerDelega
         }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
     }
-
-    // MARK: AVPlayerViewControllerDelegate
-
-    func playerViewController(_ playerViewController: AVPlayerViewController, willBeginFullScreenPresentationWithAnimationCoordinator coordinator: UIViewControllerTransitionCoordinator) {}
 }

@@ -64,7 +64,6 @@ final class LibraryGridViewController: UIViewController, UICollectionViewDataSou
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        navigationController?.interactivePopGestureRecognizer?.isEnabled = true
         if library != nil, items.isEmpty, !loadingPage, !hasLoadedPage, statusView != nil, initialTask == nil {
             resetAndLoad()
         }
@@ -76,7 +75,7 @@ final class LibraryGridViewController: UIViewController, UICollectionViewDataSou
         collectionView = UICollectionView(frame: .zero, collectionViewLayout: makeLayout())
         collectionView.backgroundColor = Theme.bg
         collectionView.alwaysBounceVertical = true
-        collectionView.contentInset.bottom = 24
+        collectionView.contentInsetAdjustmentBehavior = .automatic
         collectionView.prefetchDataSource = self
         collectionView.delegate = self
         collectionView.accessibilityIdentifier = "library.collection"
@@ -306,17 +305,21 @@ final class LibraryGridViewController: UIViewController, UICollectionViewDataSou
     func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
         collectionView.deselectItem(at: indexPath, animated: true)
         guard let item = dataSource.itemIdentifier(for: indexPath) else { return }
-        let detail = DetailViewController(itemID: item.id, kind: item.kind, initialItem: item, sourceViewController: self)
-        navigationController?.pushViewController(detail, animated: true)
+        openDetail(for: item)
+    }
+
+    func collectionView(_ collectionView: UICollectionView, contextMenuConfigurationForItemAt indexPath: IndexPath, point: CGPoint) -> UIContextMenuConfiguration? {
+        guard let item = dataSource.itemIdentifier(for: indexPath) else { return nil }
+        return makeMediaContextMenu(for: item, owner: self)
     }
 }
 
-extension LibraryGridViewController: ZoomTransitionSource {
-    func zoomSourceFrame(itemID: String, in container: UIView) -> (frame: CGRect, cornerRadius: CGFloat)? {
+extension LibraryGridViewController: ZoomSourceProviding {
+    func zoomSourceView(for itemID: String) -> UIView? {
         for indexPath in collectionView.indexPathsForVisibleItems {
             guard let item = dataSource.itemIdentifier(for: indexPath), item.id == itemID,
                   let cell = collectionView.cellForItem(at: indexPath) as? MediaCardCell else { continue }
-            return (cell.imageView.convert(cell.imageView.bounds, to: container), 8)
+            return cell.imageView
         }
         return nil
     }

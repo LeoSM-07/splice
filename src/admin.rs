@@ -12,7 +12,6 @@ use crate::switch;
 use crate::view::{Ui, SMALL};
 use crate::{Screen, State};
 use rune::{Align, Color, El, GrowthSpec, HasPopup, Icon, Link, ScrollSpec, Side, Span, Spring, TextEdit, Transition, Tx, col, el, icon, row, text, text_input};
-use rune_kit_core::SegmentedControl;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -183,8 +182,13 @@ pub struct Admin {
     empty_input: TextEdit,
     /// Generic selected tab per page (`page.key()` -> index).
     pub tabs: HashMap<String, usize>,
+    /// The side the last tab switch came from (`page.key()` -> +1 later, -1 earlier), so the
+    /// incoming sub-page slides in from the newly picked tab's side.
+    tab_dirs: HashMap<String, f32>,
     pub users_detail: Option<String>,
     pub user_tab: usize,
+    /// The side the last user-detail tab switch came from (+1 later, -1 earlier).
+    user_tab_dir: f32,
     pub user_prefs: bool,
     pub library_detail: Option<String>,
     pub task_detail: Option<String>,
@@ -217,7 +221,8 @@ impl Default for Admin {
             loaded: false, cache: CacheFile::default(), key: String::new(), is_admin: None, live_tv: None,
             identity_fresh: false, fresh: HashSet::new(), errors: HashMap::new(), busy: HashSet::new(),
             inputs: HashMap::new(), empty_input: TextEdit::new(""), tabs: HashMap::new(),
-            users_detail: None, user_tab: 0, user_prefs: false, library_detail: None, task_detail: None,
+            tab_dirs: HashMap::new(), users_detail: None, user_tab: 0, user_tab_dir: 1.0,
+            user_prefs: false, library_detail: None, task_detail: None,
             log_open: None, log_page: 0, log_data: HashMap::new(), log_fresh: HashSet::new(),
             confirm: None, revealed: None, activity_severity: None, activity_page: 0,
             adding_user: false, adding_key: false, adding_repo: false, adding_tuner: false, adding_provider: false,
@@ -250,7 +255,25 @@ impl Admin {
 
     pub fn tab(&self, page: AdminPage) -> usize { *self.tabs.get(page.key()).unwrap_or(&0) }
 
-    pub fn set_tab(&mut self, page: AdminPage, tab: usize) { self.tabs.insert(page.key().to_string(), tab); }
+    pub fn set_tab(&mut self, page: AdminPage, tab: usize) {
+        let old = self.tab(page);
+        if tab != old {
+            self.tab_dirs.insert(page.key().to_string(), if tab > old { 1.0 } else { -1.0 });
+        }
+        self.tabs.insert(page.key().to_string(), tab);
+    }
+
+    /// The side the last switch on `page` came from: +1 for a later tab, -1 for an earlier one.
+    pub fn tab_dir(&self, page: AdminPage) -> f32 { *self.tab_dirs.get(page.key()).unwrap_or(&1.0) }
+
+    pub fn set_user_tab(&mut self, tab: usize) {
+        if tab != self.user_tab {
+            self.user_tab_dir = if tab > self.user_tab { 1.0 } else { -1.0 };
+        }
+        self.user_tab = tab;
+    }
+
+    pub fn user_tab_dir(&self) -> f32 { self.user_tab_dir }
 
     pub fn error(&self, key: &str) -> Option<&str> { self.errors.get(key).map(String::as_str) }
 }
@@ -436,7 +459,11 @@ where
 
 // ── Gating ──────────────────────────────────────────────────────────────────────────
 
-pub fn is_allowed(s: &State) -> bool { s.admin.is_admin == Some(true) }
+pub fn lab_on(s: &State) -> bool { crate::labs::enabled(s, crate::labs::Lab::ServerAdmin) }
+
+pub fn is_admin(s: &State) -> bool { s.admin.is_admin == Some(true) }
+
+pub fn is_allowed(s: &State) -> bool { is_admin(s) && lab_on(s) }
 
 pub fn allowed(s: &State, page: AdminPage) -> bool {
     is_allowed(s) && (page != AdminPage::LiveTv || s.admin.live_tv == Some(true))
@@ -495,8 +522,18 @@ fn fallback_if_hidden(s: &mut State) {
                 s.admin.library_detail = None;
                 s.admin.task_detail = None;
                 s.admin.log_open = None;
+                s.admin.backup_info = None;
+                s.admin.status = None;
+                s.admin.restarting = None;
             }
         }
+    }
+
+    if !lab_on(s) {
+        s.admin.confirm = None;
+        s.admin.backup_info = None;
+        s.admin.status = None;
+        s.admin.restarting = None;
     }
 }
 
@@ -504,10 +541,11 @@ fn fallback_if_hidden(s: &mut State) {
 pub fn refresh_identity(s: &mut State) {
     ensure_loaded(s);
     sync_current(s);
-    if s.session.is_none() || s.admin.identity_fresh { return; }
+    if !lab_on(s) || s.session.is_none() || s.admin.identity_fresh { return; }
     s.admin.identity_fresh = true;
     let key = s.admin.key.clone();
-    task(s, "admin-identity", |session| {
+    let live_tv_lab = lab_on(s);
+    task(s, "admin-identity", move |session| {
         let admin = match get(session, "/Users/Me") {
             Ok(v) => {
                 let is_admin = v.get("Policy").and_then(|p| p.get("IsAdministrator")).and_then(Value::as_bool).unwrap_or(false);
@@ -516,7 +554,9 @@ pub fn refresh_identity(s: &mut State) {
             Err(e) if matches!(e.status, Some(401 | 403)) => Some((true, false)),
             Err(_) => None,
         };
-        let live = if admin.is_some_and(|(_, a)| a) {
+        let live = if !live_tv_lab {
+            None
+        } else if admin.is_some_and(|(_, a)| a) {
             let info = get(session, "/LiveTv/Info").ok();
             let cfg = get(session, "/System/Configuration/livetv").ok();
             match (info, cfg) {
@@ -564,6 +604,22 @@ pub fn on_profile_changed(s: &mut State) {
     sync_current(s);
     fallback_if_hidden(s);
     refresh_identity(s);
+}
+
+/// Turning the Server administration lab off hides every admin page and clears its transient
+/// state; turning it back on rechecks identity and availability.
+pub fn on_lab_changed(s: &mut State) {
+    if lab_on(s) { refresh_identity(s); return; }
+    s.admin.confirm = None;
+    s.admin.backup_info = None;
+    s.admin.status = None;
+    s.admin.restarting = None;
+    s.admin.users_detail = None;
+    s.admin.user_prefs = false;
+    s.admin.library_detail = None;
+    s.admin.task_detail = None;
+    s.admin.log_open = None;
+    fallback_if_hidden(s);
 }
 
 pub fn on_close(s: &mut State) {
@@ -663,6 +719,7 @@ fn load_named(session: &Session, name: &str) -> Result<Value, AdminError> {
 }
 
 fn ensure_named(s: &mut State, name: &'static str, loader: fn(&Session, &str) -> Result<Value, AdminError>) {
+    if !lab_on(s) { return; }
     let Some(key) = snap_key(s, name) else { return };
     if s.admin.fresh.contains(&key) { return; }
     if s.session.is_none() { return; }
@@ -686,7 +743,7 @@ fn ensure_named(s: &mut State, name: &'static str, loader: fn(&Session, &str) ->
                 s.admin.cache.snapshots.insert(key2.clone(), Snapshot { at: now(), value: v });
                 persist(s);
                 s.admin.errors.remove(&key2);
-                if is_current {
+                if is_current && lab_on(s) {
                     if let Some(page) = s.admin.last_page { prepare_inputs(s, page); }
                     if let Some(tx) = tx { tx.animated(); }
                 }
@@ -700,6 +757,7 @@ fn ensure_named(s: &mut State, name: &'static str, loader: fn(&Session, &str) ->
 }
 
 fn ensure_page(s: &mut State, page: AdminPage) {
+    if !lab_on(s) { return; }
     let Some(key) = snap_key(s, page.loader_key()) else { return };
     if s.admin.fresh.contains(&key) { return; }
     s.admin.fresh.insert(key.clone());
@@ -713,7 +771,7 @@ fn ensure_page(s: &mut State, page: AdminPage) {
                 s.admin.cache.snapshots.insert(key2.clone(), Snapshot { at: now(), value: v });
                 persist(s);
                 s.admin.errors.remove(&key2);
-                if is_current {
+                if is_current && lab_on(s) {
                     if let Some(p) = s.admin.last_page { prepare_inputs(s, p); }
                     if let Some(tx) = tx { tx.animated(); }
                 }
@@ -1755,14 +1813,7 @@ pub fn segmented_tabs(
     on_pick: impl Fn(&mut State, usize, &mut Tx) + 'static,
 ) -> El {
     let selected = (active < tabs.len()).then_some(active);
-    let on_pick = std::rc::Rc::new(on_pick);
-    let control = SegmentedControl::new(tabs, selected)
-        .label(label)
-        .as_tabs()
-        .fit()
-        .on_pick(move |s: &mut State, i: usize, tx: &mut Tx| on_pick(s, i, tx))
-        .build(&crate::view::segmented_pill_kit(ui));
-    crate::view::segmented_track(ui).key(key.into()).child(control)
+    crate::segmented::picker(ui, key, label, tabs, selected, true, on_pick)
 }
 
 pub fn tab_row(ui: &Ui, prefix: &str, tabs: &[&str], active: usize, on_pick: impl Fn(&mut State, usize, &mut Tx) + 'static) -> El {
@@ -1781,6 +1832,7 @@ pub fn notice(s: &State, ui: &Ui, key: &str, text_value: &str, color: Color) -> 
 }
 
 pub fn restart_notice(s: &State, ui: &Ui) -> Option<El> {
+    if !lab_on(s) { return None; }
     let server = s.session.as_ref()?.server.clone();
     let pending = s.admin.cache.pending_restart.get(&server).and_then(|h| h.value)
         .or_else(|| snapshot(s, "system").and_then(|info| info.get("HasPendingRestart").and_then(Value::as_bool)));
@@ -1791,6 +1843,7 @@ pub fn restart_notice(s: &State, ui: &Ui) -> Option<El> {
 
 pub fn page_header_notices(s: &State, ui: &Ui) -> Vec<El> {
     let mut out = Vec::new();
+    if !lab_on(s) { return out; }
     if let Some(n) = restart_notice(s, ui) { out.push(n); }
     if let Some(msg) = &s.admin.restarting {
         out.push(notice(s, ui, "admin/server-control", msg, ui.t.text_secondary));
@@ -1954,6 +2007,7 @@ pub fn confirm_meta(c: &ConfirmTarget) -> (String, String, String, &'static str)
 }
 
 pub fn dialog(s: &State, ui: &Ui, layer: &mut Vec<El>) {
+    if !is_allowed(s) { return; }
     if let Some(name) = &s.admin.backup_info {
         use rune_kit_core::{Button, ButtonVariant, Dialog};
         let backup = snapshot(s, AdminPage::Backups.loader_key()).cloned().unwrap_or(json!({}));
@@ -2315,7 +2369,7 @@ pub fn content(s: &State, ui: &Ui, page: AdminPage) -> (String, String, Option<E
 pub fn scene_open_user(s: &mut State, uid: &str, tab: usize) {
     open_page(s, AdminPage::Users);
     s.admin.users_detail = Some(uid.to_string());
-    s.admin.user_tab = tab;
+    s.admin.set_user_tab(tab);
     s.admin.user_prefs = false;
     s.admin.errors.clear();
     ensure_user(s, uid);

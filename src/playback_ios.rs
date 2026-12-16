@@ -144,7 +144,7 @@ fn watch(instance: u64) -> bool {
     for event in &out.events {
         match event {
             PlaybackEvent::Ready(info) => {
-                if debug() { eprintln!("splice: ready {} {}", info.item_id, info.url); }
+                if debug() { eprintln!("splice: ready {} {}", info.item_id, crate::api::redact_url(&info.url)); }
                 let meta = player::Meta {
                     title: &info.title, subtitle: &info.subtitle, artwork: info.artwork.clone(),
                 };
