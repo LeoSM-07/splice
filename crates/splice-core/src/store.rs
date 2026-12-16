@@ -4,18 +4,18 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn read(name: &str) -> Option<Vec<u8>> {
-    std::fs::read(crate::api::support_dir().join(name)).ok()
+    std::fs::read(crate::paths::storage_root().join(name)).ok()
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn write(name: &str, bytes: &[u8]) {
-    let path = crate::api::support_dir().join(name);
+    let path = crate::paths::storage_root().join(name);
     if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
     let _ = std::fs::write(path, bytes);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub fn remove(name: &str) { let _ = std::fs::remove_file(crate::api::support_dir().join(name)); }
+pub fn remove(name: &str) { let _ = std::fs::remove_file(crate::paths::storage_root().join(name)); }
 
 #[cfg(target_arch = "wasm32")]
 fn local() -> Option<web_sys::Storage> {

@@ -4,18 +4,18 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 #[cfg(not(target_arch = "wasm32"))]
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 const CLIENT: &str = "Splice";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// An environment variable as a string.
-pub(crate) fn env_var(name: &str) -> Option<String> {
+pub fn env_var(name: &str) -> Option<String> {
     std::env::var(name).ok()
 }
 
 /// An environment variable read as a flag/OS string.
-pub(crate) fn env_os(name: &str) -> Option<std::ffi::OsString> {
+pub fn env_os(name: &str) -> Option<std::ffi::OsString> {
     std::env::var_os(name)
 }
 
@@ -162,7 +162,7 @@ pub struct Library {
     pub kind: String,
 }
 
-pub(crate) fn auth(device_id: &str, token: Option<&str>) -> String {
+pub fn auth(device_id: &str, token: Option<&str>) -> String {
     let os = if cfg!(target_arch = "wasm32") { "Web" } else { std::env::consts::OS };
     let mut h = format!(
         r#"MediaBrowser Client="{CLIENT}", Device="{}", DeviceId="{device_id}", Version="{VERSION}""#,
@@ -174,7 +174,7 @@ pub(crate) fn auth(device_id: &str, token: Option<&str>) -> String {
     h
 }
 
-pub(crate) fn describe(e: crate::http::Error) -> String {
+pub fn describe(e: crate::http::Error) -> String {
     match e {
         crate::http::Error::Status(401) => "Wrong username or password.".into(),
         crate::http::Error::Status(code) => format!("The server answered {code}."),
@@ -260,7 +260,7 @@ pub fn sign_out(s: &Session) {
         .set("Authorization", &auth(&s.device_id, s.token.as_deref())).call();
 }
 
-pub(crate) fn get(s: &Session, path: &str) -> Result<Value, String> {
+pub fn get(s: &Session, path: &str) -> Result<Value, String> {
     crate::http::get(&format!("{}{path}", s.server))
         .set("Authorization", &auth(&s.device_id, s.token.as_deref()))
         .call().map_err(describe)?.into_json().map_err(|e| e.to_string())
@@ -343,7 +343,7 @@ fn runtime(v: &Value) -> Option<String> {
     Some(if min >= 60 { format!("{}h {}m", min / 60, min % 60) } else { format!("{min}m") })
 }
 
-pub(crate) fn tag(v: &Value, id: &str, kind: &str) -> Option<(String, String)> {
+pub fn tag(v: &Value, id: &str, kind: &str) -> Option<(String, String)> {
     v["ImageTags"][kind].as_str().map(|t| (id.to_string(), t.to_string()))
 }
 
@@ -694,7 +694,7 @@ pub fn image_url(s: &Session, kind: &str, (id, tag): &(String, String), width: u
     format!("{}/Items/{id}/Images/{kind}?{size}&quality={quality}&tag={tag}", s.server)
 }
 
-pub(crate) fn ticks(v: &Value) -> f64 { v.as_f64().unwrap_or(0.0) / 10_000_000.0 }
+pub fn ticks(v: &Value) -> f64 { v.as_f64().unwrap_or(0.0) / 10_000_000.0 }
 
 /// A media source's streams, enough to map mpv's selected tracks back to Jellyfin's indices, for
 /// the browser player to build its audio and subtitle menus, and to describe what the server is
@@ -811,7 +811,7 @@ pub struct Playback {
     pub streams: Vec<MediaStream>,
     /// The audio and subtitle streams the server picked from the user's preferences (Jellyfin
     /// indices into `streams`). mpv applies the user's preferences itself; iOS selects these.
-    #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "ios", target_os = "tvos")), allow(dead_code))]
     pub default_audio: Option<i64>,
     #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
     pub default_subtitle: Option<i64>,
@@ -822,11 +822,11 @@ const NO_BITRATE_LIMIT: u64 = 1_000_000_000;
 
 /// What mpv plays itself, so the original file goes straight through (`DirectPlay`). A superset
 /// of the common cases: an unlisted codec here would make Auto transcode a file mpv plays fine.
-#[cfg(not(target_os = "ios"))]
+#[allow(dead_code)]
 const DIRECT_CONTAINERS: &str = "mkv,mp4,m4v,mov,ts,m2ts,webm,avi,flv,wmv,mpg,mpeg,ogv,3gp";
-#[cfg(not(target_os = "ios"))]
+#[allow(dead_code)]
 const DIRECT_VIDEO: &str = "h264,hevc,av1,vp8,vp9,mpeg1video,mpeg2video,mpeg4,vc1,wmv2,wmv3,h263";
-#[cfg(not(target_os = "ios"))]
+#[allow(dead_code)]
 const DIRECT_AUDIO: &str = "aac,ac3,eac3,dts,truehd,mlp,flac,alac,mp1,mp2,mp3,opus,vorbis,pcm,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le";
 
 /// The device profile for iOS's AVPlayer, which plays far less than mpv: MP4/MOV with
@@ -835,8 +835,7 @@ const DIRECT_AUDIO: &str = "aac,ac3,eac3,dts,truehd,mlp,flac,alac,mp1,mp2,mp3,op
 /// already fit (a remux, `AllowVideoStreamCopy`) and encodes the rest; H.264 is listed first so a
 /// re-encode lands in H.264, which every server can encode. Text subtitles come as WebVTT
 /// renditions in the HLS playlist (AVKit's subtitle menu); bitmap ones are burned in.
-#[cfg(target_os = "ios")]
-fn device_profile(o: &StreamOpts) -> Value {
+fn apple_mobile_device_profile(o: &StreamOpts) -> Value {
     let cap = if o.max_bitrate == 0 { NO_BITRATE_LIMIT } else { o.max_bitrate };
     let mut codecs = vec![
         // AVFoundation decodes 8-bit H.264 only (no Hi10P).
@@ -869,7 +868,7 @@ fn device_profile(o: &StreamOpts) -> Value {
         }
     }
     json!({
-        "Name": crate::APP_NAME,
+        "Name": crate::config::app_name(),
         "MaxStreamingBitrate": cap,
         "MaxStaticBitrate": cap,
         "MusicStreamingTranscodingBitrate": 384_000,
@@ -902,8 +901,8 @@ fn device_profile(o: &StreamOpts) -> Value {
 
 /// The device profile a native Jellyfin client would send: mpv direct plays nearly everything,
 /// and the server transcodes to HLS (h264/aac stereo) only when a quality cap needs it.
-#[cfg(not(target_os = "ios"))]
-fn device_profile(o: &StreamOpts) -> Value {
+#[allow(dead_code)]
+fn desktop_device_profile(o: &StreamOpts) -> Value {
     let cap = if o.max_bitrate == 0 { NO_BITRATE_LIMIT } else { o.max_bitrate };
     // mpv renders every subtitle format itself, embedded or sidecar, so the server never needs
     // to burn one into the video. Text tracks (and PGS, which Jellyfin 10.9+ can extract as
@@ -914,7 +913,7 @@ fn device_profile(o: &StreamOpts) -> Value {
     let mut subtitles: Vec<Value> = embed.iter().map(|f| json!({ "Format": f, "Method": "Embed" })).collect();
     subtitles.extend(external.iter().map(|f| json!({ "Format": f, "Method": "External" })));
     let mut profile = json!({
-        "Name": crate::APP_NAME,
+        "Name": crate::config::app_name(),
         "MaxStreamingBitrate": cap,
         "MaxStaticBitrate": cap,
         "MusicStreamingTranscodingBitrate": 320_000,
@@ -994,7 +993,7 @@ fn browser_device_profile(o: &StreamOpts, caps: BrowserCaps) -> Value {
         direct.push(json!({ "Container": "mp4,m4v,mov", "VideoCodec": "hevc", "AudioCodec": "aac,mp3,ac3,eac3", "Type": "Video" }));
     }
     let mut profile = json!({
-        "Name": crate::APP_NAME,
+        "Name": crate::config::app_name(),
         "MaxStreamingBitrate": cap,
         "MaxStaticBitrate": cap,
         "MusicStreamingTranscodingBitrate": 320_000,
@@ -1038,10 +1037,110 @@ fn browser_device_profile(o: &StreamOpts, caps: BrowserCaps) -> Value {
     profile
 }
 
+/// The device profile for Apple TV's AVPlayer: the AVFoundation baseline (MP4/MOV with
+/// H.264/HEVC, AAC/AC-3/E-AC-3/ALAC/FLAC/MP3) plus 4K, 10-bit HEVC/Dolby Vision and up to 7.1
+/// E-AC-3/Atmos. Everything else (MKV, DTS, TrueHD, VC-1, VP9, AV1, PGS) is remuxed/transcoded
+/// to HLS fragmented MP4, with WebVTT subtitle renditions and bitmap subtitle burn-in.
+fn apple_tv_device_profile(o: &StreamOpts) -> Value {
+    let cap = if o.max_bitrate == 0 { NO_BITRATE_LIMIT } else { o.max_bitrate };
+    let mut codecs = vec![
+        json!({
+            "Type": "Video",
+            "Codec": "h264",
+            "Conditions": [
+                { "Condition": "LessThanEqual", "Property": "VideoBitDepth", "Value": "8", "IsRequired": false },
+                { "Condition": "LessThanEqual", "Property": "VideoLevel", "Value": "52", "IsRequired": false }
+            ]
+        }),
+        json!({
+            "Type": "Video",
+            "Codec": "hevc",
+            "Conditions": [
+                { "Condition": "EqualsAny", "Property": "VideoCodecTag", "Value": "hvc1|dvh1", "IsRequired": false },
+                { "Condition": "LessThanEqual", "Property": "VideoBitDepth", "Value": "10", "IsRequired": false },
+                { "Condition": "LessThanEqual", "Property": "Width", "Value": "3840", "IsRequired": false },
+                { "Condition": "LessThanEqual", "Property": "Height", "Value": "2160", "IsRequired": false }
+            ]
+        }),
+    ];
+    if let Some(height) = o.max_height {
+        let width = (height * 16 / 9 + 1) & !1;
+        for c in &mut codecs {
+            if let Some(list) = c["Conditions"].as_array_mut() {
+                list.push(json!({ "Condition": "LessThanEqual", "Property": "Width", "Value": width.to_string(), "IsRequired": false }));
+                list.push(json!({ "Condition": "LessThanEqual", "Property": "Height", "Value": height.to_string(), "IsRequired": false }));
+            }
+        }
+    }
+    json!({
+        "Name": crate::config::app_name(),
+        "MaxStreamingBitrate": cap,
+        "MaxStaticBitrate": cap,
+        "MusicStreamingTranscodingBitrate": 384_000,
+        "MaxStaticMusicBitrate": cap,
+        "DirectPlayProfiles": [{
+            "Container": "mp4,m4v,mov",
+            "Type": "Video",
+            "VideoCodec": "h264,hevc",
+            "AudioCodec": "aac,ac3,eac3,alac,flac,mp3"
+        }],
+        "TranscodingProfiles": [{
+            "Container": "mp4",
+            "Type": "Video",
+            "VideoCodec": "h264,hevc",
+            "AudioCodec": "aac,ac3,eac3",
+            "Protocol": "hls",
+            "Context": "Streaming",
+            "MaxAudioChannels": "8",
+            "MinSegments": 2,
+            "BreakOnNonKeyFrames": true
+        }],
+        "ContainerProfiles": [],
+        "CodecProfiles": codecs,
+        "SubtitleProfiles": [
+            { "Format": "vtt", "Method": "Hls" },
+            { "Format": "mov_text", "Method": "Embed" }
+        ]
+    })
+}
+
+/// Which client's capabilities a `PlaybackInfo` request advertises. Desktop (mpv) is the
+/// default for the Rune desktop app; `Browser` is for web play; `AppleMobile` keeps the existing
+/// iOS AVFoundation profile bit-for-bit; `AppleTv` extends it for 4K/HDR/Dolby Vision/Atmos.
+#[derive(Clone, Copy, Debug)]
+pub enum DeviceProfile {
+    Desktop,
+    Browser(BrowserCaps),
+    AppleMobile,
+    AppleTv,
+}
+
+/// The profile used by [`playback`] for the current build target, matching the existing
+/// desktop/web/iOS editions.
+fn default_device_profile() -> DeviceProfile {
+    #[cfg(target_os = "ios")]
+    { DeviceProfile::AppleMobile }
+    #[cfg(target_os = "tvos")]
+    { DeviceProfile::AppleTv }
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
+    { DeviceProfile::Desktop }
+}
+
 /// `PlaybackInfo` picks the media source and the play method. A direct play keeps today's
 /// `static=true` URL (mpv plays the original file); otherwise mpv gets the server's HLS stream.
 pub fn playback(s: &Session, item: &str, o: &StreamOpts) -> Result<Playback, String> {
-    playback_info(s, item, o, device_profile(o))
+    playback_with_profile(s, item, o, default_device_profile())
+}
+
+/// [`playback`] with an explicit device profile, for native clients (Swift/FFI) and tests.
+pub fn playback_with_profile(s: &Session, item: &str, o: &StreamOpts, profile: DeviceProfile) -> Result<Playback, String> {
+    let json = match profile {
+        DeviceProfile::Desktop => desktop_device_profile(o),
+        DeviceProfile::Browser(caps) => browser_device_profile(o, caps),
+        DeviceProfile::AppleMobile => apple_mobile_device_profile(o),
+        DeviceProfile::AppleTv => apple_tv_device_profile(o),
+    };
+    playback_info(s, item, o, json)
 }
 
 /// [`playback`] with the browser-aware profile: a direct play when the browser's codecs cover the
@@ -1166,9 +1265,9 @@ fn playback_info(s: &Session, item: &str, o: &StreamOpts, profile: Value) -> Res
         audio_direct,
     };
     // AVFoundation goes by the URL's extension as well as the MIME type: name the MP4 family.
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     let stream = if source["Container"].as_str().is_some_and(|c| c.split(',').any(|c| c == "m4v")) { "stream.m4v" } else { "stream.mp4" };
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
     let stream = "stream";
     let url = match transcode_url {
         Some(u) if transcode => u,
@@ -1268,7 +1367,7 @@ fn reason_from_number(n: u64) -> Option<&'static str> {
 }
 
 /// Reasons that force the video (or subtitle burn-in) to be encoded again.
-pub(crate) fn video_transcode_reason(r: &str) -> bool {
+pub fn video_transcode_reason(r: &str) -> bool {
     matches!(r,
         "VideoCodecNotSupported" | "VideoProfileNotSupported" | "VideoLevelNotSupported"
         | "VideoResolutionNotSupported" | "VideoBitDepthNotSupported" | "VideoFramerateNotSupported"
@@ -1278,7 +1377,7 @@ pub(crate) fn video_transcode_reason(r: &str) -> bool {
 }
 
 /// Reasons that force the audio to be encoded again.
-pub(crate) fn audio_transcode_reason(r: &str) -> bool {
+pub fn audio_transcode_reason(r: &str) -> bool {
     matches!(r,
         "AudioCodecNotSupported" | "AudioProfileNotSupported" | "AudioLevelNotSupported"
         | "AudioChannelsNotSupported" | "AudioBitrateNotSupported" | "AudioSampleRateNotSupported"
@@ -1529,94 +1628,11 @@ fn new_device_id() -> String {
 
 // ── Saved session ──────────────────────────────────────────────────────────────────────
 
-/// The pre-rename support directory, moved on first use so installs keep their data.
-#[cfg(not(target_arch = "wasm32"))]
-const LEGACY_SUPPORT_DIR: &str = "playa-rune";
-
-/// The published app's support directory.
-#[cfg(not(target_arch = "wasm32"))]
-const SUPPORT_DIR: &str = "Splice";
-
-/// The dev build's support directory. A dev build must never write to the release app's data.
-#[cfg(not(target_arch = "wasm32"))]
-const DEV_SUPPORT_DIR: &str = "Splice Dev";
-
-/// The app's support directory (`SPLICE_HOME` overrides it).
-/// An install from before the rename is moved into place on first use. A dev build gets its own
-/// directory, seeded from the release app's `profiles.json` the first time it launches so the
-/// person stays signed in; downloads and caches are not copied. Unused on the web, where `store`
-/// keeps the same blobs in `localStorage`.
+/// The app's storage directory, injected by the host (`paths::set_storage_root`). The Rune
+/// shell sets it to its platform support directory; Swift sets its Application Support folder.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn support_dir() -> PathBuf {
-    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    DIR.get_or_init(|| {
-        if let Some(dir) = std::env::var_os("SPLICE_HOME") {
-            return PathBuf::from(dir);
-        }
-        let support = PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
-            .join("Library/Application Support");
-        let dir = if crate::edition::DEV {
-            let dir = support.join(DEV_SUPPORT_DIR);
-            seed_dev_dir(&support.join(SUPPORT_DIR), &dir);
-            dir
-        } else {
-            let dir = support.join(SUPPORT_DIR);
-            migrate_dir(&support.join(LEGACY_SUPPORT_DIR), &dir);
-            dir
-        };
-        dir
-    }).clone()
-}
-
-/// First launch of a dev build: copy the files that keep the person signed in from the release
-/// app's directory into the dev one. Only `profiles.json` (and the legacy `session.json`) is
-/// copied; downloads, caches and image blobs stay behind, where they belong. An existing dev
-/// directory is never touched, so a dev build can't be reset by launching an older one.
-#[cfg(not(target_arch = "wasm32"))]
-fn seed_dev_dir(release: &Path, dev: &Path) {
-    if dev.exists() { return; }
-    for name in ["profiles.json", "session.json"] {
-        let Ok(bytes) = std::fs::read(release.join(name)) else { continue };
-        if std::fs::create_dir_all(dev).is_err() { return; }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(dev, std::fs::Permissions::from_mode(0o700));
-        }
-        let dst = dev.join(name);
-        if std::fs::write(&dst, bytes).is_ok() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o600));
-            }
-        }
-    }
-}
-
-/// Moves the pre-rename support directory into place, or copies what the new one doesn't have
-/// when a move isn't possible (or the new directory already exists).
-#[cfg(not(target_arch = "wasm32"))]
-fn migrate_dir(old: &Path, new: &Path) {
-    if !old.is_dir() { return; }
-    if let Some(parent) = new.parent() { let _ = std::fs::create_dir_all(parent); }
-    if std::fs::rename(old, new).is_ok() { return; }
-    copy_missing(old, new);
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn copy_missing(from: &Path, to: &Path) {
-    let Ok(entries) = std::fs::read_dir(from) else { return };
-    let _ = std::fs::create_dir_all(to);
-    for entry in entries.flatten() {
-        let src = entry.path();
-        let dst = to.join(entry.file_name());
-        match entry.file_type() {
-            Ok(t) if t.is_dir() => copy_missing(&src, &dst),
-            Ok(t) if t.is_file() && !dst.exists() => { let _ = std::fs::copy(&src, &dst); }
-            _ => {}
-        }
-    }
+    crate::paths::storage_root()
 }
 
 pub fn load_session() -> Option<Session> {
@@ -1649,7 +1665,7 @@ mod tests {
 
     #[test]
     fn desktop_profile_never_asks_for_subtitle_encoding() {
-        let p = device_profile(&StreamOpts::default());
+        let p = desktop_device_profile(&StreamOpts::default());
         let subs = p["SubtitleProfiles"].as_array().expect("SubtitleProfiles");
         let has = |f: &str, m: &str| subs.iter().any(|s| s["Format"] == f && s["Method"] == m);
         for f in ["srt", "subrip", "ass", "ssa", "vtt", "webvtt", "pgssub", "dvdsub", "dvbsub",
@@ -1668,57 +1684,4 @@ mod tests {
         assert!(b["SubtitleProfiles"].as_array().unwrap().iter().all(|s| s["Method"] == "Encode"));
     }
 
-    #[test]
-    fn the_old_support_directory_moves_or_merges() {
-        let root = scratch("migrate");
-        let old = root.join(LEGACY_SUPPORT_DIR);
-        let new = root.join("Splice");
-        std::fs::create_dir_all(old.join("cache")).unwrap();
-        std::fs::write(old.join("profiles.json"), b"old").unwrap();
-        std::fs::write(old.join("cache").join("entry"), b"cache").unwrap();
-
-        migrate_dir(&old, &new);
-        assert!(!old.exists());
-        assert_eq!(std::fs::read(new.join("profiles.json")).unwrap(), b"old");
-        assert_eq!(std::fs::read(new.join("cache").join("entry")).unwrap(), b"cache");
-
-        // A new directory that already exists keeps its files and gains the old ones it lacks.
-        let old = root.join(format!("{LEGACY_SUPPORT_DIR}-2"));
-        let new = root.join("Splice-2");
-        std::fs::create_dir_all(&old).unwrap();
-        std::fs::write(old.join("profiles.json"), b"old").unwrap();
-        std::fs::write(old.join("downloads"), b"media").unwrap();
-        std::fs::create_dir_all(&new).unwrap();
-        std::fs::write(new.join("profiles.json"), b"new").unwrap();
-
-        migrate_dir(&old, &new);
-        assert_eq!(std::fs::read(new.join("profiles.json")).unwrap(), b"new");
-        assert_eq!(std::fs::read(new.join("downloads")).unwrap(), b"media");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn a_dev_directory_is_seeded_with_the_sign_in_only() {
-        let root = scratch("dev-seed");
-        let release = root.join(SUPPORT_DIR);
-        let dev = root.join(DEV_SUPPORT_DIR);
-        std::fs::create_dir_all(release.join("downloads")).unwrap();
-        std::fs::create_dir_all(release.join("images")).unwrap();
-        std::fs::write(release.join("profiles.json"), b"profiles").unwrap();
-        std::fs::write(release.join("session.json"), b"session").unwrap();
-        std::fs::write(release.join("downloads").join("film.mkv"), b"media").unwrap();
-        std::fs::write(release.join("images").join("poster"), b"image").unwrap();
-
-        seed_dev_dir(&release, &dev);
-        assert_eq!(std::fs::read(dev.join("profiles.json")).unwrap(), b"profiles");
-        assert_eq!(std::fs::read(dev.join("session.json")).unwrap(), b"session");
-        assert!(!dev.join("downloads").exists(), "downloads must not be copied");
-        assert!(!dev.join("images").exists(), "caches must not be copied");
-
-        // A dev directory that exists is left alone, even if the release app signs in later.
-        std::fs::write(release.join("profiles.json"), b"newer").unwrap();
-        seed_dev_dir(&release, &dev);
-        assert_eq!(std::fs::read(dev.join("profiles.json")).unwrap(), b"profiles");
-        let _ = std::fs::remove_dir_all(&root);
-    }
 }

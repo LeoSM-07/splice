@@ -541,7 +541,7 @@ fn flush(rev: u64) {
 
 #[cfg(target_arch = "wasm32")]
 fn schedule_save(rev: u64) {
-    let _ = rune::task::spawn_after("series-prefs-save", SAVE_DELAY, move || flush(rev));
+    let _ = rune_core::task::spawn_after("series-prefs-save", SAVE_DELAY, move || flush(rev));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
