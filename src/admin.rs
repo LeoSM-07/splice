@@ -11,7 +11,7 @@ use crate::settings;
 use crate::switch;
 use crate::view::{Ui, SMALL};
 use crate::{Screen, State};
-use rune::{Align, Color, El, GrowthSpec, HasPopup, Icon, Link, ScrollSpec, Side, Span, Spring, TextEdit, Transition, Tx, col, icon, row, text, text_input};
+use rune::{Align, Color, El, GrowthSpec, HasPopup, Icon, Link, ScrollSpec, Side, Span, Spring, TextEdit, Transition, Tx, col, el, icon, row, text, text_input};
 use rune_kit_core::SegmentedControl;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -139,6 +139,10 @@ struct CacheFile {
     admins: HashMap<String, Hint>,
     #[serde(default)]
     live_tv: HashMap<String, Hint>,
+    /// Last server-reported `HasPendingRestart`, per server URL, so the top-of-page restart
+    /// notice renders on the first frame when a page opens and revalidates behind it.
+    #[serde(default)]
+    pending_restart: HashMap<String, Hint>,
 }
 
 const CACHE_FILE: &str = "admin-cache.json";
@@ -665,6 +669,7 @@ fn ensure_named(s: &mut State, name: &'static str, loader: fn(&Session, &str) ->
     s.admin.fresh.insert(key.clone());
     let name_owned = name.to_string();
     let key2 = key.clone();
+    let is_system = name == "system";
     task(s, "admin-load", move |session| loader(session, &name_owned), move |s, tx, r| {
         s.admin.fresh.remove(&key2);
         if s.admin.key.is_empty() { return; }
@@ -672,6 +677,12 @@ fn ensure_named(s: &mut State, name: &'static str, loader: fn(&Session, &str) ->
         let is_current = key2.starts_with(&prefix);
         match r {
             Ok(v) => {
+                if is_system
+                    && let Some(pending) = v.get("HasPendingRestart").and_then(Value::as_bool)
+                    && let Some(server) = s.session.as_ref().map(|x| x.server.clone())
+                {
+                    s.admin.cache.pending_restart.insert(server, Hint { value: Some(pending), at: now() });
+                }
                 s.admin.cache.snapshots.insert(key2.clone(), Snapshot { at: now(), value: v });
                 persist(s);
                 s.admin.errors.remove(&key2);
@@ -761,6 +772,9 @@ pub fn open_page(s: &mut State, page: AdminPage) {
         if page == AdminPage::Libraries { s.admin.library_detail = None; }
         if page == AdminPage::Logs { s.admin.log_open = None; }
     }
+    // Revalidate the restart status with the page so a server-side pending restart change is
+    // picked up quietly; the cached answer already rendered on the first frame.
+    if let Some(key) = snap_key(s, "system") { s.admin.fresh.remove(&key); }
     ensure_system(s);
     ensure_page(s, page);
     if page == AdminPage::Users {
@@ -1547,7 +1561,8 @@ pub fn field_row(ui: &Ui, key: impl Into<String>, title: &str, detail: &str, con
     let key: String = key.into();
     let pb = if err.is_some() { 5.0 } else { 15.0 };
     let inner = settings::setting_row_padded(ui, format!("{key}/row"), title, detail, control, pb);
-    let mut c = col().key(key.clone()).w_full().growth(GrowthSpec::default()).child(inner);
+    let spec = if ui.reduced { GrowthSpec { spring: Spring::NONE, ..GrowthSpec::default() } } else { GrowthSpec::default() };
+    let mut c = col().key(key.clone()).w_full().growth(spec).child(inner);
     if let Some(e) = err {
         c = c.child(text(e.to_owned()).key(format!("{key}/error")).role("alert").font(SMALL)
             .color(ui.danger()).wrap().px(settings::CARD_PX).pb(15.0));
@@ -1756,16 +1771,20 @@ pub fn tab_row(ui: &Ui, prefix: &str, tabs: &[&str], active: usize, on_pick: imp
 
 pub fn notice(s: &State, ui: &Ui, key: &str, text_value: &str, color: Color) -> El {
     let _ = s;
-    let enter = if ui.reduced { Transition::opacity() }
-        else { Transition::opacity().combined(Transition::offset(0.0, -4.0)).springs(crate::view::springs()) };
+    // A growth-stack row: the stack expands/collapses its height while the content below
+    // slides, and this row only fades in place. No offset, so it never appears to grow out of
+    // the centre; under Reduce Motion the height lands at once and only the gentle fade stays.
     row().key(key.to_string()).w_full().px(14.0).py(10.0).gap(8.0).items_center().radius(10.0)
-        .fill(ui.t.control_off).border(1.0, ui.t.card_border).transition(enter)
+        .fill(ui.t.control_off).border(1.0, ui.t.card_border)
+        .transition(Transition::opacity().springs(crate::view::springs())).arrives_whole()
         .child(text(text_value.to_owned()).font(SMALL).color(color).wrap().grow(1.0).shrink().min_w(0.0))
 }
 
 pub fn restart_notice(s: &State, ui: &Ui) -> Option<El> {
-    let info = snapshot(s, "system")?;
-    if !jbool(info, "HasPendingRestart") { return None; }
+    let server = s.session.as_ref()?.server.clone();
+    let pending = s.admin.cache.pending_restart.get(&server).and_then(|h| h.value)
+        .or_else(|| snapshot(s, "system").and_then(|info| info.get("HasPendingRestart").and_then(Value::as_bool)));
+    if pending != Some(true) { return None; }
     let warning = ui.k.c.warning.fg;
     Some(notice(s, ui, "admin/restart-required", "Restart required — some changes take effect after the server restarts.", warning))
 }
@@ -1786,13 +1805,47 @@ pub fn error_text(ui: &Ui, key: impl Into<String>, msg: &str) -> El {
     text(msg.to_owned()).key(key.into()).role("alert").font(SMALL).color(ui.danger()).wrap()
 }
 
+fn loading_bar(ui: &Ui, w: f32, h: f32) -> El {
+    el().w(w).h(h).radius(h / 2.0).fill(ui.t.control_track)
+}
+
+/// First-ever visit with no cached snapshot: the page's header is already drawn by Settings,
+/// and the body shows the same grouped-card shape as muted rows instead of a bare "Loading…".
+fn page_skeleton(ui: &Ui) -> El {
+    let t = &ui.t;
+    let mut c = col().key("admin/page-skeleton").w_full().gap(20.0).instant_entrances();
+    for g in 0..2usize {
+        let mut card = col().key(format!("admin/page-skeleton/card/{g}")).w_full().radius(12.0).clip_rounded(12.0)
+            .fill(settings::card_fill(ui)).border(1.0, settings::card_border(ui));
+        let rows = if g == 0 { 4 } else { 3 };
+        for r in 0..rows {
+            if r > 0 {
+                card = card.child(el().key(format!("admin/page-skeleton/div/{g}/{r}")).w_full().h(1.0)
+                    .fill(t.separator).mx(settings::CARD_PX));
+            }
+            card = card.child(row().key(format!("admin/page-skeleton/row/{g}/{r}")).w_full()
+                .px(settings::CARD_PX).py(15.0).gap(16.0).items_center()
+                .child(col().gap(7.0).grow(1.0).shrink().min_w(0.0)
+                    .child(row().h(16.0).items_center().child(loading_bar(ui, if r % 2 == 0 { 172.0 } else { 146.0 }, 11.0)))
+                    .child(row().h(14.0).items_center().child(loading_bar(ui, if r % 2 == 0 { 270.0 } else { 324.0 }, 9.0))))
+                .child(el().size(if r % 2 == 0 { 44.0 } else { 92.0 }, 24.0).radius(12.0).fill(t.control_track)));
+        }
+        c = c.child(col().key(format!("admin/page-skeleton/group/{g}")).w_full().gap(8.0)
+            .child(row().h(16.0).px(2.0).items_center()
+                .child(loading_bar(ui, if g == 0 { 110.0 } else { 88.0 }, 11.0)))
+            .child(card));
+    }
+    c
+}
+
 pub fn loading_or_error(ui: &Ui, s: &State, page: AdminPage) -> Option<El> {
     if snapshot(s, page.loader_key()).is_none() {
         let key = snap_key(s, page.loader_key()).and_then(|k| s.admin.errors.get(&k).cloned());
         if let Some(e) = key {
-            return Some(col().w_full().py(24.0).items_center().child(text(e).font(SMALL).color(ui.t.text_secondary).wrap()));
+            return Some(col().key("admin/page-error").w_full().py(24.0).items_center()
+                .child(text(e).font(SMALL).color(ui.t.text_secondary).wrap()));
         }
-        return Some(col().w_full().py(24.0).items_center().child(text("Loading…").font(SMALL).color(ui.t.text_secondary)));
+        return Some(page_skeleton(ui));
     }
     None
 }

@@ -1737,7 +1737,11 @@ pub fn content(s: &State, ui: &Ui, page: AdminPage) -> (String, String, Option<E
         AdminPage::LiveTv => crate::admin_pages_more::livetv_page(s, ui),
     };
     let notices = admin::page_header_notices(s, ui);
-    let mut all = col().key("admin/notices").w_full().gap(12.0).growth(GrowthSpec::default());
+    // Reduced motion: notices appear/disappear in place with their height changing at once.
+    let spec = if ui.reduced {
+        GrowthSpec { spring: rune::Spring::NONE, ..GrowthSpec::default() }
+    } else { GrowthSpec::default() };
+    let mut all = col().key("admin/notices").w_full().gap(12.0).growth(spec);
     all = all.children(notices);
     let body = all.child(body.key("admin/page-body"));
     (title, subtitle, action, body)

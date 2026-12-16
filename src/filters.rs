@@ -1132,7 +1132,17 @@ fn panel_body(s: &State, ui: &Ui, lib: &Library, lf: &LibraryFilters, panel: Pan
         list = list.child(r);
     }
     if let Some(status) = data.status {
-        list = list.child(text(status).key("filter/status").font(HINT_LABEL).color(t.text_secondary).px(12.0).py(8.0));
+        if status == "Loading…" {
+            for i in 0..4usize {
+                let w = [118.0, 92.0, 140.0, 104.0][i % 4];
+                list = list.child(row().key(format!("filter/status/loading/{i}")).h(popover::ROW_H)
+                    .mx(popover::INSET).px(popover::ROW_PX).gap(10.0).items_center()
+                    .child(el().size(16.0, 16.0).radius(4.5).border(1.5, t.text_secondary.alpha(0.25)))
+                    .child(el().w(w).h(10.0).radius(5.0).fill(t.control_track)));
+            }
+        } else {
+            list = list.child(text(status).key("filter/status").font(HINT_LABEL).color(t.text_secondary).px(12.0).py(8.0));
+        }
     }
     // A column viewport: Rune measures a vertical scroll range from a column child's own
     // height, not a row's, so the list scrolls by wheel/trackpad while the search field above

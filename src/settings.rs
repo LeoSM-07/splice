@@ -712,8 +712,11 @@ pub(crate) fn group_title(ui: &Ui, title: &str) -> El {
 pub(crate) fn card_with(ui: &Ui, rows: Vec<El>, footer: Option<El>) -> El {
     // A growth stack lets rows that arrive or leave (setup warnings, saved shows) expand or
     // collapse their own height while the rows below slide smoothly from where they were.
+    let spec = if ui.reduced {
+        GrowthSpec { spring: Spring::NONE, ..GrowthSpec::default() }
+    } else { GrowthSpec::default() };
     let mut card = col().w_full().radius(12.0).clip_rounded(12.0)
-        .growth(GrowthSpec::default())
+        .growth(spec)
         .fill(card_fill(ui)).border(1.0, card_border(ui));
     for (i, child) in rows.into_iter().chain(footer.into_iter()).enumerate() {
         if i > 0 {
