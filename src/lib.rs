@@ -2955,15 +2955,28 @@ fn run_desktop() {
     let ready = handle.clone();
     app.init(move || State::new(Some(handle)))
         // After the first frame: load (or revalidate) the current page, leaving open overlays be.
-        .on_ready(move |_| ready.update(|s, tx| {
-            profiles::want_avatars(s);
-            admin::on_profile_changed(s);
-            if s.screen == Screen::Main {
-                match s.tab { Tab::Home => load_home(s, false), _ => load_libs(s, false) }
-                load_index(s);
+        .on_ready(move |_| {
+            // The web page keeps its inline loading placeholder over the canvas until the app
+            // has actually presented its first frame. Removing it here, instead of before
+            // `start()`, also means a fast start gets its first frame before the placeholder is
+            // ever revealed.
+            #[cfg(target_arch = "wasm32")]
+            if let Some(el) = web_sys::window()
+                .and_then(|w| w.document())
+                .and_then(|d| d.get_element_by_id("status"))
+            {
+                el.remove();
             }
-            update::auto_launch(s, tx);
-        }))
+            ready.update(|s, tx| {
+                profiles::want_avatars(s);
+                admin::on_profile_changed(s);
+                if s.screen == Screen::Main {
+                    match s.tab { Tab::Home => load_home(s, false), _ => load_libs(s, false) }
+                    load_index(s);
+                }
+                update::auto_launch(s, tx);
+            });
+        })
         // Coming back to the window from another app: offline, ask at once whether the server is
         // back; online, Home may have changed underneath (resume points, newly added titles).
         // Coalesced by `refresh_home`, and ignored while a detail page or the player covers Home.
