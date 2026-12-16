@@ -31,6 +31,9 @@ mod now_playing;
 // uses the browser's native PiP on its <video>; iOS has no PiP here, so it compiles neither.
 #[cfg(not(target_os = "ios"))]
 mod pip;
+#[cfg(target_os = "ios")]
+#[path = "pip_ios.rs"]
+mod pip;
 #[cfg(target_os = "macos")]
 mod pip_macos;
 mod paths;

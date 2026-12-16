@@ -22,6 +22,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub struct Playing {
     #[allow(dead_code)]
     pub item_id: String,
+    /// Shared UI fields kept for the legacy Rune iOS shell (no PiP lab / playback-info overlay).
+    pub pip: bool,
+    pub info: crate::player_state::PlaybackInfoState,
+    pub transcode_state: crate::player_state::TranscodeState,
 }
 
 /// One playback, owned by the main thread.
@@ -68,7 +72,12 @@ pub fn play(s: &mut State, item_id: String, title: String, subtitle: String, res
         crate::toast::play_failed(s);
         return;
     }
-    s.playing = Some(Playing { item_id });
+    s.playing = Some(Playing {
+        item_id,
+        pip: false,
+        info: crate::player_state::PlaybackInfoState::default(),
+        transcode_state: crate::player_state::TranscodeState::default(),
+    });
 }
 
 fn start(
@@ -181,7 +190,7 @@ fn watch(instance: u64) -> bool {
         if let Some(active) = CURRENT.with(|c| c.borrow_mut().take()) {
             if failed { player::close(); }
             let handle = active.handle;
-            let _ = handle.update(|s, tx| {
+            let _ = handle.update(move |s, tx| {
                 if failed { crate::toast::play_failed(s); }
                 s.playing = None;
                 crate::refresh_after_playback(s);
