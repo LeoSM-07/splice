@@ -13,3 +13,5 @@ __pycache__/
 # Generated Apple staticlib slices (rebuild with scripts/build-apple-core.sh)
 apple/SpliceCore/SpliceCoreFFI.xcframework/
 apple/SpliceCore/Build/
+
+apple/SpliceCore/.build/
