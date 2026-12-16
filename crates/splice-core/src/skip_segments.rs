@@ -1,4 +1,4 @@
-//! Skip intro / credits and the next-episode countdown, plus the "Skip recaps and previews" Lab.
+//! Skip intro / credits, the next-episode countdown and the Recaps & previews setting.
 //!
 //! Jellyfin 10.10+ media segments (`GET /MediaSegments/{itemId}`) drive this: an `Intro` segment
 //! offers a Skip button, an `Outro` segment on an episode with a next episode offers the
@@ -7,10 +7,10 @@
 //! back to its `/Episode/{id}/IntroTimestamps` (or `/IntroSkipper/Segments`) route; a server with
 //! neither simply gets nothing.
 //!
-//! `Recap` and `Preview` segments are handled only when the Labs flag "Skip recaps and previews"
-//! is on: the first time one appears for a show a three-second countdown chip auto-skips it, and
-//! cancelling that remembers a per-show preference (in `series_prefs`) to offer the manual Skip
-//! button instead from then on.
+//! `Recap` and `Preview` segments follow the Playback "Recaps & previews" setting: Off ignores
+//! them, Show Skip button offers the manual prompt, and Auto-skip shows a three-second countdown
+//! chip with Cancel. Cancelling remembers a per-show preference (in `series_prefs`) to offer the
+//! manual Skip button instead from then on.
 //!
 //! Playback modules own the fetching (a thread on desktop, `crate::task` on the web, a GCD hop
 //! on iOS) and the seeking / next-episode commands; everything else lives here in [`Skip`].
@@ -30,7 +30,7 @@ pub const FADE: Duration = Duration::from_secs(5);
 /// Shown when no media segment provider or segments are detected, so the person knows how to
 /// set up skip markers in Jellyfin.
 pub const NO_SEGMENTS_HINT: &str = "No intro/credits segments detected on your Jellyfin server. Intro Skipper is a community plugin not in Jellyfin's default catalog; add via Dashboard › Plugins › Manage Repositories. Install guide";
-/// Shown on the Labs row when the server has no recap/preview segment provider or data.
+/// Shown under the Recaps & previews setting when the server has no recap/preview segment data.
 pub const NO_RECAPS_HINT: &str = "No recap/preview segments detected on your Jellyfin server. Intro Skipper is a community plugin not in Jellyfin's default catalog; add via Dashboard › Plugins › Manage Repositories, enable Recap and Preview under Segment Types to Scan, and rescan your shows. Install guide";
 
 /// Official Intro Skipper installation instructions (from the project README/wiki).
@@ -74,6 +74,30 @@ pub fn detect_server_missing(session: &Session) -> Option<bool> {
 /// What kind of segment the server marked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind { Intro, Recap, Outro, Preview, Commercial, Other }
+
+/// The Playback "Recaps & previews" setting: what to do with `Recap` and `Preview` segments.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RecapMode {
+    Off,
+    #[default]
+    Button,
+    Auto,
+}
+
+impl RecapMode {
+    /// The select's row label.
+    pub fn label(self) -> &'static str {
+        match self { RecapMode::Off => "Off", RecapMode::Button => "Show Skip button", RecapMode::Auto => "Auto-skip" }
+    }
+    /// The persisted menu value.
+    pub fn id(self) -> &'static str {
+        match self { RecapMode::Off => "off", RecapMode::Button => "button", RecapMode::Auto => "auto" }
+    }
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id { "off" => Some(RecapMode::Off), "button" => Some(RecapMode::Button), "auto" => Some(RecapMode::Auto), _ => None }
+    }
+}
 
 impl Kind {
     fn parse(s: &str) -> Kind {
@@ -151,10 +175,9 @@ impl Segment {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Flags {
     pub auto_intro: bool,
-    pub auto_recap: bool,
+    /// What to do when a Recap or Preview segment starts.
+    pub recap_mode: RecapMode,
     pub next_on_credits: bool,
-    /// Labs "Skip recaps and previews": Recap/Preview segments are active only when true.
-    pub recaps: bool,
     /// Per-show preference: auto-skip recaps/previews for this show (default true).
     pub recap_auto: bool,
     /// The per-show preference has been resolved for this item's series.
@@ -279,7 +302,7 @@ impl Skip {
 
         // If the show's preference has now resolved as manual while a countdown was running,
         // turn the chip into the manual Skip button instead of skipping.
-        if !flags.recap_auto
+        if (!flags.recap_auto || flags.recap_mode != RecapMode::Auto)
             && let Some(e) = self.entered.as_mut()
             && e.auto
         {
@@ -300,7 +323,7 @@ impl Skip {
         let active = self.segments.iter().enumerate()
             .find(|(i, s)| {
                 if self.done.contains(i) { return false; }
-                if s.kind.is_recap_or_preview() && !flags.recaps { return false; }
+                if s.kind.is_recap_or_preview() && flags.recap_mode == RecapMode::Off { return false; }
                 s.contains(time, duration)
             })
             .map(|(i, _)| i);
@@ -321,14 +344,8 @@ impl Skip {
                 self.entered = None;
                 return Some(Action::Seek(seg.target(duration, time)));
             }
-            // The Playback setting "Auto-skip recaps" (when the Lab is on) skips recaps at once,
-            // unless this show chose the manual button.
-            if seg.kind == Kind::Recap && flags.auto_recap && flags.recap_auto {
-                if !self.done.contains(&idx) { self.done.push(idx); }
-                self.entered = None;
-                return Some(Action::Seek(seg.target(duration, time)));
-            }
-            let auto = seg.kind.is_recap_or_preview() && flags.recap_auto;
+            let auto = seg.kind.is_recap_or_preview()
+                && flags.recap_mode == RecapMode::Auto && flags.recap_auto;
             self.entered = Some(Entered {
                 idx, since: now, faded: false, auto,
                 shown: if auto { RECAP_COUNTDOWN.ceil() as u32 } else { 0 },
@@ -363,7 +380,7 @@ impl Skip {
         if !can_countdown && self.up_next.is_some() && self.countdown.is_some() {
             self.countdown = None;
         }
-        if !flags.recap_auto
+        if (!flags.recap_auto || flags.recap_mode != RecapMode::Auto)
             && let Some(e) = self.entered.as_mut()
             && e.auto
         {
@@ -383,7 +400,7 @@ impl Skip {
         let active = self.segments.iter().enumerate()
             .find(|(i, s)| {
                 if self.done.contains(i) { return false; }
-                if s.kind.is_recap_or_preview() && !flags.recaps { return false; }
+                if s.kind.is_recap_or_preview() && flags.recap_mode == RecapMode::Off { return false; }
                 s.contains(time, duration)
             })
             .map(|(i, _)| i);
@@ -402,12 +419,8 @@ impl Skip {
                     self.entered = None;
                     return Some(Action::Seek(seg.target(duration, time)));
                 }
-                if seg.kind == Kind::Recap && flags.auto_recap && flags.recap_auto {
-                    if !self.done.contains(&idx) { self.done.push(idx); }
-                    self.entered = None;
-                    return Some(Action::Seek(seg.target(duration, time)));
-                }
-                let auto = seg.kind.is_recap_or_preview() && flags.recap_auto;
+                let auto = seg.kind.is_recap_or_preview()
+                    && flags.recap_mode == RecapMode::Auto && flags.recap_auto;
                 self.entered = Some(Entered {
                     idx, since: now, faded: false, auto,
                     shown: if auto { RECAP_COUNTDOWN.ceil() as u32 } else { 0 },
@@ -749,21 +762,20 @@ pub fn saved_flags() -> Flags {
     #[serde(default)]
     struct Saved {
         auto_skip_intro: bool,
-        auto_skip_recap: bool,
         play_next_on_credits: bool,
     }
     impl Default for Saved {
-        fn default() -> Self { Saved { auto_skip_intro: false, auto_skip_recap: false, play_next_on_credits: true } }
+        fn default() -> Self { Saved { auto_skip_intro: false, play_next_on_credits: true } }
     }
     let saved = crate::store::read("player.json")
         .and_then(|b| serde_json::from_slice::<Saved>(&b).ok())
         .unwrap_or_default();
-    // Recap/preview skipping is a desktop/web Labs feature (unavailable on iOS).
+    // Recaps & previews are a desktop/web setting (unavailable on iOS).
     Flags {
         auto_intro: saved.auto_skip_intro,
-        auto_recap: saved.auto_skip_recap,
+        recap_mode: RecapMode::Off,
         next_on_credits: saved.play_next_on_credits,
-        recaps: false, recap_auto: false, recap_known: true,
+        recap_auto: false, recap_known: true,
         up_next: false,
         auto_play: true,
         countdown_blocked: false,
