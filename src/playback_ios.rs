@@ -43,9 +43,8 @@ fn options_for(s: &State) -> PlaybackOptions {
     let saved = seg::saved_flags();
     PlaybackOptions {
         skip_enabled: seg::enabled(s),
-        recaps: false,
+        recap_mode: saved.recap_mode,
         auto_intro: saved.auto_intro,
-        auto_recap: saved.auto_recap,
         next_on_credits: saved.next_on_credits,
         up_next: false,
         auto_play: true,
