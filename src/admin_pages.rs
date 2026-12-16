@@ -604,11 +604,9 @@ fn users_page(s: &State, ui: &Ui) -> El {
         let tabs = ["Profile", "Access", "Parental control", "Password"];
         let active_tab = s.admin.user_tab;
         let back = back_link(ui, "admin/users/back", "← All users", |s, tx| { s.admin.users_detail = None; s.admin.user_prefs = false; tx.instant(); });
-        let mut head = row().w_full().gap(12.0).items_center();
-        if s.admin.user_prefs {
-            head = head.child(back);
-        } else {
-            head = head.child(back).child(admin::tab_row(ui, "admin/users/detail", &tabs, active_tab, move |s, i, tx| {
+        let mut head = col().key("admin/users/detail/head").w_full().gap(14.0).child(back);
+        if !s.admin.user_prefs {
+            head = head.child(admin::segmented_tabs(ui, "admin/users/detail/tabs", "User sections", &tabs, active_tab, move |s, i, tx| {
                 s.admin.user_tab = i;
                 s.admin.user_prefs = false;
                 s.admin.errors.clear();
@@ -618,7 +616,7 @@ fn users_page(s: &State, ui: &Ui) -> El {
         groups.push(head);
         if s.admin.user_prefs {
             groups.push(user_prefs_view(s, ui, &uid, &user));
-            return col().w_full().gap(16.0).children(groups);
+            return col().key(format!("admin/users/detail/{uid}")).w_full().gap(16.0).children(groups);
         }
         let content = match active_tab {
             0 => user_profile_tab(s, ui, &uid, &user, &data),
@@ -627,8 +625,8 @@ fn users_page(s: &State, ui: &Ui) -> El {
             _ => user_password_tab(s, ui, &uid, &user),
         };
         let _ = name;
-        groups.push(content);
-        return col().key(format!("admin/users/detail/{uid}/{active_tab}")).w_full().gap(20.0).children(groups);
+        groups.push(content.key(format!("admin/users/detail/tab/{active_tab}")));
+        return col().key(format!("admin/users/detail/{uid}")).w_full().gap(24.0).children(groups);
     }
 
     let users = admin::root(&data, "users");
@@ -1129,7 +1127,8 @@ fn libraries_page(s: &State, ui: &Ui) -> El {
         2 => libraries_metadata_tab(s, ui, page),
         _ => libraries_nfo_tab(s, ui, page),
     };
-    col().key(format!("admin/libraries/tab/{tab}")).w_full().gap(20.0).child(tabs).child(content)
+    col().key("admin/libraries/page").w_full().gap(28.0).child(tabs)
+        .child(content.key(format!("admin/libraries/tab/{tab}")))
 }
 
 fn libraries_list_tab(s: &State, ui: &Ui, page: AdminPage) -> El {
@@ -1499,7 +1498,8 @@ fn playback_page(s: &State, ui: &Ui) -> El {
         2 => playback_streaming_tab(s, ui, page),
         _ => playback_trickplay_tab(s, ui, page),
     };
-    col().key(format!("admin/playback/tab/{tab}")).w_full().gap(20.0).child(tabs).child(content)
+    col().key("admin/playback/page").w_full().gap(28.0).child(tabs)
+        .child(content.key(format!("admin/playback/tab/{tab}")))
 }
 
 fn enc_t(field: &'static str) -> CfgTarget {
