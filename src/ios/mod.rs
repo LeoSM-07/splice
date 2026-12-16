@@ -440,7 +440,8 @@ fn toast(s: &State, u: &ui::Frame) -> Option<El> {
         crate::toast::Kind::Online => u.online(),
         _ => u.t.text_secondary,
     };
-    Some(el().key(format!("ios/toast/{}", t.kind.label())).role("status").label(t.kind.label())
+    let message = t.message();
+    Some(el().key(format!("ios/toast/{}", t.kind.label())).role("status").label(message.clone())
         .pin(None, None, Some(16.0 + u.right), Some(u.bottom + 10.0))
         .min_h(44.0).max_w(u.w - 32.0).px(16.0).py(10.0).radius(22.0).center()
         .fill(u.t.card).border(1.0, u.t.card_border)
@@ -449,5 +450,5 @@ fn toast(s: &State, u: &ui::Frame) -> Option<El> {
         .inert()
         .child(row().gap(9.0).items_center()
             .child(rune::icon(t.kind.glyph(), 17.0).color(color).a11y_hidden())
-            .child(text(t.kind.label()).font(ui::SMALL).color(u.t.text).max_lines(2).wrap())))
+            .child(text(message).font(ui::SMALL).color(u.t.text).max_lines(2).wrap())))
 }

@@ -136,7 +136,7 @@ impl Section {
             Section::SubtitlesAudio => "subtitles captions audio size position dialogue boost night mode audio modes per-show choices remember choices series show forget",
             Section::Downloads => "offline storage files folder finder location downloads",
             Section::Storage => "storage cache clear image api cached data",
-            Section::Updates => "version build commit updates check release what's new",
+            Section::Updates => "version build commit updates automatic auto background check release what's new",
             Section::Labs => "experimental labs features flags smart downloads travel skip recaps previews watch stats",
             Section::About => "version build commit credits licence license updates what's new trademark",
             Section::Admin(p) => p.keywords(),
@@ -1270,17 +1270,34 @@ fn updates_section(s: &State, ui: &Ui) -> El {
         detail.push(' ');
         detail.push_str(&s.updates.info());
     }
+    if let Some(note) = &s.updates.restart_note {
+        detail.push(' ');
+        detail.push_str(note);
+    }
     let control = if available && !working {
         let label = if ready { "Restart to update" } else { "Check Now" };
-        Some(action_link(ui, "settings/updates/check", label, ui.accent(), |s: &mut State, tx: &mut Tx| {
-            crate::update::check(s, tx);
+        Some(action_link(ui, "settings/updates/check", label, ui.accent(), move |s: &mut State, tx: &mut Tx| {
+            if ready { crate::update::install(s, tx); } else { crate::update::check(s, tx); }
         }))
     } else if checking {
         Some(text("Working…").key("settings/updates/working").font(ACTION).color(ui.t.text_secondary))
     } else {
         None
     };
-    let rows = vec![
+    let auto_hint = s.updates.auto_note.as_ref().map(|note| {
+        row().key("settings/updates/auto-note-row").w_full().px(CARD_PX).pb(12.0)
+            .child(text(note.clone()).key("settings/updates/auto-note").font(SMALL).color(ui.t.text_secondary).wrap())
+    });
+    let mut rows = Vec::new();
+    if available {
+        rows.push(toggle_row_with_hint(ui, "settings/updates/auto", "settings/updates/auto/toggle",
+            "Update automatically",
+            "Check for updates when Splice opens, download them in the background, and install them the next time Splice starts.",
+            s.updates.automatic,
+            |s: &mut State, on: bool| crate::update::set_automatic(s, on),
+            auto_hint));
+    }
+    rows.extend([
         setting_row(ui, "settings/updates/version", "Current version",
             &about_version(), None),
         setting_row(ui, "settings/updates/check-row", "Check for updates",
@@ -1289,7 +1306,7 @@ fn updates_section(s: &State, ui: &Ui) -> El {
             "Read the release notes for this version.",
             Some(action_link(ui, "settings/updates/whats-new/open", "Open", ui.accent(),
                 |s: &mut State, _: &mut Tx| crate::changelog::open(s)))),
-    ];
+    ]);
     grouped(ui, "Updates", rows, None)
 }
 
