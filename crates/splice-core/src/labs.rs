@@ -12,17 +12,16 @@
 const KEY: &str = "labs";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Lab { UpNext, SmartDownloads, SkipRecaps, SubtitleSearch, WatchStats, PictureInPicture }
+pub enum Lab { UpNext, SmartDownloads, SubtitleSearch, WatchStats, PictureInPicture }
 
 impl Lab {
-    pub const ALL: [Lab; 6] = [Lab::UpNext, Lab::SmartDownloads, Lab::SkipRecaps, Lab::SubtitleSearch, Lab::WatchStats, Lab::PictureInPicture];
+    pub const ALL: [Lab; 5] = [Lab::UpNext, Lab::SmartDownloads, Lab::SubtitleSearch, Lab::WatchStats, Lab::PictureInPicture];
 
     /// Stable persisted key.
     pub fn id(self) -> &'static str {
         match self {
             Lab::UpNext => "up-next",
             Lab::SmartDownloads => "smart-downloads",
-            Lab::SkipRecaps => "skip-recaps-previews",
             Lab::SubtitleSearch => "subtitle-search",
             Lab::WatchStats => "watch-stats",
             Lab::PictureInPicture => "picture-in-picture",
@@ -33,7 +32,6 @@ impl Lab {
         match self {
             Lab::UpNext => "Up Next card",
             Lab::SmartDownloads => "Smart downloads",
-            Lab::SkipRecaps => "Skip recaps and previews",
             Lab::SubtitleSearch => "Subtitle search",
             Lab::WatchStats => "Watch stats",
             Lab::PictureInPicture => "Picture in Picture",
@@ -44,7 +42,6 @@ impl Lab {
         match self {
             Lab::UpNext => "When an episode reaches its credits, show a small Up next card for the next episode.",
             Lab::SmartDownloads => "Keep the next few episodes of shows you're watching downloaded and remove watched ones. Includes a travel mode that fills a size you choose.",
-            Lab::SkipRecaps => "Skip “Previously on…” recaps after a three-second countdown and offer a Skip button for end-of-episode previews. Cancel once to stop auto-skipping recaps for that show.",
             Lab::SubtitleSearch => "Search online subtitle providers from the player and add a subtitle without leaving playback.",
             Lab::WatchStats => "A quiet page of hours watched, top shows and genres, and your longest binge. Records sessions on this device and estimates the rest from Jellyfin's history.",
             Lab::PictureInPicture => "Pop the video into a floating Picture in Picture window and keep browsing or use other apps while it plays.",
@@ -55,7 +52,7 @@ impl Lab {
     #[allow(dead_code)]
     pub fn hint(self) -> Option<&'static str> {
         match self {
-            Lab::UpNext | Lab::SmartDownloads | Lab::SkipRecaps | Lab::SubtitleSearch | Lab::WatchStats | Lab::PictureInPicture => None,
+            Lab::UpNext | Lab::SmartDownloads | Lab::SubtitleSearch | Lab::WatchStats | Lab::PictureInPicture => None,
         }
     }
 
@@ -66,7 +63,7 @@ impl Lab {
         match self {
             Lab::UpNext => native_desktop || has_web,
             Lab::SmartDownloads => native_desktop,
-            Lab::SkipRecaps | Lab::SubtitleSearch => !cfg!(target_os = "ios"),
+            Lab::SubtitleSearch => !cfg!(target_os = "ios"),
             Lab::WatchStats => native_desktop || has_web,
             Lab::PictureInPicture => cfg!(any(target_os = "macos", target_arch = "wasm32")),
         }
