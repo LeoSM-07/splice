@@ -7,7 +7,6 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
         ImagePipeline.shared.scale = UIScreen.main.scale
-        Theme.configureAppearance()
         return true
     }
 

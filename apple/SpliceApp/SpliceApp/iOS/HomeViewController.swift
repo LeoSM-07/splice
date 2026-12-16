@@ -34,7 +34,6 @@ final class HomeViewController: UIViewController, UICollectionViewDataSourcePref
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        navigationController?.interactivePopGestureRecognizer?.isEnabled = true
         if rows.isEmpty {
             load()
         }
@@ -46,7 +45,7 @@ final class HomeViewController: UIViewController, UICollectionViewDataSourcePref
         collectionView = UICollectionView(frame: .zero, collectionViewLayout: makeLayout())
         collectionView.backgroundColor = Theme.bg
         collectionView.alwaysBounceVertical = true
-        collectionView.contentInset.bottom = 24
+        collectionView.contentInsetAdjustmentBehavior = .automatic
         collectionView.showsVerticalScrollIndicator = true
         collectionView.prefetchDataSource = self
         collectionView.delegate = self
@@ -225,7 +224,7 @@ final class HomeViewController: UIViewController, UICollectionViewDataSourcePref
             })
         }
         let button = UIBarButtonItem(
-            image: UIImage(systemName: "person.crop.circle"),
+            image: UIImage(systemName: "person.fill"),
             menu: UIMenu(title: "", children: children)
         )
         button.accessibilityLabel = "Account"
@@ -245,9 +244,12 @@ final class HomeViewController: UIViewController, UICollectionViewDataSourcePref
     private func presentAddAccount() {
         let vc = SignInViewController()
         vc.showsCancel = true
+        vc.title = "Add Account"
         let nav = UINavigationController(rootViewController: vc)
-        nav.setNavigationBarHidden(true, animated: false)
-        nav.modalPresentationStyle = .fullScreen
+        nav.modalPresentationStyle = .pageSheet
+        if let sheet = nav.sheetPresentationController {
+            sheet.detents = [.large()]
+        }
         present(nav, animated: true)
     }
 
@@ -282,25 +284,23 @@ final class HomeViewController: UIViewController, UICollectionViewDataSourcePref
 
 // MARK: - Selection + zoom source
 
-extension HomeViewController: UICollectionViewDelegate, ZoomTransitionSource {
+extension HomeViewController: UICollectionViewDelegate, ZoomSourceProviding {
     func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
         collectionView.deselectItem(at: indexPath, animated: true)
         guard let item = dataSource.itemIdentifier(for: indexPath) else { return }
-        let detail: DetailViewController
-        if item.isEpisode, let seriesID = item.seriesId {
-            detail = DetailViewController(itemID: seriesID, kind: "Series", initialItem: item, sourceViewController: self)
-        } else {
-            detail = DetailViewController(itemID: item.id, kind: item.kind, initialItem: item, sourceViewController: self)
-        }
-        navigationController?.pushViewController(detail, animated: true)
+        openDetail(for: item)
     }
 
-    func zoomSourceFrame(itemID: String, in container: UIView) -> (frame: CGRect, cornerRadius: CGFloat)? {
+    func collectionView(_ collectionView: UICollectionView, contextMenuConfigurationForItemAt indexPath: IndexPath, point: CGPoint) -> UIContextMenuConfiguration? {
+        guard let item = dataSource.itemIdentifier(for: indexPath) else { return nil }
+        return makeMediaContextMenu(for: item, owner: self)
+    }
+
+    func zoomSourceView(for itemID: String) -> UIView? {
         for indexPath in collectionView.indexPathsForVisibleItems {
             guard let item = dataSource.itemIdentifier(for: indexPath), item.id == itemID,
                   let cell = collectionView.cellForItem(at: indexPath) as? MediaCardCell else { continue }
-            let frame = cell.imageView.convert(cell.imageView.bounds, to: container)
-            return (frame, 8)
+            return cell.imageView
         }
         return nil
     }

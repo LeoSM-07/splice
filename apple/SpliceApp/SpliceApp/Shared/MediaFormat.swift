@@ -1,7 +1,6 @@
 // Formatting + shared layout metrics (pure functions so layout never does work while scrolling).
 
-import CoreGraphics
-import Foundation
+import UIKit
 
 enum Format {
     /// "1:23" or "1:02:03" for a number of seconds.
@@ -26,14 +25,17 @@ enum Format {
 }
 
 /// Card metrics shared by Home shelves, the library grids, search results and prefetching.
+/// Text sizes come from the system text styles so Dynamic Type stays in sync with the cells.
 enum CardMetrics {
+    static func titleFont() -> UIFont { Theme.font(.footnote) }
+    static func subFont() -> UIFont { Theme.font(.caption2) }
+
     /// Heights of the two text lines under a poster of width `width`.
     static func textBlockHeight(width: CGFloat) -> CGFloat {
-        let titleLine = Theme.scaledValue(13, textStyle: .subheadline)
-        let subLine = Theme.scaledValue(11, textStyle: .caption1)
-        // Two title lines + one subtitle line + gaps (8 top, 3 between, 2 bottom).
-        let raw = 8 + ceil(titleLine * 1.25) * 2 + 3 + ceil(subLine * 1.3) + 2
-        return min(raw, 132)
+        let titleLine = ceil(titleFont().lineHeight)
+        let subLine = ceil(subFont().lineHeight)
+        let raw = 8 + titleLine * 2 + 3 + subLine + 2
+        return min(raw, 140)
     }
 
     static func height(width: CGFloat) -> CGFloat {
