@@ -66,7 +66,7 @@ fn tabs(s: &State, ui: &Ui, page: AdminPage, names: &[&str]) -> El {
         if s.admin.tab(page) == i { return; }
         s.admin.set_tab(page, i);
         s.admin.errors.clear();
-        tx.instant();
+        tx.animated();
     })
 }
 
@@ -137,7 +137,8 @@ pub fn devices_page(s: &State, ui: &Ui) -> El {
     let t_row = tabs(s, ui, page, &["Devices", "Activity"]);
     let content = if tab == 0 { devices_tab(s, ui, &data) } else { activity_tab(s, ui, &data) };
     col().key("admin/devices/page").w_full().gap(28.0).child(t_row)
-        .child(content.key(format!("admin/devices/tab/{tab}")))
+        .child(crate::segmented::swipe_page(ui, "admin/devices/swipe",
+            format!("admin/devices/tab/{tab}"), s.admin.tab_dir(page), content))
 }
 
 fn devices_tab(s: &State, ui: &Ui, data: &Value) -> El {
@@ -216,7 +217,7 @@ fn activity_tab(s: &State, ui: &Ui, data: &Value) -> El {
             let value = match i { 0 => "", 1 => "Information", 2 => "Warning", _ => "Error" };
             s.admin.activity_severity = if value.is_empty() { None } else { Some(value.to_string()) };
             s.admin.activity_page = 0;
-            tx.instant();
+            tx.animated();
         }));
     let filtered: Vec<Value> = items.into_iter().filter(|it| {
         severity.is_empty() || admin::jstr(it, "Severity").eq_ignore_ascii_case(&severity)
@@ -281,7 +282,8 @@ pub fn plugins_page(s: &State, ui: &Ui) -> El {
         _ => plugins_repos_tab(s, ui, &data),
     };
     col().key("admin/plugins/page").w_full().gap(28.0).child(t_row)
-        .child(content.key(format!("admin/plugins/tab/{tab}")))
+        .child(crate::segmented::swipe_page(ui, "admin/plugins/swipe",
+            format!("admin/plugins/tab/{tab}"), s.admin.tab_dir(page), content))
 }
 
 fn packages(data: &Value) -> Vec<Value> {
