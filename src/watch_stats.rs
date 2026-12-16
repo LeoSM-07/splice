@@ -1,12 +1,12 @@
 //! Watch stats page UI, loading orchestration and demo data over `splice_core::watch_stats`.
 
 pub use splice_core::watch_stats::*;
-use crate::api::{self, Session};
+use crate::api::Session;
 use crate::labs::{self, Lab};
 use crate::view::{SMALL, Ui};
 use crate::State;
 use rune::tok::TextStyle;
-use rune::{Color, Cursor, El, GrowthSpec, Link, Span, Transition, Tx, col, el, rich, row, text};
+use rune::{Color, Cursor, El, Link, Span, Spring, Transition, Tx, col, el, rich, row, text};
 use std::collections::{HashMap, HashSet};
 
 const ROW: TextStyle = TextStyle::new(13.0, 400.0);
@@ -25,6 +25,14 @@ fn clear_history(s: &mut State) {
     let Some(session) = s.session.clone() else { return };
     splice_core::watch_stats::clear_records(&session.server, &session.user_id);
     s.watch_stats.cleared = true;
+    if let Some(mut raw) = s.watch_stats.raw.take() {
+        raw.local.clear();
+        store_fresh_ranges(s, &raw);
+        s.watch_stats.raw = Some(raw);
+    } else {
+        s.watch_stats.cache.clear();
+        persist_cache(s);
+    }
     refresh(s);
 }
 
@@ -64,24 +72,23 @@ pub fn on_reporting_changed(s: &mut crate::State, old: Option<bool>, new: Option
 
 // ── State and loading ─────────────────────────────────────────────────────────────────
 
-enum LoadState {
-    Idle,
-    Loading,
-    Ready(Box<RawData>),
-    Failed(String),
-}
-
 pub struct WatchUi {
     pub range: Range,
-    load: LoadState,
+    raw: Option<Box<RawData>>,
+    cache: HashMap<String, CachedStats>,
+    error: Option<String>,
     key: String,
+    cache_loaded: bool,
     seq: u64,
     cleared: bool,
 }
 
 impl Default for WatchUi {
     fn default() -> Self {
-        WatchUi { range: Range::Week, load: LoadState::Idle, key: String::new(), seq: 0, cleared: false }
+        WatchUi {
+            range: Range::Week, raw: None, cache: HashMap::new(), error: None,
+            key: String::new(), cache_loaded: false, seq: 0, cleared: false,
+        }
     }
 }
 
@@ -89,33 +96,93 @@ impl WatchUi {
     pub fn reset(&mut self) { *self = WatchUi::default(); }
 }
 
+fn account_key(session: &Session) -> String { format!("{}|{}", session.server, session.user_id) }
+
+/// Points WatchUi at the signed-in account, loading its stats cache from disk once.
+fn ensure_account(s: &mut State) {
+    let Some(session) = s.session.clone() else { return };
+    let key = account_key(&session);
+    if s.watch_stats.key != key {
+        s.watch_stats.key = key;
+        s.watch_stats.raw = None;
+        s.watch_stats.cache.clear();
+        s.watch_stats.error = None;
+        s.watch_stats.cache_loaded = false;
+    }
+    if s.watch_stats.cache_loaded { return; }
+    s.watch_stats.cache_loaded = true;
+    s.watch_stats.cache = load_cached_stats(&session.server, &session.user_id);
+}
+
+fn persist_cache(s: &State) {
+    let Some(session) = s.session.as_ref() else { return };
+    save_cached_stats(&session.server, &session.user_id, &s.watch_stats.cache);
+}
+
+fn reference_ts(s: &State) -> i64 { now_unix() }
+
+/// Computes every range from fresh raw data and saves the result, so both switching ranges and
+/// the next visit are instant.
+fn store_fresh_ranges(s: &mut State, raw: &RawData) {
+    let now = reference_ts(s);
+    s.watch_stats.cache = cached_ranges(raw, now);
+    persist_cache(s);
+}
+
+fn want_cached_posters(s: &mut State) {
+    if !s.sync { return; }
+    let mut urls = Vec::new();
+    for cached in s.watch_stats.cache.values() {
+        for show in &cached.stats.shows {
+            if let Some(u) = s.poster_url_w(show.poster.as_ref(), 34.0) { urls.push(u); }
+        }
+        if let Some(b) = &cached.stats.binge
+            && let Some(u) = s.poster_url_w(b.poster.as_ref(), 38.0) { urls.push(u); }
+    }
+    if !urls.is_empty() { s.want_urls(urls, false); }
+}
+
 pub fn on_open(s: &mut State) {
     if !enabled(s) { return; }
     s.watch_stats.cleared = false;
     refresh_server_hint(s);
+    ensure_account(s);
+    want_cached_posters(s);
     refresh(s);
 }
 
 pub fn refresh(s: &mut State) {
-    if !enabled(s) {
-        s.watch_stats.load = LoadState::Idle;
-        return;
-    }
+    if !enabled(s) { return; }
     let Some(session) = s.session.clone() else { return };
-    let key = format!("{}|{}", session.server, session.user_id);
+    ensure_account(s);
+    let key = s.watch_stats.key.clone();
     let offline = s.offline;
     let plugin_missing = s.settings.reporting_hint;
     let seq = s.watch_stats.seq.wrapping_add(1);
     s.watch_stats.seq = seq;
-    s.watch_stats.key = key.clone();
-    s.watch_stats.load = LoadState::Loading;
+    // Keep whatever was already shown (fresh or cached) visible while the background answer is
+    // on its way: only an explicit retry after a failure clears the error note.
+    s.watch_stats.error = None;
     let work = session.clone();
     s.run(move || fetch_data(&work, offline, plugin_missing), move |s, r| {
         if s.watch_stats.seq != seq || s.watch_stats.key != key || !enabled(s) { return; }
-        s.watch_stats.load = match r {
-            Ok(data) => LoadState::Ready(Box::new(data)),
-            Err(e) => LoadState::Failed(e),
-        };
+        match r {
+            Ok(data) => {
+                let boxed = Box::new(data);
+                store_fresh_ranges(s, &boxed);
+                s.watch_stats.raw = Some(boxed);
+                s.watch_stats.error = None;
+                want_cached_posters(s);
+            }
+            Err(e) => {
+                // A cached page stays useful when revalidation fails; only a page with nothing
+                // to show reports the error.
+                let has_cache = s.watch_stats.cache.contains_key(s.watch_stats.range.key());
+                if s.watch_stats.raw.is_none() && !has_cache {
+                    s.watch_stats.error = Some(e);
+                }
+            }
+        }
     });
 }
 
@@ -178,7 +245,7 @@ fn range_bar(s: &State, ui: &Ui) -> El {
                 .on_press(move |s: &mut State, tx: &mut Tx| {
                     if s.watch_stats.range == r { return; }
                     set_range(s, r);
-                    tx.animated();
+                    tx.instant();
                 })
                 .child(text(r.label()).font(ROW)
                     .color(if on { t.text } else { t.text_secondary }))
@@ -187,24 +254,36 @@ fn range_bar(s: &State, ui: &Ui) -> El {
     row().key("stats/range-row").w_full().items_center().gap(12.0).child(track)
 }
 
-fn stat_cell(ui: &Ui, label: &str, value: &str) -> El {
-    let t = &ui.t;
-    col().key(format!("stats/stat/{label}")).grow(1.0).shrink().min_w(0.0).px(18.0).py(16.0).gap(3.0)
-        .child(text(value.to_owned()).key(format!("stats/stat-value/{label}")).font(BIG).color(t.text))
-        .child(text(label.to_owned()).font(SMALL).color(t.text_secondary))
+fn muted_value(ui: &Ui) -> Color { ui.t.text_secondary.alpha(0.55) }
+
+fn placeholder_text(ui: &Ui, key: String, value: Option<String>, font: TextStyle, regular: Color) -> El {
+    let color = if value.is_some() { regular } else { muted_value(ui) };
+    text(value.unwrap_or_else(|| "—".into())).key(key).font(font).color(color).truncate()
 }
 
-fn summary_card(ui: &Ui, st: &Stats) -> El {
+fn stat_cell(ui: &Ui, label: &str, value: Option<String>) -> El {
+    let t = &ui.t;
+    let color = if value.is_some() { t.text } else { muted_value(ui) };
+    col().key(format!("stats/stat/{label}")).grow(1.0).shrink().min_w(0.0).px(18.0).py(16.0).gap(3.0)
+        .child(text(value.unwrap_or_else(|| "—".into())).key(format!("stats/stat-value/{label}")).font(BIG).color(color))
+        .child(text(label.to_owned()).key(format!("stats/stat-label/{label}")).font(SMALL).color(t.text_secondary))
+}
+
+fn summary_card(ui: &Ui, st: Option<&Stats>) -> El {
     row().key("stats/summary").w_full().radius(12.0).clip_rounded(12.0)
         .fill(card_fill(ui)).border(1.0, card_border(ui))
-        .child(stat_cell(ui, "Watched", &format_hours(st.watched)))
-        .child(el().w(1.0).h(54.0).fill(divider(ui)))
-        .child(stat_cell(ui, "Episodes", &st.episodes.to_string()))
-        .child(el().w(1.0).h(54.0).fill(divider(ui)))
-        .child(stat_cell(ui, "Movies", &st.movies.to_string()))
+        .child(stat_cell(ui, "Watched", st.map(|s| format_hours(s.watched))))
+        .child(el().key("stats/summary/div/1").w(1.0).h(54.0).fill(divider(ui)))
+        .child(stat_cell(ui, "Episodes", st.map(|s| s.episodes.to_string())))
+        .child(el().key("stats/summary/div/2").w(1.0).h(54.0).fill(divider(ui)))
+        .child(stat_cell(ui, "Movies", st.map(|s| s.movies.to_string())))
 }
 
-fn chart_card(ui: &Ui, range: Range, buckets: &[Bucket]) -> El {
+/// Placeholder bar heights for a skeleton card: deterministic, varied, and never mistaken
+/// for real data (they use the muted track colour and never claim a value).
+const PLACEHOLDER_BARS: [f32; 10] = [0.34, 0.56, 0.26, 0.46, 0.72, 0.40, 0.60, 0.30, 0.68, 0.44];
+
+fn chart_card(ui: &Ui, range: Range, buckets: &[Bucket], live: bool, reduced: bool) -> El {
     let t = &ui.t;
     let max = buckets.iter().map(|b| b.secs).fold(0.0f64, f64::max);
     let title = match range {
@@ -214,30 +293,44 @@ fn chart_card(ui: &Ui, range: Range, buckets: &[Bucket]) -> El {
     };
     let gap = if buckets.len() > 16 { 2.0 } else { 4.0 };
     let chart_h = 88.0f32;
-    let mut bars = row().key("stats/chart/bars").w_full().h(chart_h).items_end().gap(gap);
-    let mut labels = row().key("stats/chart/labels").w_full().h(14.0).gap(gap);
+    let spring = if reduced { Spring::NONE } else { Spring::new(0.22, 0.0) };
+    let mut bars = row().key(format!("stats/chart/bars/{}", range.key())).w_full().h(chart_h).items_end().gap(gap)
+        .transition(Transition::none()).instant_entrances();
+    let mut labels = row().key(format!("stats/chart/labels/{}", range.key())).w_full().h(14.0).gap(gap)
+        .transition(Transition::none()).instant_entrances();
     for (i, b) in buckets.iter().enumerate() {
-        let h = if max > 0.0 && b.secs > 0.0 {
+        let h = if !live {
+            (PLACEHOLDER_BARS[i % PLACEHOLDER_BARS.len()] * (chart_h - 6.0)).max(2.0)
+        } else if max > 0.0 && b.secs > 0.0 {
             ((b.secs / max) as f32 * (chart_h - 3.0)).max(2.0)
         } else { 0.0 };
         let name = if b.label.is_empty() { (i + 1).to_string() } else { b.label.clone() };
+        let fill = if live { accent() } else { t.control_track };
+        let mut bar_fill = el().key(format!("stats/chart/fill/{i}")).w_full().h(h).radius(2.0).fill(fill)
+            .motion(spring);
+        if live && b.secs > 0.0 {
+            bar_fill = bar_fill.help(format!("{name}: {}", format_hours(b.secs)));
+        }
         bars = bars.child(
             col().key(format!("stats/chart/bar/{i}")).grow(1.0).shrink().min_w(0.0).h_full()
                 .justify_end().items_center()
-                .child(el().w_full().h(h).radius(2.0).fill(accent())
-                    .help(format!("{name}: {}", format_hours(b.secs))))
+                .child(bar_fill)
         );
         labels = labels.child(
             el().key(format!("stats/chart/label/{i}")).grow(1.0).shrink().min_w(0.0).center()
-                .child(text(b.label.clone()).font(TINY).color(t.text_secondary))
+                .child(text(b.label.clone()).key(format!("stats/chart/label-text/{i}")).font(TINY).color(t.text_secondary))
         );
     }
+    let peak = if live && max > 0.0 { format!("Peak {}", format_hours(max)) } else { "Peak —".into() };
+    let peak_color = if live && max > 0.0 { t.text_secondary } else { muted_value(ui) };
     let head = row().key("stats/chart/head").w_full().px(18.0).pt(14.0).pb(10.0).gap(10.0).items_center()
-        .child(text(title).font(ROW).color(t.text).grow(1.0).shrink().min_w(0.0))
-        .children((max > 0.0).then(|| text(format!("Peak {}", format_hours(max))).font(SMALL).color(t.text_secondary)));
+        .child(text(title).key("stats/chart/title").font(ROW).color(t.text).grow(1.0).shrink().min_w(0.0))
+        // A fixed-width slot keeps the right-aligned peak still while its text arrives/changes.
+        .child(row().key("stats/chart/peak-slot").w(96.0).shrink().justify_end()
+            .child(text(peak).key("stats/chart/peak").font(SMALL).color(peak_color)));
     let body = col().key("stats/chart/body").w_full().px(18.0).pt(6.0).pb(14.0).gap(6.0)
         .child(bars)
-        .child(el().w_full().h(1.0).fill(divider(ui)))
+        .child(el().key("stats/chart/rule").w_full().h(1.0).fill(divider(ui)))
         .child(labels);
     card(ui, vec![head, body])
 }
@@ -248,64 +341,77 @@ fn poster_el(s: &State, ui: &Ui, key: String, poster: &Option<(String, String)>,
         .key(format!("{key}/pic")).size(w, w * 1.5).radius(5.0).clip_rounded(5.0)
 }
 
-fn shows_card(s: &State, ui: &Ui, st: &Stats) -> El {
+fn show_row(s: &State, ui: &Ui, i: usize, show: Option<&ShowStat>) -> El {
     let t = &ui.t;
-    let rows: Vec<El> = if st.shows.is_empty() {
-        vec![row().key("stats/shows/empty").w_full().px(18.0).py(14.0)
-            .child(text("No episodes watched in this period.").font(SMALL).color(t.text_secondary))]
-    } else {
-        st.shows.iter().enumerate().map(|(i, show)| {
-            row().key(format!("stats/show/{i}")).w_full().px(18.0).py(10.0).gap(12.0).items_center()
-                .child(poster_el(s, ui, format!("stats/show-poster/{i}"), &show.poster, &show.poster_hash, &show.title, 34.0))
-                .child(col().gap(2.0).grow(1.0).shrink().min_w(0.0)
-                    .child(text(show.title.clone()).font(ROW).color(t.text).truncate())
-                    .child(text(format!("{} {} · {}", show.episodes, if show.episodes == 1 { "episode" } else { "episodes" }, format_hours(show.seconds)))
-                        .font(SMALL).color(t.text_secondary).truncate()))
-        }).collect()
+    let title = show.map(|x| x.title.clone());
+    let meta = show.map(|x| format!("{} {} · {}", x.episodes, if x.episodes == 1 { "episode" } else { "episodes" }, format_hours(x.seconds)));
+    let poster = show.and_then(|x| x.poster.as_ref());
+    let poster_hash = show.and_then(|x| x.poster_hash.as_ref());
+    row().key(format!("stats/show/{i}")).w_full().px(18.0).py(10.0).gap(12.0).items_center()
+        .child(poster_el(s, ui, format!("stats/show-poster/{i}"), &poster.cloned(), &poster_hash.cloned(), title.as_deref().unwrap_or(""), 34.0))
+        .child(col().key(format!("stats/show-text/{i}")).gap(2.0).grow(1.0).shrink().min_w(0.0)
+            .child(placeholder_text(ui, format!("stats/show-title/{i}"), title, ROW, t.text))
+            .child(placeholder_text(ui, format!("stats/show-meta/{i}"), meta, SMALL, t.text_secondary)))
+}
+
+fn shows_card(s: &State, ui: &Ui, st: Option<&Stats>) -> El {
+    let t = &ui.t;
+    let rows: Vec<El> = match st {
+        None => (0..5).map(|i| show_row(s, ui, i, None)).collect(),
+        Some(st) if st.shows.is_empty() => vec![row().key("stats/shows/empty").w_full().px(18.0).py(14.0)
+            .child(text("No episodes watched in this period.").key("stats/shows/empty-text").font(SMALL).color(t.text_secondary))],
+        Some(st) => st.shows.iter().enumerate().map(|(i, show)| show_row(s, ui, i, Some(show))).collect(),
     };
     section(ui, "Top shows", card(ui, rows))
 }
 
-fn genres_card(ui: &Ui, st: &Stats) -> El {
+fn genre_row(ui: &Ui, i: usize, g: Option<&GenreStat>, reduced: bool) -> El {
     let t = &ui.t;
-    let rows: Vec<El> = if st.genres.is_empty() {
-        vec![row().key("stats/genres/empty").w_full().px(18.0).py(14.0)
-            .child(text("Genres will appear here once you've watched something.").font(SMALL).color(t.text_secondary).wrap())]
-    } else {
-        st.genres.iter().enumerate().map(|(i, g)| {
-            let ratio = g.ratio.clamp(0.02, 1.0);
-            let mut bar = row().w_full().h(4.0).radius(2.0).clip_rounded(2.0).fill(t.control_track)
-                .child(el().grow(ratio).h_full().fill(accent().alpha(0.78)));
-            if ratio < 1.0 { bar = bar.child(el().grow(1.0 - ratio).h_full()); }
-            col().key(format!("stats/genre/{i}")).w_full().px(18.0).py(10.0).gap(7.0)
-                .child(row().w_full().items_center().gap(10.0)
-                    .child(text(g.name.clone()).font(ROW).color(t.text).grow(1.0).shrink().min_w(0.0).truncate())
-                    .child(text(format_hours(g.seconds)).font(SMALL).color(t.text_secondary)))
-                .child(bar)
-        }).collect()
+    let ratio = match g {
+        Some(g) => g.ratio.clamp(0.02, 1.0),
+        None => PLACEHOLDER_BARS[(i + 2) % PLACEHOLDER_BARS.len()].clamp(0.12, 0.92),
+    };
+    let fill = if g.is_some() { accent().alpha(0.78) } else { t.text_secondary.alpha(0.22) };
+    let spring = if reduced { Spring::NONE } else { Spring::new(0.22, 0.0) };
+    let mut bar = row().key(format!("stats/genre/{i}/bar")).w_full().h(4.0).radius(2.0).clip_rounded(2.0).fill(t.control_track)
+        .child(el().key(format!("stats/genre/{i}/fill")).grow(ratio).h_full().fill(fill).motion(spring));
+    if ratio < 1.0 { bar = bar.child(el().key(format!("stats/genre/{i}/rest")).grow(1.0 - ratio).h_full()); }
+    col().key(format!("stats/genre/{i}")).w_full().px(18.0).py(10.0).gap(7.0)
+        .child(row().key(format!("stats/genre/{i}/head")).w_full().items_center().gap(10.0)
+            .child(placeholder_text(ui, format!("stats/genre/{i}/name"), g.map(|x| x.name.clone()), ROW, t.text).grow(1.0).shrink().min_w(0.0))
+            .child(placeholder_text(ui, format!("stats/genre/{i}/time"), g.map(|x| format_hours(x.seconds)), SMALL, t.text_secondary)))
+        .child(bar)
+}
+
+fn genres_card(ui: &Ui, st: Option<&Stats>, reduced: bool) -> El {
+    let t = &ui.t;
+    let rows: Vec<El> = match st {
+        None => (0..5).map(|i| genre_row(ui, i, None, reduced)).collect(),
+        Some(st) if st.genres.is_empty() => vec![row().key("stats/genres/empty").w_full().px(18.0).py(14.0)
+            .child(text("Genres will appear here once you've watched something.").key("stats/genres/empty-text").font(SMALL).color(t.text_secondary).wrap())],
+        Some(st) => st.genres.iter().enumerate().map(|(i, g)| genre_row(ui, i, Some(g), reduced)).collect(),
     };
     section(ui, "Top genres", card(ui, rows))
 }
 
-fn binge_card(s: &State, ui: &Ui, st: &Stats) -> El {
+fn binge_card(s: &State, ui: &Ui, st: Option<&Stats>) -> El {
     let t = &ui.t;
-    let row_content = match &st.binge {
-        Some(b) => row().key("stats/binge").w_full().px(18.0).py(12.0).gap(12.0).items_center()
+    let row_content = match (st, st.and_then(|x| x.binge.as_ref())) {
+        (Some(_), None) => row().key("stats/binge").w_full().px(18.0).py(14.0)
+            .child(text("No episodes watched in this period.").key("stats/binge/empty-text").font(SMALL).color(t.text_secondary)),
+        (_, Some(b)) => row().key("stats/binge").w_full().px(18.0).py(12.0).gap(12.0).items_center()
             .child(poster_el(s, ui, "stats/binge-poster".into(), &b.poster, &b.poster_hash, &b.title, 38.0))
-            .child(col().gap(3.0).grow(1.0).shrink().min_w(0.0)
-                .child(text(b.title.clone()).font(ROW).color(t.text).truncate())
+            .child(col().key("stats/binge-text").gap(3.0).grow(1.0).shrink().min_w(0.0)
+                .child(text(b.title.clone()).key("stats/binge-title").font(ROW).color(t.text).truncate())
                 .child(text(format!("{} {} on {}", b.count, if b.count == 1 { "episode" } else { "episodes" }, b.day_label))
-                    .font(SMALL).color(t.text_secondary).wrap())),
-        None => row().key("stats/binge").w_full().px(18.0).py(14.0)
-            .child(text("No episodes watched in this period.").font(SMALL).color(t.text_secondary)),
+                    .key("stats/binge-meta").font(SMALL).color(t.text_secondary).wrap())),
+        (None, None) => row().key("stats/binge").w_full().px(18.0).py(12.0).gap(12.0).items_center()
+            .child(poster_el(s, ui, "stats/binge-poster".into(), &None, &None, "", 38.0))
+            .child(col().key("stats/binge-text").gap(3.0).grow(1.0).shrink().min_w(0.0)
+                .child(placeholder_text(ui, "stats/binge-title".into(), None, ROW, t.text))
+                .child(placeholder_text(ui, "stats/binge-meta".into(), None, SMALL, t.text_secondary))),
     };
     section(ui, "Longest binge", card(ui, vec![row_content]))
-}
-
-fn loading_card(ui: &Ui) -> El {
-    card(ui, vec![row().key("stats/loading").w_full().px(18.0).py(18.0)
-        .child(text("Loading watch history…").font(SMALL).color(ui.t.text_secondary))])
-        .key("stats/loading-card").transition(Transition::opacity().springs(crate::view::springs()))
 }
 
 fn error_card(s: &State, ui: &Ui, error: &str) -> El {
@@ -313,24 +419,53 @@ fn error_card(s: &State, ui: &Ui, error: &str) -> El {
     let _ = s;
     let retry = text("Retry").key("stats/retry").role("button").label("Retry").focusable(true)
         .font(ACTION).color(accent()).cursor(Cursor::Pointer).hover_brightness(1.2)
-        .on_press(|s: &mut State, tx: &mut Tx| { refresh(s); tx.animated(); });
+        .on_press(|s: &mut State, tx: &mut Tx| { refresh(s); tx.instant(); });
     card(ui, vec![
         row().key("stats/error").w_full().px(18.0).py(16.0).gap(14.0).items_center()
-            .child(col().gap(3.0).grow(1.0).shrink().min_w(0.0)
-                .child(text("Couldn't load watch history").font(ROW).color(t.text))
-                .child(text(error.to_owned()).font(SMALL).color(t.text_secondary).wrap()))
+            .child(col().key("stats/error-text").gap(3.0).grow(1.0).shrink().min_w(0.0)
+                .child(text("Couldn't load watch history").key("stats/error-title").font(ROW).color(t.text))
+                .child(text(error.to_owned()).key("stats/error-detail").font(SMALL).color(t.text_secondary).wrap()))
             .child(retry),
-    ]).key("stats/error-card").transition(Transition::opacity().springs(crate::view::springs()))
+    ]).key("stats/error-card").transition(Transition::none())
+}
+
+fn skeleton_note(ui: &Ui) -> El {
+    row().key("stats/source-note").w_full().h(18.0).items_center()
+        .child(el().key("stats/source-note-bar").w(280.0).h(10.0).radius(5.0).fill(ui.t.control_track))
 }
 
 pub fn page(s: &State, ui: &Ui) -> El {
     if !enabled(s) { return el(); }
     let t = &ui.t;
     let show_hint = s.settings.reporting_hint == Some(true);
-    // A growth stack owns every top-level block below the range picker. Each block has a stable
-    // key, so a warning or a stats section coming or going expands/collapses its own row and
-    // slides the rows below from where they were, instead of reusing a neighbour's rect.
-    let mut body = col().key("stats/page").w_full().gap(18.0).growth(GrowthSpec::default());
+    let range = s.watch_stats.range;
+    let now = now_unix();
+    let server = s.session.as_ref().map(|x| x.server_name.as_str());
+    let fresh = s.watch_stats.raw.as_deref().map(|raw| {
+        let st = compute(raw, range, now);
+        let note = st.source.note(raw, st.local_count, s.session.as_ref());
+        (st, note)
+    });
+    let cached = s.watch_stats.cache.get(range.key());
+    let shown: Option<(&Stats, String)> = match (&fresh, cached) {
+        (Some((st, note)), _) => Some((st, note.clone())),
+        (None, Some(c)) => Some((&c.stats, c.stats.source.note_parts(c.stats.local_count, server, c.offline, c.history_error.as_deref()))),
+        _ => None,
+    };
+    let live = shown.is_some();
+    let error = if live { None } else { s.watch_stats.error.clone() };
+    let placeholder_raw = RawData::default();
+    let placeholder_stats = compute(&placeholder_raw, range, now);
+    let stats_ref = shown.as_ref().map(|(st, _)| *st);
+    let buckets: &[Bucket] = match stats_ref {
+        Some(st) => &st.buckets,
+        None => &placeholder_stats.buckets,
+    };
+
+    // A plain keyed column: every block below is present from the first frame (as a muted
+    // skeleton when there's no cache yet), so data arriving updates the same keyed elements in
+    // place instead of mounting new rows that grow or spread from the middle.
+    let mut body = col().key("stats/page").w_full().gap(18.0).instant_entrances();
     if show_hint {
         body = body.child(card(ui, vec![
             row().key("stats/reporting-hint").w_full().px(18.0).py(14.0).items_center()
@@ -339,36 +474,42 @@ pub fn page(s: &State, ui: &Ui) -> El {
         ]).key("stats/hint").transition(Transition::opacity().springs(crate::view::springs())));
     }
     body = body.child(range_bar(s, ui));
-    match &s.watch_stats.load {
-        LoadState::Idle | LoadState::Loading => body = body.child(loading_card(ui)),
-        LoadState::Failed(e) => body = body.child(error_card(s, ui, e)),
-        LoadState::Ready(raw) => {
-            let now = now_unix();
-            let st = compute(raw, s.watch_stats.range, now);
-            body = body
-                .child(summary_card(ui, &st))
-                .child(section(ui, "Activity", chart_card(ui, s.watch_stats.range, &st.buckets)))
-                .child(shows_card(s, ui, &st))
-                .child(genres_card(ui, &st))
-                .child(binge_card(s, ui, &st));
-
-            let note = st.source.note(raw, st.local_count, s.session.as_ref());
-            let clear = text("Clear watch history").key("stats/clear").role("button")
-                .label("Clear watch history").help("Remove sessions Splice recorded on this device")
-                .focusable(true).font(ACTION).color(ui.danger()).cursor(Cursor::Pointer)
-                .hover_brightness(1.25)
-                .on_press(|s: &mut State, tx: &mut Tx| { clear_history(s); tx.animated(); });
-            let mut foot = row().key("stats/footer/actions").w_full().gap(12.0).items_center().child(clear);
-            if s.watch_stats.cleared {
-                foot = foot.child(text("Local watch history cleared. Jellyfin's own played history stays on the server.")
-                    .key("stats/cleared").font(SMALL).color(t.text_secondary).wrap());
-            }
-            body = body.child(col().key("stats/footer").w_full().gap(10.0)
-                .child(text(note).key("stats/source-note").font(SMALL).color(t.text_secondary).wrap())
-                .child(foot));
-        }
+    if let Some(error) = error {
+        return body.child(error_card(s, ui, &error));
     }
-    body
+
+    // The whole content tree is keyed by range and swaps instantly on a range pick; every range
+    // is already cached, so there is no loading state when switching.
+    let mut content = col().key(format!("stats/content/{}", range.key())).w_full().gap(18.0)
+        .transition(Transition::none()).instant_entrances();
+    content = content
+        .child(summary_card(ui, stats_ref))
+        .child(section(ui, "Activity", chart_card(ui, range, buckets, live, ui.reduced)))
+        .child(shows_card(s, ui, stats_ref))
+        .child(genres_card(ui, stats_ref, ui.reduced))
+        .child(binge_card(s, ui, stats_ref));
+
+    let note_el = match &shown {
+        Some((_, note)) => text(note.clone()).key("stats/source-note").font(SMALL).color(t.text_secondary).wrap(),
+        None => skeleton_note(ui),
+    };
+    let clear = text("Clear watch history").key("stats/clear").role("button")
+        .label("Clear watch history").help("Remove sessions Splice recorded on this device")
+        .focusable(live).font(ACTION).color(if live { ui.danger() } else { muted_value(ui) })
+        .cursor(if live { Cursor::Pointer } else { Cursor::Default });
+    let clear = if live {
+        clear.hover_brightness(1.25)
+            .on_press(|s: &mut State, tx: &mut Tx| { clear_history(s); tx.instant(); })
+    } else { clear.disabled(true) };
+    let mut foot = row().key("stats/footer/actions").w_full().gap(12.0).items_center().child(clear);
+    if s.watch_stats.cleared {
+        foot = foot.child(text("Local watch history cleared. Jellyfin's own played history stays on the server.")
+            .key("stats/cleared").font(SMALL).color(t.text_secondary).wrap());
+    }
+    content = content.child(col().key("stats/footer").w_full().gap(10.0)
+        .child(note_el)
+        .child(foot));
+    body.child(content)
 }
 
 // ── Demo data for headless scenes ─────────────────────────────────────────────────────
@@ -394,8 +535,7 @@ fn demo_record(local: &mut Vec<PlayRecord>, metas: &HashMap<String, MediaMeta>, 
     });
 }
 
-pub fn seed_demo(s: &mut State) {
-    if !enabled(s) { return; }
+fn demo_data() -> (HashMap<String, MediaMeta>, Vec<PlayRecord>) {
     let now = now_unix();
     let (week_start, _) = range_bounds(Range::Week, now);
     let today = day_start(now);
@@ -448,7 +588,11 @@ pub fn seed_demo(s: &mut State) {
     demo_record(&mut local, &metas, "s3-1-1", now - 64 * 86400, 2700.0);
     demo_record(&mut local, &metas, "s5-1-1", now - 95 * 86400, 2700.0);
     demo_record(&mut local, &metas, "m1", now - 130 * 86400, 6960.0);
+    (metas, local)
+}
 
+fn prepare_demo(s: &mut State) {
+    let (metas, local) = demo_data();
     let urls: Vec<String> = {
         let mut seen: HashSet<&(String, String)> = HashSet::new();
         metas.values().filter_map(|m| m.poster.as_ref()).filter(|p| seen.insert(*p))
@@ -460,7 +604,24 @@ pub fn seed_demo(s: &mut State) {
     s.watch_stats.range = Range::Week;
     s.watch_stats.cleared = false;
     s.settings.reporting_hint = Some(true);
-    s.watch_stats.load = LoadState::Ready(Box::new(RawData {
+    s.watch_stats.cache.clear();
+    s.watch_stats.error = None;
+    s.watch_stats.raw = Some(Box::new(RawData {
         metas, plugin_used: false, local, ..Default::default()
     }));
+}
+
+pub fn seed_demo(s: &mut State) {
+    if !enabled(s) { return; }
+    prepare_demo(s);
+}
+
+/// Writes the demo local sessions to the active profile's real watch store before a headless
+/// live scene, so the async fetch path (and the persisted stats cache) can be exercised with
+/// realistic shows and posters against the dev fixture.
+pub fn seed_demo_records(s: &mut State) {
+    if !enabled(s) { return; }
+    let Some(session) = s.session.clone() else { return };
+    let (_, local) = demo_data();
+    splice_core::watch_stats::save_records(&session.server, &session.user_id, &local);
 }
