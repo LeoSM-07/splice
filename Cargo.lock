@@ -3851,9 +3851,26 @@ dependencies = [
  "rune-kit-core",
  "serde",
  "serde_json",
+ "splice-core",
  "ureq",
  "wasm-bindgen",
  "wasm-bindgen-futures",
+ "web-sys",
+]
+
+[[package]]
+name = "splice-core"
+version = "0.6.0"
+dependencies = [
+ "base64",
+ "blake3",
+ "blurhash",
+ "js-sys",
+ "rune-core",
+ "serde",
+ "serde_json",
+ "ureq",
+ "wasm-bindgen",
  "web-sys",
 ]
 

@@ -1,5 +1,5 @@
 //! The app's tiny HTTP surface in a browser: `fetch` awaited on the current JSPI task fiber, so
-//! the blocking `api.rs` code above it runs unchanged. Every call must come from `rune::task`
+//! the blocking `api.rs` code above it runs unchanged. Every call must come from a `rune_core::task` task
 //! work (which `crate::task::spawn` and `rune::Latest` use); elsewhere `fetch` can't be awaited
 //! and the request fails with a clear message instead of freezing the page.
 
@@ -92,7 +92,7 @@ impl Request {
     }
 
     fn send(self, body: Option<Vec<u8>>) -> Result<Response, Error> {
-        if !rune::task::can_wait() {
+        if !rune_core::task::can_wait() {
             return Err(Error::Transport("a browser request must run in a rune task".into()));
         }
         let headers = serde_json::to_string(&self.headers).map_err(|e| Error::Transport(e.to_string()))?;
@@ -105,7 +105,7 @@ impl Request {
             None => JsValue::UNDEFINED,
         };
         let promise = splice_fetch(&self.method, &self.url, &headers, body);
-        match rune::task::wait(&promise) {
+        match rune_core::task::wait(&promise) {
             Some(Ok(value)) => {
                 let field = |name: &str| js_sys::Reflect::get(&value, &JsValue::from_str(name)).ok();
                 let status = field("status").and_then(|v| v.as_f64()).unwrap_or(0.0) as u16;
