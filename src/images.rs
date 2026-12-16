@@ -190,11 +190,11 @@ pub(crate) fn attach_watch(mut el: El, id: &str, urls: &[String], vw: f32, vh: f
     el = el.key(key)
         .on_visible(move |s: &mut State, on, tx| {
             set_visible(s, &id_vis, &urls_vis, boost, on);
-            tx.live_only();
+            if !s.sync { tx.live_only(); }
         })
         .on_intersection(spec, move |s: &mut State, entry, tx| {
             set_near(s, &id_int, &urls_int, boost, entry, vw, vh);
-            tx.live_only();
+            if !s.sync { tx.live_only(); }
         });
     el
 }
@@ -364,8 +364,50 @@ impl State {
         best
     }
 
+    /// Headless scenes run with `sync = true` and no frame loop for background fetches: load
+    /// everything the watchers/pins currently want inline, just as `want_urls` did before.
+    fn pump_images_sync(&mut self) {
+        let active = active_ids();
+        self.watches.retain(|id, _| active.contains(id));
+        let mut wanted: Vec<String> = self.watches.values()
+            .filter(|w| w.visible || w.near)
+            .flat_map(|w| w.urls.iter().cloned())
+            .collect();
+        wanted.extend(self.image_pins.keys().cloned());
+        for url in wanted { self.ensure_queued(url); }
+        self.drop_unwanted_queued();
+        let queued: Vec<QueueEntry> = std::mem::take(&mut self.image_queue);
+        for item in queued {
+            let url = item.url;
+            if self.images.get(&url).is_some_and(|img| img.is_ready()) {
+                self.image_states.insert(url, ImgState::Done);
+                continue;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            let cached = crate::cache::image_get(&url).or_else(|| crate::downloaded_art(&url));
+            #[cfg(target_arch = "wasm32")]
+            let cached = crate::cache::image_get(&url);
+            let bytes = cached.or_else(|| {
+                let b = crate::api::bytes(&url).ok()?;
+                crate::cache::image_put(&url, &b);
+                Some(b)
+            });
+            if let Some(b) = bytes {
+                let img = self.image_cache(None).load(b);
+                let _ = img.wait();
+                self.images.insert(url.clone(), img);
+                self.image_states.insert(url, ImgState::Done);
+            } else {
+                self.image_states.insert(url, ImgState::Failed);
+            }
+        }
+    }
+
     pub(crate) fn pump_images(&mut self) {
-        if self.sync { return; }
+        if self.sync {
+            self.pump_images_sync();
+            return;
+        }
         let active = active_ids();
         self.watches.retain(|id, _| active.contains(id));
         let wanted: Vec<String> = self.watches.values()

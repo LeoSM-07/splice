@@ -465,16 +465,18 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
     // the account menu (each added below).
     shell = shell.child(crate::toast::layer(s, ui));
     if s.palette.is_some() {
-        shell = shell.child(palette(s, ui));
+        shell = shell.child(crate::images::with_boost(0, || palette(s, ui)));
     }
     // The titlebar search's results float under the field, over an invisible scrim that closes
-    // them on a press anywhere else (the palette and this never open together).
+    // them on a press anywhere else (the palette and this never open together). Search overlays
+    // are foreground: their visible thumbnails outrank the page underneath them, and the
+    // watchers below schedule every visible result on their own (local-only rows too).
     if s.nav_search.open {
         shell = shell.child(popover::scrim("nav-search/scrim", |s: &mut State, _: &mut Tx| {
             s.nav_search.open = false;
             s.nav_search.search.cancel(&mut s.search);
         }));
-        shell = shell.child(nav_search_popover(s, ui));
+        shell = shell.child(crate::images::with_boost(0, || nav_search_popover(s, ui)));
     }
     shell.children(crate::profiles::menu(s, ui))
 }
@@ -523,7 +525,9 @@ fn nav_search_popover(s: &State, ui: &Ui) -> El {
         search_note(ui, &n.search, has_items, &term, "nav-search", s.offline)
     };
     let dim = n.search.waiting && n.search.hits.is_some() && !has_items;
-    let rows = result_rows(s, ui, &results, n.sel, "nav-search", crate::nav_hover, crate::nav_pick, dim, note);
+    let rows = crate::images::with_root("nav-search/scroll", || {
+        result_rows(s, ui, &results, n.sel, "nav-search", crate::nav_hover, crate::nav_pick, dim, note)
+    });
 
     let field = nav_narrow().then(|| {
         row().key("nav-search/field").w_full().px(10.0).py(8.0).gap(8.0).items_center()
@@ -539,7 +543,7 @@ fn nav_search_popover(s: &State, ui: &Ui) -> El {
                 .on_focus_change(|s: &mut State, focused: bool, _: &mut Tx| crate::nav_focus_changed(s, focused)))
     });
 
-    let body = col().w_full().px(6.0).py(6.0).max_h(ui.h * 0.55).scroll(ScrollSpec::default()).child(rows);
+    let body = col().key("nav-search/scroll").w_full().px(6.0).py(6.0).max_h(ui.h * 0.55).scroll(ScrollSpec::default()).child(rows);
     // The surface keeps the field focused on a press anywhere inside it, so a result's click
     // reaches its release (`on_press`) instead of blurring the field and unmounting the popover
     // first. The scrim under it still takes presses outside.
@@ -669,14 +673,16 @@ fn palette(s: &State, ui: &Ui) -> El {
     let has_items = results.iter().any(|r| matches!(r.pick, crate::Pick::Item(_) | crate::Pick::Profile(_)));
     let note = search_note(ui, &p.search, has_items, &term, "palette", s.offline);
     let dim = p.search.waiting && p.search.hits.is_some() && !has_items;
-    let rows = result_rows(s, ui, &results, p.sel, "palette", crate::palette_hover, crate::palette_pick, dim, note);
+    let rows = crate::images::with_root("palette/scroll", || {
+        result_rows(s, ui, &results, p.sel, "palette", crate::palette_hover, crate::palette_pick, dim, note)
+    });
 
     let card = col().key("palette/card").w(560.0).radius(14.0).fill(t.card).border(1.0, t.card_border)
         .shadow(18.0, 48.0, t.shadow).clip_rounded(14.0)
         .child(row().w_full().px(14.0).gap(10.0).items_center().border_sides([0.0, 0.0, 1.0, 0.0], t.separator)
             .child(icon(&icons::SEARCH, 16.0).color(t.text_secondary)).child(field)
             .child(el().px(6.0).h(20.0).center().radius(5.0).fill(t.control_off).child(text("esc").font(TextStyle::new(11.0, 500.0)).color(t.text_secondary))))
-        .child(col().w_full().px(6.0).max_h(ui.h * 0.6).scroll(ScrollSpec::default()).child(rows));
+        .child(col().key("palette/scroll").w_full().px(6.0).max_h(ui.h * 0.6).scroll(ScrollSpec::default()).child(rows));
     // A press outside closes it; Escape too.
     el().key("palette").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(Color::srgb(0).alpha(if ui.dark { 0.35 } else { 0.12 }))
         .transition(pop_transition())

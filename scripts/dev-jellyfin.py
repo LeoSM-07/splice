@@ -167,6 +167,7 @@ MOVIES = [
     item("m10", "Movie", "Decision to Leave", 2022, Overview="A detective investigates a death and falls for the widow.", RunTimeTicks=82800000000, Genres=["Mystery", "Romance"]),
     item("m11", "Movie", "Everything Everywhere All at Once", 2022, Overview="A laundromat owner is swept into a multiverse adventure.", RunTimeTicks=83400000000, Genres=["Action", "Comedy"]),
     item("m12", "Movie", "The Zone of Interest", 2023, Overview="A commandant's family builds a life beside Auschwitz.", RunTimeTicks=63000000000, Genres=["Drama", "History"]),
+    item("m13", "Movie", "A Star Is Born", 2018, Overview="A musician helps a young singer find fame as age and alcoholism send his own career into a downward spiral.", RunTimeTicks=81600000000, CommunityRating=7.6, Genres=["Drama", "Music", "Romance"]),
 ]
 
 SERIES = [
