@@ -1657,8 +1657,8 @@ pub fn activate_prompt(s: &mut State) -> bool {
     if counting { play_next(s); return true; }
     let at = {
         let Some(p) = s.playing.as_mut() else { return false };
-        let chrome = p.controls_visible();
-        if !p.skip.prompt_visible(Instant::now(), chrome) { return false; }
+        // The Return shortcut skips the offered segment even after its button has faded out,
+        // while the segment is still the active prompt.
         let (time, duration) = (p.snap.time, p.snap.duration);
         p.skip.skip_prompt(time, duration)
     };

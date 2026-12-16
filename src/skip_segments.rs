@@ -46,8 +46,10 @@ pub mod overlay {
     fn white(a: f32) -> Color { Color::srgb(0xffffff).alpha(a) }
     fn black(a: f32) -> Color { Color::srgb(0x000000).alpha(a) }
 
-    fn fade() -> Transition {
-        Transition::opacity().springs(SpringPair::new(Spring::new(0.18, 0.0), Spring::new(0.16, 0.0)))
+    /// Opacity-only presence on the app's shared spring; Reduce Motion cuts straight between
+    /// the two states (an instant opacity change means no travel and no lingering frame).
+    fn fade(ui: &Ui) -> Transition {
+        if ui.reduced { Transition::none() } else { Transition::opacity().springs(crate::view::springs()) }
     }
 
     /// The Skip button and/or Next Episode card, pinned to the video's bottom-right corner above
@@ -60,20 +62,20 @@ pub mod overlay {
         }
         if !skip.prompt_visible(now, chrome_visible) { return None; }
         if let Some((kind, left)) = skip.auto_countdown(now) {
-            return Some(auto_skip_chip(kind, left));
+            return Some(auto_skip_chip(kind, left, ui));
         }
         let label = skip.prompt_label()?;
-        Some(skip_button(label))
+        Some(skip_button(label, ui))
     }
 
-    fn skip_button(label: &'static str) -> El {
+    fn skip_button(label: &'static str, ui: &Ui) -> El {
         // Auto-hide after FADE: the mount is dropped and this transition fades it out.
         row().key("player/skip").role("button").label(label).help(label).help_above()
             .focusable(true).press_on_return().pin(None, None, Some(24.0), Some(118.0))
             .h(44.0).px(18.0).gap(10.0).items_center().radius(8.0).cursor(Cursor::Pointer)
             .fill(white(0.95)).hover_fill(white(1.0)).press_fill(white(0.82))
             .shadow(12.0, 30.0, black(0.45))
-            .transition(fade())
+            .transition(fade(ui))
             .on_press(|s: &mut crate::State, tx: &mut rune::Tx| {
                 tx.instant();
                 crate::playback::skip_prompt(s);
@@ -113,7 +115,7 @@ pub mod overlay {
         };
         let accent = ui.accent();
         let card_in = if ui.reduced {
-            fade()
+            fade(ui)
         } else {
             Transition::opacity().combined(Transition::scale(0.96))
                 .springs(SpringPair::new(Spring::new(0.2, 0.0), Spring::new(0.16, 0.0)))
@@ -170,7 +172,7 @@ pub mod overlay {
     }
 
     /// The recap/preview auto-skip countdown chip: "Skipping recap in 3…" with a Cancel action.
-    fn auto_skip_chip(kind: super::Kind, left: u32) -> El {
+    fn auto_skip_chip(kind: super::Kind, left: u32, ui: &Ui) -> El {
         let noun = kind.noun();
         let label = format!("Skipping {noun} in {left}…");
         let a11y = format!("Skipping {noun} in {left} seconds. Press Cancel to keep {noun}s for this show.");
@@ -178,7 +180,7 @@ pub mod overlay {
             .pin(None, None, Some(24.0), Some(118.0))
             .h(44.0).px(18.0).gap(12.0).items_center().radius(8.0)
             .fill(white(0.95)).shadow(12.0, 30.0, black(0.45))
-            .transition(fade())
+            .transition(fade(ui))
             .child(text(label).font(TEXT).color(black(1.0)).a11y_hidden())
             .child(row().key("player/recap-cancel").role("button")
                 .label(format!("Cancel, don't auto-skip {noun}s for this show"))
@@ -215,7 +217,7 @@ pub mod overlay {
             .pin(None, None, Some(24.0), Some(118.0)).w(372.0)
             .radius(12.0).clip_rounded(12.0).fill(Color::srgb(0x161616).alpha(0.95))
             .border(1.0, white(0.14)).shadow(16.0, 40.0, black(0.5))
-            .transition(fade())
+            .transition(fade(ui))
             .child(row().w_full().padding(12.0).gap(12.0).items_center().cursor(Cursor::Pointer)
                 .on_press(|s: &mut crate::State, tx: &mut rune::Tx| {
                     tx.instant();
