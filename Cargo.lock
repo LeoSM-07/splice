@@ -4057,7 +4057,7 @@ dependencies = [
 
 [[package]]
 name = "splice"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "base64",
  "blake3",
@@ -4089,7 +4089,7 @@ dependencies = [
 
 [[package]]
 name = "splice-core"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "base64",
  "blake3",
@@ -4106,7 +4106,7 @@ dependencies = [
 
 [[package]]
 name = "splice-ffi"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "serde",
  "serde_json",
