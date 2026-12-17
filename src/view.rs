@@ -14,7 +14,6 @@ use rune::tok::{self, TextStyle, Theme};
 use rune::{Align, Anim, AutoComplete, Color, Cx, El, HasPopup, Icon, IntersectionSpec, PixelsWrap, ScrollSpec, Side, Span, Spring, SpringPair, SurfaceFit, Transition, Tx, col, el, icon, row, text, text_input};
 use rune_kit_core::{IconButton, Kit, Palette, ScrollBar, ScrollBarStyle, SegmentedControl};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(crate) const BODY: TextStyle = TextStyle::new(14.0, 400.0);
 pub(crate) const SMALL: TextStyle = TextStyle::new(12.5, 400.0);
@@ -31,10 +30,42 @@ pub const BAR_H: f32 = 52.0;
 /// The titlebar's Back control. The detail page and Settings share this key: only one of them is
 /// mounted at a time, and the same key keeps the same hit target and focus return.
 pub(crate) const TITLEBAR_BACK: &str = "titlebar/back";
-/// Whether the titlebar is too narrow for the search field (it then shows just its glyph). The
-/// app's key handler reads this to know which of the two search fields ⌘F should focus.
-static NAV_NARROW: AtomicBool = AtomicBool::new(false);
-pub(crate) fn nav_narrow() -> bool { NAV_NARROW.load(Ordering::Relaxed) }
+/// The expanded titlebar search field's width, and its collapsed single-icon width.
+const SEARCH_FIELD_W: f32 = 176.0;
+const SEARCH_ICON_W: f32 = 28.0;
+/// Extra room the expanded field must win back before a collapsed field expands again. Keeps a
+/// window dragged across the boundary from flickering between the field and the icon.
+const NAV_SEARCH_HYSTERESIS: f32 = 16.0;
+
+/// The titlebar nav/search layout measured from the last laid-out frame. The search field
+/// collapses to its icon when the centred pages control would overlap the expanded field, using
+/// the real rects of the pages control, the search box, the account button and the window's
+/// traffic lights/caption buttons (which the titlebar row pads around) rather than a fixed
+/// window width. Re-expanding needs `NAV_SEARCH_HYSTERESIS` points of extra clearance.
+#[derive(Default)]
+pub struct NavLayout {
+    tabs: Option<[f32; 4]>,
+    field: Option<[f32; 4]>,
+    account: Option<[f32; 4]>,
+    pub collapsed: bool,
+}
+
+impl NavLayout {
+    fn refresh(&mut self, tx: &mut Tx) {
+        let (Some(tabs), Some(field), Some(account)) = (self.tabs, self.field, self.account) else { return; };
+        // The profile button sits immediately right of the search field, separated by the row's
+        // measured gap; the expanded field's right edge is anchored there whatever its current
+        // width, so compare its hypothetical 176 pt left edge with the pages control's right edge.
+        let gap = (account[0] - (field[0] + field[2])).max(0.0);
+        let expanded_left = account[0] - gap - SEARCH_FIELD_W;
+        let clearance = expanded_left - (tabs[0] + tabs[2]);
+        let next = if self.collapsed { clearance < NAV_SEARCH_HYSTERESIS } else { clearance <= 0.0 };
+        if next != self.collapsed {
+            self.collapsed = next;
+            tx.animated();
+        }
+    }
+}
 /// The inset panel's margin from the window and its corners.
 const INSET: f32 = 8.0;
 const PANEL_R: f32 = 12.0;
@@ -243,7 +274,6 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let dark = crate::forced_dark().unwrap_or_else(|| cx.system_dark());
     let (w, h) = cx.window_size();
     crate::images::set_viewport(w, h);
-    NAV_NARROW.store(w < 860.0, Ordering::Relaxed);
     if crate::set_scale(cx.env().scale) { s.scale_changed(); }
     let t = theme(dark);
     let ui = Ui { k: kit(dark, &t), t, dark, w, h, reduced: cx.is_reduced_motion(), focus: cx.focus_color() };
@@ -568,7 +598,10 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
     };
     let has_context = settings || !context.is_empty();
     // The account button opens the profile switcher (`profiles::menu`).
-    let account = crate::profiles::trigger(s, ui);
+    let account = crate::profiles::trigger(s, ui).on_layout_tx(|s: &mut State, r: [f32; 4], tx: &mut Tx| {
+        s.nav_layout.account = Some(r);
+        s.nav_layout.refresh(tx);
+    });
     // The same Back control for a detail page and for Settings. Settings closes on the app's
     // normal spring, so its back + two-line title leave exactly as they arrived.
     let back = if settings {
@@ -614,7 +647,12 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
             .children((!settings).then(|| nav_search(s, ui)))
             .children((!settings).then(|| account)));
     if !settings {
-        band = band.child(row().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().child(el().key("titlebar/tabs").child(tabs)));
+        let tabs = el().key("titlebar/tabs").child(tabs)
+            .on_layout_tx(|s: &mut State, r: [f32; 4], tx: &mut Tx| {
+                s.nav_layout.tabs = Some(r);
+                s.nav_layout.refresh(tx);
+            });
+        band = band.child(row().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().child(tabs));
     }
 
     // The browse view stays mounted under an open detail page so its scroll position survives;
@@ -679,39 +717,55 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
 }
 
 /// The titlebar search, at the end beside the account button: a small field ("Search", ⌘F)
-/// whose results float in a popover under it, or just its glyph when the window is too narrow
-/// for the field to keep clear of the centred pages control. The glyph is the anchor then, and
-/// the popover carries the field itself.
+/// whose results float in a popover under it, or just its glyph when the centred pages control
+/// would run into the field. The outer box keeps one key so the pill's width springs down to the
+/// icon and back instead of swapping elements; collapsed, the box itself is the focusable search
+/// button and the popover carries the field.
 fn nav_search(s: &State, ui: &Ui) -> El {
     let t = &ui.t;
-    if nav_narrow() {
-        return IconButton::new(&icons::SEARCH).label("Search").help("Search (⌘F)")
+    let collapsed = s.nav_layout.collapsed;
+    let fade = if ui.reduced { Transition::none() } else { Transition::opacity().springs(springs()) };
+    let mut box_ = row().key(crate::NAV_FIELD)
+        .w(if collapsed { SEARCH_ICON_W } else { SEARCH_FIELD_W }).h(28.0).radius(7.0)
+        .border(1.0, t.card_border).fill(t.control_track).hover_fill(t.control_off).clip_rounded(7.0)
+        .frame_motion(if ui.reduced { Anim::INSTANT } else { MOVE.into() })
+        .focus_visible_within_ring(FOCUS_RING_W, -FOCUS_RING_W, ui.focus)
+        .items_center();
+    if collapsed {
+        box_ = box_.role("button").label("Search (⌘F)").help("Search (⌘F)")
+            .focusable(true).press_on_return().cursor(rune::Cursor::Pointer)
             .on_press(|s: &mut State, tx: &mut Tx| crate::focus_nav_search(s, tx, false))
-            .build(&ui.k).key(crate::NAV_INPUT);
+            .child(row().key("titlebar/search-glyph").w_full().h_full().center().transition(fade)
+                .child(icon(&icons::SEARCH, 13.0).color(t.text_secondary).a11y_hidden()));
+    } else {
+        let selected = s.nav_search.open.then(|| crate::nav_results(s)).and_then(|rows| rows.get(s.nav_search.sel).map(|r| format!("nav-search/row/{}", r.key)));
+        let mut input = text_input(&s.nav_search.search.query, SMALL).key(crate::NAV_INPUT).label("Search")
+            .role("combobox").has_popup(HasPopup::Listbox).auto_complete(AutoComplete::List).expanded(s.nav_search.open)
+            .placeholder("Search", t.text_secondary).color(t.text)
+            .single_line().grow(1.0).shrink().min_w(0.0).h(26.0).align_y(rune::Align::Center)
+            .select_all_on_focus(true)
+            .on_edit(|s: &mut State| &mut s.nav_search.search.query)
+            // Typing lands at once in Rune unless asked; the rows it adds and drops should move.
+            .on_input_change(|s: &mut State, tx: &mut Tx| { tx.animated(); crate::nav_query_changed(s) })
+            .on_input_key(|s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx| crate::nav_on_input_key(s, ev, tx))
+            .on_focus_change(|s: &mut State, focused: bool, _: &mut Tx| crate::nav_focus_changed(s, focused));
+        if let Some(key) = selected { input = input.active_descendant(key); }
+        box_ = box_.role("search")
+            .on_background_press(|s: &mut State, tx: &mut Tx| crate::focus_nav_search(s, tx, false))
+            .child(row().key("titlebar/search-field-content").w(SEARCH_FIELD_W - 2.0).h_full().pl(9.0).pr(5.0).gap(6.0).items_center().transition(fade)
+                .child(icon(&icons::SEARCH, 13.0).color(t.text_secondary).a11y_hidden())
+                .child(input)
+                .child(el().px(5.0).h(18.0).center().radius(4.0).fill(t.control_off)
+                    .child(text("⌘F").font(TextStyle::new(11.0, 400.0)).color(t.text_secondary).a11y_hidden())));
     }
-    let selected = s.nav_search.open.then(|| crate::nav_results(s)).and_then(|rows| rows.get(s.nav_search.sel).map(|r| format!("nav-search/row/{}", r.key)));
-    let mut field = text_input(&s.nav_search.search.query, SMALL).key(crate::NAV_INPUT).label("Search")
-        .role("combobox").has_popup(HasPopup::Listbox).auto_complete(AutoComplete::List).expanded(s.nav_search.open)
-        .placeholder("Search", t.text_secondary).color(t.text)
-        .single_line().grow(1.0).shrink().min_w(0.0).h(26.0).align_y(rune::Align::Center)
-        .select_all_on_focus(true)
-        .on_edit(|s: &mut State| &mut s.nav_search.search.query)
-        // Typing lands at once in Rune unless asked; the rows it adds and drops should move.
-        .on_input_change(|s: &mut State, tx: &mut Tx| { tx.animated(); crate::nav_query_changed(s) })
-        .on_input_key(|s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx| crate::nav_on_input_key(s, ev, tx))
-        .on_focus_change(|s: &mut State, focused: bool, _: &mut Tx| crate::nav_focus_changed(s, focused));
-    if let Some(key) = selected { field = field.active_descendant(key); }
-    row().key(crate::NAV_FIELD).role("search").w(176.0).h(28.0).pl(9.0).pr(5.0).gap(6.0).items_center().radius(7.0)
-        .fill(t.control_track).border(1.0, t.card_border).hover_fill(t.control_off)
-        .child(icon(&icons::SEARCH, 13.0).color(t.text_secondary).a11y_hidden())
-        .child(field)
-        .child(el().px(5.0).h(18.0).center().radius(4.0).fill(t.control_off)
-            .child(text("⌘F").font(TextStyle::new(11.0, 400.0)).color(t.text_secondary).a11y_hidden()))
-        .on_background_press(|s: &mut State, tx: &mut Tx| crate::focus_nav_search(s, tx, false))
+    box_.on_layout_tx(|s: &mut State, r: [f32; 4], tx: &mut Tx| {
+        s.nav_layout.field = Some(r);
+        s.nav_layout.refresh(tx);
+    })
 }
 
 /// The titlebar search's results: a raised surface anchored under the field (or its glyph), at
-/// the window's top right. Narrow, the field rides inside it. A scrim under it (in `main`)
+/// the window's top right. Collapsed, the field rides inside it. A scrim under it (in `main`)
 /// closes it on a press elsewhere.
 fn nav_search_popover(s: &State, ui: &Ui) -> El {
     let t = &ui.t;
@@ -731,7 +785,7 @@ fn nav_search_popover(s: &State, ui: &Ui) -> El {
     let rows = result_rows(s, ui, &results, n.sel, "nav-search", crate::nav_hover, crate::nav_pick, dim, note, 4.0, 6.0);
 
     let selected = results.get(n.sel).map(|r| format!("nav-search/row/{}", r.key));
-    let field = nav_narrow().then(|| {
+    let field = s.nav_layout.collapsed.then(|| {
         let mut input = text_input(&n.search.query, BODY).key(crate::NAV_POPOVER_INPUT).label("Search")
             .role("combobox").has_popup(HasPopup::Listbox).auto_complete(AutoComplete::List).expanded(true)
             .placeholder(if crate::DOWNLOADS && s.offline { "Search your downloads…" } else { "Search movies and shows…" }, t.text_secondary).color(t.text)
@@ -758,10 +812,11 @@ fn nav_search_popover(s: &State, ui: &Ui) -> El {
         Some(field) => card.child(field).child(el().w_full().h(1.0).fill(t.separator)).child(body),
         None => card.child(body),
     };
-    // Align the popover's trailing edge with the field's (in narrow mode, the glyph's) trailing
-    // edge. Anchoring to the field's outer box rather than its text area puts the panel flush
-    // with the box the user sees.
-    let anchor = if nav_narrow() { crate::NAV_INPUT } else { crate::NAV_FIELD };
+    // Align the popover's trailing edge with the search pill's (collapsed, the glyph's) trailing
+    // edge. The pill keeps one key whether expanded or collapsed, so it is the anchor both ways;
+    // anchoring to its outer box rather than its text area puts the panel flush with the box the
+    // user sees.
+    let anchor = crate::NAV_FIELD;
     if ui.reduced {
         card.anchored_fit(anchor.to_owned(), Side::Bottom, Align::End, 6.0).anchored_round()
     } else {

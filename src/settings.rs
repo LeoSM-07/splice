@@ -1631,7 +1631,7 @@ fn add_account_row(ui: &Ui, server: &profiles::Server) -> El {
     let url = server.url.clone();
     row().key(format!("settings/account/add/{}", server.url)).role("button")
         .label(format!("Add account on {}", server.name)).focusable(true)
-        .focus_inset(ui).focus_ring_radius(8.0)
+        .radius(8.0).focus_inset(ui)
         .w_full().px(CARD_PX).py(12.0).gap(8.0).items_center().cursor(rune::Cursor::Pointer)
         .hover_fill(t.control_off)
         .on_press(move |s: &mut State, tx: &mut Tx| profiles::add_on(s, &url, Some(tx)))

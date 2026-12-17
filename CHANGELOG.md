@@ -4,6 +4,16 @@ What changed in each Splice release, newest first. This file is the source of tr
 in-app "What's new" sheet and, at release time, the GitHub release notes: add a `## X.Y.Z`
 heading (optionally with a date) and a `- ` bullet for each user-facing change.
 
+## 0.7.1 — 2026-12-17
+
+### Improvements
+
+- When the window is too narrow for the navigation tabs and search field to fit side by side, the search field now smoothly collapses to a search icon and expands back to the full field once there's room.
+
+### Fixes
+
+- Focus rings now follow the shape of each control, so rounded buttons, filter chips and rows get rounded outlines, and the avatar gets a circular one.
+
 ## 0.7.0 — 2026-12-15
 
 ### New features
