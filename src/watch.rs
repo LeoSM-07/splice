@@ -17,8 +17,8 @@ use rune::tok::TextStyle;
 use rune::{Align, Color, Cursor, El, HasPopup, ScrollSpec, Side, Spring, Transition, Tx, col, el, icon, row, text};
 use rune_kit_core::{Button, ButtonVariant};
 use splice_core::watch_together::{
-    self as wt, Effect, Engine, EngineConfig, GroupRow, HttpRequest, Identity, PlayerCommand,
-    PlayerReport, Status, SyncHealth,
+    self as wt, Effect, Engine, EngineConfig, GroupRow, HttpRequest, Identity, PersonInfo,
+    PlayerCommand, PlayerReport, Status, SyncHealth,
 };
 pub use splice_core::watch_together::{UiLabel, UiLabelKind};
 use std::cell::Cell;
@@ -27,9 +27,8 @@ use std::time::Duration;
 
 const WAKE: rune::WakeKey = rune::WakeKey::new(0x7761_7463_6877_6131);
 const DIAG_KEY: &str = "watch-diag";
-const POPOVER_W: f32 = 344.0;
-const LIST_MIN_H: f32 = 148.0;
-const ROW_H: f32 = 58.0;
+/// Matches the account popover's width; rows use the shared context-menu metrics from popover.rs.
+const POPOVER_W: f32 = 272.0;
 #[cfg(target_arch = "wasm32")]
 const WEB_WS_ID: u32 = 1;
 
@@ -131,6 +130,7 @@ fn ensure_started(s: &mut State) {
     }
     let identity = Identity {
         device_id: session.device_id.clone(),
+        user_id: session.user_id.clone(),
         user_name: session.user_name.clone(),
         session_id: None,
     };
@@ -610,21 +610,20 @@ fn status_of(s: &State) -> Option<&Status> {
     s.watch.status.as_ref()
 }
 
-pub fn toolbar_button(s: &State, ui: &Ui) -> El {
+pub fn toolbar_button(s: &State, _ui: &Ui) -> El {
     let st = status_of(s);
     let active = st.is_some_and(|st| st.in_group);
     let count = st.map(|st| st.participants.len().max(1)).unwrap_or(1);
-    let ink = if active { ui.accent() } else { Color::srgb(0xffffff) };
     let mut b = row().key("player/watch").role("button").label("Watch Together").help("Watch Together")
         .help_above().focusable(true).w(40.0).h(40.0).center().radius(20.0).cursor(Cursor::Pointer)
         .hover_fill(Color::srgb(0xffffff).alpha(0.14)).press_fill(Color::srgb(0xffffff).alpha(0.22))
         .has_popup(HasPopup::Menu).expanded(s.watch.open)
-        .fill(if active { ui.accent().alpha(0.24) } else if s.watch.open { Color::srgb(0xffffff).alpha(0.16) } else { Color::TRANSPARENT })
         .on_press(|s: &mut State, tx: &mut Tx| toggle_popover(s, tx))
-        .child(icon(&crate::player_icons::WATCH_TOGETHER, 22.0).color(ink).a11y_hidden());
+        .child(icon(&crate::player_icons::WATCH_TOGETHER, 22.0).color(Color::srgb(0xffffff)).a11y_hidden());
     if active {
-        b = b.child(el().pin(None, Some(3.0), Some(3.0), None).h(14.0).min_w(14.0).px(3.0).center().radius(7.0)
-            .fill(ui.danger()).child(text(format!("{count}")).font(TextStyle::new(9.5, 700.0)).color(Color::srgb(0xffffff))));
+        b = b.child(el().pin(None, Some(3.0), Some(3.0), None).size(14.0, 14.0).radius(7.0).center()
+            .fill(Color::srgb(0xffffff))
+            .child(text(format!("{count}")).font(TextStyle::new(9.5, 600.0)).color(Color::srgb(0x000000))));
     }
     b
 }
@@ -636,39 +635,67 @@ pub fn status_pill(s: &State, _ui: &Ui) -> Option<El> {
     let kind = st.label.kind;
     let dot = match kind {
         UiLabelKind::WatchingTogether => crate::view::online_green(),
-        UiLabelKind::CatchingUp | UiLabelKind::WaitingFor | UiLabelKind::Reconnecting => Color::srgb(0xF2B01D),
+        UiLabelKind::CatchingUp | UiLabelKind::WaitingFor | UiLabelKind::Reconnecting => crate::view::gold(),
         UiLabelKind::None => crate::view::online_green(),
     };
     Some(row().key("player/watch-pill").role("button").label(label.clone()).help("Watch Together")
-        .focusable(true).h(30.0).w(196.0).px(11.0).gap(8.0).items_center().radius(8.0).cursor(Cursor::Pointer)
-        .fill(Color::srgb(0xffffff).alpha(0.1)).hover_fill(Color::srgb(0xffffff).alpha(0.18))
+        .focusable(true).h(40.0).w(196.0).px(14.0).gap(8.0).items_center().radius(20.0).cursor(Cursor::Pointer)
+        .fill(Color::srgb(0xffffff).alpha(0.1)).hover_fill(Color::srgb(0xffffff).alpha(0.14))
+        .press_fill(Color::srgb(0xffffff).alpha(0.22))
         .has_popup(HasPopup::Menu).expanded(s.watch.open)
         .on_press(|s: &mut State, tx: &mut Tx| toggle_popover(s, tx))
         .child(el().size(8.0, 8.0).radius(4.0).fill(dot).a11y_hidden())
-        .child(text(label).key(format!("watch-pill-text/{kind:?}")).font(TextStyle::new(12.5, 500.0))
+        .child(text(label).key(format!("watch-pill-text/{kind:?}")).font(TextStyle::new(12.5, 400.0))
             .color(Color::srgb(0xffffff)).truncate().grow(1.0).shrink().min_w(0.0).a11y_hidden()
             .transition(Transition::opacity().springs(rune::SpringPair::new(Spring::new(0.16, 0.0), Spring::new(0.16, 0.0)))))
     )
 }
 
-// ── UI: anchored popover ────────────────────────────────────────────────────────────────
+// ── UI: anchored popover (same surface/row metrics as the context menus) ───────────────
 
-fn initial_avatar(name: &str, size: f32) -> El {
-    let initial = name.chars().next().unwrap_or('?').to_uppercase().next().unwrap_or('?');
-    let hash = name.bytes().fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
-    let palette = [0x4f6bedu32, 0x8b5cf6, 0x0ea5e9, 0x10b981, 0xf59e0b, 0xef4444];
-    let c = palette[(hash as usize) % palette.len()];
-    el().size(size, size).radius(size / 2.0).center().fill(Color::srgb(c))
-        .child(text(initial.to_string()).font(TextStyle::new((size * 0.42).max(9.0), 600.0)).color(Color::srgb(0xffffff)))
-        .a11y_hidden()
+fn person_avatar(s: &State, ui: &Ui, person: &PersonInfo, size: f32) -> El {
+    let mut uid = person.user_id.clone();
+    let mut tag = person.image_tag.clone();
+    if let Some(sess) = &s.session {
+        if sess.user_name.eq_ignore_ascii_case(&person.name) {
+            if uid.is_none() { uid = Some(sess.user_id.clone()); }
+            if tag.is_none() {
+                tag = s.profiles.list().iter().find(|p| p.user_id == sess.user_id).and_then(|p| p.image_tag.clone());
+            }
+        }
+    }
+    crate::profiles::user_avatar(s, ui, &person.name, uid.as_deref(), tag.as_deref(), size)
 }
 
-fn avatar(s: &State, ui: &Ui, name: &str, size: f32) -> El {
-    if let Some(p) = s.profiles.list().iter().find(|p| p.name.eq_ignore_ascii_case(name)) {
-        let a = crate::profiles::avatar(s, ui, p, size);
-        return a.a11y_hidden();
+fn people_of_group(g: &GroupRow) -> Vec<PersonInfo> {
+    if !g.people.is_empty() {
+        g.people.clone()
+    } else {
+        g.participants.iter().map(|n| PersonInfo { name: n.clone(), user_id: None, image_tag: None }).collect()
     }
-    initial_avatar(name, size)
+}
+
+fn people_of_status(st: &Status) -> Vec<PersonInfo> {
+    if !st.people.is_empty() {
+        st.people.clone()
+    } else {
+        st.participants.iter().map(|n| PersonInfo { name: n.clone(), user_id: None, image_tag: None }).collect()
+    }
+}
+
+/// At most two avatars, overlapping like a small stack.
+fn stacked_avatars(s: &State, ui: &Ui, people: &[PersonInfo], size: f32) -> El {
+    let t = &ui.t;
+    let mut r = row().h(size).items_center();
+    if let Some(p) = people.first() {
+        r = r.child(person_avatar(s, ui, p, size));
+    }
+    if let Some(p) = people.get(1) {
+        let ring = popover::menu_bg(t);
+        r = r.child(el().size(size, size).radius(size / 2.0).center().fill(ring).ml(-size * 0.34)
+            .child(person_avatar(s, ui, p, size - 3.0)));
+    }
+    r
 }
 
 fn join_row(s: &State, ui: &Ui, g: &GroupRow) -> El {
@@ -676,27 +703,52 @@ fn join_row(s: &State, ui: &Ui, g: &GroupRow) -> El {
     let gid = g.group_id.clone();
     let names = if g.participants.is_empty() { "No one yet".to_string() } else { g.participants.join(", ") };
     let line2 = if g.subtitle.is_empty() { names.clone() } else { format!("{names} · {}", g.subtitle) };
-    let first = g.participants.first().map(String::as_str).unwrap_or("?");
-    let mut r = row().key(format!("watch/join/{gid}")).role("button")
-        .label(format!("Join {} — {}. {}", g.group_name, g.title, line2))
-        .focusable(true).w_full().h(ROW_H).px(10.0).gap(10.0).items_center().radius(8.0)
-        .fill(Color::TRANSPARENT).hover_fill(popover::hover_bg(t)).press_fill(popover::hover_bg(t))
-        .cursor(Cursor::Pointer)
-        .on_press(move |s: &mut State, tx: &mut Tx| { join_group(s, gid.clone()); tx.instant(); })
-        .child(avatar(s, ui, first, 30.0))
-        .child(col().gap(2.0).grow(1.0).shrink().min_w(0.0)
-            .child(text(g.title.as_str()).font(TextStyle::new(13.0, 500.0)).color(popover::menu_text(t)).truncate())
-            .child(text(line2).font(TextStyle::new(11.0, 400.0)).color(t.text_secondary).truncate()))
+    let people = people_of_group(g);
+    let content = row().w_full().items_center().gap(8.0)
+        .child(stacked_avatars(s, ui, &people, 20.0))
+        .child(col().gap(1.0).grow(1.0).shrink().min_w(0.0)
+            .child(text(g.title.as_str()).font(popover::LABEL).color(popover::menu_text(t)).truncate())
+            .child(text(line2.clone()).font(TextStyle::new(11.5, 400.0)).color(t.text_secondary).truncate()))
         .child(icon(if g.paused { &crate::player_icons::PAUSE } else { &crate::player_icons::PLAY }, 12.0)
             .color(t.text_secondary).a11y_hidden());
-    if s.watch.open { r = r.fill(Color::TRANSPARENT); }
-    r
+    popover::custom_row(t, format!("watch/join/{gid}"), format!("Join {} — {}. {}", g.group_name, g.title, line2), content, 42.0,
+        move |s: &mut State, tx: &mut Tx| { join_group(s, gid.clone()); tx.instant(); })
 }
 
-fn start_button(ui: &Ui) -> El {
-    Button::new("Start a watch party").variant(ButtonVariant::Submit).press_on_return(true)
-        .on_press(|s: &mut State| create_group(s))
-        .build(&ui.k).key("watch/start").w_full().h(34.0)
+fn start_row(ui: &Ui) -> El {
+    let t = &ui.t;
+    let line = popover::Line::new("Start a watch party")
+        .lead(popover::glyph(&crate::player_icons::WATCH_TOGETHER, t.text_secondary));
+    popover::line(t, "watch/start".into(), line, false, None, |s: &mut State, tx: &mut Tx| {
+        create_group(s);
+        tx.instant();
+    })
+}
+
+fn leave_row(ui: &Ui) -> El {
+    let t = &ui.t;
+    popover::option(t, "watch/leave".into(), "Leave watch party",
+        Some(popover::glyph(&crate::icons::SIGN_OUT, t.text_secondary)), false, None,
+        |s: &mut State, tx: &mut Tx| { leave_group(s); tx.animated(); })
+}
+
+fn empty_row(ui: &Ui) -> El {
+    let t = &ui.t;
+    row().key("watch/empty").role("note").h(popover::ROW_H).mx(popover::INSET).pl(popover::ROW_PX).pr(popover::ROW_PR)
+        .items_center()
+        .child(text("No one else is watching").font(popover::LABEL).color(t.text_secondary))
+}
+
+fn loading_row() -> El {
+    row().key("watch/loading").h(popover::ROW_H).mx(popover::INSET).pl(popover::ROW_PX).pr(popover::ROW_PR)
+        .items_center().child(crate::player_view::spinner())
+}
+
+fn note_row(ui: &Ui, key: &str, note: &str) -> El {
+    let t = &ui.t;
+    row().key(key).role("note").h(popover::ROW_H).mx(popover::INSET).pl(popover::ROW_PX).pr(popover::ROW_PR)
+        .items_center()
+        .child(text(note.to_string()).font(TextStyle::new(12.0, 400.0)).color(t.text_secondary).truncate())
 }
 
 pub fn popover_overlay(s: &State, ui: &Ui) -> Option<El> {
@@ -704,91 +756,65 @@ pub fn popover_overlay(s: &State, ui: &Ui) -> Option<El> {
     let t = &ui.t;
     let st = s.watch.status.clone();
     let in_group = st.as_ref().is_some_and(|x| x.in_group);
-    let mut body = col().w_full().gap(8.0);
+    let mut body = col().w_full();
     let now = wt::now_ms();
     let note: Option<String> = st.as_ref().and_then(|st| st.error.clone().or_else(|| {
         if now < s.watch.message_until { st.message.clone() } else { None }
     }));
 
     if !in_group {
-        body = body.child(start_button(ui));
-        body = body.child(popover::divider(t));
+        body = body.child(start_row(ui));
         let groups = st.as_ref().map(|st| st.groups.clone()).unwrap_or_default();
         let loading = st.is_none() || s.watch.engine.as_ref().is_some_and(|e| e.groups_loading());
         let first_load = groups.is_empty() && loading && note.is_none();
-        let mut list = col().w_full().min_h(LIST_MIN_H).gap(2.0);
-        if first_load {
-            list = list.child(row().w_full().h(LIST_MIN_H).center().gap(8.0)
-                .child(crate::player_view::spinner())
-                .child(text("Finding watch parties…").font(TextStyle::new(12.0, 400.0)).color(t.text_secondary)));
-        } else if groups.is_empty() {
-            list = list.child(col().w_full().h(LIST_MIN_H).center().gap(4.0)
-                .child(text("No one else is watching right now").font(TextStyle::new(13.0, 500.0)).color(popover::menu_text(t)))
-                .child(text("Start a party and invite others to join.").font(TextStyle::new(11.5, 400.0)).color(t.text_secondary)));
-        } else {
-            let mut rows = col().w_full().gap(1.0).max_h(252.0).scroll(ScrollSpec::default());
+        if !groups.is_empty() {
+            body = body.child(popover::divider(t));
+            let mut rows = col().w_full().max_h(252.0).scroll(ScrollSpec::default());
             for g in &groups {
                 rows = rows.child(join_row(s, ui, g));
             }
-            list = list.child(rows);
-        }
-        body = body.child(list);
-        if let Some(note) = note {
-            body = body.child(row().w_full().min_h(18.0).px(4.0)
-                .child(text(note).font(TextStyle::new(11.5, 400.0)).color(ui.danger())));
+            body = body.child(rows);
+        } else if first_load {
+            body = body.child(loading_row());
         } else {
-            body = body.child(el().w_full().min_h(18.0));
+            body = body.child(empty_row(ui));
+        }
+        if let Some(note) = note {
+            body = body.child(note_row(ui, "watch/note", &note));
         }
     } else if let Some(st) = &st {
-        let mut people = col().w_full().gap(2.0).pt(4.0);
-        for name in &st.participants {
-            let is_me = s.session.as_ref().is_some_and(|sess| sess.user_name.eq_ignore_ascii_case(name));
-            let peer = st.peers.iter().find(|p| p.in_group && p.fresh && p.user_name.eq_ignore_ascii_case(name));
-            let (state_text, state_color) = if is_me {
-                if st.buffering || st.paused && st.group_state == splice_core::watch_together::protocol::GroupState::Paused {
-                    (if st.buffering { "Buffering…" } else { "Paused" }.to_string(), t.text_secondary)
-                } else {
-                    ("Watching".to_string(), t.text_secondary)
-                }
+        let people = people_of_status(st);
+        for (i, person) in people.iter().enumerate() {
+            let is_me = s.session.as_ref().is_some_and(|sess| sess.user_name.eq_ignore_ascii_case(&person.name));
+            let peer = st.peers.iter().find(|p| p.in_group && p.fresh && p.user_name.eq_ignore_ascii_case(&person.name));
+            let quiet_state: Option<&'static str> = if is_me {
+                if st.buffering { Some("Buffering…") } else if st.paused { Some("Paused") } else { None }
             } else if let Some(p) = peer {
-                if p.buffering { ("Buffering…".to_string(), Color::srgb(0xF2B01D)) }
-                else if p.paused { ("Paused".to_string(), t.text_secondary) }
-                else { ("Watching".to_string(), t.text_secondary) }
+                if p.buffering { Some("Buffering…") } else if p.paused { Some("Paused") } else { None }
             } else if st.group_state == splice_core::watch_together::protocol::GroupState::Paused {
-                ("Paused".to_string(), t.text_secondary)
-            } else if st.group_state == splice_core::watch_together::protocol::GroupState::Waiting {
-                ("Buffering…".to_string(), Color::srgb(0xF2B01D))
+                Some("Paused")
             } else {
-                ("Watching".to_string(), t.text_secondary)
+                None
             };
-            let label = if is_me { format!("{name} (you)") } else { name.clone() };
-            people = people.child(row().w_full().h(44.0).px(6.0).gap(10.0).items_center()
-                .child(avatar(s, ui, name, 28.0))
-                .child(text(label).font(TextStyle::new(13.0, 500.0)).color(popover::menu_text(t)).grow(1.0).shrink().min_w(0.0).truncate())
-                .child(text(state_text).font(TextStyle::new(11.5, 400.0)).color(state_color)));
+            let label = if is_me { format!("{} (you)", person.name) } else { person.name.clone() };
+            let mut line = popover::Line::new(&label).lead(person_avatar(s, ui, person, 20.0));
+            if let Some(text_state) = quiet_state { line = line.trailing(text_state); }
+            body = body.child(popover::static_line(t, format!("watch/person/{i}"), line));
         }
-        if st.participants.is_empty() {
-            people = people.child(el().w_full().min_h(44.0));
-        }
-        body = body.child(people);
         if let Some(note) = note {
-            body = body.child(text(note).font(TextStyle::new(11.5, 400.0)).color(ui.danger()).px(4.0));
+            body = body.child(note_row(ui, "watch/note", &note));
         }
         body = body.child(popover::divider(t));
-        body = body.child(row().w_full().justify_end()
-            .child(Button::new("Leave").variant(ButtonVariant::Danger)
-                .on_press(|s: &mut State, tx: &mut Tx| { leave_group(s); tx.animated(); })
-                .build(&ui.k).key("watch/leave")));
+        body = body.child(leave_row(ui));
     }
 
     let surface = popover::surface::<State>(&ui.k, t, "watch/popover", "Watch Together", POPOVER_W)
         .focusable(true).on_escape(close_popover)
-        .child(col().w_full().px(popover::INSET as f32 + 10.0).py(10.0).gap(0.0).child(body))
-        .transition(Transition::none());
+        .child(body);
     let placed = if ui.reduced {
-        surface.anchored_fit("player/watch".to_owned(), Side::Top, Align::End, 8.0).anchored_round()
+        surface.anchored_fit("player/watch".to_owned(), Side::Top, Align::End, 6.0).anchored_round()
     } else {
-        popover::place(surface, "player/watch", Side::Top, Align::End, 8.0)
+        popover::place(surface, "player/watch", Side::Top, Align::End, 6.0)
     };
     Some(popover::scrim::<State>("watch/scrim", close_popover).child(placed))
 }
@@ -843,7 +869,7 @@ fn empty_status() -> Status {
     Status {
         started: false, in_group: false, group_id: None, group_name: String::new(),
         group_state: splice_core::watch_together::protocol::GroupState::Idle,
-        participants: Vec::new(), peers: Vec::new(), health: SyncHealth::Idle,
+        participants: Vec::new(), people: Vec::new(), peers: Vec::new(), health: SyncHealth::Idle,
         offset_ms: 0.0, rtt_ms: f64::INFINITY, clock_samples: 0, clock_synced: false,
         ws_connected: false, ws_attempts: 0, drift_ms: 0.0, rate: 1.0, paused: false,
         buffering: false, pending_requests: 0, watchdog_actions: 0, peer_repairs: 0,
@@ -900,6 +926,10 @@ pub fn make_status(
         splice_core::watch_together::protocol::GroupState::Playing
     };
     st.participants = participants.iter().map(|s| (*s).to_string()).collect();
+    st.people = participants.iter().map(|name| {
+        let user_id = match *name { "leo" => Some("u1".to_string()), "sam" => Some("u2".to_string()), _ => None };
+        PersonInfo { name: (*name).to_string(), user_id, image_tag: None }
+    }).collect();
     st.peers = participants.iter().skip(1).map(|name| wt::PeerStatus {
         user_name: (*name).to_string(), device_id: format!("demo-{name}"), in_group: true,
         paused, buffering: false, position: 42.0, heartbeat_server_ms: 0.0, score: 1, fresh: true, drift_ms: 4.0,
@@ -929,18 +959,21 @@ pub fn make_status(
 }
 
 pub fn demo_groups() -> Vec<GroupRow> {
+    let person = |name: &str| PersonInfo { name: name.into(), user_id: None, image_tag: None };
     vec![
         GroupRow {
             group_id: "demo-1".into(), group_name: "Alex's watch party".into(),
             state: splice_core::watch_together::protocol::GroupState::Playing,
             participants: vec!["Alex".into(), "Sam".into()],
+            people: vec![person("Alex"), person("Sam")],
             title: "Severance".into(), subtitle: "S1E2".into(), paused: false, watching: true,
         },
         GroupRow {
             group_id: "demo-2".into(), group_name: "Movie night".into(),
             state: splice_core::watch_together::protocol::GroupState::Paused,
             participants: vec!["Priya".into()],
-            title: "Arrival".into(), subtitle: "Movie".into(), paused: true, watching: true,
+            people: vec![person("Priya")],
+            title: "Arrival".into(), subtitle: String::new(), paused: true, watching: true,
         },
     ]
 }

@@ -119,6 +119,11 @@ pub fn player(s: &State, p: &Playing, lead: f32, ui: &Ui) -> El {
     let mut stage = el().key("player/stage").h_full().grow(1.0).min_w(0.0)
         .on_pointer_move(|s: &mut State, _| pb::poke(s))
         .child(video.child(surface));
+    // Headless Watch Together mockups sit on a calm, dark frame instead of the test clip.
+    if s.watch.scene_chrome {
+        stage = stage.child(el().key("player/scene-backdrop").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .linear_gradient(std::f32::consts::PI, [(0.0, Color::srgb(0x10151b)), (0.55, Color::srgb(0x0a0d12)), (1.0, Color::srgb(0x050608))]));
+    }
     if !visible { stage = stage.cursor(Cursor::Hidden); }
 
     // Centre: errors, and loading/buffering.

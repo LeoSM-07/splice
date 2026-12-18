@@ -126,6 +126,7 @@ impl Default for EngineConfig {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Identity {
     pub device_id: String,
+    pub user_id: String,
     pub user_name: String,
     pub session_id: Option<String>,
 }
@@ -278,11 +279,19 @@ impl UiLabel {
 
 /// One active watch party for the join list, enriched with what the participants are watching.
 #[derive(Clone, Debug, PartialEq)]
+pub struct PersonInfo {
+    pub name: String,
+    pub user_id: Option<String>,
+    pub image_tag: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct GroupRow {
     pub group_id: String,
     pub group_name: String,
     pub state: GroupState,
     pub participants: Vec<String>,
+    pub people: Vec<PersonInfo>,
     pub title: String,
     pub subtitle: String,
     pub paused: bool,
@@ -311,6 +320,7 @@ pub struct Status {
     pub group_name: String,
     pub group_state: GroupState,
     pub participants: Vec<String>,
+    pub people: Vec<PersonInfo>,
     pub peers: Vec<PeerStatus>,
     pub health: SyncHealth,
     pub offset_ms: f64,
@@ -458,7 +468,9 @@ struct Peer {
 struct DirSession {
     session_id: String,
     device_id: String,
+    user_id: String,
     user_name: String,
+    image_tag: Option<String>,
     seen_at: f64,
     item_id: Option<String>,
     item_title: Option<String>,
@@ -544,6 +556,7 @@ pub struct Engine {
     dir: HashMap<String, DirSession>,
     sessions_all: HashMap<String, DirSession>,
     own_session_id: Option<String>,
+    own_image_tag: Option<String>,
     sessions_in_flight: bool,
     next_sessions_poll: f64,
     next_heartbeat: f64,
@@ -644,6 +657,7 @@ impl Engine {
             dir: HashMap::new(),
             sessions_all: HashMap::new(),
             own_session_id: None,
+            own_image_tag: None,
             sessions_in_flight: false,
             next_sessions_poll: f64::INFINITY,
             next_heartbeat: f64::INFINITY,
@@ -1150,11 +1164,13 @@ impl Engine {
             if !s.device_id.is_empty() && eq_id(&s.device_id, &self.identity.device_id) {
                 self.own_session_id = Some(s.id.clone());
                 self.identity.session_id.get_or_insert_with(|| s.id.clone());
+                self.own_image_tag = s.image_tag.clone();
                 continue;
             }
             if let Some(id) = &self.identity.session_id {
                 if eq_id(id, &s.id) {
                     self.own_session_id = Some(s.id.clone());
+                    self.own_image_tag = s.image_tag.clone();
                     continue;
                 }
             }
@@ -1164,7 +1180,9 @@ impl Engine {
                 let entry = DirSession {
                     session_id: s.id.clone(),
                     device_id: s.device_id.clone(),
+                    user_id: s.user_id.clone(),
                     user_name: s.user_name.clone(),
+                    image_tag: s.image_tag.clone(),
                     seen_at: now,
                     item_id: s.item_id.clone(),
                     item_title: s.item_title.clone(),
@@ -2832,6 +2850,27 @@ impl Engine {
 
     // ── Status ───────────────────────────────────────────────────────────────────────────
 
+    fn people_for(&self, names: &[String]) -> Vec<PersonInfo> {
+        names.iter().map(|name| {
+            if name.eq_ignore_ascii_case(&self.identity.user_name) {
+                return PersonInfo {
+                    name: name.clone(),
+                    user_id: (!self.identity.user_id.is_empty()).then(|| self.identity.user_id.clone()),
+                    image_tag: self.own_image_tag.clone(),
+                };
+            }
+            let mut user_id = None;
+            let mut image_tag = None;
+            for d in self.sessions_all.values() {
+                if d.user_name.eq_ignore_ascii_case(name) {
+                    if user_id.is_none() && !d.user_id.is_empty() { user_id = Some(d.user_id.clone()); }
+                    if image_tag.is_none() && d.image_tag.is_some() { image_tag = d.image_tag.clone(); }
+                }
+            }
+            PersonInfo { name: name.clone(), user_id, image_tag }
+        }).collect()
+    }
+
     fn group_rows(&self) -> Vec<GroupRow> {
         let mut rows = Vec::new();
         for g in &self.groups {
@@ -2869,7 +2908,7 @@ impl Engine {
                             subtitle = ep;
                         } else {
                             title = d.item_title.clone().unwrap_or_else(|| "Something".into());
-                            subtitle = "Movie".into();
+                            subtitle = String::new();
                         }
                         let _ = item_id;
                         break 'participants;
@@ -2885,6 +2924,7 @@ impl Engine {
                 group_name: g.group_name.clone(),
                 state: g.state,
                 participants: g.participants.clone(),
+                people: self.people_for(&g.participants),
                 title,
                 subtitle,
                 paused,
@@ -2948,6 +2988,11 @@ impl Engine {
         let mut participants: Vec<String> = self.group.as_ref().map(|g| g.participants.clone()).unwrap_or_default();
         participants.sort();
         participants.dedup();
+        if let Some(pos) = participants.iter().position(|p| p.eq_ignore_ascii_case(&self.identity.user_name)) {
+            let me = participants.remove(pos);
+            participants.insert(0, me);
+        }
+        let people = self.people_for(&participants);
         Status {
             started: self.started,
             in_group: self.in_group,
@@ -2955,6 +3000,7 @@ impl Engine {
             group_name: self.group.as_ref().map(|g| g.group_name.clone()).unwrap_or_default(),
             group_state: self.group_state,
             participants,
+            people,
             peers,
             health,
             offset_ms: self.clock.offset_ms(),
@@ -3251,7 +3297,7 @@ mod tests {
             }
         }
 
-        let identity = Identity { device_id: "dev-self".into(), user_name: "leo".into(), session_id: None };
+        let identity = Identity { device_id: "dev-self".into(), user_id: "u1".into(), user_name: "leo".into(), session_id: None };
         let mut engine = Engine::new(identity, EngineConfig::default());
         let mut player = Player { position: 5.0, paused: false, loaded: true, buffering: false, rate: 1.0, duration: 200.0 };
         let mut server = Server {

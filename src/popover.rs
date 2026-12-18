@@ -179,6 +179,8 @@ pub struct Line<'a> {
     pub lead: Option<El>,
     pub checked: bool,
     pub submenu: bool,
+    /// Quiet trailing text (a status such as "Paused") in the secondary text colour.
+    pub trailing: Option<String>,
     /// The curve the pointer's highlight moves on. `None` keeps the framework's default: it
     /// lights at once and fades out over 0.1 s (Reduce Motion's cut).
     pub hover_spring: Option<Spring>,
@@ -186,9 +188,10 @@ pub struct Line<'a> {
 
 impl<'a> Line<'a> {
     pub fn new(label: &'a str) -> Self {
-        Line { label, lead: None, checked: false, submenu: false, hover_spring: None }
+        Line { label, lead: None, checked: false, submenu: false, trailing: None, hover_spring: None }
     }
     pub fn lead(mut self, lead: El) -> Self { self.lead = Some(lead); self }
+    pub fn trailing(mut self, text: impl Into<String>) -> Self { self.trailing = Some(text.into()); self }
     pub fn checked(mut self, on: bool) -> Self { self.checked = on; self }
     pub fn submenu(mut self, on: bool) -> Self { self.submenu = on; self }
     pub fn hover_spring(mut self, spring: Spring) -> Self { self.hover_spring = Some(spring); self }
@@ -219,10 +222,42 @@ pub fn line<S: 'static>(
         .on_press(pick)
         .children(line.lead)
         .child(text(line.label.to_owned()).font(LABEL).color(ink).grow(1.0).shrink().min_w(0.0).truncate());
+    if let Some(trail) = &line.trailing {
+        r = r.child(text(trail.clone()).font(TextStyle::new(12.0, 400.0)).color(t.text_secondary));
+    }
     if let Some(spring) = line.hover_spring { r = r.hover_motion(spring, spring); }
     if line.checked { r = r.checked(true).child(icon(&CHECK, CHECK_W).color(if lit { t.text } else { t.text_secondary }).a11y_hidden()); }
     if line.submenu { r = r.has_popup(HasPopup::Menu).child(icon(&CHEVRON_RIGHT, CHEVRON_W).color(t.text_secondary).a11y_hidden()); }
     r
+}
+
+/// A non-interactive context-menu-style row (same metrics as [`line`], no hover/press): used
+/// for quiet information rows such as a watch-party participant.
+pub fn static_line(t: &Theme, key: String, line: Line) -> El {
+    let mut r = row().key(key).role("listitem").label(line.label.to_owned()).h(ROW_H).mx(INSET).pl(ROW_PX).pr(ROW_PR).gap(GAP).items_center()
+        .radius(ROW_R).fill(Color::TRANSPARENT).transition(Transition::none())
+        .children(line.lead)
+        .child(text(line.label.to_owned()).font(LABEL).color(menu_text(t)).grow(1.0).shrink().min_w(0.0).truncate());
+    if let Some(trail) = &line.trailing {
+        r = r.child(text(trail.clone()).font(TextStyle::new(12.0, 400.0)).color(t.text_secondary));
+    }
+    r
+}
+
+/// A clickable menu row with custom content (two-line watch party rows, avatar stacks): the
+/// same height, insets, padding, radius and hover fill as [`line`].
+pub fn custom_row<S: 'static>(
+    t: &Theme,
+    key: String,
+    label: String,
+    content: El,
+    height: f32,
+    pick: impl Fn(&mut S, &mut Tx) + 'static,
+) -> El {
+    row().key(key).role("menuitem").label(label).h(height).mx(INSET).pl(ROW_PX).pr(ROW_PR).gap(GAP).items_center()
+        .radius(ROW_R).fill(Color::TRANSPARENT).hover_fill(hover_bg(t)).transition(Transition::none())
+        .cursor(rune::Cursor::Pointer).on_press(pick)
+        .child(content.grow(1.0).shrink().min_w(0.0))
 }
 
 // ── A generic menu model ──────────────────────────────────────────────────────────────

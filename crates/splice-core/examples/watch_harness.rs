@@ -114,7 +114,7 @@ fn main() {
             user_name: (*user).into(),
             auto_play: true,
         };
-        let identity = Identity { device_id: (*dev).into(), user_name: (*user).into(), session_id: None };
+        let identity = Identity { device_id: (*dev).into(), user_id: (*uid).into(), user_name: (*user).into(), session_id: None };
         let mut engine = Engine::new(identity, EngineConfig::default());
         let start_fx = engine.start(now_ms());
         let mut client = Client {

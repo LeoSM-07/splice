@@ -2693,6 +2693,13 @@ fn run_desktop() {
                 let label = crate::watch::UiLabel { kind: crate::watch::UiLabelKind::WatchingTogether, text: "Watching with Alex".into() };
                 crate::watch::seed_scene(s, true, Some(crate::watch::make_status(true, &["leo", "Alex"], label, vec![], false, false)), false);
             }),
+            ("watch-popover-group4", |s| {
+                watch_scene_player(s);
+                let label = crate::watch::UiLabel { kind: crate::watch::UiLabelKind::WatchingTogether, text: "4 watching".into() };
+                let mut st = crate::watch::make_status(true, &["leo", "Alex", "Sam", "Priya"], label, vec![], false, false);
+                if let Some(p) = st.peers.get_mut(1) { p.paused = true; }
+                crate::watch::seed_scene(s, true, Some(st), false);
+            }),
             ("watch-pill-watching", |s| {
                 watch_scene_player(s);
                 let label = crate::watch::UiLabel { kind: crate::watch::UiLabelKind::WatchingTogether, text: "Watching with Alex".into() };
