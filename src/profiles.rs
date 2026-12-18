@@ -66,6 +66,37 @@ pub fn avatar_for(s: &State, ui: &Ui, p: &Profile, server: &str, d: f32) -> El {
     el().size(d, d).radius(d / 2.0).clip_rounded(d / 2.0).a11y_hidden().child(body)
 }
 
+/// A `d` pt avatar for any Jellyfin user (watch-party participants): their real
+/// `/Users/{id}/Images/Primary` picture when the server reports a tag and it has loaded, else
+/// initials on the app's neutral disc.
+pub(crate) fn user_avatar(
+    s: &State, ui: &Ui, name: &str, user_id: Option<&str>, image_tag: Option<&str>, d: f32,
+) -> El {
+    let tag = image_tag.map(str::to_string).or_else(|| {
+        let uid = user_id?;
+        s.profiles.list().iter().find(|p| p.user_id == uid).and_then(|p| p.image_tag.clone())
+    });
+    let url = match (user_id, tag.as_deref(), s.session.as_ref()) {
+        (Some(uid), Some(tag), Some(sess)) if !tag.is_empty() => {
+            let px = crate::bucket(d * crate::scale());
+            Some(api::user_image_url(&sess.server, uid, tag, px))
+        }
+        _ => None,
+    };
+    let img = url.as_ref().and_then(|u| s.images.get(u)).filter(|i| i.is_ready());
+    let mut body = el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).w_full().h_full()
+        .radius(d / 2.0).clip_rounded(d / 2.0).fill(ui.t.control_track).center();
+    match img {
+        Some(img) => body = body.pixels_fit(img.pixels(), SurfaceFit::Fill),
+        None => body = body.child(text(initials(name)).font(TextStyle::new((d * 0.38).round(), 500.0)).color(ui.t.text_secondary)),
+    }
+    if let Some(url) = url {
+        let id = format!("watch-avatar/{}/{}", user_id.unwrap_or(""), d.round() as u32);
+        body = crate::images::attach_watch(body, &id, &[url], ui.w, ui.h);
+    }
+    el().size(d, d).radius(d / 2.0).clip_rounded(d / 2.0).a11y_hidden().child(body)
+}
+
 // ── Signing in, switching, signing out ───────────────────────────────────────────────
 
 /// A sign-in succeeded: the user becomes (or stays) a profile on that server and the active one,

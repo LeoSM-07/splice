@@ -8,7 +8,7 @@ heading (optionally with a date) and a `- ` bullet for each user-facing change.
 
 ### New features
 
-- Watch Together: create or join a Jellyfin SyncPlay group from the player, see who's watching and their sync status, check sync health, and press Resync now. Splice keeps clocks, scheduled commands and playback drift corrected, recovers from dropped or reordered commands and websocket disconnects, and uses a Splice-to-Splice session-message side channel to repair desync while still working with plain SyncPlay clients.
+- Watch Together: start or join a Jellyfin SyncPlay party from the player's bottom toolbar. The popover lists who is watching what and auto-refreshes; in a party the status pill stays still (Watching with Alex, Waiting for…, Catching up…, Reconnecting…), and a developer diagnostics overlay is available from ⌘K. Splice keeps clocks, scheduled commands and playback drift corrected, recovers from dropped or reordered commands and websocket disconnects, and uses a Splice-to-Splice session-message side channel to repair desync while still working with plain SyncPlay clients.
 
 ## 0.7.1 — 2026-12-17
 

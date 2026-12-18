@@ -1723,7 +1723,7 @@ fn poll(s: &mut State, _: f64, tx: &mut rune::Tx) -> bool {
     true
 }
 
-pub enum Pick { Tab(Tab), Item(Item), List { kind: media_lists::Kind, id: String, name: String }, Refresh, ClearCache, PlaybackInfo, Developer, SignOut, Profile(String), CheckUpdates, WhatsNew, Settings, WatchStats, PictureInPicture }
+pub enum Pick { Tab(Tab), Item(Item), List { kind: media_lists::Kind, id: String, name: String }, Refresh, ClearCache, PlaybackInfo, WatchDiag, Developer, SignOut, Profile(String), CheckUpdates, WhatsNew, Settings, WatchStats, PictureInPicture }
 
 /// One row of the palette.
 pub struct Row { pub key: String, pub group: &'static str, pub label: String, pub info: String, pub image: Option<(String, String)>, pub hash: Option<String>, pub covers: Option<Vec<api::Cover>>, pub pick: Pick, pub enabled: bool, pub score: i32 }
@@ -2235,18 +2235,26 @@ pub(crate) fn default_selection(rows: &[Row]) -> usize {
 pub fn palette_results(s: &State) -> Vec<Row> {
     let Some(p) = &s.palette else { return vec![] };
     let q = p.search.term().to_lowercase();
-    if p.page == PalettePage::Developer { return developer_rows(&q, s.playback_info); }
+    if p.page == PalettePage::Developer { return developer_rows(&q, s.playback_info, crate::watch::diag_enabled(s)); }
     // Over the player the only command is Picture in Picture.
     if s.player_visible() {
+        let mut rows = Vec::new();
         if crate::pip::supported() && s.playing.is_some()
             && (q.is_empty() || fuzzy_score("Picture in Picture", &q).is_some())
         {
-            return vec![Row {
+            rows.push(Row {
                 key: "cmd/Picture in Picture".into(), group: "Go to", label: "Picture in Picture".into(),
                 info: "Player".into(), image: None, hash: None, covers: None, pick: Pick::PictureInPicture, enabled: true, score: 0,
-            }];
+            });
         }
-        return vec![];
+        let diag_label = crate::watch::diag_label(s);
+        if q.is_empty() || fuzzy_score(diag_label, &q).is_some() || fuzzy_score("Watch Together diagnostics", &q).is_some() {
+            rows.push(Row {
+                key: "cmd/Watch Together diagnostics".into(), group: "Developer Tools", label: diag_label.into(),
+                info: "Player overlay".into(), image: None, hash: None, covers: None, pick: Pick::WatchDiag, enabled: true, score: 0,
+            });
+        }
+        return rows;
     }
     let mut out: Vec<Row> = Vec::new();
     // Offline, only Downloads is a page (Refresh checks the server, Sign Out still works).
@@ -2295,7 +2303,8 @@ pub fn palette_results(s: &State) -> Vec<Row> {
     // naming where they live. They are not part of the empty root list.
     if !q.is_empty() {
         let info_label = playback_info_label(s.playback_info);
-        for (label, pick) in [("Refresh", Pick::Refresh), ("Clear Cache", Pick::ClearCache), (info_label, Pick::PlaybackInfo)] {
+        let wd_label = crate::watch::diag_label(s);
+        for (label, pick) in [("Refresh", Pick::Refresh), ("Clear Cache", Pick::ClearCache), (info_label, Pick::PlaybackInfo), (wd_label, Pick::WatchDiag)] {
             if let Some(score) = fuzzy_score(label, &q) { ranked.push((score, label, pick)); }
         }
     }
@@ -2311,7 +2320,7 @@ pub fn palette_results(s: &State) -> Vec<Row> {
             Pick::Settings => "Accounts".to_owned(),
             Pick::WatchStats => "Watch history".to_owned(),
             Pick::Developer => "Refresh, clear cache, playback info".to_owned(),
-            Pick::Refresh | Pick::ClearCache | Pick::PlaybackInfo => "Developer Tools".to_owned(),
+            Pick::Refresh | Pick::ClearCache | Pick::PlaybackInfo | Pick::WatchDiag => "Developer Tools".to_owned(),
             Pick::PictureInPicture => "Player".to_owned(),
             _ => "Command".to_owned(),
         };
@@ -2378,11 +2387,13 @@ fn playback_info_label(on: bool) -> &'static str {
 
 /// The Developer Tools page's rows: Refresh, Clear Cache and the playback info toggle, filtered
 /// by the query while the palette sits on that page.
-fn developer_rows(q: &str, info_on: bool) -> Vec<Row> {
+fn developer_rows(q: &str, info_on: bool, watch_diag: bool) -> Vec<Row> {
+    let watch_label = if watch_diag { "Hide Watch Together diagnostics" } else { "Show Watch Together diagnostics" };
     let rows = [
         ("Refresh", "Refetch this page", "dev/refresh", Pick::Refresh),
         ("Clear Cache", "Image and API caches", "dev/clear-cache", Pick::ClearCache),
         (playback_info_label(info_on), "Player stats overlay", "dev/playback-info", Pick::PlaybackInfo),
+        (watch_label, "Watch Together overlay", "dev/watch-diag", Pick::WatchDiag),
     ];
     rows.into_iter()
         .filter_map(|(label, info, key, pick)| {
@@ -2455,6 +2466,7 @@ fn choose(s: &mut State, pick: Pick, tx: &mut rune::Tx) {
         Pick::Refresh => refresh(s),
         Pick::ClearCache => clear_caches(s),
         Pick::PlaybackInfo => toggle_playback_info(s),
+        Pick::WatchDiag => crate::watch::toggle_diag(s),
         Pick::SignOut => sign_out(s),
         // The same path the account menu takes, so the palette closes over a normal switch.
         Pick::Profile(id) => profiles::switch(s, &id, Some(tx)),
@@ -2531,6 +2543,8 @@ fn on_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
     if s.whats_new.is_some() && !tx.text_focused() { return false; }
     // The third-party notices dialog is modal too; its surface owns Escape and the backdrop.
     if s.settings.notices && !tx.text_focused() { return false; }
+    #[cfg(not(target_os = "ios"))]
+    if s.watch.open && crate::watch::on_key(s, ev, tx) { return true; }
     match ev.key {
         rune::Key::Command('k') => { toggle_palette(s, tx); return true; }
         // ⌘, opens Settings from anywhere in the signed-in app.
@@ -2572,7 +2586,7 @@ fn on_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
         && !s.has_overlay()
     {
         selection::clear(s);
-        tx.animated();
+        selection::animate_selection(tx);
         return true;
     }
     match screen_back(s.player_visible(), s.screen, s.has_overlay(), s.menu.is_some(),
@@ -2612,6 +2626,14 @@ fn on_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
 }
 
 // ── Headless scenes: sign in to the test server inline so `--snap` shows real data ────
+
+fn watch_scene_player(s: &mut State) {
+    scene_session(s);
+    s.sync = false;
+    playback::play(s, "m1".into(), "Arrival".into(), "2016".into(), 42.0);
+    // Keep the player chrome up for the screenshot (no pointer moves in headless capture).
+    if let Some(p) = s.playing.as_mut() { p.keyboard_focus = true; }
+}
 
 fn scene_session(s: &mut State) {
     s.sync = true;
@@ -3053,6 +3075,63 @@ fn run_desktop() {
                         h.update(move |s, _| { playback::set_track(s, "sid", &track); playback::poke(s); });
                     });
                 }
+            }),
+            // Watch Together headless scenes: the player toolbar button (idle/in group), the
+            // anchored popover (join list/empty/in-group), the status pill in each human state,
+            // and the opt-in diagnostics overlay.
+            ("watch-toolbar-idle", |s| {
+                watch_scene_player(s);
+                crate::watch::seed_scene(s, false, Some(crate::watch::make_status(false, &[], Default::default(), crate::watch::demo_groups(), false, false)), false);
+            }),
+            ("watch-toolbar-group", |s| {
+                watch_scene_player(s);
+                let label = crate::watch::UiLabel { kind: crate::watch::UiLabelKind::WatchingTogether, text: "Watching with Alex".into() };
+                crate::watch::seed_scene(s, false, Some(crate::watch::make_status(true, &["leo", "Alex"], label, vec![], false, false)), false);
+            }),
+            ("watch-popover-groups", |s| {
+                watch_scene_player(s);
+                crate::watch::seed_scene(s, true, Some(crate::watch::make_status(false, &[], Default::default(), crate::watch::demo_groups(), false, false)), false);
+            }),
+            ("watch-popover-empty", |s| {
+                watch_scene_player(s);
+                crate::watch::seed_scene(s, true, Some(crate::watch::make_status(false, &[], Default::default(), vec![], false, false)), false);
+            }),
+            ("watch-popover-group", |s| {
+                watch_scene_player(s);
+                let label = crate::watch::UiLabel { kind: crate::watch::UiLabelKind::WatchingTogether, text: "Watching with Alex".into() };
+                crate::watch::seed_scene(s, true, Some(crate::watch::make_status(true, &["leo", "Alex"], label, vec![], false, false)), false);
+            }),
+            ("watch-popover-group4", |s| {
+                watch_scene_player(s);
+                let label = crate::watch::UiLabel { kind: crate::watch::UiLabelKind::WatchingTogether, text: "4 watching".into() };
+                let mut st = crate::watch::make_status(true, &["leo", "Alex", "Sam", "Priya"], label, vec![], false, false);
+                if let Some(p) = st.peers.get_mut(1) { p.paused = true; }
+                crate::watch::seed_scene(s, true, Some(st), false);
+            }),
+            ("watch-pill-watching", |s| {
+                watch_scene_player(s);
+                let label = crate::watch::UiLabel { kind: crate::watch::UiLabelKind::WatchingTogether, text: "Watching with Alex".into() };
+                crate::watch::seed_scene(s, false, Some(crate::watch::make_status(true, &["leo", "Alex"], label, vec![], false, false)), false);
+            }),
+            ("watch-pill-catching", |s| {
+                watch_scene_player(s);
+                let label = crate::watch::UiLabel { kind: crate::watch::UiLabelKind::CatchingUp, text: "Catching up…".into() };
+                crate::watch::seed_scene(s, false, Some(crate::watch::make_status(true, &["leo", "Alex"], label, vec![], false, false)), false);
+            }),
+            ("watch-pill-waiting", |s| {
+                watch_scene_player(s);
+                let label = crate::watch::UiLabel { kind: crate::watch::UiLabelKind::WaitingFor, text: "Waiting for Alex…".into() };
+                crate::watch::seed_scene(s, false, Some(crate::watch::make_status(true, &["leo", "Alex"], label, vec![], false, false)), false);
+            }),
+            ("watch-pill-reconnecting", |s| {
+                watch_scene_player(s);
+                let label = crate::watch::UiLabel { kind: crate::watch::UiLabelKind::Reconnecting, text: "Reconnecting…".into() };
+                crate::watch::seed_scene(s, false, Some(crate::watch::make_status(true, &["leo", "Alex"], label, vec![], false, false)), false);
+            }),
+            ("watch-diagnostics", |s| {
+                watch_scene_player(s);
+                let label = crate::watch::UiLabel { kind: crate::watch::UiLabelKind::WatchingTogether, text: "Watching with Alex".into() };
+                crate::watch::seed_scene(s, false, Some(crate::watch::make_status(true, &["leo", "Alex"], label, vec![], false, false)), true);
             }),
             // The Labs subtitle-search sub-panel over the player's Settings › Subtitles menu, with
             // sample provider results (run with SPLICE_LABS=all).

@@ -1692,6 +1692,687 @@ def playback_info(item_id, body):
           f"audio={source.get('DefaultAudioStreamIndex')} sub={source.get('DefaultSubtitleStreamIndex')}", flush=True)
     return {"MediaSources": [source], "PlaySessionId": session}
 
+
+# ── SyncPlay fixture ─────────────────────────────────────────────────────────────────────────
+# Enough of Jellyfin's SyncPlay manager (groups, states, scheduled commands, websocket group
+# updates, /GetUtcTime, session messages) to exercise Splice's Watch Together transport and UI
+# against a local server. Mirrors the state transitions in Emby.Server.Implementations/SyncPlay.
+
+import uuid
+import hashlib
+import base64
+
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+SYNC_LOCK = threading.RLock()
+SYNC = {
+    "groups": {},       # group id -> group dict
+    "sessions": {},     # session id -> session dict
+    "ws": {},           # session id -> list of WSConn
+    "events": [],       # server-visible log
+    "requests": [],     # request log
+}
+
+def sync_now_ms():
+    return time.time() * 1000.0
+
+def sync_iso(ms):
+    t = ms / 1000.0
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(t)) + ".%03dZ" % int(ms % 1000)
+
+def sync_log(kind, **kw):
+    item = {"kind": kind, "t": sync_now_ms()}
+    item.update(kw)
+    with SYNC_LOCK:
+        SYNC["events"].append(item)
+        if len(SYNC["events"]) > 5000:
+            del SYNC["events"][:1000]
+    print(f"SYNC {kind} {kw}", flush=True)
+
+def sync_item_meta(item_id):
+    m = next((x for x in MOVIES if x["Id"] == item_id), None)
+    if m:
+        return {"Id": item_id, "Name": m["Name"], "Type": "Movie"}
+    s = next((x for x in SERIES if x["Id"] == item_id), None)
+    if s:
+        return {"Id": item_id, "Name": s["Name"], "Type": "Series"}
+    for sid, eps in ALL_EPISODES.items():
+        for e in eps:
+            if e["Id"] == item_id:
+                return {"Id": item_id, "Name": e["Name"], "Type": "Episode",
+                        "SeriesName": e.get("SeriesName") or next((x["Name"] for x in SERIES if x["Id"] == sid), ""),
+                        "ParentIndexNumber": e.get("ParentIndexNumber"), "IndexNumber": e.get("IndexNumber")}
+    return {"Id": item_id, "Name": item_id, "Type": "Video"}
+
+def sync_auth(handler, query=None):
+    auth = handler.headers.get("Authorization") or ""
+    m = re.search(r'DeviceId="([^"]*)"', auth)
+    device = m.group(1) if m else ""
+    t = re.search(r'Token="([^"]*)"', auth)
+    token = t.group(1) if t else ""
+    if query:
+        device = device or (query.get("deviceId") or [""])[0]
+        token = token or (query.get("api_key") or [""])[0]
+    if not device:
+        device = "sess-" + uuid.uuid4().hex[:6]
+    if not token:
+        token = "dev-token"
+    if "sam" in token:
+        user_id, user_name = "u2", "sam"
+    elif "riley" in token:
+        user_id, user_name = "u3", "riley"
+    else:
+        user_id, user_name = "u1", "leo"
+    return device, token, user_id, user_name
+
+def sync_ensure_session(device, token, user_id, user_name):
+    sid = "sess-" + device
+    s = SYNC["sessions"].get(sid)
+    if not s:
+        s = {"id": sid, "device_id": device, "token": token, "user_id": user_id,
+             "user_name": user_name, "group_id": None, "buffering": False,
+             "ignore_wait": False, "ping": 500, "item_id": None}
+        SYNC["sessions"][sid] = s
+    return s
+
+def sync_group_info(g):
+    with SYNC_LOCK:
+        names = []
+        for sid in g["participants"]:
+            s = SYNC["sessions"].get(sid)
+            if s and s["user_name"] not in names:
+                names.append(s["user_name"])
+        return {"GroupId": g["id"], "GroupName": g["name"], "State": g["state"],
+                "Participants": names, "LastUpdatedAt": sync_iso(sync_now_ms())}
+
+def sync_current_ticks(g, now):
+    if g["state"] == "Playing":
+        return g["anchor_pos"] + int(max(0.0, now - g["anchor_when"]) * 10000.0)
+    return g["anchor_pos"]
+
+def sync_queue_update(g, reason, now, start_ticks=None):
+    if start_ticks is None:
+        start_ticks = sync_current_ticks(g, now)
+    return {"Reason": reason, "LastUpdate": sync_iso(g["last_change"]),
+            "Playlist": g["queue"], "PlayingItemIndex": g["playing_index"],
+            "StartPositionTicks": start_ticks, "IsPlaying": g["state"] == "Playing",
+            "ShuffleMode": "Sorted", "RepeatMode": "RepeatNone"}
+
+def sync_ws_send(sid, obj):
+    data = json.dumps(obj).encode()
+    with SYNC_LOCK:
+        conns = list(SYNC["ws"].get(sid, []))
+    for c in conns:
+        try:
+            c.send_text(data)
+        except Exception:
+            pass
+
+def sync_send_group_update(g, ty, data, only=None, source="server"):
+    msg = {"MessageType": "SyncPlayGroupUpdate", "MessageId": str(uuid.uuid4()),
+           "Data": {"GroupId": g["id"], "Type": ty, "Data": data}}
+    targets = [only] if only else list(g["participants"])
+    for sid in targets:
+        sync_ws_send(sid, msg)
+    sync_log("group_update", group=g["id"], type=ty, state=g["state"], targets=targets)
+
+def sync_send_command(g, command, when_ms, pos_ticks, targets):
+    g["emitted"] = max(g.get("emitted", 0.0) + 1.0, sync_now_ms())
+    msg = {"MessageType": "SyncPlayCommand", "MessageId": str(uuid.uuid4()),
+           "Data": {"GroupId": g["id"], "PlaylistItemId": g.get("playlist_item_id", ""),
+                    "When": sync_iso(when_ms), "PositionTicks": pos_ticks,
+                    "Command": command, "EmittedAt": sync_iso(g["emitted"])}}
+    for sid in targets:
+        sync_ws_send(sid, msg)
+    sync_log("command", group=g["id"], command=command, targets=targets,
+             when=round(when_ms), pos=pos_ticks)
+
+def sync_set_state(g, state, reason, now):
+    if g["state"] != state:
+        sync_log("state", group=g["id"], prev=g["state"], state=state, reason=reason, t=round(now))
+        g["state"] = state
+    else:
+        g["state"] = state
+
+def sync_make_queue(g, item_ids, playing_index, start_ticks, now):
+    g["queue"] = [{"ItemId": it, "PlaylistItemId": str(uuid.uuid4())} for it in item_ids]
+    g["playing_index"] = max(0, min(playing_index, len(g["queue"]) - 1)) if g["queue"] else 0
+    if g["queue"]:
+        g["playlist_item_id"] = g["queue"][g["playing_index"]]["PlaylistItemId"]
+    else:
+        g["playlist_item_id"] = ""
+    g["anchor_pos"] = start_ticks
+    g["anchor_when"] = now
+    g["last_change"] = now
+
+def sync_notify_playing(g):
+    with SYNC_LOCK:
+        item_id = g["queue"][g["playing_index"]]["ItemId"] if g["queue"] else None
+        for sid in g["participants"]:
+            s = SYNC["sessions"].get(sid)
+            if s:
+                s["item_id"] = item_id
+
+def sync_group_delay(g):
+    highest = max((SYNC["sessions"].get(sid, {}).get("ping", 500) for sid in g["participants"]), default=500)
+    return max(highest * 2, 500) / 1000.0 * 1000.0
+
+def sync_group_of_session(sid):
+    s = SYNC["sessions"].get(sid)
+    if not s or not s.get("group_id"):
+        return None
+    return SYNC["groups"].get(s["group_id"])
+
+def sync_new_group(handler, query, s, body):
+    name = str(body.get("GroupName") or "Watch Party")[:200]
+    now = sync_now_ms()
+    gid = str(uuid.uuid4())
+    g = {"id": gid, "name": name, "state": "Idle", "participants": [s["id"]],
+         "queue": [], "playing_index": 0, "playlist_item_id": "", "anchor_pos": 0,
+         "anchor_when": now, "last_change": now, "resume_playing": True,
+         "position_jumped": False, "emitted": now}
+    SYNC["groups"][gid] = g
+    s["group_id"] = gid
+    s["buffering"] = False
+    sync_log("create", group=gid, user=s["user_name"], session=s["id"])
+    sync_send_group_update(g, "GroupJoined", sync_group_info(g), only=s["id"])
+    if g["state"] == "Idle":
+        sync_send_command(g, "Stop", now, 0, [s["id"]])
+    return sync_group_info(g)
+
+def sync_join_group(handler, query, s, body):
+    gid = str(body.get("GroupId") or "")
+    now = sync_now_ms()
+    g = SYNC["groups"].get(gid)
+    if not g:
+        msg = {"MessageType": "SyncPlayGroupUpdate", "MessageId": str(uuid.uuid4()),
+               "Data": {"GroupId": gid, "Type": "GroupDoesNotExist", "Data": ""}}
+        sync_ws_send(s["id"], msg)
+        sync_log("join_missing", group=gid, session=s["id"])
+        return None
+    old = s.get("group_id")
+    if old and old != gid and old in SYNC["groups"]:
+        sync_leave_group(handler, query, s, {})
+    if s["id"] not in g["participants"]:
+        g["participants"].append(s["id"])
+    s["group_id"] = gid
+    s["buffering"] = False
+    sync_log("join", group=gid, user=s["user_name"], session=s["id"])
+    sync_send_group_update(g, "GroupJoined", sync_group_info(g), only=s["id"])
+    others = [x for x in g["participants"] if x != s["id"]]
+    for other in others:
+        sync_send_group_update(g, "UserJoined", s["user_name"], only=other)
+    if g["state"] in ("Playing", "Paused", "Waiting"):
+        prev = g["state"]
+        if prev == "Playing":
+            g["resume_playing"] = True
+            g["anchor_pos"] = sync_current_ticks(g, now)
+            g["anchor_when"] = now
+        sync_set_state(g, "Waiting", "Join", now)
+        sync_notify_playing(g)
+        sync_send_group_update(g, "PlayQueue", sync_queue_update(g, "NewPlaylist", now, g["anchor_pos"]), only=s["id"])
+        s["buffering"] = True
+        ready = [x for x in g["participants"] if not SYNC["sessions"].get(x, {}).get("buffering")]
+        if ready:
+            sync_send_command(g, "Pause", now, g["anchor_pos"], ready)
+    else:
+        sync_send_command(g, "Stop", now, 0, [s["id"]])
+    return None
+
+def sync_leave_group(handler, query, s, body):
+    now = sync_now_ms()
+    gid = s.get("group_id")
+    if not gid or gid not in SYNC["groups"]:
+        msg = {"MessageType": "SyncPlayGroupUpdate", "MessageId": str(uuid.uuid4()),
+               "Data": {"GroupId": "", "Type": "NotInGroup", "Data": ""}}
+        sync_ws_send(s["id"], msg)
+        return None
+    g = SYNC["groups"][gid]
+    was_buffering = s.get("buffering", False)
+    if s["id"] in g["participants"]:
+        g["participants"].remove(s["id"])
+    s["group_id"] = None
+    s["buffering"] = False
+    sync_log("leave", group=gid, user=s["user_name"], session=s["id"], remaining=len(g["participants"]))
+    sync_send_group_update(g, "GroupLeft", gid, only=s["id"])
+    if g["participants"]:
+        sync_send_group_update(g, "UserLeft", s["user_name"], only=None)
+    if not g["participants"]:
+        SYNC["groups"].pop(gid, None)
+        sync_log("group_empty", group=gid)
+        return None
+    if g["state"] == "Waiting" and was_buffering:
+        still = any(SYNC["sessions"].get(x, {}).get("buffering") and not SYNC["sessions"].get(x, {}).get("ignore_wait") for x in g["participants"])
+        if not still:
+            if g["resume_playing"]:
+                delay = sync_group_delay(g)
+                g["anchor_when"] = now + delay
+                g["anchor_pos"] = sync_current_ticks(g, now)
+                sync_set_state(g, "Playing", "Leave", now)
+                sync_send_command(g, "Unpause", g["anchor_when"], g["anchor_pos"], list(g["participants"]))
+                sync_send_group_update(g, "StateUpdate", {"State": "Playing", "Reason": "Unpause"}, only=None)
+            else:
+                sync_set_state(g, "Paused", "Leave", now)
+                sync_send_group_update(g, "StateUpdate", {"State": "Paused", "Reason": "Ready"}, only=None)
+    return None
+
+def sync_ready(handler, query, s, body):
+    now = sync_now_ms()
+    g = sync_group_of_session(s["id"])
+    if not g:
+        msg = {"MessageType": "SyncPlayGroupUpdate", "MessageId": str(uuid.uuid4()),
+               "Data": {"GroupId": "", "Type": "NotInGroup", "Data": ""}}
+        sync_ws_send(s["id"], msg)
+        return None
+    pid = body.get("PlaylistItemId")
+    if pid and g.get("playlist_item_id") and pid.lower() != g["playlist_item_id"].lower():
+        sync_send_group_update(g, "PlayQueue", sync_queue_update(g, "SetCurrentItem", now), only=s["id"])
+        s["buffering"] = True
+        return None
+    req_ticks = int(body.get("PositionTicks") or 0)
+    sync_log("ready", group=g["id"], session=s["id"], state=g["state"], ticks=req_ticks, playing=bool(body.get("IsPlaying")))
+    if g["state"] == "Waiting":
+        s["buffering"] = False
+        remaining = [x for x in g["participants"] if SYNC["sessions"].get(x, {}).get("buffering") and not SYNC["sessions"].get(x, {}).get("ignore_wait")]
+        if remaining:
+            # Tell the ready client to stay paused until the others catch up.
+            sync_send_command(g, "Pause", now + sync_group_delay(g), g["anchor_pos"], [s["id"]])
+            return None
+        # Everyone is ready.
+        if g["resume_playing"]:
+            delay = sync_group_delay(g)
+            g["anchor_pos"] = sync_current_ticks(g, now)
+            g["anchor_when"] = now + delay
+            sync_set_state(g, "Playing", "Ready", now)
+            sync_send_command(g, "Unpause", g["anchor_when"], g["anchor_pos"], list(g["participants"]))
+            sync_send_group_update(g, "StateUpdate", {"State": "Playing", "Reason": "Ready"}, only=None)
+        else:
+            sync_set_state(g, "Paused", "Ready", now)
+            sync_send_command(g, "Pause", now, g["anchor_pos"], list(g["participants"]))
+            sync_send_group_update(g, "StateUpdate", {"State": "Paused", "Reason": "Ready"}, only=None)
+    elif g["state"] == "Playing":
+        # Jellyfin's PlayingGroupState.Ready: resend the current Unpause to this session.
+        sync_send_command(g, "Unpause", g["anchor_when"], g["anchor_pos"], [s["id"]])
+    elif g["state"] == "Paused":
+        sync_send_command(g, "Pause", now, g["anchor_pos"], [s["id"]])
+    return None
+
+def sync_buffering(handler, query, s, body):
+    now = sync_now_ms()
+    g = sync_group_of_session(s["id"])
+    if not g:
+        return None
+    pid = body.get("PlaylistItemId")
+    if pid and g.get("playlist_item_id") and pid.lower() != g["playlist_item_id"].lower():
+        sync_send_group_update(g, "PlayQueue", sync_queue_update(g, "SetCurrentItem", now), only=s["id"])
+        s["buffering"] = True
+        return None
+    sync_log("buffering", group=g["id"], session=s["id"], state=g["state"], ticks=int(body.get("PositionTicks") or 0))
+    if g["state"] == "Playing":
+        g["resume_playing"] = True
+        g["anchor_pos"] = sync_current_ticks(g, now)
+        g["anchor_when"] = now
+        s["buffering"] = True
+        sync_set_state(g, "Waiting", "Buffer", now)
+        ready = [x for x in g["participants"] if not SYNC["sessions"].get(x, {}).get("buffering")]
+        if ready:
+            sync_send_command(g, "Pause", now, g["anchor_pos"], ready)
+        sync_send_group_update(g, "StateUpdate", {"State": "Waiting", "Reason": "Buffer"}, only=None)
+    elif g["state"] == "Paused":
+        s["buffering"] = True
+        sync_send_command(g, "Pause", now, g["anchor_pos"], [s["id"]])
+    elif g["state"] == "Waiting":
+        s["buffering"] = True
+        if not g["resume_playing"]:
+            sync_send_command(g, "Pause", now, g["anchor_pos"], [s["id"]])
+        sync_send_group_update(g, "StateUpdate", {"State": "Waiting", "Reason": "Buffer"}, only=None)
+    return None
+
+def sync_pause(handler, query, s, body):
+    now = sync_now_ms()
+    g = sync_group_of_session(s["id"])
+    if not g:
+        sync_ws_send(s["id"], {"MessageType": "SyncPlayGroupUpdate", "MessageId": str(uuid.uuid4()),
+                               "Data": {"GroupId": "", "Type": "NotInGroup", "Data": ""}})
+        return None
+    sync_log("request_pause", group=g["id"], session=s["id"], state=g["state"])
+    if g["state"] == "Playing":
+        g["anchor_pos"] = sync_current_ticks(g, now)
+        g["anchor_when"] = now
+        sync_set_state(g, "Paused", "Pause", now)
+        sync_send_command(g, "Pause", now, g["anchor_pos"], list(g["participants"]))
+        sync_send_group_update(g, "StateUpdate", {"State": "Paused", "Reason": "Pause"}, only=None)
+    elif g["state"] == "Paused":
+        sync_send_command(g, "Pause", now, g["anchor_pos"], [s["id"]])
+    elif g["state"] == "Waiting":
+        g["resume_playing"] = False
+        sync_send_group_update(g, "StateUpdate", {"State": "Waiting", "Reason": "Pause"}, only=None)
+    else:
+        sync_send_command(g, "Stop", now, 0, [s["id"]])
+    return None
+
+def sync_unpause(handler, query, s, body):
+    now = sync_now_ms()
+    g = sync_group_of_session(s["id"])
+    if not g:
+        sync_ws_send(s["id"], {"MessageType": "SyncPlayGroupUpdate", "MessageId": str(uuid.uuid4()),
+                               "Data": {"GroupId": "", "Type": "NotInGroup", "Data": ""}})
+        return None
+    sync_log("request_unpause", group=g["id"], session=s["id"], state=g["state"])
+    if g["state"] == "Paused":
+        delay = sync_group_delay(g)
+        g["anchor_when"] = now + delay
+        g["anchor_pos"] = g["anchor_pos"]
+        sync_set_state(g, "Playing", "Unpause", now)
+        sync_send_command(g, "Unpause", g["anchor_when"], g["anchor_pos"], list(g["participants"]))
+        sync_send_group_update(g, "StateUpdate", {"State": "Playing", "Reason": "Unpause"}, only=None)
+    elif g["state"] == "Waiting":
+        if g["resume_playing"]:
+            # Force playback, ignoring waiting sessions.
+            for sid in g["participants"]:
+                SYNC["sessions"][sid]["buffering"] = False
+            delay = sync_group_delay(g)
+            g["anchor_when"] = now + delay
+            g["anchor_pos"] = g["anchor_pos"]
+            sync_set_state(g, "Playing", "Unpause", now)
+            sync_send_command(g, "Unpause", g["anchor_when"], g["anchor_pos"], list(g["participants"]))
+            sync_send_group_update(g, "StateUpdate", {"State": "Playing", "Reason": "Unpause"}, only=None)
+        else:
+            g["resume_playing"] = True
+            sync_send_group_update(g, "StateUpdate", {"State": "Waiting", "Reason": "Unpause"}, only=None)
+    elif g["state"] == "Playing":
+        sync_send_command(g, "Unpause", g["anchor_when"], g["anchor_pos"], [s["id"]])
+    else:
+        # Idle: restart the current item and enter Waiting.
+        if g["queue"]:
+            g["anchor_pos"] = 0
+            g["anchor_when"] = now
+            g["resume_playing"] = True
+            sync_set_state(g, "Waiting", "Unpause", now)
+            sync_send_group_update(g, "PlayQueue", sync_queue_update(g, "NewPlaylist", now, 0), only=None)
+            for sid in g["participants"]:
+                SYNC["sessions"][sid]["buffering"] = True
+    return None
+
+def sync_seek(handler, query, s, body):
+    now = sync_now_ms()
+    g = sync_group_of_session(s["id"])
+    if not g:
+        return None
+    ticks = max(0, int(body.get("PositionTicks") or 0))
+    prev = g["state"]
+    g["resume_playing"] = prev == "Playing"
+    g["anchor_pos"] = ticks
+    g["anchor_when"] = now
+    g["position_jumped"] = True
+    sync_log("request_seek", group=g["id"], session=s["id"], state=prev, ticks=ticks)
+    sync_set_state(g, "Waiting", "Seek", now)
+    sync_send_command(g, "Seek", now, ticks, list(g["participants"]))
+    for sid in g["participants"]:
+        SYNC["sessions"][sid]["buffering"] = True
+    sync_send_group_update(g, "StateUpdate", {"State": "Waiting", "Reason": "Seek"}, only=None)
+    return None
+
+def sync_stop(handler, query, s, body):
+    now = sync_now_ms()
+    g = sync_group_of_session(s["id"])
+    if not g:
+        return None
+    sync_log("request_stop", group=g["id"], session=s["id"], state=g["state"])
+    sync_set_state(g, "Idle", "Stop", now)
+    sync_send_command(g, "Stop", now, 0, list(g["participants"]))
+    sync_send_group_update(g, "StateUpdate", {"State": "Idle", "Reason": "Stop"}, only=None)
+    return None
+
+def sync_set_new_queue(handler, query, s, body):
+    now = sync_now_ms()
+    g = sync_group_of_session(s["id"])
+    if not g:
+        return None
+    items = [str(x) for x in (body.get("PlayingQueue") or [])]
+    pos = int(body.get("PlayingItemPosition") or 0)
+    start = int(body.get("StartPositionTicks") or 0)
+    prev = g["state"]
+    sync_log("request_queue", group=g["id"], session=s["id"], items=items, start=start, prev=prev)
+    sync_make_queue(g, items, pos, start, now)
+    g["resume_playing"] = True
+    sync_set_state(g, "Waiting", "Play", now)
+    sync_notify_playing(g)
+    sync_send_group_update(g, "PlayQueue", sync_queue_update(g, "NewPlaylist", now, start), only=None)
+    for sid in g["participants"]:
+        SYNC["sessions"][sid]["buffering"] = True
+    return None
+
+def sync_set_ignore_wait(handler, query, s, body):
+    s["ignore_wait"] = bool(body.get("IgnoreWait"))
+    sync_log("request_ignore_wait", session=s["id"], ignore=s["ignore_wait"])
+    return None
+
+def sync_ping(handler, query, s, body):
+    try:
+        s["ping"] = max(0, min(10000, int(body.get("Ping") or 0)))
+    except Exception:
+        pass
+    return None
+
+def sync_set_playlist_item(handler, query, s, body):
+    now = sync_now_ms()
+    g = sync_group_of_session(s["id"])
+    if not g:
+        return None
+    pid = body.get("PlaylistItemId")
+    idx = next((i for i, it in enumerate(g["queue"]) if it["PlaylistItemId"].lower() == str(pid).lower()), None)
+    if idx is None:
+        return None
+    g["playing_index"] = idx
+    g["playlist_item_id"] = g["queue"][idx]["PlaylistItemId"]
+    g["anchor_pos"] = 0
+    g["anchor_when"] = now
+    g["resume_playing"] = True
+    sync_set_state(g, "Waiting", "SetPlaylistItem", now)
+    sync_notify_playing(g)
+    sync_send_group_update(g, "PlayQueue", sync_queue_update(g, "SetCurrentItem", now, 0), only=None)
+    for sid in g["participants"]:
+        SYNC["sessions"][sid]["buffering"] = True
+    return None
+
+def sync_sessions_list():
+    with SYNC_LOCK:
+        out = []
+        now = sync_now_ms()
+        for s in SYNC["sessions"].values():
+            g = SYNC["groups"].get(s.get("group_id")) if s.get("group_id") else None
+            item = None
+            if g and g["queue"]:
+                item = sync_item_meta(g["queue"][g["playing_index"]]["ItemId"])
+            elif s.get("item_id"):
+                item = sync_item_meta(s["item_id"])
+            state = g["state"] if g else "Idle"
+            out.append({
+                "Id": s["id"], "UserId": s["user_id"], "UserName": s["user_name"],
+                "Client": "Splice", "DeviceName": "Splice " + s["device_id"], "DeviceId": s["device_id"],
+                "ApplicationVersion": "dev", "IsActive": True,
+                "LastActivityDate": sync_iso(now),
+                "NowPlayingItem": item,
+                "PlayState": {"IsPaused": state != "Playing", "PositionTicks": sync_current_ticks(g, now) if g else 0,
+                              "PlaySessionId": None},
+            })
+        return out
+
+class _WSConn:
+    def __init__(self, wfile):
+        self.wfile = wfile
+        self.lock = threading.Lock()
+        self.closed = False
+    def send_text(self, data):
+        with self.lock:
+            if self.closed:
+                return
+            header = bytearray([0x81])
+            n = len(data)
+            if n < 126:
+                header.append(n)
+            elif n < 65536:
+                header.append(126); header += struct.pack(">H", n)
+            else:
+                header.append(127); header += struct.pack(">Q", n)
+            self.wfile.write(bytes(header) + data)
+            self.wfile.flush()
+    def send_pong(self, payload):
+        with self.lock:
+            if self.closed:
+                return
+            self.wfile.write(bytes([0x8A, len(payload)]) + payload)
+            self.wfile.flush()
+    def close(self):
+        with self.lock:
+            if not self.closed:
+                try:
+                    self.wfile.write(bytes([0x88, 0]))
+                    self.wfile.flush()
+                except Exception:
+                    pass
+                self.closed = True
+
+def _ws_read_exact(rfile, n):
+    out = b""
+    while len(out) < n:
+        chunk = rfile.read(n - len(out))
+        if not chunk:
+            return None
+        out += chunk
+    return out
+
+def sync_ws_serve(handler):
+    key = handler.headers.get("Sec-WebSocket-Key") or ""
+    accept = base64.b64encode(hashlib.sha1((key + WS_GUID).encode()).digest()).decode()
+    handler.send_response(101)
+    handler.send_header("Upgrade", "websocket")
+    handler.send_header("Connection", "Upgrade")
+    handler.send_header("Sec-WebSocket-Accept", accept)
+    handler.end_headers()
+    handler.close_connection = True
+    parsed = urlparse(handler.path)
+    query = parse_qs(parsed.query)
+    device, token, user_id, user_name = sync_auth(handler, query)
+    s = sync_ensure_session(device, token, user_id, user_name)
+    conn = _WSConn(handler.wfile)
+    with SYNC_LOCK:
+        SYNC["ws"].setdefault(s["id"], []).append(conn)
+    sync_log("ws_open", session=s["id"], user=s["user_name"])
+    try:
+        while True:
+            head = _ws_read_exact(handler.rfile, 2)
+            if not head:
+                break
+            b1, b2 = head[0], head[1]
+            opcode = b1 & 0x0F
+            masked = bool(b2 & 0x80)
+            length = b2 & 0x7F
+            if length == 126:
+                ext = _ws_read_exact(handler.rfile, 2)
+                if not ext: break
+                length = struct.unpack(">H", ext)[0]
+            elif length == 127:
+                ext = _ws_read_exact(handler.rfile, 8)
+                if not ext: break
+                length = struct.unpack(">Q", ext)[0]
+            mask = _ws_read_exact(handler.rfile, 4) if masked else b"\x00\x00\x00\x00"
+            payload = _ws_read_exact(handler.rfile, length) if length else b""
+            if payload is None:
+                break
+            if masked:
+                payload = bytes(payload[i] ^ mask[i % 4] for i in range(len(payload)))
+            if opcode == 0x8:
+                break
+            if opcode == 0x9:
+                conn.send_pong(payload)
+    except Exception:
+        pass
+    finally:
+        with SYNC_LOCK:
+            lst = SYNC["ws"].get(s["id"], [])
+            if conn in lst:
+                lst.remove(conn)
+        try:
+            conn.close()
+        except Exception:
+            pass
+        sync_log("ws_close", session=s["id"])
+
+def sync_message(handler, session_id, body):
+    header = str(body.get("Header") or "")
+    text = str(body.get("Text") or "")
+    msg = {"MessageType": "GeneralCommand", "MessageId": str(uuid.uuid4()),
+           "Data": {"Name": "DisplayMessage", "Arguments": {
+               "Header": header, "Text": text,
+               "TimeoutMs": str(body.get("TimeoutMs") or 0)}}}
+    sync_ws_send(session_id, msg)
+
+def sync_handle_get(handler, path, query):
+    if path == "/GetUtcTime":
+        now = sync_now_ms()
+        sync_log("get_utc_time")
+        return handler.send_json({"RequestReceptionTime": sync_iso(now), "ResponseTransmissionTime": sync_iso(sync_now_ms())})
+    if path == "/__watch/log":
+        with SYNC_LOCK:
+            data = {"events": list(SYNC["events"]), "requests": list(SYNC["requests"]),
+                    "groups": [sync_group_info(g) for g in SYNC["groups"].values()]}
+        return handler.send_json(data)
+    if path == "/__watch/reset":
+        with SYNC_LOCK:
+            SYNC["events"].clear(); SYNC["requests"].clear()
+            SYNC["groups"].clear(); SYNC["sessions"].clear()
+        return handler.send_json({"ok": True})
+    if path == "/SyncPlay/List":
+        with SYNC_LOCK:
+            groups = [sync_group_info(g) for g in SYNC["groups"].values() if g["participants"]]
+        return handler.send_json(groups)
+    m = re.match(r"^/SyncPlay/([0-9a-fA-F-]+)$", path)
+    if m:
+        with SYNC_LOCK:
+            g = SYNC["groups"].get(m.group(1))
+            if not g:
+                return handler.send_json({}, 404)
+            return handler.send_json(sync_group_info(g))
+    return None
+
+def sync_handle_post(handler, path, query, body):
+    device, token, user_id, user_name = sync_auth(handler, query)
+    with SYNC_LOCK:
+        s = sync_ensure_session(device, token, user_id, user_name)
+        SYNC["requests"].append({"t": sync_now_ms(), "method": "POST", "path": path, "session": s["id"]})
+    if path == "/SyncPlay/New":
+        return handler.send_json(sync_new_group(handler, query, s, body))
+    elif path == "/SyncPlay/Join":
+        sync_join_group(handler, query, s, body)
+    elif path == "/SyncPlay/Leave":
+        sync_leave_group(handler, query, s, body)
+    elif path == "/SyncPlay/Pause":
+        sync_pause(handler, query, s, body)
+    elif path == "/SyncPlay/Unpause":
+        sync_unpause(handler, query, s, body)
+    elif path == "/SyncPlay/Stop":
+        sync_stop(handler, query, s, body)
+    elif path == "/SyncPlay/Seek":
+        sync_seek(handler, query, s, body)
+    elif path == "/SyncPlay/Buffering":
+        sync_buffering(handler, query, s, body)
+    elif path == "/SyncPlay/Ready":
+        sync_ready(handler, query, s, body)
+    elif path == "/SyncPlay/SetIgnoreWait":
+        sync_set_ignore_wait(handler, query, s, body)
+    elif path == "/SyncPlay/Ping":
+        sync_ping(handler, query, s, body)
+    elif path == "/SyncPlay/SetNewQueue":
+        sync_set_new_queue(handler, query, s, body)
+    elif path == "/SyncPlay/SetPlaylistItem":
+        sync_set_playlist_item(handler, query, s, body)
+    elif path == "/SyncPlay/SetRepeatMode" or path == "/SyncPlay/SetShuffleMode" or path == "/SyncPlay/Queue" or path == "/SyncPlay/RemoveFromPlaylist" or path == "/SyncPlay/MovePlaylistItem":
+        pass
+    else:
+        return None
+    return handler.send_empty(204)
+
 MAX_BODY_BYTES = 100 * 1024 * 1024
 
 class Handler(BaseHTTPRequestHandler):
@@ -1946,7 +2627,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json({})
 
     def do_POST(self):
-        path = urlparse(self.path).path
+        parsed_post = urlparse(self.path)
+        path = parsed_post.path
+        post_query = parse_qs(parsed_post.query)
         raw = self.body()
         if raw is None:
             return
@@ -1954,6 +2637,11 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(raw) if raw else {}
         except ValueError:
             body = {}
+        if path.startswith("/SyncPlay/"):
+            return sync_handle_post(self, path, post_query, body if isinstance(body, dict) else {})
+        m = re.match(r"^/Sessions/([^/]+)/Message$", path)
+        if m:
+            sync_message(self, m.group(1), body if isinstance(body, dict) else {})
         if path.endswith("/AuthenticateByName"):
             uname = (body.get("Username") if isinstance(body, dict) else None) or "leo"
             if str(uname).lower() == "sam":
@@ -2239,6 +2927,12 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         parsed = urlparse(self.path)
         path, query = parsed.path, parse_qs(parsed.query)
+        if path == "/socket" and (self.headers.get("Upgrade") or "").lower() == "websocket":
+            return sync_ws_serve(self)
+        if path == "/GetUtcTime" or path.startswith("/SyncPlay/") or path.startswith("/__watch/"):
+            handled = sync_handle_get(self, path, query)
+            if handled is not None or path == "/GetUtcTime":
+                return
         if ADMIN_DELAY > 0 and path.startswith(("/System", "/Items/Counts", "/Users", "/Library", "/Plugins", "/Packages", "/Repositories", "/Devices", "/Auth", "/Backup", "/Environment", "/ScheduledTasks", "/Localization", "/Branding", "/Channels", "/LiveTv")):
             time.sleep(ADMIN_DELAY)
         if re.match(r"^/videos/", path, re.I) and self.media(path):
@@ -2273,6 +2967,10 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/Items/Counts":
             with LOCK: return self.send_json(ADMIN["counts"])
         if path == "/Sessions":
+            with SYNC_LOCK:
+                dynamic = sync_sessions_list() if SYNC["sessions"] else []
+            if dynamic:
+                return self.send_json(dynamic)
             with LOCK: return self.send_json(ADMIN["sessions"])
         if path == "/ScheduledTasks":
             with LOCK: return self.send_json(ADMIN["tasks"])
