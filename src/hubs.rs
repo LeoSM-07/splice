@@ -96,10 +96,8 @@ pub fn cast_morph_id(who: &str, detail_id: &str, card_key: &str) -> String {
 /// Whether a person layer is currently showing this cast card's person (so the cast picture
 /// turns into a placeholder while its portrait is on screen).
 pub fn person_flying_from(s: &State, detail_id: &str, card_key: &str) -> bool {
-    s.overlays.iter().any(|o| match o {
-        Overlay::Person(p) => p.from.as_ref().is_some_and(|f| f.detail_id == detail_id && f.card_key == card_key),
-        _ => false,
-    })
+    matches!(s.overlays.last(), Some(Overlay::Person(p))
+        if p.from.as_ref().is_some_and(|f| f.detail_id == detail_id && f.card_key == card_key))
 }
 
 fn push_person(s: &mut State, id: String, name: String, info: Load<PersonInfo>, partial: bool, from: Option<CastSource>) -> u64 {
