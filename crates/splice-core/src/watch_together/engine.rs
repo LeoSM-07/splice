@@ -82,6 +82,8 @@ pub struct EngineConfig {
     pub label_min_dwell_ms: f64,
     /// Group list polling interval while the popover is open and we are not in a group.
     pub groups_poll_ms: f64,
+    /// How long a remote participant must look buffering before the others hear about it.
+    pub remote_buffer_toast_ms: f64,
 }
 
 impl Default for EngineConfig {
@@ -119,6 +121,7 @@ impl Default for EngineConfig {
             catching_up_ms: 2_000.0,
             label_min_dwell_ms: 800.0,
             groups_poll_ms: 2_000.0,
+            remote_buffer_toast_ms: 1_000.0,
         }
     }
 }
@@ -337,12 +340,17 @@ pub struct Status {
     pub watchdog_actions: u32,
     pub peer_repairs: u32,
     pub malformed: u32,
-    pub message: Option<String>,
     pub error: Option<String>,
     /// Stable, human status label (with hysteresis/minimum dwell).
     pub label: UiLabel,
     /// Active watch parties for the popover join list (ghost groups filtered out).
     pub groups: Vec<GroupRow>,
+    /// Whether at least one group-list answer has arrived (cached data exists).
+    pub groups_loaded: bool,
+    /// Whether the group list is being fetched/refreshed right now.
+    pub groups_loading: bool,
+    /// First-load spinner is due (no cache yet and the request has taken ~300 ms).
+    pub groups_spinner: bool,
     /// Diagnostics (never shown unless the developer overlay is enabled).
     pub raw_drift_ms: f64,
     pub smoothed_drift_ms: f64,
@@ -355,6 +363,21 @@ pub struct Status {
     pub buffering_suppressed: u32,
     pub clock_jitter_ms: f64,
     pub local_rate: f64,
+}
+
+/// A one-shot event the host turns into a transient player pill/toast (and the harness counts).
+#[derive(Clone, Debug, PartialEq)]
+pub enum WatchEvent {
+    /// A real failure (join/create/list/request/connection); shown as a one-shot toast.
+    Failure(String),
+    /// Another participant paused playback. `who` is only set when unambiguous.
+    Paused { who: Option<String> },
+    /// Another participant resumed playback. `who` is only set when unambiguous.
+    Resumed { who: Option<String> },
+    /// Another participant is still buffering after the debounce. Sticky until ended.
+    Buffering { who: Option<String> },
+    /// The remote buffering episode ended; dismiss the buffering toast without a "resumed".
+    BufferingEnded,
 }
 
 fn eq_id(a: &str, b: &str) -> bool {
@@ -509,6 +532,8 @@ pub struct Engine {
     in_group: bool,
     group: Option<ProtoGroupInfo>,
     group_state: GroupState,
+    /// Last authoritative state from the server's group updates (commands don't move it).
+    confirmed_state: GroupState,
     group_state_since: f64,
     desired_group: Option<String>,
     leaving: bool,
@@ -550,6 +575,8 @@ pub struct Engine {
 
     groups: Vec<ProtoGroupInfo>,
     groups_loading: bool,
+    groups_loaded: bool,
+    groups_first_request_at: Option<f64>,
     group_refresh_at: Option<f64>,
 
     peers: HashMap<String, Peer>,
@@ -566,8 +593,14 @@ pub struct Engine {
     peer_repairs: u32,
 
     malformed: u32,
-    message: Option<String>,
     error: Option<String>,
+    events: VecDeque<WatchEvent>,
+    /// While our own Pause/Unpause request is in flight, its echoed group update is not remote.
+    own_pause_until: f64,
+    own_unpause_until: f64,
+    /// Remote buffering seen in Waiting/Buffer, when it started, and whether we raised its toast.
+    remote_buffer_since: Option<f64>,
+    remote_buffer_notified: bool,
 
     // ── polish: self-cause suppression, drift filter, stable labels, group rows ──
     self_caused_until: f64,
@@ -618,6 +651,7 @@ impl Engine {
             in_group: false,
             group: None,
             group_state: GroupState::Idle,
+            confirmed_state: GroupState::Idle,
             group_state_since: 0.0,
             desired_group: None,
             leaving: false,
@@ -652,6 +686,8 @@ impl Engine {
             watchdog_attempts: 0,
             groups: Vec::new(),
             groups_loading: false,
+            groups_loaded: false,
+            groups_first_request_at: None,
             group_refresh_at: None,
             peers: HashMap::new(),
             dir: HashMap::new(),
@@ -666,8 +702,12 @@ impl Engine {
             last_peer_repair_at: f64::NEG_INFINITY,
             peer_repairs: 0,
             malformed: 0,
-            message: None,
             error: None,
+            events: VecDeque::new(),
+            own_pause_until: 0.0,
+            own_unpause_until: 0.0,
+            remote_buffer_since: None,
+            remote_buffer_notified: false,
             self_caused_until: 0.0,
             buffering_episode_counted: false,
             drift_samples: VecDeque::new(),
@@ -736,6 +776,18 @@ impl Engine {
         self.groups_loading
     }
 
+    /// Drains one-shot events (remote action toasts, failures) for the host.
+    pub fn drain_events(&mut self) -> Vec<WatchEvent> {
+        self.events.drain(..).collect()
+    }
+
+    fn push_event(&mut self, event: WatchEvent) {
+        if self.events.len() >= 64 {
+            self.events.pop_front();
+        }
+        self.events.push_back(event);
+    }
+
     /// Starts the background machinery: websocket, clock burst, session polling and heartbeat.
     pub fn start(&mut self, now: f64) -> Vec<Effect> {
         if self.started {
@@ -743,8 +795,16 @@ impl Engine {
         }
         self.now = now;
         self.started = true;
-        self.message = None;
         self.error = None;
+        self.groups_loaded = false;
+        self.groups_loading = false;
+        self.groups_first_request_at = None;
+        self.confirmed_state = GroupState::Idle;
+        self.events.clear();
+        self.own_pause_until = 0.0;
+        self.own_unpause_until = 0.0;
+        self.remote_buffer_since = None;
+        self.remote_buffer_notified = false;
         self.clock_burst = self.cfg.clock_burst_samples;
         self.next_clock_at = now;
         self.next_sessions_poll = now + 50.0;
@@ -853,7 +913,7 @@ impl Engine {
         self.last_ws_event_at = now;
         if let Some(r) = reason {
             if !r.is_empty() {
-                self.error = Some(format!("Connection lost: {r}"));
+                self.record_error(format!("Connection lost: {r}"));
             }
         }
         let fx = Vec::new();
@@ -946,8 +1006,75 @@ impl Engine {
         if !self.in_group {
             self.detach_group();
         }
-        self.message = Some(note.to_string());
+        self.push_event(WatchEvent::Failure(note.to_string()));
         self.next_groups_poll_at = self.now + 100.0;
+    }
+
+    fn record_error(&mut self, message: impl Into<String>) {
+        let message = message.into();
+        self.error = Some(message.clone());
+        self.push_event(WatchEvent::Failure(message));
+    }
+
+    fn remote_actor(&self) -> Option<String> {
+        let others = self.other_participants();
+        if others.len() == 1 { Some(others[0].clone()) } else { None }
+    }
+
+    fn self_buffering(&self) -> bool {
+        self.buffering_reported || self.player.buffering
+    }
+
+    fn clear_remote_buffer(&mut self) {
+        self.remote_buffer_since = None;
+        if self.remote_buffer_notified {
+            self.remote_buffer_notified = false;
+            self.push_event(WatchEvent::BufferingEnded);
+        }
+    }
+
+    fn note_remote_activity(&mut self, now: f64, prev_state: GroupState, state: GroupState, reason: &str) {
+        let reason_pause = reason.eq_ignore_ascii_case("pause");
+        let reason_unpause = reason.eq_ignore_ascii_case("unpause");
+        let reason_buffer = reason.eq_ignore_ascii_case("buffer");
+        let own_pause = reason_pause && now <= self.own_pause_until;
+        if own_pause {
+            self.own_pause_until = 0.0;
+        }
+        let own_unpause = reason_unpause && now <= self.own_unpause_until;
+        if own_unpause {
+            self.own_unpause_until = 0.0;
+        }
+        if reason_pause && !own_pause && prev_state == GroupState::Playing && state == GroupState::Paused {
+            let who = self.remote_actor();
+            self.push_event(WatchEvent::Paused { who });
+        }
+        if reason_unpause && !own_unpause && prev_state == GroupState::Paused && state == GroupState::Playing {
+            let who = self.remote_actor();
+            self.push_event(WatchEvent::Resumed { who });
+        }
+        if state == GroupState::Waiting && reason_buffer {
+            if self.remote_buffer_since.is_none() && !self.self_buffering() {
+                self.remote_buffer_since = Some(now);
+                self.remote_buffer_notified = false;
+            }
+        } else {
+            self.clear_remote_buffer();
+        }
+    }
+
+    fn tick_remote_activity(&mut self, now: f64) {
+        let Some(since) = self.remote_buffer_since else { return };
+        if self.remote_buffer_notified || now - since < self.cfg.remote_buffer_toast_ms {
+            return;
+        }
+        if self.self_buffering() || !self.in_group {
+            self.remote_buffer_since = None;
+            return;
+        }
+        self.remote_buffer_notified = true;
+        let who = self.remote_actor();
+        self.push_event(WatchEvent::Buffering { who });
     }
 
     fn handle_http_failure(&mut self, kind: &HttpKind, err: &str, status: Option<u16>, fx: &mut Vec<Effect>) {
@@ -963,7 +1090,7 @@ impl Engine {
                 } else if let Some(gid) = self.joining_group.clone() {
                     self.fail_join(&gid, "That party has ended.");
                 } else {
-                    self.error = Some(format!("Couldn't refresh the group: {err}"));
+                    self.record_error(format!("Couldn't refresh the group: {err}"));
                 }
             }
             HttpKind::UtcTime => {
@@ -976,7 +1103,12 @@ impl Engine {
             }
             HttpKind::ListGroups => {
                 self.groups_loading = false;
-                self.error = Some(format!("Couldn't list watch groups: {err}"));
+                self.groups_first_request_at = None;
+                // A failed background refresh keeps the last good list and says nothing; a
+                // first-load failure is announced once, not on every retry.
+                if !self.groups_loaded && !self.error.as_deref().is_some_and(|e| e.starts_with("Couldn't list watch groups")) {
+                    self.record_error(format!("Couldn't list watch groups: {err}"));
+                }
             }
             HttpKind::JoinGroup { group_id } => {
                 let _ = err;
@@ -984,14 +1116,14 @@ impl Engine {
                 self.fail_join(&gid, "That party has ended.");
             }
             HttpKind::CreateGroup { .. } => {
-                self.error = Some(format!("Couldn't create the group: {err}"));
+                self.record_error(format!("Couldn't create the group: {err}"));
             }
             HttpKind::LeaveGroup => {
                 self.pending_leave = false;
             }
             HttpKind::SendMessage { .. } => {}
             _ => {
-                self.error = Some(format!("Watch Together request failed: {err}"));
+                self.record_error(format!("Watch Together request failed: {err}"));
             }
         }
     }
@@ -1025,7 +1157,12 @@ impl Engine {
             }
             HttpKind::ListGroups => {
                 self.groups_loading = false;
+                self.groups_loaded = true;
+                self.groups_first_request_at = None;
                 self.groups = protocol::parse_groups(&body);
+                if self.error.as_deref().is_some_and(|e| e.starts_with("Couldn't list watch groups")) {
+                    self.error = None;
+                }
             }
             HttpKind::GetGroup { .. } => {
                 if let Some(info) = protocol::parse_group_info(&body) {
@@ -1059,7 +1196,7 @@ impl Engine {
                         }
                     }
                 } else {
-                    self.error = Some("The server returned an invalid group.".into());
+                    self.record_error("The server returned an invalid group.");
                 }
             }
             HttpKind::JoinGroup { .. } => {}
@@ -1209,7 +1346,8 @@ impl Engine {
         }
         self.error = None;
         self.leaving = false;
-        self.message = None;
+        self.own_pause_until = 0.0;
+        self.own_unpause_until = 0.0;
         self.joining_group = None;
         let name = name.trim();
         let name = if name.is_empty() { format!("{}'s watch party", self.identity.user_name) } else { name.to_string() };
@@ -1224,7 +1362,8 @@ impl Engine {
             return Vec::new();
         }
         self.error = None;
-        self.message = None;
+        self.own_pause_until = 0.0;
+        self.own_unpause_until = 0.0;
         self.leaving = false;
         self.joining_group = Some(group_id.to_string());
         self.desired_group = Some(group_id.to_string());
@@ -1260,7 +1399,6 @@ impl Engine {
             self.local_rate = 1.0;
             fx.push(Effect::Player(PlayerCommand::SetRate(1.0)));
         }
-        self.message = if was_in_group { Some("Left the watch party.".into()) } else { None };
         self.next_groups_poll_at = self.now + 100.0;
         self.finalize(now, fx)
     }
@@ -1272,6 +1410,7 @@ impl Engine {
             return fx;
         }
         self.pause_requested_until = now + self.cfg.request_timeout_ms + 300.0;
+        self.own_pause_until = self.pause_requested_until;
         if !self.player.paused {
             fx.push(Effect::Player(PlayerCommand::Pause));
         }
@@ -1286,6 +1425,7 @@ impl Engine {
             return fx;
         }
         self.pause_requested_until = 0.0;
+        self.own_unpause_until = now + self.cfg.request_timeout_ms + 300.0;
         self.dispatch(&mut fx, HttpKind::Unpause, Ack::Playback(PlaybackCommand::Unpause));
         self.finalize(now, fx)
     }
@@ -1331,6 +1471,7 @@ impl Engine {
             return Vec::new();
         }
         self.groups_loading = true;
+        if !self.groups_loaded { self.groups_first_request_at = Some(now); }
         self.next_groups_poll_at = now + self.cfg.groups_poll_ms;
         let mut fx = Vec::new();
         self.dispatch(&mut fx, HttpKind::ListGroups, Ack::Immediate);
@@ -1383,7 +1524,6 @@ impl Engine {
                 self.last_ready_generation = u64::MAX;
             }
         }
-        self.message = Some("Re-syncing…".into());
         self.finalize(now, fx)
     }
 
@@ -1404,6 +1544,11 @@ impl Engine {
         self.leaving = false;
         self.desired_group = Some(info.group_id.clone());
         self.group_state = info.state;
+        self.confirmed_state = info.state;
+        self.own_pause_until = 0.0;
+        self.own_unpause_until = 0.0;
+        self.remote_buffer_since = None;
+        self.remote_buffer_notified = false;
         self.group_state_since = now;
         if new_group {
             self.queue = None;
@@ -1439,12 +1584,12 @@ impl Engine {
         self.ui_label_since = now;
         self.waiting_label_since = None;
         self.catching_drift_since = None;
-        self.message = None;
         self.error = None;
         let _ = fx;
     }
 
     fn detach_group(&mut self) {
+        self.clear_remote_buffer();
         self.in_group = false;
         self.group = None;
         self.queue = None;
@@ -1471,6 +1616,9 @@ impl Engine {
         self.seen_keys.clear();
         self.max_emitted = None;
         self.group_state = GroupState::Idle;
+        self.confirmed_state = GroupState::Idle;
+        self.own_pause_until = 0.0;
+        self.own_unpause_until = 0.0;
         self.watchdog_attempts = 0;
         self.one_shot_ready_at = None;
         self.ui_label = UiLabel::default();
@@ -1484,7 +1632,7 @@ impl Engine {
 
     fn group_gone(&mut self, why: &str) {
         self.detach_group();
-        self.message = Some(why.into());
+        self.push_event(WatchEvent::Failure(why.to_string()));
     }
 
     fn reconcile_group_info(&mut self, now: f64, info: ProtoGroupInfo) {
@@ -1492,6 +1640,7 @@ impl Engine {
             return;
         }
         let changed_state = info.state != self.group_state;
+        self.confirmed_state = info.state;
         self.last_server_update = now;
         self.group = Some(info.clone());
         if changed_state {
@@ -1523,7 +1672,6 @@ impl Engine {
                 if let Some(gid) = self.desired_group.clone() {
                     if self.in_group && self.join_attempts < 2 {
                         self.join_attempts += 1;
-                        self.message = Some("Rejoining the watch party…".into());
                         self.dispatch(fx, HttpKind::JoinGroup { group_id: gid.clone() }, Ack::Join(gid));
                     }
                 }
@@ -1534,10 +1682,10 @@ impl Engine {
                 } else if let Some(gid) = self.group_id().map(str::to_string) {
                     self.groups.retain(|g| !eq_id(&g.group_id, &gid));
                     self.detach_group();
-                    self.message = Some("That party has ended.".into());
+                    self.push_event(WatchEvent::Failure("That party has ended.".into()));
                     self.next_groups_poll_at = now + 100.0;
                 } else {
-                    self.message = Some("That party has ended.".into());
+                    self.push_event(WatchEvent::Failure("That party has ended.".into()));
                     self.next_groups_poll_at = now + 100.0;
                 }
             }
@@ -1547,10 +1695,10 @@ impl Engine {
                 } else if let Some(gid) = self.group_id().map(str::to_string) {
                     self.groups.retain(|g| !eq_id(&g.group_id, &gid));
                     self.detach_group();
-                    self.message = Some("That party has ended.".into());
+                    self.push_event(WatchEvent::Failure("That party has ended.".into()));
                     self.next_groups_poll_at = now + 100.0;
                 } else {
-                    self.message = Some("That party has ended.".into());
+                    self.push_event(WatchEvent::Failure("That party has ended.".into()));
                 }
             }
             GroupUpdate::GroupLeft { group_id } => {
@@ -1560,7 +1708,7 @@ impl Engine {
                     }
                     self.detach_group();
                     if !self.leaving {
-                        self.message = Some("That party has ended.".into());
+                        self.push_event(WatchEvent::Failure("That party has ended.".into()));
                     }
                     self.leaving = false;
                     self.next_groups_poll_at = now + 100.0;
@@ -1620,6 +1768,9 @@ impl Engine {
                     // A Waiting episode expects one readiness report from each client.
                     self.last_ready_generation = u64::MAX;
                 }
+                let prev_confirmed = self.confirmed_state;
+                self.note_remote_activity(now, prev_confirmed, state, reason.as_deref().unwrap_or(""));
+                self.confirmed_state = state;
                 self.group_state = state;
                 if let Some(g) = self.group.as_mut() {
                     g.state = state;
@@ -1949,7 +2100,7 @@ impl Engine {
         match cmd.command {
             PlaybackCommand::Unpause => {
                 let Some(item) = item else {
-                    self.error = Some("The group started an item Splice doesn't know.".into());
+                    self.record_error("The group started an item Splice doesn't know.");
                     return;
                 };
                 let late = (server_now - cmd.when_ms).max(0.0) / 1000.0;
@@ -2197,10 +2348,12 @@ impl Engine {
         }
 
         self.tick_buffering(now, &mut fx);
+        self.tick_remote_activity(now);
 
         if !self.in_group {
             if self.ui_open && now >= self.next_groups_poll_at && !self.groups_loading {
                 self.groups_loading = true;
+                if !self.groups_loaded { self.groups_first_request_at = Some(now); }
                 self.next_groups_poll_at = now + self.cfg.groups_poll_ms;
                 self.dispatch(&mut fx, HttpKind::ListGroups, Ack::Immediate);
             }
@@ -2804,12 +2957,7 @@ impl Engine {
                 p.score = p.score.saturating_add(1);
             }
         }
-        let dir = if error_ms > 0.0 { "behind" } else { "ahead" };
-        self.message = Some(if all_paused {
-            "Re-synced with another Splice viewer (paused).".into()
-        } else {
-            format!("Re-synced with another Splice viewer ({dir}).")
-        });
+        let _ = error_ms;
     }
 
     // ── Ack matching ─────────────────────────────────────────────────────────────────────
@@ -3017,10 +3165,13 @@ impl Engine {
             watchdog_actions: self.wait_watchdog_actions,
             peer_repairs: self.peer_repairs,
             malformed: self.malformed,
-            message: self.message.clone(),
             error,
             label: self.ui_label.clone(),
             groups: self.group_rows(),
+            groups_loaded: self.groups_loaded,
+            groups_loading: self.groups_loading,
+            groups_spinner: !self.groups_loaded && self.groups_loading
+                && self.groups_first_request_at.is_some_and(|t| now - t >= 300.0),
             raw_drift_ms: self.raw_drift_ms,
             smoothed_drift_ms: self.smoothed_drift_ms,
             last_correction: self.last_correction.as_ref().map(|(k, size, at)| (k.clone(), *size, (now - *at).max(0.0))),

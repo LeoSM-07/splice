@@ -7,7 +7,7 @@
 use splice_core::api::Session;
 use splice_core::watch_together::{
     net, now_ms, Effect, Engine, EngineConfig, HttpRequest, Identity, PlayerCommand,
-    PlayerReport, Status, SyncHealth,
+    PlayerReport, Status, SyncHealth, WatchEvent,
 };
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -27,6 +27,8 @@ struct Client {
     label_changes: Vec<(f64, String)>,
     requests: Vec<(f64, String)>,
     corrections: Vec<(f64, String, f64)>,
+    /// Logged engine toast events: (elapsed seconds, kind, label).
+    toasts: Vec<(f64, String, String)>,
 }
 
 #[derive(Clone)]
@@ -90,10 +92,12 @@ fn main() {
     let mut url = "http://127.0.0.1:18097".to_string();
     let mut log_path: Option<String> = None;
     let mut buffer_ms = 600.0f64;
+    let mut long_buffer_ms = 2_600.0f64;
     while let Some(a) = args.next() {
         match a.as_str() {
             "--log" => log_path = args.next(),
             "--buffer-ms" => buffer_ms = args.next().and_then(|v| v.parse().ok()).unwrap_or(600.0),
+            "--long-buffer-ms" => long_buffer_ms = args.next().and_then(|v| v.parse().ok()).unwrap_or(2_600.0),
             other if other.starts_with("http") => url = other.to_string(),
             _ => {}
         }
@@ -129,6 +133,7 @@ fn main() {
             label_changes: Vec::new(),
             requests: Vec::new(),
             corrections: Vec::new(),
+            toasts: Vec::new(),
         };
         // process start effect (WsConnect) synchronously below
         let now = now_ms();
@@ -161,6 +166,7 @@ fn main() {
     let mut paused_once = false;
     let mut unpaused_once = false;
     let mut seeked_once = false;
+    let mut buffered_once = false;
     let mut dropped_once = false;
     let mut reconnected = false;
     let mut left_once = [false, false, false];
@@ -219,6 +225,14 @@ fn main() {
             log_line(&mut file, &mut lines, elapsed_s, "SCRIPT seek 120s".into());
             let fx = clients[0].engine.user_seek(now, 120.0);
             handle_fx(&mut clients[0], 0, fx, now, &mut lines, &mut file);
+        }
+        // A sustained (2.6 s) buffer on client 1: engines only report after 1 s debounce and
+        // remote toasts wait another 1 s before showing, so this exercises exactly one toast.
+        if seeked_once && !buffered_once && elapsed_s >= 76.5 {
+            buffered_once = true;
+            log_line(&mut file, &mut lines, elapsed_s, format!("SCRIPT buffer c1 {:.0}ms", long_buffer_ms));
+            clients[0].player.buffering = true;
+            clients[0].player.buffering_until = now + long_buffer_ms;
         }
         // Drop client 2's websocket at 80 s and reconnect at 84 s.
         if seeked_once && !dropped_once && elapsed_s >= 80.0 {
@@ -325,6 +339,7 @@ fn main() {
                 logged_state.push(state_key);
                 log_line(&mut file, &mut lines, (now - start) / 1000.0, format!("STATE {} group_state={:?} health={:?} buffering={}", clients[idx].name, st.group_state, st.health, st.buffering));
             }
+            drain_toasts(&mut clients[idx], (now - start) / 1000.0, &mut lines, &mut file);
         }
     }
 
@@ -412,11 +427,56 @@ fn main() {
     println!("server state-changing requests steady: {:?}", server_requests_steady);
     println!("server scheduled commands total: {:?}", server_cmds);
     println!("server scheduled commands steady: {:?}", server_cmds_steady);
+    // Toast checks: remote actions by phase, and failures kept separate.
+    let count = |c: &Client, kind: &str, lo: f64, hi: f64| -> usize {
+        c.toasts.iter().filter(|(t, k, _)| k == kind && *t >= lo && *t < hi).count()
+    };
+    for c in &clients {
+        let failures = c.toasts.iter().filter(|(_, k, _)| k == "failure").count();
+        let action_total = c.toasts.iter().filter(|(_, k, _)| k != "failure").count();
+        let join = c.toasts.iter().filter(|(t, k, _)| k != "failure" && *t < 8.0).count();
+        let steady_n = c.toasts.iter().filter(|(t, k, _)| k != "failure" && *t >= steady.0 && *t <= steady.1).count();
+        println!("toasts {}: join={} steady={} pause={} resume={} buffer={} action_total={} failures={}",
+            c.name, join, steady_n, count(c, "paused", 67.5, 70.5), count(c, "resumed", 70.5, 73.5),
+            count(c, "buffering", 76.4, 80.0), action_total, failures);
+        for (t, k, label) in &c.toasts {
+            println!("  toast {} at {:.2}s: {} — {}", c.name, t, k, label);
+        }
+    }
     // Final group state.
     let last_status = clients[0].engine.status(now_ms());
-    println!("final c1 status: in_group={} state={:?} health={:?} msg={:?} err={:?}", last_status.in_group, last_status.group_state, last_status.health, last_status.message, last_status.error);
+    println!("final c1 status: in_group={} state={:?} health={:?} err={:?}", last_status.in_group, last_status.group_state, last_status.health, last_status.error);
     println!("log lines: {} (full log: {})", lines.len(), log_path.as_deref().unwrap_or("not saved"));
     for l in lines.iter().take(0) { println!("{l}"); }
+}
+
+fn drain_toasts(client: &mut Client, elapsed_s: f64, lines: &mut Vec<String>, file: &mut Option<File>) {
+    for ev in client.engine.drain_events() {
+        match ev {
+            WatchEvent::Paused { who } => {
+                let label = who.map(|n| format!("{n} paused")).unwrap_or_else(|| "Paused".into());
+                log_line(file, lines, elapsed_s, format!("TOAST {} paused {label}", client.name));
+                client.toasts.push((elapsed_s, "paused".into(), label));
+            }
+            WatchEvent::Resumed { who } => {
+                let label = who.map(|n| format!("{n} resumed")).unwrap_or_else(|| "Resumed".into());
+                log_line(file, lines, elapsed_s, format!("TOAST {} resumed {label}", client.name));
+                client.toasts.push((elapsed_s, "resumed".into(), label));
+            }
+            WatchEvent::Buffering { who } => {
+                let label = who.map(|n| format!("{n} is buffering…")).unwrap_or_else(|| "Someone is buffering…".into());
+                log_line(file, lines, elapsed_s, format!("TOAST {} buffering {label}", client.name));
+                client.toasts.push((elapsed_s, "buffering".into(), label));
+            }
+            WatchEvent::BufferingEnded => {
+                log_line(file, lines, elapsed_s, format!("TOAST_END {} buffering", client.name));
+            }
+            WatchEvent::Failure(message) => {
+                log_line(file, lines, elapsed_s, format!("TOAST {} failure {message}", client.name));
+                client.toasts.push((elapsed_s, "failure".into(), message));
+            }
+        }
+    }
 }
 
 fn handle_fx(client: &mut Client, _idx: usize, fx: Vec<Effect>, now: f64, lines: &mut Vec<String>, file: &mut Option<File>) {

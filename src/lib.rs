@@ -2883,7 +2883,37 @@ fn run_desktop() {
             }),
             ("watch-popover-groups", |s| {
                 watch_scene_player(s);
-                crate::watch::seed_scene(s, true, Some(crate::watch::make_status(false, &[], Default::default(), crate::watch::demo_groups(), false, false)), false);
+                let mut st = crate::watch::make_status(false, &[], Default::default(), crate::watch::demo_groups(), false, false);
+                st.groups_loaded = true;
+                st.groups_loading = true;
+                st.groups_spinner = false;
+                crate::watch::seed_scene(s, true, Some(st), false);
+            }),
+            ("watch-popover-after-leave", |s| {
+                watch_scene_player(s);
+                let mut st = crate::watch::make_status(false, &[], Default::default(), vec![], false, false);
+                st.groups_loaded = true;
+                crate::watch::seed_scene(s, true, Some(st), false);
+            }),
+            ("speed-toast", |s| {
+                watch_scene_player(s);
+                let label = crate::watch::UiLabel { kind: crate::watch::UiLabelKind::WatchingTogether, text: "Watching with Alex".into() };
+                crate::watch::seed_scene(s, false, Some(crate::watch::make_status(true, &["leo", "Alex"], label, vec![], false, false)), false);
+                if let Some(p) = s.playing.as_mut() {
+                    p.speed_notice = Some(crate::player_state::Notice { value: 2.0, shown: Instant::now() + Duration::from_secs(600) });
+                }
+            }),
+            ("toast-paused", |s| {
+                watch_scene_player(s);
+                let label = crate::watch::UiLabel { kind: crate::watch::UiLabelKind::WatchingTogether, text: "Watching with Alex".into() };
+                crate::watch::seed_scene(s, false, Some(crate::watch::make_status(true, &["leo", "Alex"], label, vec![], false, false)), false);
+                crate::watch::seed_toast(s, "Alex paused", false);
+            }),
+            ("toast-buffering", |s| {
+                watch_scene_player(s);
+                let label = crate::watch::UiLabel { kind: crate::watch::UiLabelKind::WatchingTogether, text: "Watching with Alex".into() };
+                crate::watch::seed_scene(s, false, Some(crate::watch::make_status(true, &["leo", "Alex"], label, vec![], false, false)), false);
+                crate::watch::seed_toast(s, "Alex is buffering…", true);
             }),
             ("watch-popover-empty", |s| {
                 watch_scene_player(s);
