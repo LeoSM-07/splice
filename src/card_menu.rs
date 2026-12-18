@@ -427,7 +427,7 @@ pub fn open_headless(s: &mut State, t: Target, place: Place) {
     if rows.is_empty() { return; }
     let menu = popover::Menu::new("Menu", 180.0, popover::Anchor::Point(Vec2::new(360.0, 240.0)), rows).instant();
     let action = if matches!(place, Place::Collection(_)) { crate::menu::Action::CardIn(t, place) } else { crate::menu::Action::Card(t) };
-    s.menu = Some(crate::menu::Open { menu, action });
+    s.menu = Some(crate::menu::Open { menu, action, target_card: None });
 }
 
 /// Headless scene helper: opens an item detail page's "…" menu against its button.
@@ -436,7 +436,7 @@ pub fn open_detail_menu_headless(s: &mut State, t: Target) {
     if rows.is_empty() { return; }
     let menu = popover::Menu::new("Actions", 256.0,
         popover::Anchor::Element { key: "detail/more".into(), side: Side::Bottom, align: Align::End }, rows);
-    s.menu = Some(crate::menu::Open { menu, action: crate::menu::Action::Card(t) });
+    s.menu = Some(crate::menu::Open { menu, action: crate::menu::Action::Card(t), target_card: None });
 }
 
 /// The user data the menu changes, on a card or an episode row.

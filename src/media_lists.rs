@@ -877,7 +877,7 @@ pub fn open_sort_menu(s: &mut State, kind: Kind, current: SortKey, tx: &mut Tx) 
 /// Headless helper: opens a card menu for a collection/playlist at a fixed point.
 pub fn open_card_menu_headless(s: &mut State, kind: Kind, id: &str, name: &str) {
     let menu = list_menu(name, popover::Anchor::Point(rune::Vec2::new(360.0, 220.0)), true, false);
-    s.menu = Some(crate::menu::Open { menu, action: crate::menu::Action::ListCard { kind, id: id.to_string(), name: name.to_string() } });
+    s.menu = Some(crate::menu::Open { menu, action: crate::menu::Action::ListCard { kind, id: id.to_string(), name: name.to_string() }, target_card: None });
 }
 // ── Cover mosaics, cards and list pages ────────────────────────────────────────────────
 
