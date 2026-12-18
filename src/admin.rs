@@ -179,6 +179,8 @@ pub struct Admin {
     pub errors: HashMap<String, String>,
     pub busy: HashSet<String>,
     inputs: HashMap<String, TextEdit>,
+    /// Inputs changed in a form and not yet saved or cancelled; a web update waits for these.
+    dirty: HashSet<String>,
     empty_input: TextEdit,
     /// Generic selected tab per page (`page.key()` -> index).
     pub tabs: HashMap<String, usize>,
@@ -220,7 +222,7 @@ impl Default for Admin {
         Admin {
             loaded: false, cache: CacheFile::default(), key: String::new(), is_admin: None, live_tv: None,
             identity_fresh: false, fresh: HashSet::new(), errors: HashMap::new(), busy: HashSet::new(),
-            inputs: HashMap::new(), empty_input: TextEdit::new(""), tabs: HashMap::new(),
+            inputs: HashMap::new(), dirty: HashSet::new(), empty_input: TextEdit::new(""), tabs: HashMap::new(),
             tab_dirs: HashMap::new(), users_detail: None, user_tab: 0, user_tab_dir: 1.0,
             user_prefs: false, library_detail: None, task_detail: None,
             log_open: None, log_page: 0, log_data: HashMap::new(), log_fresh: HashSet::new(),
@@ -238,19 +240,31 @@ impl Admin {
     }
 
     pub fn input_mut(&mut self, key: &str) -> &mut TextEdit {
+        self.dirty.insert(key.to_string());
         self.inputs.entry(key.to_string()).or_insert_with(|| TextEdit::new(""))
     }
 
     pub fn seed_input(&mut self, key: &str, value: &str) {
-        self.inputs.entry(key.to_string()).or_insert_with(|| TextEdit::new(value));
+        if !self.inputs.contains_key(key) {
+            self.inputs.insert(key.to_string(), TextEdit::new(value));
+            self.dirty.remove(key);
+        }
     }
 
     pub fn set_input(&mut self, key: &str, value: &str) {
         self.inputs.insert(key.to_string(), TextEdit::new(value));
+        self.dirty.remove(key);
     }
 
     pub fn clear_form(&mut self, key: &str) {
         self.inputs.insert(key.to_string(), TextEdit::new(""));
+        self.dirty.remove(key);
+    }
+
+    /// Whether any form field has input not yet saved or cancelled. The plugin search box filters
+    /// a list rather than holding form data, so it does not block an update.
+    pub fn has_dirty_input(&self) -> bool {
+        self.dirty.iter().any(|key| key != "plugin-search")
     }
 
     pub fn tab(&self, page: AdminPage) -> usize { *self.tabs.get(page.key()).unwrap_or(&0) }
@@ -2288,7 +2302,9 @@ pub fn begin_edit(s: &mut State, key: &str, value: &str, tx: &mut Tx) {
 }
 
 pub fn end_edit(s: &mut State) {
+    let key = s.admin.input("edit-target").text.clone();
     s.admin.inputs.remove("edit-target");
+    if !key.is_empty() { s.admin.dirty.remove(&format!("edit-{key}")); }
 }
 
 pub fn editing(s: &State, key: &str) -> bool {

@@ -112,8 +112,9 @@ impl Notices {
     }
 }
 
-/// A verified update is ready: show the persistent notice with its Restart button.
-#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+/// A verified update is ready: show the persistent notice with its Restart (desktop) or
+/// Refresh (web) button.
+#[cfg(not(target_os = "ios"))]
 pub fn update_ready(s: &mut State, version: String) {
     s.toast.show_update(version);
 }
@@ -190,6 +191,14 @@ fn update_toast(s: &State, t: &Toast, ui: &Ui) -> El {
     let theme = &ui.t;
     let version = t.version.as_deref().unwrap_or_default();
     let message = t.message();
+    let web = cfg!(target_arch = "wasm32");
+    let action_label = if web { "Refresh" } else { "Restart" };
+    let action_aria = if web {
+        format!("Refresh to update to Splice {version}")
+    } else {
+        format!("Restart to update to Splice {version}")
+    };
+    let action_help = if web { "Refresh to update" } else { "Restart to update" };
     let mut copy = col().key("toast/update-ready/copy").role("status").label(message.clone())
         .gap(2.0).grow(1.0).shrink().min_w(0.0)
         .child(text(message).key("toast/update-ready/label").font(TextStyle::new(14.0, 400.0)).color(theme.text));
@@ -198,12 +207,12 @@ fn update_toast(s: &State, t: &Toast, ui: &Ui) -> El {
             .font(TextStyle::new(12.5, 400.0)).color(theme.text_secondary).wrap());
     }
     let restart = row().key("toast/update-ready/restart").role("button")
-        .label(format!("Restart to update to Splice {version}")).help("Restart to update")
+        .label(action_aria).help(action_help)
         .focusable(true).h(28.0).px(12.0).center().radius(7.0)
         .fill(theme.text).hover_fill(theme.text.alpha(0.85))
         .cursor(rune::Cursor::Pointer).press_brightness(1.08)
         .on_press(|s: &mut State, tx: &mut Tx| crate::update::install(s, tx))
-        .child(text("Restart").font(TextStyle::new(13.0, 500.0)).color(theme.bg));
+        .child(text(action_label).font(TextStyle::new(13.0, 500.0)).color(theme.bg));
     let dismiss = el().key("toast/update-ready/dismiss").role("button").label("Dismiss update notice")
         .help("Dismiss").focusable(true).size(28.0, 28.0).center().radius(7.0)
         .fill(Color::TRANSPARENT).hover_fill(theme.control_off).cursor(rune::Cursor::Pointer)
@@ -211,6 +220,8 @@ fn update_toast(s: &State, t: &Toast, ui: &Ui) -> El {
             s.updates.dismissed = true;
             s.updates.restart_note = None;
             s.toast.current = None;
+            #[cfg(target_arch = "wasm32")]
+            crate::update::dismiss_web(s);
             tx.animated();
         })
         .child(icon(&rune_kit_core::glyphs::CLOSE, 14.0).color(theme.text_secondary).a11y_hidden());
