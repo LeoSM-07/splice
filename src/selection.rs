@@ -22,6 +22,22 @@ use rune_kit_core::glyphs::{CIRCLE_CHECK, CLOCK, EYE_OFF, INFO, MINUS};
 use rune_kit_core::{Button, ButtonVariant};
 use serde_json::{Value, json};
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Set from the view each frame so selection colour crossfades respect Reduce Motion.
+static REDUCED_MOTION: AtomicBool = AtomicBool::new(false);
+
+pub fn note_reduced_motion(reduced: bool) { REDUCED_MOTION.store(reduced, Ordering::Relaxed); }
+
+fn color_spring() -> Spring {
+    if REDUCED_MOTION.load(Ordering::Relaxed) { Spring::NONE } else { Spring::new(0.16, 0.0) }
+}
+
+/// An animated selection commit: a short, no-bounce colour crossfade (instant with Reduce Motion).
+pub fn animate_selection(tx: &mut Tx) {
+    tx.animated();
+    tx.color_motion(color_spring());
+}
 
 pub const HOME_SCOPE: &str = "home";
 pub const SEARCH_SCOPE: &str = "search";
@@ -289,7 +305,7 @@ fn range_select(s: &mut State, scope: &str, id: &str) {
 pub fn click_plain(s: &mut State, _scope: &str, _id: &str, tx: &mut Tx) -> bool {
     if s.selection.active() {
         reset_selection(s);
-        tx.animated();
+        animate_selection(tx);
     }
     false
 }
@@ -301,7 +317,7 @@ pub fn click_modified(s: &mut State, scope: &str, id: &str, modifier: Modifier, 
         Modifier::Toggle => toggle_id(s, id),
         Modifier::Range => range_select(s, scope, id),
     }
-    tx.animated();
+    animate_selection(tx);
 }
 
 /// A touch long-press: begins Select mode with this item selected (iOS shell).
@@ -311,7 +327,7 @@ pub fn long_press(s: &mut State, scope: &str, id: &str, tx: &mut Tx) {
     s.selection.mode = true;
     if !s.selection.has(id) { s.selection.ids.push(id.to_string()); }
     s.selection.anchor = Some(id.to_string());
-    tx.animated();
+    animate_selection(tx);
 }
 
 /// Toggles selection mode for the iOS Select/Done button.
@@ -324,7 +340,7 @@ pub fn toggle_select_mode(s: &mut State, scope: &str, tx: &mut Tx) {
         s.selection.scope = scope.to_string();
         s.selection.mode = true;
     }
-    tx.animated();
+    animate_selection(tx);
 }
 
 fn default_scope(s: &State) -> Option<String> {
@@ -354,7 +370,7 @@ pub fn select_all_current(s: &mut State, tx: &mut Tx) -> bool {
     if s.selection.scope != scope { reset_selection(s); s.selection.scope = scope.clone(); }
     s.selection.ids = ord.clone();
     s.selection.anchor = ord.first().cloned();
-    tx.animated();
+    animate_selection(tx);
     true
 }
 
@@ -1234,14 +1250,15 @@ pub fn fade(ui: &Ui) -> Transition {
 }
 
 /// The accent ring drawn outside a poster with a small transparent gap, following the poster's
-/// corner radius. It is absolutely positioned so it never changes the card's layout or size.
-pub fn outset_ring(ui: &Ui, w: f32, h: f32, radius: f32) -> El {
+/// corner radius. It is always mounted and absolutely positioned: selection only changes its
+/// border colour, so it never inserts a node or changes the card's layout/size.
+pub fn outset_ring(ui: &Ui, w: f32, h: f32, radius: f32, selected: bool) -> El {
     const GAP: f32 = 2.0;
     const THICK: f32 = 3.0;
     let outset = GAP + THICK;
+    let ink = if selected { ui.accent() } else { ui.accent().alpha(0.0) };
     el().key("selection-ring").absolute(-outset, -outset).w(w + 2.0 * outset).h(h + 2.0 * outset)
-        .radius(radius + outset).border(THICK, ui.accent())
-        .transition(fade(ui)).inert().a11y_hidden()
+        .radius(radius + outset).border(THICK, ink).inert().a11y_hidden()
 }
 
 /// The accent-tinted background used for selected list rows (episode rows, search results).

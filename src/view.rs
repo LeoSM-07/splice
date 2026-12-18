@@ -275,8 +275,10 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let (w, h) = cx.window_size();
     crate::images::set_viewport(w, h);
     if crate::set_scale(cx.env().scale) { s.scale_changed(); }
+    let reduced = cx.is_reduced_motion();
+    crate::selection::note_reduced_motion(reduced);
     let t = theme(dark);
-    let ui = Ui { k: kit(dark, &t), t, dark, w, h, reduced: cx.is_reduced_motion(), focus: cx.focus_color() };
+    let ui = Ui { k: kit(dark, &t), t, dark, w, h, reduced, focus: cx.focus_color() };
     let lead = cx.chrome_insets().leading;
     // How much room the titlebar's title has before the centred pages control. Measured from
     // last frame's layout (the control and the title both exist then), so it follows the window
@@ -684,7 +686,7 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
     let mut panel = ui.panel_rim(el().key("panel").grow(1.0).min_h(0.0).mx(INSET).mb(INSET).radius(PANEL_R).clip_rounded(PANEL_R)
         .fill(t.card)
         .on_background_press(|s: &mut State, tx: &mut Tx| {
-            if s.selection.active() { crate::selection::clear_selection(s); tx.animated(); }
+            if s.selection.active() { crate::selection::clear_selection(s); crate::selection::animate_selection(tx); }
         }))
         .child(page);
     if let Some(d) = &s.detail {
@@ -894,7 +896,6 @@ fn result_rows(
         let mut row_el = row().role("option").label(r.label.as_str()).checked(i == sel)
             .w_full().h(PALETTE_ROW_H).px(10.0).gap(11.0).items_center().radius(8.0)
             .fill(if sel_item { crate::selection::row_tint(ui) } else { Color::TRANSPARENT })
-            .transition(crate::selection::fade(ui))
             .child(thumb)
             .child(col().gap(2.0).grow(1.0).shrink().min_w(0.0)
                 .child(text(r.label.as_str()).font(BODY).color(t.text).truncate())
@@ -1296,12 +1297,11 @@ fn poster(s: &State, ui: &Ui, scope: &str, it: &Item, w: f32, page: Option<&str>
     };
     let source = page.map(|page| crate::CardSource { page: page.to_string(), card: it.id.clone() });
     let art = marks(ui, art, w, it.played, it.progress);
-    let ring = selected.then(|| crate::selection::outset_ring(ui, w, w * 1.5, 8.0));
+    let ring = crate::selection::outset_ring(ui, w, w * 1.5, 8.0, selected);
     let title_w = (rune::text::measure(&it.title, &[], BODY, None).0 + 12.0).min(w + 12.0);
     let title_el = row().key("poster/title").w_full().items_center()
-        .child(el().key(format!("poster-title/{selected}")).ml(-6.0).w(title_w).px(6.0).py(1.0).radius(5.0)
+        .child(el().key("poster-title").ml(-6.0).w(title_w).px(6.0).py(1.0).radius(5.0)
             .fill(if selected { ui.accent() } else { Color::TRANSPARENT })
-            .transition(crate::selection::fade(ui))
             .child(text(it.title.as_str()).font(BODY).color(ui.t.text).truncate()));
     let (scope_plain, id_plain) = (sel_scope.to_string(), it.id.clone());
     let (scope_toggle, id_toggle) = (sel_scope.to_string(), it.id.clone());
@@ -1314,9 +1314,9 @@ fn poster(s: &State, ui: &Ui, scope: &str, it: &Item, w: f32, page: Option<&str>
         .role("button").label(it.title.trim()).focusable(true)
         .w(w).gap(6.0)
         .child(art)
-        .children(ring)
+        .child(ring)
         .child(title_el)
-        .child(text(it.sub.as_str()).font(SMALL).color(ui.t.text_secondary).truncate())
+        .child(text(it.sub.as_str()).key("poster/sub").font(SMALL).color(ui.t.text_secondary).truncate())
         .cursor(rune::Cursor::Pointer)
         // The detail page's backdrop starts loading while the pointer rests on the card.
         .on_hover(move |s: &mut State| crate::prefetch(s, &hover))
@@ -1924,7 +1924,6 @@ fn episode(s: &State, ui: &Ui, e: &Episode, info: &Info, season_id: Option<Strin
     row().key(format!("episode/{}", e.id)).role("button").label(title.as_str()).focusable(true).w_full().h(EP_ROW_H).gap(16.0)
         .padding(6.0).radius(10.0)
         .fill(if selected { crate::selection::row_tint(ui) } else { Color::TRANSPARENT })
-        .transition(crate::selection::fade(ui))
         .hover_fill(t.hover).focus_inset(ui)
         .cursor(rune::Cursor::Pointer)
         .on_press(move |s: &mut State, tx: &mut Tx| {
