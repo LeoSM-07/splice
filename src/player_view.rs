@@ -130,7 +130,7 @@ pub fn player(s: &State, p: &Playing, lead: f32, ui: &Ui) -> El {
     } else if p.player.is_none() || !p.snap.loaded || p.snap.buffering {
         stage = stage.child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().child(spinner()));
     }
-    if visible { stage = stage.child(top_bar(p, lead)).child(bottom_bar(s, p)); }
+    if visible { stage = stage.child(top_bar(s, p, lead, ui)).child(bottom_bar(s, p)); }
     // Labs: the Skip Intro / Recap / Credits button and the Next Episode countdown card. With the
     // Up Next lab on, the credits card replaces the old Next Episode card (the old behaviour
     // stays exactly as it was when the lab is off).
@@ -194,6 +194,7 @@ pub fn player(s: &State, p: &Playing, lead: f32, ui: &Ui) -> El {
         .focus_return(player_return_key(s, p));
     if !p.queue.is_empty() { root = root.child(queue_panel(p, ui)); }
     if crate::trickplay::has_chapters(s) { root = root.child(crate::trickplay::chapters_panel(s, p, ui)); }
+    if let Some(watch) = crate::watch::modal(s, ui) { root = root.child(watch); }
     root
 }
 
@@ -220,7 +221,7 @@ fn player_return_key(s: &State, p: &Playing) -> String {
     }
 }
 
-fn top_bar(p: &Playing, lead: f32) -> El {
+fn top_bar(s: &State, p: &Playing, lead: f32, ui: &Ui) -> El {
     row().key("player/top").pin(Some(0.0), Some(0.0), Some(0.0), None).h(72.0)
         .pl(16.0f32.max(lead + 8.0)).pr(16.0).gap(14.0).items_center().window_drag()
         .linear_gradient(std::f32::consts::PI, [(0.0, black(0.7)), (1.0, black(0.0))])
@@ -229,6 +230,8 @@ fn top_bar(p: &Playing, lead: f32) -> El {
         .child(col().gap(2.0).shrink().min_w(0.0)
             .child(text(p.title.as_str()).font(TITLE).color(white(1.0)).truncate())
             .child(text(p.subtitle.as_str()).font(SMALL).color(white(0.7)).truncate()))
+        .child(el().grow(1.0))
+        .child(crate::watch::top_bar_button(s, ui))
 }
 
 /// A minimal translucent pill in the video's top-left corner (the speed and subtitles keys'

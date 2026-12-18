@@ -143,7 +143,6 @@ pub struct Lists {
     pub create: Option<CreateDialog>,
     pub rename: Option<RenameDialog>,
     pub delete: Option<DeleteDialog>,
-    shuffle_seq: u64,
 }
 
 impl Default for Lists {
@@ -158,7 +157,6 @@ impl Default for Lists {
             create: None,
             rename: None,
             delete: None,
-            shuffle_seq: 0,
         }
     }
 }
@@ -448,14 +446,14 @@ fn remove_items_from_collection(s: &mut State, collection_id: &str, ids: &[Strin
     let (cid, work_ids) = (cid_owned.clone(), ids.to_vec());
     s.run(move || api::remove_from_collection(&session, &cid, &work_ids), move |s, r| match r {
         Ok(()) => {
-            crate::toast::notice(s, "Removed from collection");
+            crate::toast::action(s, "Removed from collection");
             reload_open_page(s, Kind::Collection, &cid_owned, true);
             reload_kind(s, Kind::Collection, true);
         }
         Err(e) => {
             if let Some(p) = &s.lists.page && p.kind == Kind::Collection && p.id == cid_owned { s.lists.page = prev_page; }
             if prev_list.is_some() { s.lists.collections = prev_list; }
-            crate::toast::error(s, format!("Couldn't remove from collection: {e}"));
+            crate::toast::action_failed(s, format!("Couldn't remove from collection: {e}"));
         }
     });
 }
@@ -496,14 +494,14 @@ fn add_items_to(s: &mut State, kind: Kind, target_id: &str, target_name: &str, i
         Kind::Playlist => api::add_to_playlist(&session, &work_tid, &work_ids),
     }, move |s, r| match r {
         Ok(()) => {
-            crate::toast::notice(s, format!("Added {label} to “{tname}”"));
+            crate::toast::action(s, format!("Added {label} to “{tname}”"));
             reload_open_page(s, kind, &tid, true);
             reload_kind(s, kind, true);
         }
         Err(e) => {
             if let Some(p) = &s.lists.page && p.kind == kind && p.id == tid { s.lists.page = prev_page; }
             if prev_list.is_some() { *summary_list(s, kind) = prev_list; }
-            crate::toast::error(s, format!("Couldn't add to {}: {e}", kind.lower()));
+            crate::toast::action_failed(s, format!("Couldn't add to {}: {e}", kind.lower()));
         }
     });
 }
@@ -528,14 +526,14 @@ fn remove_playlist_entry(s: &mut State, playlist_id: &str, entry_id: &str) {
     s.run(move || api::remove_from_playlist(&session, &pid, &[eid]), move |s, r| match r {
         Ok(()) => {
             let msg = if removed_name.is_empty() { "Removed from playlist".to_string() } else { format!("Removed “{removed_name}” from playlist") };
-            crate::toast::notice(s, msg);
+            crate::toast::action(s, msg);
             reload_open_page(s, Kind::Playlist, &pid_owned, true);
             reload_kind(s, Kind::Playlist, true);
         }
         Err(e) => {
             if let Some(p) = &s.lists.page && p.kind == Kind::Playlist && p.id == pid_owned { s.lists.page = prev_page; }
             if prev_list.is_some() { s.lists.playlists = prev_list; }
-            crate::toast::error(s, format!("Couldn't remove from playlist: {e}"));
+            crate::toast::action_failed(s, format!("Couldn't remove from playlist: {e}"));
         }
     });
 }
@@ -566,7 +564,7 @@ fn move_playlist_entry(s: &mut State, playlist_id: &str, from: usize, to: usize)
         }
         Err(e) => {
             if let Some(p) = &s.lists.page && p.kind == Kind::Playlist && p.id == pid_owned { s.lists.page = prev_page; }
-            crate::toast::error(s, format!("Couldn't reorder playlist: {e}"));
+            crate::toast::action_failed(s, format!("Couldn't reorder playlist: {e}"));
         }
     });
 }
@@ -635,7 +633,7 @@ fn submit_create(s: &mut State, tx: &mut Tx) {
             let added = if ids.is_empty() { String::new() } else {
                 format!(" and added {} {}", ids.len(), if ids.len() == 1 { "item" } else { "items" })
             };
-            crate::toast::notice(s, format!("Created {} “{name}”{added}", kind.lower()));
+            crate::toast::action(s, format!("Created {} “{name}”{added}", kind.lower()));
             reload_kind(s, kind, true);
             if open_after {
                 match kind {
@@ -651,7 +649,7 @@ fn submit_create(s: &mut State, tx: &mut Tx) {
                 d.busy = false;
                 d.error = Some(e);
             } else {
-                crate::toast::error(s, format!("Couldn't create {}: {e}", kind.lower()));
+                crate::toast::action_failed(s, format!("Couldn't create {}: {e}", kind.lower()));
             }
         }
     });
@@ -696,7 +694,7 @@ fn submit_rename(s: &mut State, tx: &mut Tx) {
         Kind::Playlist => api::rename_playlist(&session, &work_id, &work_name),
     }, move |s, r| match r {
         Ok(()) => {
-            crate::toast::notice(s, format!("Renamed to “{name}”"));
+            crate::toast::action(s, format!("Renamed to “{name}”"));
             reload_kind(s, kind, true);
             reload_open_page(s, kind, &id, true);
         }
@@ -706,7 +704,7 @@ fn submit_rename(s: &mut State, tx: &mut Tx) {
                 p.name = old.clone();
                 if let Load::Ready(i) = &mut p.info { i.title = old.clone(); }
             }
-            crate::toast::error(s, format!("Couldn't rename {}: {e}", kind.lower()));
+            crate::toast::action_failed(s, format!("Couldn't rename {}: {e}", kind.lower()));
         }
     });
 }
@@ -730,14 +728,14 @@ fn confirm_delete(s: &mut State) {
         Kind::Playlist => api::delete_playlist(&session, &id),
     }, move |s, r| match r {
         Ok(()) => {
-            crate::toast::notice(s, format!("Deleted {} “{name}”", kind.lower()));
+            crate::toast::action(s, format!("Deleted {} “{name}”", kind.lower()));
             reload_kind(s, kind, true);
         }
         Err(e) => {
             if prev_list.is_some() { *summary_list(s, kind) = prev_list; }
             if had_page && s.lists.page.is_none() { s.lists.page = prev_page; }
             reload_kind(s, kind, true);
-            crate::toast::error(s, format!("Couldn't delete {}: {e}", kind.lower()));
+            crate::toast::action_failed(s, format!("Couldn't delete {}: {e}", kind.lower()));
         }
     });
 }
@@ -1006,17 +1004,11 @@ pub fn home_row_head(ui: &Ui, title: &str, kind: Kind) -> El {
     let link = row().key(format!("home/see-all/{}", kind.lower())).role("link").label(format!("See all {}", plural_lower(kind)))
         .focusable(true).gap(3.0).items_center().cursor(rune::Cursor::Pointer)
         .on_press(move |s: &mut State, tx: &mut Tx| open_browse(s, kind, Some(tx)))
-        .child(text("See all").font(TextStyle::new(12.5, 500.0)).color(t.text_secondary))
+        .child(text("See all").font(view::SMALL).color(t.text_secondary))
         .child(icon(&rune_kit_core::glyphs::CHEVRON_RIGHT, 12.0).color(t.text_secondary));
     row().key(format!("rowhead/{title}")).w_full().px(PAD).gap(8.0).items_center()
         .child(text(title).font(view::H2).color(t.text).grow(1.0))
         .child(link)
-}
-
-/// A compact mosaic thumbnail for the ⌘K palette rows.
-pub fn palette_thumb(s: &State, ui: &Ui, kind: Kind, m: &MediaSummary) -> El {
-    let (w, h) = match kind { Kind::Collection => (26.0, 39.0), Kind::Playlist => (26.0, 26.0) };
-    mosaic(s, ui, format!("palette/mosaic/{}", m.id), &m.covers, w, h, 4.0, kind == Kind::Playlist, &m.name)
 }
 
 // ── "See all" grid pages ───────────────────────────────────────────────────────────────
@@ -1140,7 +1132,7 @@ fn browse_grid(s: &State, ui: &Ui, kind: Kind, list: &[MediaSummary]) -> El {
     grid
 }
 
-pub fn retry_inline_browse(s: &mut State) { retry_browse(s); }
+
 // ── Collection and Playlist detail pages ──────────────────────────────────────────────
 
 pub fn toggle_overview(s: &mut State) {
@@ -1177,11 +1169,10 @@ fn page_playable(s: &State) -> Vec<Item> {
     }
 }
 
-/// Turns a movie/episode playlist entry into a player queue entry (series entries are resolved
-/// separately through series_episodes).
-fn queue_entry_from_item(it: &Item) -> Option<crate::player_api::QueueEp> {
+/// Turns a movie/episode playlist entry into a play entry for the shared player queue.
+fn play_entry_from_item(it: &Item) -> Option<crate::playback::PlayEntry> {
     if !is_playable_kind(&it.kind) { return None; }
-    let (series, season, number, title) = if it.kind == "Episode" {
+    let (season, number, title, parent, subtitle) = if it.kind == "Episode" {
         let (se, t) = it.sub.split_once(" · ").map(|(a, b)| (a, b.to_string())).unwrap_or(("", it.sub.clone()));
         let mut season = None;
         let mut number = None;
@@ -1190,21 +1181,23 @@ fn queue_entry_from_item(it: &Item) -> Option<crate::player_api::QueueEp> {
             number = b.parse().ok();
         }
         let title = if t.is_empty() { it.title.clone() } else { t };
-        (if it.title.is_empty() { None } else { Some(it.title.clone()) }, season, number, title)
+        let sub = if se.is_empty() { title.clone() } else { format!("{se} · {title}") };
+        (season, number, title, if it.title.is_empty() { None } else { Some(it.title.clone()) }, Some(sub))
     } else {
-        (None, None, None, it.title.clone())
+        (None, None, it.title.clone(), Some(it.title.clone()), Some(it.sub.clone()))
     };
-    Some(crate::player_api::QueueEp {
+    let resume = if it.played { 0.0 } else { it.position };
+    Some(crate::playback::PlayEntry {
         id: it.id.clone(),
-        series,
-        season,
-        number,
-        title,
-        still: it.image.clone(),
-        played: it.played,
-        progress: it.progress,
-        resume: if it.played { 0.0 } else { it.position },
-        runtime: it.runtime_secs,
+        title: it.title.clone(),
+        subtitle: it.sub.clone(),
+        resume,
+        queue: crate::player_api::QueueEp {
+            id: it.id.clone(), season, number, title,
+            still: it.image.clone(), played: it.played, progress: it.progress,
+            resume, runtime: it.runtime_secs,
+            parent, subtitle,
+        },
     })
 }
 
@@ -1215,53 +1208,73 @@ fn pick_next_episode(eps: &[crate::player_api::QueueEp]) -> Option<crate::player
         .cloned()
 }
 
-fn shuffled<T>(items: &mut [T], mut seed: u64) {
-    let mut state = seed | 1;
-    for i in (1..items.len()).rev() {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        let j = (state as usize) % (i + 1);
-        items.swap(i, j);
-    }
-    let _ = &mut seed;
-}
-
 fn play_page(s: &mut State, shuffle: bool) {
     let items = page_playable(s);
     if items.is_empty() { return; }
     let Some(session) = s.session.clone() else { return };
-    if shuffle {
-        s.lists.shuffle_seq = s.lists.shuffle_seq.wrapping_mul(6364136223846793005).wrapping_add(1);
-    }
-    let seed = s.lists.shuffle_seq;
     s.run(move || {
-        let mut items = items;
-        if shuffle { shuffled(&mut items, seed); }
-        let mut queue: Vec<crate::player_api::QueueEp> = Vec::new();
+        let mut entries: Vec<crate::playback::PlayEntry> = Vec::new();
         for it in &items {
             if it.kind == "Series" {
                 if let Ok(eps) = crate::player_api::series_episodes(&session, &it.id) {
                     if let Some(mut ep) = pick_next_episode(&eps) {
-                        ep.series = Some(it.title.clone());
-                        queue.push(ep);
+                        let se = match (ep.season, ep.number) {
+                            (Some(a), Some(b)) => format!("S{a}:E{b} · "),
+                            (None, Some(b)) => format!("E{b} · "),
+                            _ => String::new(),
+                        };
+                        let subtitle = format!("{se}{}", ep.title);
+                        ep.parent = Some(it.title.clone());
+                        ep.subtitle = Some(subtitle.clone());
+                        entries.push(crate::playback::PlayEntry {
+                            id: ep.id.clone(),
+                            title: it.title.clone(),
+                            subtitle,
+                            resume: if ep.played { 0.0 } else { ep.resume },
+                            queue: ep,
+                        });
                     }
                 }
-            } else if let Some(ep) = queue_entry_from_item(it) {
-                queue.push(ep);
+            } else if let Some(entry) = play_entry_from_item(it) {
+                entries.push(entry);
             }
         }
-        Ok(queue)
+        Ok(entries)
     }, move |s, r| match r {
-        Ok(queue) if !queue.is_empty() => crate::playback::play_queue(s, queue),
-        Ok(_) => crate::toast::notice(s, "Nothing to play here yet."),
-        Err(e) => crate::toast::error(s, format!("Couldn't start playback: {e}")),
+        Ok(entries) if !entries.is_empty() => crate::playback::play_many(s, entries, shuffle),
+        Ok(_) => crate::toast::action(s, "Nothing to play here yet."),
+        Err(e) => crate::toast::action_failed(s, format!("Couldn't start playback: {e}")),
     });
+}
+
+/// The Collections/Playlists item actions offered in card, detail and multi-selection menus.
+pub fn provider_rows(_s: &State, targets: &[Target]) -> Vec<popover::Item> {
+    let any = targets.iter().any(|t| !t.picker_items().is_empty());
+    if !any { return Vec::new(); }
+    vec![
+        popover::Item::new("add-collection", "Add to collection…").glyph(&icons::COLLECTION).group(0),
+        popover::Item::new("add-playlist", "Add to playlist…").glyph(&icons::LIST).group(0),
+    ]
+}
+
+pub fn provider_pick(s: &mut State, targets: &[Target], id: &str, tx: &mut Tx) -> bool {
+    let kind = match id { "add-collection" => Kind::Collection, "add-playlist" => Kind::Playlist, _ => return false };
+    let mut items = Vec::new();
+    let mut seen = HashSet::new();
+    for t in targets {
+        for it in t.picker_items() {
+            if seen.insert(it.id.clone()) { items.push(it); }
+        }
+    }
+    if items.is_empty() { return false; }
+    tx.animated();
+    open_add_picker(s, kind, items);
+    true
 }
 
 fn play_entry(s: &mut State, item: &Item) {
     if item.kind == "Audio" {
-        crate::toast::notice(s, "Audio playback isn't available in Splice yet.");
+        crate::toast::action(s, "Audio playback isn't available in Splice yet.");
         return;
     }
     if is_playable_kind(&item.kind) {
@@ -1382,10 +1395,10 @@ pub fn detail_collections(s: &State, ui: &Ui, info: &Info) -> El {
             .on_secondary_press(move |s: &mut State, press: rune::PointerPress, tx: &mut Tx| open_card_menu(s, Kind::Collection, &id_sec, &name_sec, press, tx))
             .child(row().gap(6.0).child(mini))
             .child(col().gap(3.0).grow(1.0).shrink().min_w(0.0)
-                .child(text(m.name.as_str()).font(TextStyle::new(15.0, 600.0)).color(t.text).truncate())
+                .child(text(m.name.as_str()).font(view::STRONG).color(t.text).truncate())
                 .child(text(sub).font(view::SMALL).color(t.text_secondary).truncate()))
             .child(row().h(32.0).px(12.0).gap(5.0).items_center().radius(8.0).fill(t.card)
-                .child(text("View Collection").font(TextStyle::new(12.5, 500.0)).color(t.text))
+                .child(text("View Collection").font(view::BUTTON).color(t.text))
                 .child(icon(&rune_kit_core::glyphs::CHEVRON_RIGHT, 12.0).color(t.text_secondary).a11y_hidden()));
         cards = cards.child(card);
     }
@@ -1435,7 +1448,7 @@ fn detail_header(s: &State, ui: &Ui, p: &ListPage, info: &Info) -> El {
     let scrim = el().key("list/hero/scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .transition(Transition::none())
         .linear_gradient(std::f32::consts::PI, [(0.0, t.card.alpha(0.0)), (0.55, t.card.alpha(0.55)), (1.0, t.card)]);
-    let title = view::swap(format!("list/title/{}", info.title), text(info.title.as_str()).font(TextStyle::new(38.0, 700.0)).color(t.text).wrap().max_lines(2).max_w(720.0));
+    let title = view::swap(format!("list/title/{}", info.title), text(info.title.as_str()).font(view::HERO).color(t.text).wrap().max_lines(2).max_w(720.0));
     let title_box = col().key("list/title-box").w_full().h(TITLE_BOX_H).justify_end().child(title);
     let mut meta_parts: Vec<String> = Vec::new();
     let mut total = 0.0;
@@ -1483,7 +1496,7 @@ fn detail_header(s: &State, ui: &Ui, p: &ListPage, info: &Info) -> El {
 fn action_button(ui: &Ui, key: &str, glyph: &'static rune::Icon, label: &str, primary: bool, enabled: bool, help: Option<&str>) -> El {
     let t = &ui.t;
     let ink = if !enabled {
-        if primary { t.bg.alpha(0.75) } else { t.text_secondary.alpha(0.6) }
+        if primary { t.bg.alpha(0.75) } else { t.text_secondary }
     } else if primary { t.bg } else { t.text };
     let words = row().gap(7.0).items_center()
         .child(icon(glyph, 14.0).color(ink).a11y_hidden())
@@ -1601,9 +1614,10 @@ fn collection_body(s: &State, ui: &Ui, p: &ListPage, info: &Info) -> El {
         let cols = ((avail + GAP) / (POSTER_W + GAP)).floor().max(2.0);
         let card_w = ((avail - (cols - 1.0) * GAP) / cols).floor();
         let page_scope = format!("collection/{}", p.id);
+        let sel_scope = format!("grid/list-{}", p.id);
         let mut cards = row().key("collection/items-grid").w_full().gap(GAP).flex_wrap();
         for it in items {
-            cards = cards.child(view::poster(s, ui, &page_scope, it, card_w, Some(&page_scope)));
+            cards = cards.child(view::poster(s, ui, &page_scope, it, card_w, Some(&page_scope), &sel_scope));
         }
         col().key("collection/items").w_full().gap(14.0)
             .child(row().gap(10.0).items_center()

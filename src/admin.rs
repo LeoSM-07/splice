@@ -555,7 +555,9 @@ fn fallback_if_hidden(s: &mut State) {
 pub fn refresh_identity(s: &mut State) {
     ensure_loaded(s);
     sync_current(s);
-    if !lab_on(s) || s.session.is_none() || s.admin.identity_fresh { return; }
+    // Admin metadata actions don't require the Server administration lab, so the identity
+    // check runs whenever a profile is active; the lab only decides whether admin pages show.
+    if s.session.is_none() || s.admin.identity_fresh { return; }
     s.admin.identity_fresh = true;
     let key = s.admin.key.clone();
     let live_tv_lab = lab_on(s);

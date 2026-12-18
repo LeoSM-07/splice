@@ -15,7 +15,7 @@ use crate::card_menu::Target;
 use crate::popover::{self, Anchor, Item, Menu};
 use crate::view::Ui;
 use crate::State;
-use rune::{Align, El, Key, KeyEvent, Side, Spring, Transition, Tx, Vec2, col};
+use rune::{Align, El, Key, KeyEvent, Side, Spring, Transition, Tx, Vec2, col, row};
 
 const ROOT: &str = "menu/0";
 const SCRIM: &str = "menu/scrim";
@@ -29,6 +29,8 @@ pub enum Action {
     Card(Target),
     /// A card on a collection page, which also offers "Remove from collection".
     CardIn(Target, crate::card_menu::Place),
+    /// A context menu for the current multi-selection.
+    Selection(Vec<Target>),
     /// The player's subtitle track picker.
     Subs,
     /// The player's settings (speed, audio, skips, subtitle size and position).
@@ -203,6 +205,7 @@ fn choose(s: &mut State, id: &str, tx: &mut Tx) {
     match open.action {
         Action::Card(t) => crate::card_menu::pick(s, &t, id, tx),
         Action::CardIn(t, place) => crate::card_menu::pick_in(s, &t, id, tx, Some(&place)),
+        Action::Selection(targets) => { let _ = crate::selection::pick(s, &targets, id, tx); }
         Action::ListCard { kind, id: list_id, name } => crate::media_lists::menu_pick(s, kind, &list_id, &name, id, tx),
         Action::ListSort { kind } => crate::media_lists::sort_pick(s, kind, id),
         Action::Subs => {
@@ -250,7 +253,7 @@ pub fn render(s: &State, ui: &Ui, layer: &mut Vec<El>) {
     let root_w = popover::fit_width(panels[0], menu.width);
     let point = match &menu.anchor {
         Anchor::Point(at) => {
-            let h = height(panels[0]);
+            let h = height(panels[0]) + if menu.header.is_some() { popover::HEADER_H } else { 0.0 };
             Some(Vec2::new(at.x.clamp(8.0, (ui.w - root_w - 8.0).max(8.0)), at.y.clamp(8.0, (ui.h - h - 8.0).max(8.0))))
         }
         Anchor::Element { .. } => None,
@@ -265,6 +268,11 @@ pub fn render(s: &State, ui: &Ui, layer: &mut Vec<El>) {
         // paint-only hover track, so the pointer crossing it never commits.
         let folds = p < depth;
         let mut body = col().w_full();
+        if p == 0 && let Some(header) = &menu.header {
+            body = body.child(row().key("menu/header").w_full().h(popover::HEADER_H)
+                .pl(popover::INSET + popover::ROW_PX).pr(popover::INSET + popover::ROW_PR).items_center()
+                .child(rune::text(header.clone()).font(popover::HEADER).color(t.text_secondary).truncate()));
+        }
         for (i, item) in rows.iter().enumerate() {
             if i > 0 && rows[i - 1].group != item.group { body = body.child(popover::divider(t)); }
             let ink = if item.danger { ui.danger() } else { popover::menu_text(t) };

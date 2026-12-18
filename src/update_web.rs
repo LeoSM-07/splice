@@ -103,6 +103,7 @@ fn busy(s: &State) -> bool {
     if !s.admin.busy.is_empty() { return true; }
     if s.settings.confirm_forget_all || s.admin.confirm.is_some()
         || s.servers.confirm_remove.is_some() || s.confirm_delete.is_some()
+        || s.selection.dialogs_open()
     {
         return true;
     }

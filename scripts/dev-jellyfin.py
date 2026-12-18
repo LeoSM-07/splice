@@ -1902,6 +1902,13 @@ class Handler(BaseHTTPRequestHandler):
                                        "User": {"Id": "u2", "Name": "sam", "PrimaryImageTag": None}})
             return self.send_json({"AccessToken": "dev-token", "ServerId": "dev-server",
                                    "User": {"Id": "u1", "Name": "leo", "PrimaryImageTag": None}})
+        m = re.match(r"^/Items/([^/]+)$", path)
+        if m:
+            c = collection_by_id(m.group(1))
+            if c is not None and isinstance(body, dict):
+                if body.get("Name"): c["item"]["Name"] = str(body["Name"])
+                if body.get("Overview") is not None: c["item"]["Overview"] = str(body["Overview"])
+            return self.send_empty()
         if path.startswith("/Collections") or path.startswith("/Playlists"):
             query = parse_qs(urlparse(self.path).query)
             ids_q = split_comma((query.get("ids") or [""])[0])

@@ -1727,6 +1727,16 @@ pub fn report(s: &Session, path: &str, body: Value) -> Result<(), String> {
     Ok(())
 }
 
+/// A `POST` with a JSON body whose JSON answer is needed (remote-search lookups, creates).
+pub fn post(s: &Session, path: &str, body: Value) -> Result<Value, String> {
+    let resp = crate::http::post(&format!("{}{path}", s.server))
+        .set("Authorization", &auth(&s.device_id, s.token.as_deref()))
+        .send_json(body).map_err(describe)?;
+    let bytes = resp.into_bytes()?;
+    if bytes.is_empty() { return Ok(Value::Null); }
+    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+}
+
 /// A write (`POST` or `DELETE`, with an optional JSON body) whose answer isn't needed.
 pub fn send(s: &Session, method: &str, path: &str, body: Option<Value>) -> Result<(), String> {
     let req = crate::http::request(method, &format!("{}{path}", s.server))

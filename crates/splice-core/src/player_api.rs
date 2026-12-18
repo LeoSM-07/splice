@@ -30,9 +30,6 @@ pub struct Meta {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct QueueEp {
     pub id: String,
-    /// Series title when the queue came from a collection/playlist with a series inside it.
-    #[serde(default)]
-    pub series: Option<String>,
     pub season: Option<u64>,
     pub number: Option<u64>,
     pub title: String,
@@ -43,6 +40,12 @@ pub struct QueueEp {
     pub resume: f64,
     /// Seconds, 0 when unknown.
     pub runtime: f64,
+    /// For a queue entry added outside a series' episode list: the parent's title (series or
+    /// movie) and the subtitle line the player shows when jumping to it.
+    #[serde(skip)]
+    pub parent: Option<String>,
+    #[serde(skip)]
+    pub subtitle: Option<String>,
 }
 
 #[allow(dead_code)]
@@ -79,7 +82,6 @@ pub fn series_episodes(s: &Session, series: &str) -> Result<Vec<QueueEp>, String
         let id = x["Id"].as_str().unwrap_or_default().to_string();
         let ud = &x["UserData"];
         QueueEp {
-            series: None,
             season: x["ParentIndexNumber"].as_u64(),
             number: x["IndexNumber"].as_u64(),
             title: x["Name"].as_str().unwrap_or_default().into(),
@@ -89,6 +91,8 @@ pub fn series_episodes(s: &Session, series: &str) -> Result<Vec<QueueEp>, String
             resume: ticks(&ud["PlaybackPositionTicks"]),
             runtime: ticks(&x["RunTimeTicks"]),
             id,
+            parent: None,
+            subtitle: None,
         }
     }).collect())
 }
