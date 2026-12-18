@@ -659,7 +659,7 @@ pub fn who(s: &State, ui: &Ui) -> El {
 pub fn describe(s: &State) -> String {
     let who = s.session.as_ref().map(|x| x.user_name.clone()).unwrap_or_default();
     match &s.home {
-        Some(Load::Ready(rows)) => format!("{who}: {}", rows.iter().map(|r| format!("{} {}", r.title(), r.len())).collect::<Vec<_>>().join(", ")),
+        Some(Load::Ready(rows)) => format!("{who}: {}", rows.iter().map(|r| format!("{} {}", r.0, r.1.len())).collect::<Vec<_>>().join(", ")),
         Some(Load::Loading) => format!("{who}: loading"),
         Some(Load::Failed(e)) => format!("{who}: failed {e}"),
         None => format!("{who}: none"),

@@ -535,9 +535,9 @@ def episodes(series):
     out = []
     for season_index, (season_id, season_name) in enumerate(SEASONS[series], start=1):
         for number, title in enumerate(EPISODE_TITLES[series], start=1):
-            series_name = next((s["Name"] for s in SERIES if s["Id"] == series), series)
             ep = item(f"{series}-{season_index}-{number}", "Episode", title, 2022,
-                      SeriesId=series, SeriesName=series_name, SeasonId=season_id, SeasonName=season_name,
+                      SeriesId=series, SeriesName=next(x["Name"] for x in SERIES if x["Id"] == series),
+                      SeasonId=season_id, SeasonName=season_name,
                       ParentIndexNumber=season_index, IndexNumber=number,
                       Overview=f"{title} — a sample episode used by the web MVP fixture.",
                       RunTimeTicks=3000000000, CanDelete=True)
@@ -870,82 +870,6 @@ for _i in range(142):
         USERDATA[_gen_series[-1]["Id"]] = (0, True)
 SERIES.extend(_gen_series)
 
-# ── Collections (BoxSets), Playlists and sample audio tracks ───────────────────────────────
-# Audio tracks live outside the Movies/Shows libraries; they exist so mixed audio/video
-# playlists can be exercised. Collections and playlists are mutable fixture state.
-AUDIO = [
-    item("a1", "Audio", "Midnight City", 2011, Artists=["M83"], Album="Hurry Up, We're Dreaming", RunTimeTicks=2430000000),
-    item("a2", "Audio", "Nightcall", 2011, Artists=["Kavinsky"], Album="OutRun", RunTimeTicks=2580000000),
-    item("a3", "Audio", "Space Song", 2015, Artists=["Beach House"], Album="Depression Cherry", RunTimeTicks=3200000000),
-    item("a4", "Audio", "Dreams", 1977, Artists=["Fleetwood Mac"], Album="Rumours", RunTimeTicks=2570000000),
-    item("a5", "Audio", "The Night We Met", 2015, Artists=["Lord Huron"], Album="Strange Trails", RunTimeTicks=2080000000),
-    item("a6", "Audio", "Mystery of Love", 2017, Artists=["Sufjan Stevens"], Album="Call Me by Your Name", RunTimeTicks=2480000000),
-]
-AUDIO_BY_ID = {x["Id"]: x for x in AUDIO}
-
-def boxset(id, name, overview, item_ids):
-    d = item(id, "BoxSet", name, None, Overview=overview, ChildCount=len(item_ids))
-    d["BackdropImageTags"] = [f"{id}-back"]
-    d["ImageBlurHashes"]["Backdrop"] = {f"{id}-back": blurhash_for(f"{id}-back")}
-    return {"item": d, "item_ids": list(item_ids)}
-
-def playlist_fixture(id, name, media_type, overview, item_ids):
-    d = item(id, "Playlist", name, None, Overview=overview, ChildCount=len(item_ids), MediaType=media_type)
-    d["BackdropImageTags"] = [f"{id}-back"]
-    d["ImageBlurHashes"]["Backdrop"] = {f"{id}-back": blurhash_for(f"{id}-back")}
-    entries = [{"EntryId": f"pe-{id}-{i}", "ItemId": mid} for i, mid in enumerate(item_ids)]
-    return {"item": d, "entries": entries}
-
-COLLECTIONS = [
-    boxset("col1", "Sci-Fi Essentials", "Big ideas, far-off worlds and a few quiet futures — a starter shelf for when you want to think after the credits roll.", ["m1", "m2", "s3"]),
-    boxset("col2", "A24 Gems", "Quiet, particular films from the A24 shelf, from Past Lives to Perfect Days.", ["m4", "m5", "m8", "m9", "m11"]),
-    boxset("col3", "Comfort Rewatches", "Easy favourites for a Sunday afternoon on the couch.", ["m4", "m7", "m9", "s2"]),
-    boxset("col4", "Weekend Marathon", "Shows worth clearing a weekend for.", ["s1", "s2", "s3"]),
-    boxset("col5", "Dune Collection", "Dune and its neighbouring desert epics, gathered in one place.", ["m3", "m2"]),
-]
-PLAYLISTS = [
-    playlist_fixture("pl1", "Friday Night Queue", "Video", "A few big-screen favourites queued up for the end of the week.", ["m2", "s1-1-1", "m11", "m3"]),
-    playlist_fixture("pl2", "Mixed Bag", "Video", "A little of everything: two films and three songs for when you can't decide.", ["m9", "a1", "a4", "s2-1-1", "a3"]),
-    playlist_fixture("pl3", "Rainy Day Mix", "Audio", "Slow, hazy songs for grey afternoons.", ["a3", "a5", "a6", "a2"]),
-    playlist_fixture("pl4", "Dune Weekend", "Video", "A long weekend in the desert: Dune, Blade Runner 2049 and Arrival.", ["m3", "m2", "m1"]),
-]
-NEXT_COLLECTION = [10]
-NEXT_PLAYLIST = [10]
-NEXT_ENTRY = [1000]
-
-def media_by_id(item_id):
-    for pool in (MOVIES, SERIES, AUDIO):
-        for x in pool:
-            if x["Id"] == item_id:
-                return x
-    for eps in ALL_EPISODES.values():
-        for e in eps:
-            if e["Id"] == item_id:
-                return e
-    for c in COLLECTIONS:
-        if c["item"]["Id"] == item_id:
-            return c["item"]
-    for pl in PLAYLISTS:
-        if pl["item"]["Id"] == item_id:
-            return pl["item"]
-    return None
-
-def collection_by_id(cid):
-    return next((c for c in COLLECTIONS if c["item"]["Id"] == cid), None)
-
-def playlist_by_id(pid):
-    return next((p for p in PLAYLISTS if p["item"]["Id"] == pid), None)
-
-def collection_out(c):
-    d = dict(c["item"])
-    d["ChildCount"] = len(c["item_ids"])
-    return d
-
-def playlist_out(p):
-    d = dict(p["item"])
-    d["ChildCount"] = len(p["entries"])
-    return d
-
 # ── People and their filmography (person pages, clickable cast rows) ────────────────────────
 PEOPLE = {
     "p1": {"Name": "Amy Adams", "Overview": "Amy Lou Adams is an American actress known for both comedic and dramatic roles, including Arrival, American Hustle and Sharp Objects.", "PremiereDate": "1974-08-20T00:00:00.0000000Z", "ProductionLocations": ["Vicenza, Italy"], "ProviderIds": {"IMDb": "nm0000261", "Tmdb": "9273"}},
@@ -1123,7 +1047,7 @@ def query_items(pool, query):
 
 
 def find(item_id):
-    for x in MOVIES + SERIES + AUDIO:
+    for x in MOVIES + SERIES:
         if x["Id"] == item_id:
             return x
     for eps in ALL_EPISODES.values():
@@ -2540,38 +2464,6 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({})
         path = parsed.path
         query = parse_qs(parsed.query)
-        m = re.match(r"^/Items/([^/]+)$", path)
-        if m:
-            iid = m.group(1)
-            COLLECTIONS[:] = [c for c in COLLECTIONS if c["item"]["Id"] != iid]
-            PLAYLISTS[:] = [pl for pl in PLAYLISTS if pl["item"]["Id"] != iid]
-            return self.send_empty()
-        m = re.match(r"^/Collections/([^/]+)/Items$", path)
-        if m:
-            c = collection_by_id(m.group(1))
-            ids = split_comma((query.get("ids") or [""])[0])
-            if c is not None:
-                c["item_ids"] = [x for x in c["item_ids"] if x not in ids]
-                return self.send_empty()
-            return self.send_json({}, 404)
-        m = re.match(r"^/Collections/([^/]+)$", path)
-        if m:
-            cid = m.group(1)
-            COLLECTIONS[:] = [c for c in COLLECTIONS if c["item"]["Id"] != cid]
-            return self.send_empty()
-        m = re.match(r"^/Playlists/([^/]+)/Items$", path)
-        if m:
-            p = playlist_by_id(m.group(1))
-            ids = split_comma((query.get("entryIds") or [""])[0])
-            if p is not None:
-                p["entries"] = [e for e in p["entries"] if e["EntryId"] not in ids]
-                return self.send_empty()
-            return self.send_json({}, 404)
-        m = re.match(r"^/Playlists/([^/]+)$", path)
-        if m:
-            pid = m.group(1)
-            PLAYLISTS[:] = [p for p in PLAYLISTS if p["item"]["Id"] != pid]
-            return self.send_empty()
         with LOCK:
             if path == "/System/Logs/Log":
                 pass
@@ -2649,94 +2541,6 @@ class Handler(BaseHTTPRequestHandler):
                                        "User": {"Id": "u2", "Name": "sam", "PrimaryImageTag": None}})
             return self.send_json({"AccessToken": "dev-token", "ServerId": "dev-server",
                                    "User": {"Id": "u1", "Name": "leo", "PrimaryImageTag": None}})
-        m = re.match(r"^/Items/([^/]+)$", path)
-        if m:
-            c = collection_by_id(m.group(1))
-            if c is not None and isinstance(body, dict):
-                if body.get("Name"): c["item"]["Name"] = str(body["Name"])
-                if body.get("Overview") is not None: c["item"]["Overview"] = str(body["Overview"])
-            return self.send_empty()
-        if path.startswith("/Collections") or path.startswith("/Playlists"):
-            query = parse_qs(urlparse(self.path).query)
-            ids_q = split_comma((query.get("ids") or [""])[0])
-            m = re.match(r"^/Collections/([^/]+)/Items$", path)
-            if m:
-                c = collection_by_id(m.group(1))
-                if c is None: return self.send_json({}, 404)
-                for iid in ids_q:
-                    if media_by_id(iid) is not None and iid not in c["item_ids"]:
-                        c["item_ids"].append(iid)
-                return self.send_empty()
-            if path == "/Collections":
-                name = (query.get("name") or [(body.get("Name") if isinstance(body, dict) else "") or "Untitled"])[0]
-                cid = f"col{COLLECTIONS and (max([int(c['item']['Id'][3:]) for c in COLLECTIONS if c['item']['Id'][3:].isdigit()] or [0]) + 1) or NEXT_COLLECTION[0]}"
-                NEXT_COLLECTION[0] = max(NEXT_COLLECTION[0], int(cid[3:]) + 1)
-                c = boxset(cid, str(name), "", [])
-                COLLECTIONS.append(c)
-                return self.send_json(collection_out(c))
-            m = re.match(r"^/Collections/([^/]+)$", path)
-            if m:
-                c = collection_by_id(m.group(1))
-                if c is None: return self.send_json({}, 404)
-                name = (query.get("name") or [(body.get("Name") if isinstance(body, dict) else "") or ""])[0]
-                if name: c["item"]["Name"] = str(name)
-                return self.send_empty()
-            m = re.match(r"^/Items/([^/]+)$", path)
-            if m:
-                c = collection_by_id(m.group(1))
-                if c is not None and isinstance(body, dict):
-                    if body.get("Name"): c["item"]["Name"] = str(body["Name"])
-                    if body.get("Overview") is not None: c["item"]["Overview"] = str(body["Overview"])
-                return self.send_empty()
-            m = re.match(r"^/Playlists$", path)
-            if m:
-                name = (body.get("Name") if isinstance(body, dict) else None) or "New Playlist"
-                ids = (body.get("Ids") if isinstance(body, dict) else None) or ids_q
-                media_type = (body.get("MediaType") if isinstance(body, dict) else None) or "Video"
-                plid = f"pl{NEXT_PLAYLIST[0]}"
-                NEXT_PLAYLIST[0] += 1
-                valid = [iid for iid in ids if media_by_id(iid) is not None]
-                p = playlist_fixture(plid, str(name), str(media_type), "", valid)
-                p["item"]["Id"] = plid
-                p["item"]["ImageTags"] = {"Primary": f"{plid}-tag"}
-                p["item"]["ImageBlurHashes"]["Primary"] = {f"{plid}-tag": blurhash_for(f"{plid}-tag")}
-                p["item"]["BackdropImageTags"] = [f"{plid}-back"]
-                p["item"]["ImageBlurHashes"]["Backdrop"] = {f"{plid}-back": blurhash_for(f"{plid}-back")}
-                for i, e in enumerate(p["entries"]):
-                    e["EntryId"] = f"pe-{plid}-{i}"
-                PLAYLISTS.append(p)
-                return self.send_json(playlist_out(p))
-            m = re.match(r"^/Playlists/([^/]+)/Items$", path)
-            if m:
-                p = playlist_by_id(m.group(1))
-                if p is None: return self.send_json({}, 404)
-                for iid in ids_q:
-                    if media_by_id(iid) is None: continue
-                    NEXT_ENTRY[0] += 1
-                    p["entries"].append({"EntryId": f"pe-{NEXT_ENTRY[0]}", "ItemId": iid})
-                return self.send_empty()
-            m = re.match(r"^/Playlists/([^/]+)/Items/([^/]+)/Move/(\d+)$", path)
-            if m:
-                p = playlist_by_id(m.group(1))
-                if p is None: return self.send_json({}, 404)
-                idx = next((i for i, e in enumerate(p["entries"]) if e["EntryId"] == m.group(2)), None)
-                if idx is not None:
-                    e = p["entries"].pop(idx)
-                    at = max(0, min(int(m.group(3)), len(p["entries"])))
-                    p["entries"].insert(at, e)
-                return self.send_empty()
-            m = re.match(r"^/Playlists/([^/]+)$", path)
-            if m:
-                p = playlist_by_id(m.group(1))
-                if p is None: return self.send_json({}, 404)
-                if isinstance(body, dict):
-                    if body.get("Name"): p["item"]["Name"] = str(body["Name"])
-                    if isinstance(body.get("Ids"), list):
-                        order = [str(x) for x in body["Ids"]]
-                        by_entry = {e["EntryId"]: e for e in p["entries"]}
-                        if all(x in by_entry for x in order) and len(order) == len(p["entries"]):
-                            p["entries"] = [by_entry[x] for x in order]
-                return self.send_empty()
         m = re.match(r"^/Items/([^/]+)/PlaybackInfo$", path)
         if m:
             return self.send_json(playback_info(m.group(1), body))
@@ -3086,24 +2890,6 @@ class Handler(BaseHTTPRequestHandler):
                 {"Id": "lib-movies", "Name": "Movies", "CollectionType": "movies"},
                 {"Id": "lib-shows", "Name": "Shows", "CollectionType": "tvshows"},
             ]})
-        if path == "/Collections":
-            out = [ud(collection_out(c)) for c in list(COLLECTIONS)]
-            return self.send_json({"Items": out, "TotalRecordCount": len(out)})
-        if path == "/Playlists":
-            out = [ud(playlist_out(p)) for p in list(PLAYLISTS)]
-            return self.send_json({"Items": out, "TotalRecordCount": len(out)})
-        m = re.match(r"^/Playlists/([^/]+)/Items$", path)
-        if m:
-            p = playlist_by_id(m.group(1))
-            if p is None: return self.send_json({}, 404)
-            out = []
-            for e in p["entries"]:
-                media = media_by_id(e["ItemId"])
-                if media is None: continue
-                dto = ud(media)
-                dto["PlaylistItemId"] = e["EntryId"]
-                out.append(dto)
-            return self.send_json({"Items": out, "TotalRecordCount": len(out)})
         if path in ("/Items/Filters", "/Items/Filters2"):
             parent = qarg(query, "parentid")
             types = (qarg(query, "includeitemtypes") or "").lower()
@@ -3125,13 +2911,6 @@ class Handler(BaseHTTPRequestHandler):
                 favs = [x for x in MOVIES + SERIES if x["Id"] in FAVORITES]
                 return self.send_json({"Items": uds(favs), "TotalRecordCount": len(favs)})
             parent = qarg(query, "parentid")
-            c = collection_by_id(parent) if parent else None
-            if c is not None:
-                with LOCK:
-                    pool = [media_by_id(i) for i in c["item_ids"]]
-                pool = [x for x in pool if x is not None and x.get("Type") != "Episode"]
-                page_items, total = query_items(pool, query)
-                return self.send_json({"Items": uds(page_items), "TotalRecordCount": total})
             if parent == "lib-movies":
                 page_items, total = query_items(MOVIES, query)
                 return self.send_json({"Items": uds(page_items), "TotalRecordCount": total})
@@ -3220,18 +2999,11 @@ class Handler(BaseHTTPRequestHandler):
             wanted = m.group(1)
             if wanted in PEOPLE:
                 return self.send_json(person_dto(wanted))
-            c = collection_by_id(wanted)
-            if c is not None:
-                return self.send_json(add_fields(ud(collection_out(c)), wanted, query))
-            pl = playlist_by_id(wanted)
-            if pl is not None:
-                return self.send_json(add_fields(ud(playlist_out(pl)), wanted, query))
-            for pool in (MOVIES, SERIES, AUDIO):
+            for pool in (MOVIES, SERIES):
                 for x in pool:
                     if x["Id"] == wanted:
                         out = ud(x)
-                        if pool is not AUDIO:
-                            out.setdefault("People", [])
+                        out.setdefault("People", [])
                         return self.send_json(add_fields(out, wanted, query))
             for series_id, eps in ALL_EPISODES.items():
                 for e in eps:
@@ -3278,8 +3050,6 @@ class Handler(BaseHTTPRequestHandler):
                     h_over_w = 1.0 / 3.0
                 elif image_id in EPISODE_IDS:
                     h_over_w = 9.0 / 16.0
-                elif image_id in AUDIO_BY_ID:
-                    h_over_w = 1.0
                 else:
                     h_over_w = 3.0 / 2.0
                 if height is None:
