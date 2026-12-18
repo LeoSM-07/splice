@@ -1,13 +1,13 @@
 # Build the Splice web (wasm32) MVP and publish it to Cloudflare Workers.
 #
 # Every push to main that touches the web build replaces the deployment behind
-# https://splice.leomindlin.xyz. The Worker name, custom domain and SPA fallback live in
+# https://splice.leomindlin.com. The Worker name, custom domain and SPA fallback live in
 # cloudflare.config.ts; the assets directory lives in wrangler.config.ts. Both are read by the
 # Cloudflare `cf` CLI, which is pinned in package.json/package-lock.json.
 #
 # Required repository secrets:
 #   CLOUDFLARE_API_TOKEN    API token scoped to the account (Workers Scripts:Edit,
-#                           Workers Routes:Edit for the zone, Zone:Read, Account Settings:Read)
+#                           Workers Routes:Edit, DNS:Edit and Zone:Read for leomindlin.com, Account Settings:Read)
 #   CLOUDFLARE_ACCOUNT_ID   the account that owns the splice-web Worker
 #
 # The macOS release pipeline lives in release.yml and is unrelated to this workflow.

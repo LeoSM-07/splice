@@ -20,7 +20,7 @@ target_dir=${CARGO_TARGET_DIR:-$root/target}
 # Public origin for the canonical and Open Graph URLs: the custom domain in cloudflare.config.ts
 # (SPLICE_WEB_SITE_URL overrides it, e.g. for a preview). og:image is variant B (web/og/og-b.html:
 # brand over a cropped app window); the minimal variant A ships alongside as og-image-a.png.
-site_url=${SPLICE_WEB_SITE_URL:-https://splice.leomindlin.xyz}
+site_url=${SPLICE_WEB_SITE_URL:-https://splice.leomindlin.com}
 # The release identity stamped into index.html, sw.js and version.json. It changes on every
 # release (Cargo.toml version plus the commit being deployed), and the running page compares it
 # with /version.json to notice a new deploy. SPLICE_WEB_VERSION/SPLICE_WEB_BUILD are for tests.

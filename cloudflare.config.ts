@@ -8,7 +8,7 @@ export default defineConfig({
 			notFoundHandling: "single-page-application",
 		},
 		domains: [
-			"splice.leomindlin.xyz",
+			"splice.leomindlin.com",
 		],
 	},
 });

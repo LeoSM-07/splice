@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the web MVP and publish it to Cloudflare Workers (splice.leomindlin.xyz).
+# Build the web MVP and publish it to Cloudflare Workers (splice.leomindlin.com).
 #
 #   scripts/web-deploy.sh                release build, then `cf build` and `cf deploy --prebuilt`
 #   scripts/web-deploy.sh --dev          fast unoptimized build, then deploy

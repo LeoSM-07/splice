@@ -41,7 +41,7 @@ pub(crate) const ROW_TEXT: TextStyle = TextStyle::new(13.0, 400.0);
 pub(crate) const CARD_PX: f32 = 18.0;
 
 const RUNE_URL: &str = "https://github.com/anomalyco/rune";
-const WEBSITE_URL: &str = "https://splice.leomindlin.xyz";
+const WEBSITE_URL: &str = "https://splice.leomindlin.com";
 
 // ── Sections ────────────────────────────────────────────────────────────────────────
 
@@ -1380,7 +1380,7 @@ fn about(s: &State, ui: &Ui) -> El {
         .child(text("Released under the MIT License").font(BODY).color(t.text_secondary))
         .child(text("A minimal Jellyfin client").font(BODY).color(t.text_secondary))
         .child(link_line(ui, "Built with Rune", RUNE_URL))
-        .child(link_line(ui, "splice.leomindlin.xyz", WEBSITE_URL));
+        .child(link_line(ui, "splice.leomindlin.com", WEBSITE_URL));
     c = c.child(text("Third-party notices").key("settings/about/notices")
         .role("link").label("Third-party notices").help("Show third-party notices").focusable(true)
         .font(BODY).color(t.text_secondary).cursor(rune::Cursor::Pointer).hover_brightness(1.25)
