@@ -2741,12 +2741,19 @@ fn run_desktop() {
                 s.palette = Some(Palette { search: Search::new(), sel: 0, page: PalettePage::Developer });
             }),
             ("movies", |s| { scene_session(s); open_tab(s, Tab::Movies); }),
-            // Multi-selection screenshots: a grid in Select mode with a few items picked and the
-            // selection bar; a selection context menu; a single card's context menu; delete confirm.
+            // Multi-selection screenshots: a grid with one watched title selected and a single-card
+            // menu on an unselected title; a bulk selection menu; a single card's context menu;
+            // delete confirm; edit metadata.
             ("selection-grid", |s| {
                 scene_session(s);
                 open_tab(s, Tab::Movies);
-                let _ = selection::seed_grid_selection(s, 4);
+                // Aftersun is the first sorted title in the dev fixture and is marked watched, so
+                // it shows the selected ring, watched badge, and selected text treatment together.
+                let _ = selection::seed_grid_selection(s, 1);
+                // Right-clicking Decision to Leave opens its single menu at the pointer on that
+                // card without changing the selection on Aftersun. At the 1100x760 screenshot size
+                // it is the fifth card in the first row (centre ~814, 301).
+                let _ = selection::open_card_headless(s, 4, rune::Vec2::new(814.0, 301.0));
             }),
             ("selection-menu", |s| {
                 scene_session(s);
@@ -2764,7 +2771,9 @@ fn run_desktop() {
                 s.admin.is_admin = Some(true);
                 for g in s.grids.values_mut() { if let Load::Ready(g) = g { for it in &mut g.items { it.can_delete = true; } } }
                 let _ = selection::seed_grid_selection(s, 4);
-                let _ = selection::open_card_headless(s, 4, rune::Vec2::new(680.0, 350.0));
+                // The pointer is on Decision to Leave (the fifth first-row card, centre ~814, 301
+                // at the 1100x760 screenshot size), so the menu anchors to its unselected card.
+                let _ = selection::open_card_headless(s, 4, rune::Vec2::new(814.0, 301.0));
             }),
             ("selection-delete", |s| {
                 scene_session(s);

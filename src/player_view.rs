@@ -891,7 +891,7 @@ fn settings_menu_model(s: &State) -> Option<popover::Menu> {
 pub(crate) fn open_subtitle_search_scene(s: &mut State) {
     let Some(mut menu) = settings_menu_model(s) else { return };
     if let Some(idx) = menu.rows.iter().position(|r| r.id == "sub:subs") { menu.path.push(idx); }
-    s.menu = Some(crate::menu::Open { menu, action: crate::menu::Action::Settings });
+    s.menu = Some(crate::menu::Open { menu, action: crate::menu::Action::Settings, target_card: None });
     crate::subtitle_search::seed_scene(s);
 }
 

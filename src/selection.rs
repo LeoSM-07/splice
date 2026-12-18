@@ -397,8 +397,22 @@ pub fn card_secondary(s: &mut State, target: Target, place: Place, scope: &str, 
         }
         return;
     }
-    // Plain right-click on an unselected item never touches the existing selection.
+    // Plain right-click on an unselected item never touches the existing selection. Remember
+    // which card was targeted so it can draw its neutral outline while the menu is open.
+    let target_id = target.id.clone();
     crate::card_menu::open(s, target, place, press, tx);
+    if s.menu.as_ref().is_some_and(|m| matches!(&m.action, crate::menu::Action::Card(t) if t.id == target_id))
+        && let Some(open) = s.menu.as_mut()
+    {
+        open.target_card = Some((scope.to_string(), target_id));
+    }
+}
+
+/// Whether the single-card menu is open on this exact card instance (an unselected card shows
+/// the neutral target outline).
+pub fn menu_targets_card(s: &State, scope: &str, id: &str) -> bool {
+    s.menu.as_ref().and_then(|m| m.target_card.as_ref())
+        .is_some_and(|(s_scope, s_id)| s_scope == scope && s_id == id)
 }
 
 fn count_label(n: usize) -> String { if n == 1 { "1 item".to_string() } else { format!("{n} items") } }
@@ -410,7 +424,7 @@ pub fn open_headless(s: &mut State, at: Vec2) {
     let rows = menu_rows(s, &ts, place_for_selection(s, Place::Card(false)));
     if rows.is_empty() { return; }
     let menu = popover::Menu::new("Selection", 190.0, popover::Anchor::Point(at), rows).instant().header(count_label(ts.len()));
-    s.menu = Some(crate::menu::Open { menu, action: crate::menu::Action::Selection(ts) });
+    s.menu = Some(crate::menu::Open { menu, action: crate::menu::Action::Selection(ts), target_card: None });
 }
 
 pub fn identifiable(kind: &str) -> bool {
@@ -1255,14 +1269,18 @@ pub fn fade(ui: &Ui) -> Transition {
     Transition::opacity().springs(if ui.reduced { SpringPair::NONE } else { short_springs() })
 }
 
-/// The accent ring drawn outside a poster with a small transparent gap, following the poster's
-/// corner radius. It is always mounted and absolutely positioned: selection only changes its
-/// border colour, so it never inserts a node or changes the card's layout/size.
-pub fn outset_ring(ui: &Ui, w: f32, h: f32, radius: f32, selected: bool) -> El {
+/// The ring drawn outside a poster with a small transparent gap, following the poster's corner
+/// radius. Selection uses the accent colour; a right-click-targeted unselected card uses the
+/// neutral border/hover grey so its menu has an obvious anchor. It is always mounted and
+/// absolutely positioned: state changes only change its border colour, so it never inserts a
+/// node or changes the card's layout/size.
+pub fn outset_ring(ui: &Ui, w: f32, h: f32, radius: f32, selected: bool, targeted: bool) -> El {
     const GAP: f32 = 2.0;
     const THICK: f32 = 3.0;
     let outset = GAP + THICK;
-    let ink = if selected { ui.accent() } else { ui.accent().alpha(0.0) };
+    let ink = if selected { ui.accent() }
+        else if targeted { ui.t.control_off }
+        else { ui.accent().alpha(0.0) };
     el().key("selection-ring").absolute(-outset, -outset).w(w + 2.0 * outset).h(h + 2.0 * outset)
         .radius(radius + outset).border(THICK, ink).inert().a11y_hidden()
 }
@@ -1443,8 +1461,9 @@ pub fn open_card_headless(s: &mut State, index: usize, at: Vec2) -> bool {
     let rows = card_menu::menu_rows(s, &target, Place::Card(false));
     if rows.is_empty() { return false; }
     prefetch_item(s, &target.id);
+    let target_card = Some((scope.clone(), target.id.clone()));
     let menu = popover::Menu::new("Menu", 160.0, popover::Anchor::Point(at), rows).instant();
-    s.menu = Some(crate::menu::Open { menu, action: crate::menu::Action::Card(target) });
+    s.menu = Some(crate::menu::Open { menu, action: crate::menu::Action::Card(target), target_card });
     true
 }
 

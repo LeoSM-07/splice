@@ -60,13 +60,16 @@ pub enum Action {
 pub struct Open {
     pub menu: Menu,
     pub action: Action,
+    /// The card instance whose right-click menu opened it (selection scope + item id), so that
+    /// card can draw the neutral menu-target outline while its menu is open.
+    pub target_card: Option<(String, String)>,
 }
 
 /// Opens `menu`, whose picks go through `action`. Context menus mount fully formed in the press's
 /// frame: only the colour motion is set up for an animated popover.
 pub fn open(s: &mut State, menu: Menu, action: Action, tx: &mut Tx) {
     let animate = menu.animate;
-    s.menu = Some(Open { menu, action });
+    s.menu = Some(Open { menu, action, target_card: None });
     if animate { popover::opening(tx); } else { tx.instant(); }
     tx.focus_when_shown(ROOT, false);
 }
