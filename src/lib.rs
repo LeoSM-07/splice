@@ -22,6 +22,7 @@ mod local_trickplay;
 mod icons;
 mod images;
 mod labs;
+mod media_lists;
 mod menu;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 mod mpv;
@@ -102,6 +103,7 @@ pub(crate) fn forced_dark() -> Option<bool> {
     }
 }
 
+#[derive(Clone)]
 pub enum Load<T> { Loading, Ready(T), Failed(String) }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -345,6 +347,9 @@ pub struct State {
     pub palette: Option<Palette>,
     /// The titlebar search: its query stays when the popover closes.
     pub nav_search: NavSearch,
+    /// Collections (BoxSets), playlists, their detail pages, pickers and dialogs. Kept in one
+    /// place so the provisional placement inside the library view is easy to move later.
+    pub lists: media_lists::Lists,
     /// The titlebar's measured nav/search/account layout; collapses the search pill when the
     /// centred pages control and expanded field would overlap.
     pub nav_layout: view::NavLayout,
@@ -468,6 +473,7 @@ impl State {
             playback_info: false,
             palette: None,
             nav_search: NavSearch::default(),
+            lists: media_lists::Lists::default(),
             nav_layout: view::NavLayout::default(),
             index: Vec::new(),
             search: rune::Latest::default().debounce(Duration::from_millis(200)),
@@ -877,6 +883,7 @@ pub(crate) fn clear(s: &mut State) {
     s.plaque = None;
     s.palette = None;
     s.nav_search = NavSearch::default();
+    s.lists.reset();
     s.search.cancel();
     s.confirm_delete = None;
     s.menu = None;
@@ -910,6 +917,7 @@ pub fn open_tab(s: &mut State, tab: Tab) {
     s.tab = tab;
     s.filters.close_ui();
     plaque_close(s);
+    media_lists::close_page(s);
     s.palette = None;
     s.filters.close_ui();
     s.nav_search.open = false;
@@ -2321,12 +2329,13 @@ fn nav_focused(tx: &rune::Tx) -> bool {
 /// beneath it: while it is open, Escape and ⌘[ belong to the player (closing its own menu, queue
 /// or chapters first, then leaving playback), never to the hidden page underneath.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ScreenBack { Settings, Detail }
+enum ScreenBack { Settings, Detail, ListPage }
 
 fn screen_back(
     playing: bool,
     screen: Screen,
     detail: bool,
+    list_page: bool,
     menu: bool,
     palette: bool,
     nav_search: bool,
@@ -2340,6 +2349,10 @@ fn screen_back(
     if screen == Screen::Main && detail && !menu && !palette && !nav_search
         && *key == rune::Key::Escape {
         return Some(ScreenBack::Detail);
+    }
+    if screen == Screen::Main && !detail && list_page && !menu && !palette && !nav_search
+        && *key == rune::Key::Escape {
+        return Some(ScreenBack::ListPage);
     }
     None
 }
@@ -2373,7 +2386,7 @@ fn on_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
         playback::poke(s);
         tx.animated();
     }
-    match screen_back(s.player_visible(), s.screen, s.detail.is_some(), s.menu.is_some(),
+    match screen_back(s.player_visible(), s.screen, s.detail.is_some(), s.lists.page.is_some(), s.menu.is_some(),
         s.palette.is_some(), s.nav_search.open, &ev.key)
     {
         // Settings' Back: Escape and ⌘[ leave it, exactly as they leave a detail page. A focused
@@ -2393,12 +2406,18 @@ fn on_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
             tx.animated();
             return true;
         }
+        Some(ScreenBack::ListPage) => {
+            media_lists::close_page(s);
+            tx.animated();
+            return true;
+        }
         None => {}
     }
     match ev.key {
         // ⌘[ goes back: out of the player, else off the detail page.
         rune::Key::Command('[') if s.player_visible() => { playback::stop(s, Some(tx)); return true; }
         rune::Key::Command('[') if s.detail.is_some() => { close_detail(s); return true; }
+        rune::Key::Command('[') if s.lists.page.is_some() => { media_lists::close_page(s); return true; }
         rune::Key::Command(c @ '1'..='4') if s.screen == Screen::Main && !s.player_visible() => {
             // The page shortcuts, in the nav's order. The web build has no Downloads page, so
             // its ⌘4 has nothing to open and falls through.
@@ -2526,6 +2545,117 @@ fn run_desktop() {
                 open_tab(s, Tab::Movies);
                 let f9 = match s.grids.values().next() { Some(Load::Ready(g)) => g.items.iter().find(|i| i.title == "F9").cloned(), _ => None };
                 if let Some(it) = f9 { open_item(s, &it, None); }
+            }),
+            // Collections & Playlists: browse grids, both detail pages, add-to pickers, the create
+            // dialog, the card context menu and the item detail "…" menu.
+            ("collections-browse", |s| {
+                scene_session(s);
+                open_tab(s, Tab::Movies);
+                media_lists::set_section(s, media_lists::Section::Collections);
+            }),
+            ("playlists-browse", |s| {
+                scene_session(s);
+                open_tab(s, Tab::Movies);
+                media_lists::set_section(s, media_lists::Section::Playlists);
+            }),
+            ("collection-detail", |s| {
+                scene_session(s);
+                open_tab(s, Tab::Movies);
+                media_lists::open_collection(s, "col1", "Sci-Fi Essentials", None);
+            }),
+            ("playlist-detail", |s| {
+                scene_session(s);
+                open_tab(s, Tab::Movies);
+                media_lists::open_playlist(s, "pl1", "Friday Night Queue", None);
+            }),
+            ("playlist-mixed", |s| {
+                scene_session(s);
+                open_tab(s, Tab::Movies);
+                media_lists::open_playlist(s, "pl2", "Mixed Bag", None);
+            }),
+            ("playlist-audio", |s| {
+                scene_session(s);
+                open_tab(s, Tab::Movies);
+                media_lists::open_playlist(s, "pl3", "Rainy Day Mix", None);
+            }),
+            ("collection-picker", |s| {
+                scene_session(s);
+                let item = Item {
+                    id: "m1".into(), kind: "Movie".into(), title: "Arrival".into(), year: "2016".into(),
+                    image: Some(("m1".into(), "m1-tag".into())), backdrop: Some(("m1".into(), "m1-back".into())),
+                    image_hash: None, backdrop_hash: None, ..Default::default()
+                };
+                open_item(s, &item, None);
+                media_lists::open_add_picker(s, media_lists::Kind::Collection, vec![item]);
+            }),
+            ("playlist-picker", |s| {
+                scene_session(s);
+                let item = Item {
+                    id: "m2".into(), kind: "Movie".into(), title: "Blade Runner 2049".into(), year: "2017".into(),
+                    image: Some(("m2".into(), "m2-tag".into())), backdrop: Some(("m2".into(), "m2-back".into())),
+                    image_hash: None, backdrop_hash: None, ..Default::default()
+                };
+                open_item(s, &item, None);
+                media_lists::open_add_picker(s, media_lists::Kind::Playlist, vec![item]);
+            }),
+            ("collection-item-picker", |s| {
+                scene_session(s);
+                open_tab(s, Tab::Movies);
+                media_lists::open_collection(s, "col1", "Sci-Fi Essentials", None);
+                media_lists::open_item_picker(s, media_lists::Kind::Collection, "col1", "Sci-Fi Essentials");
+                if let Some(p) = s.lists.item_picker.as_mut() { p.selected.insert("m1".into()); }
+            }),
+            ("collection-delete", |s| {
+                scene_session(s);
+                open_tab(s, Tab::Movies);
+                media_lists::set_section(s, media_lists::Section::Collections);
+                media_lists::open_delete(s, media_lists::Kind::Collection, "col2", "A24 Gems");
+            }),
+            ("collection-rename", |s| {
+                scene_session(s);
+                open_tab(s, Tab::Movies);
+                media_lists::set_section(s, media_lists::Section::Collections);
+                media_lists::open_rename(s, media_lists::Kind::Collection, "col1", "Sci-Fi Essentials");
+            }),
+            ("collection-create", |s| {
+                scene_session(s);
+                open_tab(s, Tab::Movies);
+                media_lists::set_section(s, media_lists::Section::Collections);
+                media_lists::open_create(s, media_lists::Kind::Collection);
+                if let Some(d) = s.lists.create.as_mut() { d.name = TextEdit::new("Autumn Rewatches"); }
+            }),
+            ("playlist-create", |s| {
+                scene_session(s);
+                open_tab(s, Tab::Movies);
+                media_lists::set_section(s, media_lists::Section::Playlists);
+                media_lists::open_create(s, media_lists::Kind::Playlist);
+                if let Some(d) = s.lists.create.as_mut() { d.name = TextEdit::new("Sunday Slow Burners"); }
+            }),
+            ("collections-menu", |s| {
+                scene_session(s);
+                open_tab(s, Tab::Movies);
+                media_lists::set_section(s, media_lists::Section::Collections);
+                media_lists::open_card_menu_headless(s, media_lists::Kind::Collection, "col1", "Sci-Fi Essentials");
+            }),
+            ("item-context-menu", |s| {
+                scene_session(s);
+                open_tab(s, Tab::Movies);
+                let item = Item {
+                    id: "m1".into(), kind: "Movie".into(), title: "Arrival".into(), year: "2016".into(),
+                    image: Some(("m1".into(), "m1-tag".into())), ..Default::default()
+                };
+                card_menu::open_headless(s, card_menu::Target::item(&item), card_menu::Place::Card(false));
+            }),
+            ("item-detail-menu", |s| {
+                scene_session(s);
+                let item = Item {
+                    id: "m1".into(), kind: "Movie".into(), title: "Arrival".into(), year: "2016".into(),
+                    image: Some(("m1".into(), "m1-tag".into())), backdrop: Some(("m1".into(), "m1-back".into())), ..Default::default()
+                };
+                open_item(s, &item, None);
+                if let Some(Load::Ready(info)) = s.detail.as_ref().map(|d| d.info.clone()) {
+                    card_menu::open_detail_menu_headless(s, card_menu::Target::detail(&info));
+                }
             }),
             // A movie's page, for its action row and "…" menu (the dev fixture has no F9).
             ("detail-more", |s| {

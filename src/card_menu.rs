@@ -23,12 +23,14 @@ use serde_json::json;
 pub const CONTINUE_WATCHING: &str = "Continue Watching";
 
 /// Where the menu opens, which decides a few of its items.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Place {
     /// A card in a Home row or a grid; `true` in Continue Watching.
     Card(bool),
     /// An episode row on its series' page (already there, so no "Go to").
     Episode,
+    /// A card on a collection's page: offers "Remove from collection".
+    Collection(String),
     /// The item's own detail page: Play / Resume and Download already sit in its action row,
     /// and nothing there should navigate to the page the person is already looking at.
     Detail,
@@ -51,6 +53,8 @@ pub struct Target {
     /// An episode row's series and season, which its download needs.
     #[cfg_attr(any(target_arch = "wasm32", target_os = "ios"), allow(dead_code))]
     series: Option<(Info, Option<String>, Episode)>,
+    /// The full info of a detail page's item, for the Add to collection/playlist pickers.
+    info: Option<Info>,
 }
 
 impl Target {
@@ -58,7 +62,7 @@ impl Target {
         Target {
             id: it.id.clone(), kind: it.kind.clone(), title: it.title.clone(), sub: it.sub.clone(),
             played: it.played, favorite: it.favorite, position: it.position, can_delete: it.can_delete,
-            item: Some(it.clone()), series: None,
+            item: Some(it.clone()), series: None, info: None,
         }
     }
 
@@ -66,7 +70,7 @@ impl Target {
         Target {
             id: e.id.clone(), kind: "Episode".into(), title: info.title.clone(), sub: e.title.clone(),
             played: e.played, favorite: e.favorite, position: e.resume, can_delete: e.can_delete, item: None,
-            series: Some((info.clone(), season_id, e.clone())),
+            series: Some((info.clone(), season_id, e.clone())), info: Some(info.clone()),
         }
     }
 
@@ -76,13 +80,36 @@ impl Target {
         Target {
             id: info.id.clone(), kind: info.kind.clone(), title: info.title.clone(), sub: info.year.clone(),
             played: info.played, favorite: info.favorite, position: info.resume, can_delete: info.can_delete,
-            item: None, series: None,
+            item: None, series: None, info: Some(info.clone()),
         }
     }
 
     /// The display name, for the delete dialog.
     pub fn name(&self) -> String {
         if self.kind == "Episode" && !self.sub.is_empty() { self.sub.clone() } else { self.title.clone() }
+    }
+
+    /// The item(s) the Add to collection/playlist pickers act on. Card menus already carry
+    /// the card; an episode row or a detail page fills the same fields from what it knows.
+    pub fn picker_items(&self) -> Vec<Item> {
+        if let Some(it) = &self.item { return vec![it.clone()]; }
+        if let Some((info, _, e)) = &self.series {
+            return vec![Item {
+                id: e.id.clone(), kind: "Episode".into(), title: info.title.clone(), sub: e.title.clone(),
+                image: e.still.clone().or_else(|| info.poster.clone()), image_hash: e.still_hash.clone(),
+                backdrop: info.backdrop.clone(), backdrop_hash: info.backdrop_hash.clone(),
+                year: info.year.clone(), runtime_secs: 0.0, ..Default::default()
+            }];
+        }
+        if let Some(info) = &self.info {
+            return vec![Item {
+                id: info.id.clone(), kind: info.kind.clone(), title: info.title.clone(), year: info.year.clone(),
+                image: info.poster.clone(), image_hash: info.poster_hash.clone(),
+                backdrop: info.backdrop.clone(), backdrop_hash: info.backdrop_hash.clone(),
+                ..Default::default()
+            }];
+        }
+        vec![Item { id: self.id.clone(), kind: self.kind.clone(), title: self.title.clone(), sub: self.sub.clone(), ..Default::default() }]
     }
 }
 
@@ -150,6 +177,15 @@ fn items(t: &Target, place: Place, downloading: Vec<popover::Item>) -> Vec<popov
         marks.push(popover::Item::new("remove-resume", label).glyph(&MINUS));
     }
 
+    // Collection and playlist membership: the same pickers the detail page's "…" menu opens.
+    let mut lists = vec![
+        popover::Item::new("add-collection", "Add to collection…").glyph(&icons::COLLECTION),
+        popover::Item::new("add-playlist", "Add to playlist…").glyph(&icons::LIST),
+    ];
+    if matches!(place, Place::Collection(_)) {
+        lists.push(popover::Item::new("remove-from-collection", "Remove from collection").glyph(&MINUS));
+    }
+
     // The action row already has the detail page's own Download control.
     let downloading = if detail { Vec::new() } else { downloading };
     // This Mac's copy, as it stands (none of it in the web build).
@@ -157,7 +193,7 @@ fn items(t: &Target, place: Place, downloading: Vec<popover::Item>) -> Vec<popov
 
     let mut out = Vec::new();
     let mut group = 0;
-    for group_items in [play, go, marks, downloading, del] {
+    for group_items in [play, go, lists, marks, downloading, del] {
         if group_items.is_empty() { continue; }
         out.extend(group_items.into_iter().map(|r| r.group(group)));
         group += 1;
@@ -167,10 +203,11 @@ fn items(t: &Target, place: Place, downloading: Vec<popover::Item>) -> Vec<popov
 
 /// Opens the menu at the pointer (an `on_secondary_press` handler calls this).
 pub fn open(s: &mut State, t: Target, place: Place, press: PointerPress, tx: &mut Tx) {
-    let rows = items(&t, place, download_rows(s, &t));
+    let rows = items(&t, place.clone(), download_rows(s, &t));
     if rows.is_empty() { return; }
     let menu = popover::Menu::new("Menu", 160.0, popover::Anchor::Point(Vec2::new(press.x, press.y)), rows).instant();
-    crate::menu::open(s, menu, crate::menu::Action::Card(t), tx);
+    let action = if matches!(place, Place::Collection(_)) { crate::menu::Action::CardIn(t, place) } else { crate::menu::Action::Card(t) };
+    crate::menu::open(s, menu, action, tx);
 }
 
 /// Opens the item's own actions against the detail page's "…" button, as a dropdown from it.
@@ -183,6 +220,24 @@ pub fn open_button(s: &mut State, t: Target, anchor: &str, tx: &mut Tx) {
     crate::menu::open(s, menu, crate::menu::Action::Card(t), tx);
 }
 
+/// Headless scene helper: opens the card menu fully formed at a fixed point.
+pub fn open_headless(s: &mut State, t: Target, place: Place) {
+    let rows = items(&t, place.clone(), Vec::new());
+    if rows.is_empty() { return; }
+    let menu = popover::Menu::new("Menu", 180.0, popover::Anchor::Point(Vec2::new(360.0, 240.0)), rows).instant();
+    let action = if matches!(place, Place::Collection(_)) { crate::menu::Action::CardIn(t, place) } else { crate::menu::Action::Card(t) };
+    s.menu = Some(crate::menu::Open { menu, action });
+}
+
+/// Headless scene helper: opens an item detail page's "…" menu against its button.
+pub fn open_detail_menu_headless(s: &mut State, t: Target) {
+    let rows = items(&t, Place::Detail, Vec::new());
+    if rows.is_empty() { return; }
+    let menu = popover::Menu::new("Actions", 256.0,
+        popover::Anchor::Element { key: "detail/more".into(), side: Side::Bottom, align: Align::End }, rows);
+    s.menu = Some(crate::menu::Open { menu, action: crate::menu::Action::Card(t) });
+}
+
 /// Runs the picked row's action. The menu dismisses itself in an instant commit (`menu::choose`),
 /// so an action that edits the cards on screen asks for an animated commit of its own *after*
 /// that: Rune matches keyed cards to their new rows and springs layouts only in an animated
@@ -192,7 +247,13 @@ pub fn open_button(s: &mut State, t: Target, anchor: &str, tx: &mut Tx) {
 /// open a detail page for that same reason: an instant commit would mount it without its
 /// entrance and without the card's poster flying into its poster.
 pub fn pick(s: &mut State, t: &Target, id: &str, tx: &mut Tx) {
-    if matches!(id, "show" | "season" | "details" | "watched" | "unwatched" | "favorite" | "unfavorite" | "remove-resume") { tx.animated(); }
+    pick_in(s, t, id, tx, None);
+}
+
+/// The same pick, knowing where the menu opened (so a card on a collection page can remove
+/// itself from that collection).
+pub fn pick_in(s: &mut State, t: &Target, id: &str, tx: &mut Tx, place: Option<&Place>) {
+    if matches!(id, "show" | "season" | "details" | "watched" | "unwatched" | "favorite" | "unfavorite" | "remove-resume" | "add-collection" | "add-playlist" | "remove-from-collection") { tx.animated(); }
     match id {
         "play" => crate::playback::play(s, t.id.clone(), t.title.clone(), t.sub.clone(), if t.played { 0.0 } else { t.position }),
         "restart" => crate::playback::play(s, t.id.clone(), t.title.clone(), t.sub.clone(), 0.0),
@@ -232,6 +293,11 @@ pub fn pick(s: &mut State, t: &Target, id: &str, tx: &mut Tx) {
         #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
         "delete-download" => dl::ask_delete(s, vec![t.id.clone()], t.name()),
         "delete" => s.confirm_delete = Some(t.clone()),
+        "add-collection" => crate::media_lists::open_add_picker(s, crate::media_lists::Kind::Collection, t.picker_items()),
+        "add-playlist" => crate::media_lists::open_add_picker(s, crate::media_lists::Kind::Playlist, t.picker_items()),
+        "remove-from-collection" => if let Some(crate::card_menu::Place::Collection(cid)) = place {
+            crate::media_lists::remove_from_collection_id(s, cid, &t.id);
+        },
         _ => {}
     }
 }

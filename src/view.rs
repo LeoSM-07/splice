@@ -67,7 +67,7 @@ impl NavLayout {
     }
 }
 /// The inset panel's margin from the window and its corners.
-const INSET: f32 = 8.0;
+pub(crate) const INSET: f32 = 8.0;
 const PANEL_R: f32 = 12.0;
 pub(crate) const PAD: f32 = 24.0;
 const POSTER_W: f32 = 150.0;
@@ -91,7 +91,7 @@ fn page_transition(ui: &Ui) -> Transition {
 /// The detail sheet enters as a plain crossfade. It used to lift in from the right, but its big
 /// hero image is then carried by that transform while its blurs and backdrops fade in underneath
 /// it; a crossfade keeps the hero perfectly still (the page's no-movement-while-loading rule).
-fn sheet_transition() -> Transition { Transition::opacity().springs(springs()) }
+pub(crate) fn sheet_transition() -> Transition { Transition::opacity().springs(springs()) }
 /// The entrance for in-app popups: a crossfade and a small scale, on the shared spring.
 pub(crate) fn pop_transition(ui: &Ui) -> Transition {
     if ui.reduced { Transition::opacity().springs(springs()) }
@@ -332,6 +332,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     if crate::labs::enabled(s, crate::labs::Lab::SmartDownloads) {
         crate::smart_downloads::dialog(s, &ui, &mut layer);
     }
+    crate::media_lists::overlay(s, &ui, &mut layer);
     crate::card_menu::confirm(s, &ui.k, &mut layer);
     // The About pane's third-party notices dialog sits over the page, below What's New.
     crate::settings::dialog(s, &ui, &mut layer);
@@ -593,7 +594,7 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
     } else {
         match &s.detail {
             Some(d) => match &d.info { Load::Ready(i) => i.title.clone(), _ => String::new() },
-            None => String::new(),
+            None => s.page_name().unwrap_or_default(),
         }
     };
     let has_context = settings || !context.is_empty();
@@ -613,6 +614,8 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
         }))
     } else if s.detail.is_some() {
         Some(crate::view::titlebar_back(ui, |s: &mut State, _: &mut Tx| crate::close_detail(s)))
+    } else if s.lists.page.is_some() {
+        Some(crate::view::titlebar_back(ui, |s: &mut State, _: &mut Tx| crate::media_lists::close_page(s)))
     } else {
         None
     };
@@ -668,11 +671,17 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
             .on_scroll_offset(|pos| crate::images::note_scroll_y(pos.offset[1]))
             .child(crate::downloads_view::page(s, ui).w_full().padding(PAD)))),
         _ => {
-            let root = format!("scroll/{}", crate::kind(s.tab));
+            // The provisional Collections/Playlists placement lives inside the library page,
+            // so its scroll root follows the section shown there.
+            let root = match s.lists.section {
+                crate::media_lists::Section::Library => format!("scroll/{}", crate::kind(s.tab)),
+                crate::media_lists::Section::Collections => "scroll/media-collections".into(),
+                crate::media_lists::Section::Playlists => "scroll/media-playlists".into(),
+            };
             crate::images::with_root(&root, || library(s, ui))
         }
     };
-    if s.detail.is_some() || settings { browse = browse.inert(); }
+    if s.detail.is_some() || s.lists.page.is_some() || settings { browse = browse.inert(); }
     // Key the page by the signed-in user too. Switching profiles keeps the tab, so with only the
     // tab in the key Rune treats it as the same page and just swaps its contents: no entrance.
     // A new key makes the old page leave and the new Home play its transition again. `page_transition`
@@ -682,6 +691,9 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
     let mut panel = ui.panel_rim(el().key("panel").grow(1.0).min_h(0.0).mx(INSET).mb(INSET).radius(PANEL_R).clip_rounded(PANEL_R)
         .fill(t.card))
         .child(page);
+    if let Some(page) = &s.lists.page {
+        panel = panel.child(crate::media_lists::page(s, ui, page));
+    }
     if let Some(d) = &s.detail {
         panel = panel.child(crate::images::with_boost(0, || crate::images::with_root("detail/scroll", || detail(s, ui, d))));
     }
@@ -1106,6 +1118,9 @@ fn library_page_skeleton(ui: &Ui) -> El {
 }
 
 fn library(s: &State, ui: &Ui) -> El {
+    if s.lists.section != crate::media_lists::Section::Library {
+        return crate::media_lists::browse(s, ui);
+    }
     let shell = |key: String, body: El| col().key(key).w_full().h_full().scroll(ScrollSpec::default()).scroll_margin(4.0)
         .on_scroll_offset(|pos| crate::images::note_scroll_y(pos.offset[1]))
         .child(body.w_full().padding(PAD));
@@ -1122,7 +1137,7 @@ fn library(s: &State, ui: &Ui) -> El {
         return shell(format!("scroll/{kind}"),
             status(ui, msg, false, crate::retry).key("library/status").transition(Transition::none()));
     };
-    let mut c = col().gap(18.0);
+    let mut c = col().gap(18.0).child(crate::media_lists::section_bar(s, ui));
     if libs.len() > 1 {
         c = c.child(libs.iter().fold(row().gap(8.0).flex_wrap(), |r, l| {
             let id = l.id.clone();
@@ -1232,10 +1247,13 @@ fn plaque_id(who: &str, page: &str, card: &str) -> String { format!("plaque/{who
 /// A card. `page` is the page the card sits on (a Home row's title, or `grid/{library}`) and
 /// names the shared-element id its picture shares with the item's detail poster; `None` for a
 /// card that must not own one (the rows on a detail page share the tree with its own poster).
-fn poster(s: &State, ui: &Ui, scope: &str, it: &Item, w: f32, page: Option<&str>) -> El {
+pub(crate) fn poster(s: &State, ui: &Ui, scope: &str, it: &Item, w: f32, page: Option<&str>) -> El {
     let url = s.poster_url_w(it.image.as_ref(), w);
     let (card, hover, target) = (it.clone(), it.clone(), crate::card_menu::Target::item(it));
-    let place = crate::card_menu::Place::Card(scope == crate::card_menu::CONTINUE_WATCHING);
+    let place = match page.and_then(|p| p.strip_prefix("collection/")) {
+        Some(cid) => crate::card_menu::Place::Collection(cid.to_string()),
+        None => crate::card_menu::Place::Card(scope == crate::card_menu::CONTINUE_WATCHING),
+    };
     let who = s.session.as_ref().map(|x| x.user_id.as_str()).unwrap_or_default();
     // The id exists only while no detail page is open: then its poster is the one element with
     // it, so opening a page from search or a related card (the browse page is inert then) hands
@@ -1277,7 +1295,7 @@ fn poster(s: &State, ui: &Ui, scope: &str, it: &Item, w: f32, page: Option<&str>
         // The detail page's backdrop starts loading while the pointer rests on the card.
         .on_hover(move |s: &mut State| crate::prefetch(s, &hover))
         .on_press(move |s: &mut State, tx: &mut Tx| crate::open_from(s, &card, source.clone(), Some(tx)))
-        .on_secondary_press(move |s: &mut State, press: rune::PointerPress, tx: &mut Tx| crate::card_menu::open(s, target.clone(), place, press, tx))
+        .on_secondary_press(move |s: &mut State, press: rune::PointerPress, tx: &mut Tx| crate::card_menu::open(s, target.clone(), place.clone(), press, tx))
         // A shelf viewport is exactly as tall as its cards, so the default outside ring is cut
         // top and bottom (and at the edges while a shelf scrolls). Draw the ring inset on the
         // poster art instead: a visual child painted last, so the picture never covers it and
@@ -1328,12 +1346,12 @@ const CAST_D: f32 = 76.0;
 const CAST_H: f32 = 158.0;
 
 /// A crossfade between whatever `key` names: a new key fades in where the old one fades out.
-fn swap(key: String, e: El) -> El {
+pub(crate) fn swap(key: String, e: El) -> El {
     e.key(key).transition(Transition::opacity().springs(springs()))
 }
 
 /// A grey bar standing in for a line of text.
-fn bar(ui: &Ui, w: f32, h: f32) -> El { el().w(w).h(h).radius(h / 2.0).fill(ui.t.control_track) }
+pub(crate) fn bar(ui: &Ui, w: f32, h: f32) -> El { el().w(w).h(h).radius(h / 2.0).fill(ui.t.control_track) }
 
 fn detail(s: &State, ui: &Ui, d: &Detail) -> El {
     // The loading note and the detail body are separate keyed nodes, so the status's centred

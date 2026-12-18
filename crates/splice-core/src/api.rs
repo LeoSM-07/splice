@@ -79,6 +79,9 @@ pub struct Item {
     pub backdrop_hash: Option<String>,
     #[serde(default)]
     pub original: String,
+    /// Runtime in seconds (0 when the server doesn't say).
+    #[serde(default)]
+    pub runtime_secs: f64,
 }
 
 /// One movie or series, for the detail page.
@@ -275,14 +278,21 @@ fn item(v: &Value) -> Item {
     let s = |k: &str| v[k].as_str().unwrap_or_default().to_string();
     let episode = s("Type") == "Episode";
     let year = v["ProductionYear"].as_u64().map(|y| y.to_string()).unwrap_or_default();
+    let kind = s("Type");
     let (title, sub) = if episode {
         let se = match (v["ParentIndexNumber"].as_u64(), v["IndexNumber"].as_u64()) {
             (Some(a), Some(b)) => format!("S{a}:E{b} · "),
             _ => String::new(),
         };
         (s("SeriesName"), format!("{se}{}", s("Name")))
+    } else if kind == "Audio" {
+        let artist = v["Artists"].get(0).and_then(|x| x.as_str()).filter(|x| !x.is_empty())
+            .or_else(|| v["AlbumArtist"].as_str()).unwrap_or_default();
+        let album = v["Album"].as_str().unwrap_or_default();
+        let sub = [artist, album].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · ");
+        (s("Name"), sub)
     } else {
-        (s("Name"), year)
+        (s("Name"), year.clone())
     };
     let own = v["ImageTags"]["Primary"].as_str().map(|t| (s("Id"), t.to_string()));
     let series = v["SeriesPrimaryImageTag"].as_str().map(|t| (s("SeriesId"), t.to_string()));
@@ -314,6 +324,7 @@ fn item(v: &Value) -> Item {
         progress: ud["PlayedPercentage"].as_f64().filter(|p| *p > 0.0).map(|p| p / 100.0),
         can_delete: v["CanDelete"].as_bool().unwrap_or(false),
         season_name,
+        runtime_secs: ticks(&v["RunTimeTicks"]),
     }
 }
 
@@ -688,6 +699,178 @@ pub fn library_page(s: &Session, lib: &Library, start: usize, limit: usize) -> R
 
 /// JPEG/WebP quality requested for Jellyfin images. 80 is visually clean at the on-screen
 /// sizes the app asks for and meaningfully smaller than Jellyfin's default 90.
+// ── Collections (BoxSets) and Playlists ──────────────────────────────────────────────
+
+/// A collection (Jellyfin BoxSet) or playlist card in the browse grids.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct MediaSummary {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    #[serde(default)]
+    pub overview: String,
+    #[serde(default)]
+    pub child_count: usize,
+    #[serde(default)]
+    pub poster: Option<(String, String)>,
+    #[serde(default)]
+    pub backdrop: Option<(String, String)>,
+    #[serde(default)]
+    pub poster_hash: Option<String>,
+    #[serde(default)]
+    pub backdrop_hash: Option<String>,
+}
+
+fn summary(v: &Value) -> MediaSummary {
+    let id = v["Id"].as_str().unwrap_or_default().to_string();
+    let poster = v["ImageTags"]["Primary"].as_str().map(|t| (id.clone(), t.to_string()));
+    let backdrop = v["BackdropImageTags"][0].as_str().map(|t| (id.clone(), t.to_string()));
+    MediaSummary {
+        id,
+        name: v["Name"].as_str().unwrap_or_default().to_string(),
+        kind: v["Type"].as_str().unwrap_or_default().to_string(),
+        overview: v["Overview"].as_str().unwrap_or_default().to_string(),
+        child_count: v["ChildCount"].as_u64().unwrap_or(0) as usize,
+        poster_hash: poster.as_ref().and_then(|(_, t)| blur(v, "Primary", t)),
+        backdrop_hash: backdrop.as_ref().and_then(|(_, t)| blur(v, "Backdrop", t)),
+        poster,
+        backdrop,
+    }
+}
+
+fn summaries(v: &Value) -> Vec<MediaSummary> {
+    let list = v.get("Items").unwrap_or(v).as_array().cloned().unwrap_or_default();
+    list.iter().map(summary).collect()
+}
+
+/// Every collection (BoxSet) visible to the signed-in user.
+pub fn collections(s: &Session) -> Result<Vec<MediaSummary>, String> {
+    let v = get(s, &format!("/Collections?userId={}&Fields=PrimaryImageAspectRatio,Overview,ChildCount", enc(&s.user_id)))?;
+    Ok(summaries(&v))
+}
+
+/// The items inside a collection, in the collection's displayed order.
+pub fn collection_items(s: &Session, id: &str) -> Result<Vec<Item>, String> {
+    let v = get(s, &format!("/Items?userId={}&ParentId={}&Recursive=true&SortBy=SortName&{FIELDS}", enc(&s.user_id), enc(id)))?;
+    Ok(items(&v))
+}
+
+/// One entry in a playlist: the media item plus the playlist entry id used to move/remove it.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct PlaylistEntry {
+    pub entry_id: String,
+    pub item: Item,
+}
+
+/// Every playlist visible to the signed-in user.
+pub fn playlists(s: &Session) -> Result<Vec<MediaSummary>, String> {
+    let v = get(s, &format!("/Playlists?userId={}&Fields=PrimaryImageAspectRatio,Overview", enc(&s.user_id)))?;
+    Ok(summaries(&v))
+}
+
+/// A playlist's entries, in playlist order (mixed audio/video allowed).
+pub fn playlist_items(s: &Session, id: &str) -> Result<Vec<PlaylistEntry>, String> {
+    let v = get(s, &format!(
+        "/Playlists/{}/Items?userId={}&Fields=PrimaryImageAspectRatio,CanDelete,Overview&EnableImageTypes=Primary,Backdrop,Logo&ImageTypeLimit=1",
+        enc(id), enc(&s.user_id)
+    ))?;
+    let list = v.get("Items").unwrap_or(&v).as_array().cloned().unwrap_or_default();
+    let mut out = Vec::with_capacity(list.len());
+    for x in &list {
+        let item = item(x);
+        let entry_id = x["PlaylistItemId"].as_str().filter(|x| !x.is_empty()).unwrap_or(&item.id).to_string();
+        out.push(PlaylistEntry { entry_id, item });
+    }
+    Ok(out)
+}
+
+fn response(s: &Session, method: &str, path: &str, body: Option<Value>) -> Result<Value, String> {
+    let req = crate::http::request(method, &format!("{}{path}", s.server))
+        .set("Authorization", &auth(&s.device_id, s.token.as_deref()));
+    let resp = match body { Some(b) => req.send_json(b), None => req.call() }.map_err(describe)?;
+    Ok(rune_json_or_null(resp))
+}
+
+fn rune_json_or_null(resp: crate::http::Response) -> Value {
+    resp.into_json::<Value>().unwrap_or(Value::Null)
+}
+
+fn created_id(v: &Value) -> Option<String> {
+    v.get("Id").and_then(|x| x.as_str())
+        .or_else(|| v.get("ItemId").and_then(|x| x.as_str()))
+        .or_else(|| v.as_str())
+        .filter(|x| !x.is_empty())
+        .map(String::from)
+}
+
+/// Creates an empty collection and returns its id.
+pub fn create_collection(s: &Session, name: &str) -> Result<String, String> {
+    let v = response(s, "POST", &format!("/Collections?name={}", enc(name)), None)?;
+    if let Some(id) = created_id(&v) { return Ok(id); }
+    let found = collections(s)?.into_iter().rev().find(|c| c.name == name).map(|c| c.id);
+    found.ok_or_else(|| "The server created the collection but didn't say which one it is.".into())
+}
+
+/// Renames a collection.
+pub fn rename_collection(s: &Session, id: &str, name: &str) -> Result<(), String> {
+    send(s, "POST", &format!("/Collections/{}?name={}", enc(id), enc(name)), Some(json!({ "Name": name })))
+}
+
+/// Deletes a collection (its titles stay in the library).
+pub fn delete_collection(s: &Session, id: &str) -> Result<(), String> {
+    send(s, "DELETE", &format!("/Collections/{}", enc(id)), None)
+}
+
+/// Adds items to a collection.
+pub fn add_to_collection(s: &Session, id: &str, ids: &[String]) -> Result<(), String> {
+    let ids = ids.iter().map(|x| enc(x)).collect::<Vec<_>>().join(",");
+    send(s, "POST", &format!("/Collections/{}/Items?ids={ids}", enc(id)), None)
+}
+
+/// Removes items from a collection (not from the library).
+pub fn remove_from_collection(s: &Session, id: &str, ids: &[String]) -> Result<(), String> {
+    let ids = ids.iter().map(|x| enc(x)).collect::<Vec<_>>().join(",");
+    send(s, "DELETE", &format!("/Collections/{}/Items?ids={ids}", enc(id)), None)
+}
+
+/// Creates a playlist (optionally seeded with items) and returns its id. `media_type` is
+/// Jellyfin's "Video" or "Audio" (or empty to let the server decide).
+pub fn create_playlist(s: &Session, name: &str, ids: &[String], media_type: &str) -> Result<String, String> {
+    let mut body = json!({ "Name": name, "Ids": ids, "UserId": s.user_id });
+    if !media_type.is_empty() { body["MediaType"] = json!(media_type); }
+    let v = response(s, "POST", &format!("/Playlists?userId={}", enc(&s.user_id)), Some(body))?;
+    if let Some(id) = created_id(&v) { return Ok(id); }
+    let found = playlists(s)?.into_iter().rev().find(|c| c.name == name).map(|c| c.id);
+    found.ok_or_else(|| "The server created the playlist but didn't say which one it is.".into())
+}
+
+/// Renames a playlist.
+pub fn rename_playlist(s: &Session, id: &str, name: &str) -> Result<(), String> {
+    send(s, "POST", &format!("/Playlists/{}", enc(id)), Some(json!({ "Name": name })))
+}
+
+/// Deletes a playlist.
+pub fn delete_playlist(s: &Session, id: &str) -> Result<(), String> {
+    send(s, "DELETE", &format!("/Playlists/{}", enc(id)), None)
+}
+
+/// Appends items to a playlist.
+pub fn add_to_playlist(s: &Session, id: &str, ids: &[String]) -> Result<(), String> {
+    let ids = ids.iter().map(|x| enc(x)).collect::<Vec<_>>().join(",");
+    send(s, "POST", &format!("/Playlists/{}/Items?ids={ids}", enc(id)), None)
+}
+
+/// Removes playlist entries (by entry id, not media id).
+pub fn remove_from_playlist(s: &Session, id: &str, entry_ids: &[String]) -> Result<(), String> {
+    let ids = entry_ids.iter().map(|x| enc(x)).collect::<Vec<_>>().join(",");
+    send(s, "DELETE", &format!("/Playlists/{}/Items?entryIds={ids}", enc(id)), None)
+}
+
+/// Moves a playlist entry to a new zero-based position.
+pub fn move_playlist_item(s: &Session, id: &str, entry_id: &str, new_index: usize) -> Result<(), String> {
+    send(s, "POST", &format!("/Playlists/{}/Items/{}/Move/{}", enc(id), enc(entry_id), new_index), None)
+}
+
 pub const QUALITY_POSTER: u32 = 80;
 pub const QUALITY_BACKDROP: u32 = 80;
 pub const QUALITY_STILL: u32 = 80;

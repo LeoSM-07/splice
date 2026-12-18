@@ -27,10 +27,14 @@ const HOVER: Spring = Spring::new(0.12, 0.0);
 pub enum Action {
     /// A card or episode row's context menu.
     Card(Target),
+    /// A card on a collection page, which also offers "Remove from collection".
+    CardIn(Target, crate::card_menu::Place),
     /// The player's subtitle track picker.
     Subs,
     /// The player's settings (speed, audio, skips, subtitle size and position).
     Settings,
+    /// A collection/playlist card or detail "…" menu (Rename / Delete / Open).
+    ListCard { kind: crate::media_lists::Kind, id: String, name: String },
     /// A download that is queued, downloading, paused, failed or done.
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
     Download { id: String, name: String },
@@ -196,6 +200,8 @@ fn choose(s: &mut State, id: &str, tx: &mut Tx) {
     return_focus(tx, &open.menu.anchor);
     match open.action {
         Action::Card(t) => crate::card_menu::pick(s, &t, id, tx),
+        Action::CardIn(t, place) => crate::card_menu::pick_in(s, &t, id, tx, Some(&place)),
+        Action::ListCard { kind, id: list_id, name } => crate::media_lists::menu_pick(s, kind, &list_id, &name, id, tx),
         Action::Subs => {
             #[cfg(not(target_os = "ios"))]
             {
