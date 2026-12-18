@@ -1,27 +1,35 @@
-//! Watch Together (Jellyfin SyncPlay) UI and host wiring.
+//! Watch Together (Jellyfin SyncPlay) host wiring and anchored player popover.
 //!
-//! The sync logic lives in `splice_core::watch_together`: a pure engine that emits HTTP and
-//! player effects. This module owns the app-side runtime: it executes those effects against
-//! the Jellyfin transport and the desktop/web player, feeds the decoder snapshot back in, and
-//! draws the Watch Together dialog (create/join/leave, participants, health, resync).
+//! Sync logic lives in `splice_core::watch_together`: the pure engine emits HTTP/player effects.
+//! This module runs those effects against the real transport and player, keeps the cached
+//! human status, and draws:
+//! - the bottom-toolbar two-person button (accent + participant badge in a group),
+//! - the top-bar status pill (in a group only),
+//! - the anchored popover above the toolbar button (start party / join list / in-group view),
+//! - the opt-in developer diagnostics overlay (⌘K → Watch Together diagnostics).
 
 use crate::api::{self, Session};
-use crate::dialog_modal::{self, Modal};
 use crate::player_state::Snapshot;
+use crate::popover;
 use crate::view::Ui;
 use crate::State;
 use rune::tok::TextStyle;
-use rune::{Color, El, ScrollSpec, TextEdit, Tx, col, el, row, text, text_input};
+use rune::{Align, Color, Cursor, El, HasPopup, ScrollSpec, Side, Spring, Transition, Tx, col, el, icon, row, text};
 use rune_kit_core::{Button, ButtonVariant};
 use splice_core::watch_together::{
-    self as wt, Effect, Engine, EngineConfig, GroupInfo, HttpRequest, Identity, PlayerCommand,
+    self as wt, Effect, Engine, EngineConfig, GroupRow, HttpRequest, Identity, PlayerCommand,
     PlayerReport, Status, SyncHealth,
 };
+pub use splice_core::watch_together::{UiLabel, UiLabelKind};
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::time::Duration;
 
 const WAKE: rune::WakeKey = rune::WakeKey::new(0x7761_7463_6877_6131);
+const DIAG_KEY: &str = "watch-diag";
+const POPOVER_W: f32 = 344.0;
+const LIST_MIN_H: f32 = 148.0;
+const ROW_H: f32 = 58.0;
 #[cfg(target_arch = "wasm32")]
 const WEB_WS_ID: u32 = 1;
 
@@ -33,41 +41,48 @@ thread_local! {
 
 pub fn in_group(s: &State) -> bool {
     s.watch.engine.as_ref().is_some_and(|e| e.in_group())
+        || s.watch.status.as_ref().is_some_and(|st| st.in_group)
 }
 
 pub struct Watch {
     pub open: bool,
-    pub name_in: TextEdit,
+    pub diag: bool,
     pub(crate) engine: Option<Engine>,
     #[cfg(not(target_arch = "wasm32"))]
     ws: Option<wt::net::WsConnection>,
     #[cfg(target_arch = "wasm32")]
     web_ws_active: bool,
     status: Option<Status>,
-    groups: Vec<GroupInfo>,
-    groups_loading: bool,
     pub(crate) session_key: String,
     generation: u64,
-    /// A Load requested paused playback; apply it once the decoder exists.
     pending_pause: Option<bool>,
+    last_message: String,
+    message_until: f64,
+    pub copied_until: f64,
+    /// Headless screenshot scenes keep the player chrome up even without pointer motion.
+    pub scene_chrome: bool,
 }
 
 impl Default for Watch {
     fn default() -> Self {
+        let diag = std::env::var_os("SPLICE_WATCH_DIAG").is_some()
+            || crate::store::read(DIAG_KEY).is_some_and(|b| b == b"1");
         Watch {
             open: false,
-            name_in: TextEdit::new(""),
+            diag,
             engine: None,
             #[cfg(not(target_arch = "wasm32"))]
             ws: None,
             #[cfg(target_arch = "wasm32")]
             web_ws_active: false,
             status: None,
-            groups: Vec::new(),
-            groups_loading: false,
             session_key: String::new(),
             generation: 0,
             pending_pause: None,
+            last_message: String::new(),
+            message_until: 0.0,
+            copied_until: 0.0,
+            scene_chrome: false,
         }
     }
 }
@@ -85,17 +100,14 @@ pub fn reset(s: &mut State, leave: bool) {
         pump(s, fx);
     }
     #[cfg(target_arch = "wasm32")]
-    {
-        if s.watch.web_ws_active {
-            wt::net::web_ws_close(WEB_WS_ID);
-            s.watch.web_ws_active = false;
-        }
+    if s.watch.web_ws_active {
+        wt::net::web_ws_close(WEB_WS_ID);
+        s.watch.web_ws_active = false;
     }
     s.watch.open = false;
     s.watch.status = None;
-    s.watch.groups.clear();
-    s.watch.groups_loading = false;
     s.watch.pending_pause = None;
+    s.watch.last_message.clear();
     s.watch.session_key.clear();
 }
 
@@ -114,7 +126,6 @@ fn ensure_started(s: &mut State) {
     if s.watch.engine.is_some() && s.watch.session_key == key {
         return;
     }
-    // A different profile/session took over.
     if s.watch.engine.is_some() {
         reset(s, true);
     }
@@ -126,26 +137,52 @@ fn ensure_started(s: &mut State) {
     let mut engine = Engine::new(identity, EngineConfig::default());
     let now = wt::now_ms();
     let fx = engine.start(now);
+    engine.set_ui_open(s.watch.open);
     s.watch.engine = Some(engine);
     s.watch.session_key = key;
     s.watch.generation = s.generation;
     pump(s, fx);
 }
 
-pub fn open(s: &mut State, tx: &mut Tx) {
+pub fn open_popover(s: &mut State, tx: &mut Tx) {
+    if s.watch.open {
+        return;
+    }
     s.watch.open = true;
     ensure_started(s);
     let now = wt::now_ms();
-    let fx = s.watch.engine.as_mut().map(|e| e.user_request_groups(now)).unwrap_or_default();
-    pump(s, fx);
+    if let Some(e) = s.watch.engine.as_mut() {
+        e.set_ui_open(true);
+        let fx = e.user_request_groups(now);
+        pump(s, fx);
+    }
     refresh_cache(s);
+    popover::opening(tx);
     tx.animated();
-    tx.focus_when_shown("watch/name", false);
+    tx.focus_when_shown("watch/start", false);
 }
 
-pub fn close_modal(s: &mut State, tx: &mut Tx) {
+pub fn close_popover(s: &mut State, tx: &mut Tx) {
     s.watch.open = false;
+    if let Some(e) = s.watch.engine.as_mut() {
+        e.set_ui_open(false);
+    }
+    // Keep the engine alive only while we are in a group; otherwise stop its websocket and
+    // polling until the popover is opened again.
+    if !in_group(s) && s.watch.engine.is_some() {
+        reset(s, false);
+    }
+    popover::closing(tx);
+    tx.return_focus("player/watch", false);
     tx.animated();
+}
+
+pub fn toggle_popover(s: &mut State, tx: &mut Tx) {
+    if s.watch.open {
+        close_popover(s, tx);
+    } else {
+        open_popover(s, tx);
+    }
 }
 
 /// The player closed normally (Back, error, etc.): leave the group if we were in one.
@@ -159,20 +196,26 @@ pub fn on_player_closed(s: &mut State) {
 }
 
 pub fn create_group(s: &mut State) {
-    let name = s.watch.name_in.text.trim().to_string();
-    s.watch.name_in = TextEdit::new("");
     ensure_started(s);
     let now = wt::now_ms();
-    let fx = s.watch.engine.as_mut().map(|e| e.user_create_group(now, &name)).unwrap_or_default();
-    pump(s, fx);
+    s.watch.last_message.clear();
+    if let Some(e) = s.watch.engine.as_mut() {
+        e.set_ui_open(true);
+        let fx = e.user_create_group(now, "");
+        pump(s, fx);
+    }
     refresh_cache(s);
 }
 
 pub fn join_group(s: &mut State, group_id: String) {
     ensure_started(s);
     let now = wt::now_ms();
-    let fx = s.watch.engine.as_mut().map(|e| e.user_join_group(now, &group_id)).unwrap_or_default();
-    pump(s, fx);
+    s.watch.last_message.clear();
+    if let Some(e) = s.watch.engine.as_mut() {
+        e.set_ui_open(true);
+        let fx = e.user_join_group(now, &group_id);
+        pump(s, fx);
+    }
     refresh_cache(s);
 }
 
@@ -180,7 +223,7 @@ pub fn leave_group(s: &mut State) {
     let now = wt::now_ms();
     let fx = s.watch.engine.as_mut().map(|e| e.user_leave_group(now)).unwrap_or_default();
     pump(s, fx);
-    // Restore normal playback speed if a drift nudge was active.
+    // Leaving keeps local playback going uninterrupted; just restore normal speed.
     crate::playback::watch_set_rate(s, 1.0);
     refresh_cache(s);
 }
@@ -192,17 +235,10 @@ pub fn resync_now(s: &mut State) {
     refresh_cache(s);
 }
 
-pub fn refresh_groups(s: &mut State) {
-    let now = wt::now_ms();
-    let fx = s.watch.engine.as_mut().map(|e| e.user_request_groups(now)).unwrap_or_default();
-    pump(s, fx);
-    refresh_cache(s);
-}
-
 // ── Player interception while in a group ───────────────────────────────────────────────
 
 pub fn toggle_pause(s: &mut State) -> bool {
-    if !in_group(s) {
+    if !in_group(s) || !s.watch.engine.as_ref().is_some_and(|e| e.in_group()) {
         return false;
     }
     let paused = s.playing.as_ref().is_some_and(|p| p.snap.paused);
@@ -213,7 +249,7 @@ pub fn toggle_pause(s: &mut State) -> bool {
 }
 
 pub fn seek(s: &mut State, secs: f64) -> bool {
-    if !in_group(s) {
+    if !s.watch.engine.as_ref().is_some_and(|e| e.in_group()) {
         return false;
     }
     let now = wt::now_ms();
@@ -223,7 +259,7 @@ pub fn seek(s: &mut State, secs: f64) -> bool {
 }
 
 pub fn seek_by(s: &mut State, delta: f64) -> bool {
-    if !in_group(s) {
+    if !s.watch.engine.as_ref().is_some_and(|e| e.in_group()) {
         return false;
     }
     let cur = s.playing.as_ref().map(|p| p.snap.time).unwrap_or(0.0);
@@ -232,7 +268,7 @@ pub fn seek_by(s: &mut State, delta: f64) -> bool {
 }
 
 pub fn next_item(s: &mut State) -> bool {
-    if !in_group(s) {
+    if !s.watch.engine.as_ref().is_some_and(|e| e.in_group()) {
         return false;
     }
     let now = wt::now_ms();
@@ -242,7 +278,7 @@ pub fn next_item(s: &mut State) -> bool {
 }
 
 pub fn previous_item(s: &mut State) -> bool {
-    if !in_group(s) {
+    if !s.watch.engine.as_ref().is_some_and(|e| e.in_group()) {
         return false;
     }
     let now = wt::now_ms();
@@ -252,7 +288,7 @@ pub fn previous_item(s: &mut State) -> bool {
 }
 
 pub fn on_ended(s: &mut State) -> bool {
-    if !in_group(s) {
+    if !s.watch.engine.as_ref().is_some_and(|e| e.in_group()) {
         return false;
     }
     if let Some(p) = s.playing.as_mut() {
@@ -305,11 +341,9 @@ fn pump(s: &mut State, effects: Vec<Effect>) {
             Effect::WsClose => {
                 s.watch.ws_cleanup();
                 #[cfg(target_arch = "wasm32")]
-                {
-                    if s.watch.web_ws_active {
-                        wt::net::web_ws_close(WEB_WS_ID);
-                        s.watch.web_ws_active = false;
-                    }
+                if s.watch.web_ws_active {
+                    wt::net::web_ws_close(WEB_WS_ID);
+                    s.watch.web_ws_active = false;
                 }
             }
             Effect::Player(cmd) => apply_player(s, cmd, &mut queue),
@@ -319,16 +353,14 @@ fn pump(s: &mut State, effects: Vec<Effect>) {
 
 fn execute_http(s: &mut State, req: HttpRequest, queue: &mut VecDeque<Effect>) {
     let Some(session) = s.session.clone() else { return };
-    if s.sync || (s.handle.is_none() && s.sync) {
-        // Headless scenes run inline so deterministic scripts can drive the flow.
+    if s.sync {
         let now = wt::now_ms();
         let outcome = wt::net::execute_http(&session, &req);
         let fx = s.watch.engine.as_mut().map(|e| e.on_http(now, req.id, outcome)).unwrap_or_default();
         queue.extend(fx);
         return;
     }
-    let Some(handle) = s.handle.clone().filter(|_| !s.sync) else {
-        // No UI thread to answer on: let the request run, its answer is not needed further.
+    let Some(handle) = s.handle.clone() else {
         crate::task::spawn("watch-http", move || {
             let _ = wt::net::execute_http(&session, &req);
         });
@@ -356,15 +388,9 @@ fn execute_http(s: &mut State, req: HttpRequest, queue: &mut VecDeque<Effect>) {
 fn on_ws_event(s: &mut State, ev: wt::net::WsEvent) {
     let now = wt::now_ms();
     let fx = match ev {
-        wt::net::WsEvent::Connected => {
-            s.watch.engine.as_mut().map(|e| e.on_ws_connected(now)).unwrap_or_default()
-        }
-        wt::net::WsEvent::Text(text) => {
-            s.watch.engine.as_mut().map(|e| e.on_ws_text(now, &text)).unwrap_or_default()
-        }
-        wt::net::WsEvent::Disconnected(reason) => {
-            s.watch.engine.as_mut().map(|e| e.on_ws_disconnected(now, Some(reason))).unwrap_or_default()
-        }
+        wt::net::WsEvent::Connected => s.watch.engine.as_mut().map(|e| e.on_ws_connected(now)).unwrap_or_default(),
+        wt::net::WsEvent::Text(text) => s.watch.engine.as_mut().map(|e| e.on_ws_text(now, &text)).unwrap_or_default(),
+        wt::net::WsEvent::Disconnected(reason) => s.watch.engine.as_mut().map(|e| e.on_ws_disconnected(now, Some(reason))).unwrap_or_default(),
     };
     if !fx.is_empty() {
         pump(s, fx);
@@ -391,9 +417,7 @@ fn apply_player(s: &mut State, cmd: PlayerCommand, queue: &mut VecDeque<Effect>)
             s.watch.open = false;
             s.watch.status = None;
         }
-        PlayerCommand::Load { item_id, position, paused } => {
-            load_item(s, item_id, position, paused);
-        }
+        PlayerCommand::Load { item_id, position, paused } => load_item(s, item_id, position, paused),
     }
 }
 
@@ -409,7 +433,6 @@ fn load_item(s: &mut State, item_id: String, position: f64, paused: bool) {
     crate::playback::play(s, item_id.clone(), "Watch Together".into(), "".into(), position.max(0.0));
     SWITCHING.with(|c| c.set(false));
     s.watch.pending_pause = Some(paused);
-    // Resolve the item's real title for the player chrome without blocking the switch.
     let Some(handle) = s.handle.clone().filter(|_| !s.sync) else { return };
     let generation = s.generation;
     crate::task::spawn("watch-title", move || {
@@ -433,12 +456,14 @@ fn load_item(s: &mut State, item_id: String, position: f64, paused: bool) {
 fn refresh_cache(s: &mut State) {
     let Some(engine) = s.watch.engine.as_ref() else { return };
     let now = wt::now_ms();
-    s.watch.status = Some(engine.status(now));
-    let groups: Vec<GroupInfo> = engine.available_groups().to_vec();
-    if s.watch.groups != groups {
-        s.watch.groups = groups;
+    let status = engine.status(now);
+    if let Some(msg) = &status.message {
+        if *msg != s.watch.last_message {
+            s.watch.last_message = msg.clone();
+            s.watch.message_until = now + 6_000.0;
+        }
     }
-    s.watch.groups_loading = engine.groups_loading();
+    s.watch.status = Some(status);
 }
 
 // ── Per-tick driver (called from the player tick) ──────────────────────────────────────
@@ -452,7 +477,13 @@ pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
         return false;
     }
     if s.watch.engine.is_none() {
-        return false;
+        // With diagnostics on, keep the engine live while the player is open even if the
+        // popover has not been opened yet (the overlay shows live clock/link/peer state).
+        if s.watch.diag && !s.watch.scene_chrome && s.playing.is_some() {
+            ensure_started(s);
+        } else {
+            return false;
+        }
     }
     let mut changed = false;
     let now = wt::now_ms();
@@ -465,7 +496,6 @@ pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
         }
     }
 
-    // Apply a paused Load once the decoder exists.
     if let Some(paused) = s.watch.pending_pause {
         let ready = s.playing.as_ref().is_some_and(|p| p.player.is_some());
         if ready {
@@ -482,13 +512,11 @@ pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
         changed = true;
     }
     let prev = s.watch.status.clone();
-    let prev_groups = s.watch.groups.clone();
     refresh_cache(s);
-    if s.watch.status != prev || s.watch.groups != prev_groups {
+    if s.watch.status != prev {
         changed = true;
     }
-    let next_ms = s.watch.engine.as_ref().and_then(|e| e.next_wake_ms(wt::now_ms()));
-    let delay = next_ms.map(|n| (n - wt::now_ms()).clamp(10.0, 250.0) as u64).unwrap_or(250);
+    let delay = if in_group(s) { 80 } else if s.watch.open { 200 } else { 400 };
     tx.wake_after_key(WAKE, Duration::from_millis(delay));
     changed
 }
@@ -507,218 +535,421 @@ fn player_report(s: &State) -> PlayerReport {
     }
 }
 
-// ── Dialog UI ───────────────────────────────────────────────────────────────────────────
+// ── Palette diagnostics toggle + clipboard ─────────────────────────────────────────────
 
-const TITLE: TextStyle = TextStyle::new(13.0, 600.0);
-const BODY: TextStyle = TextStyle::new(13.0, 400.0);
-const SMALL: TextStyle = TextStyle::new(12.0, 400.0);
-const TINY: TextStyle = TextStyle::new(11.0, 500.0);
-
-pub fn button(ui: &Ui, label: &str, key: &str, variant: ButtonVariant) -> El {
-    Button::new(label).variant(variant).build(&ui.k).key(key.to_owned())
+pub fn diag_enabled(s: &State) -> bool {
+    s.watch.diag
 }
 
-pub fn modal(s: &State, ui: &Ui) -> Option<El> {
+pub fn diag_label(s: &State) -> &'static str {
+    if s.watch.diag { "Hide Watch Together diagnostics" } else { "Show Watch Together diagnostics" }
+}
+
+pub fn toggle_diag(s: &mut State) {
+    s.watch.diag = !s.watch.diag;
+    crate::store::write(DIAG_KEY, if s.watch.diag { b"1" } else { b"0" });
+    if s.watch.diag && !s.watch.scene_chrome && s.playing.is_some() && s.watch.engine.is_none() {
+        ensure_started(s);
+    }
+}
+
+fn diagnostics_text(s: &State) -> String {
+    let Some(st) = &s.watch.status else { return "Watch Together is not connected.".into() };
+    let mut out = String::new();
+    out.push_str("Watch Together diagnostics\n");
+    out.push_str(&format!("group_state={:?} in_group={} you={} paused={} buffering={}\n", st.group_state, st.in_group, if st.paused { "paused" } else { "playing" }, st.paused, st.buffering));
+    out.push_str(&format!("drift smoothed={:.0}ms raw={:.0}ms rate={:.3}x\n", st.smoothed_drift_ms, st.raw_drift_ms, st.local_rate));
+    match &st.last_correction {
+        Some((k, size, age)) if k == "rate" => out.push_str(&format!("last_correction=rate {size:.3}x age={age:.0}ms\n")),
+        Some((k, _size, age)) if k == "rate reset" => out.push_str(&format!("last_correction=rate 1.000x age={age:.0}ms\n")),
+        Some((k, size, age)) => out.push_str(&format!("last_correction={k} size={size:+.1}ms age={age:.0}ms\n")),
+        None => out.push_str("last_correction=none\n"),
+    }
+    out.push_str(&format!("seeks={} nudges={} dropped_dupes_stale={} retries={} buffering_sent={} buffering_suppressed={}\n", st.seeks, st.nudges, st.dropped_dupes_stale, st.retries, st.buffering_reports, st.buffering_suppressed));
+    out.push_str(&format!("clock_jitter=±{:.1}ms rtt={:.1}ms samples={} synced={}\n", st.clock_jitter_ms, if st.rtt_ms.is_finite() { st.rtt_ms } else { 0.0 }, st.clock_samples, st.clock_synced));
+    out.push_str(&format!("ws_connected={} attempts={} label={}\n", st.ws_connected, st.ws_attempts, st.label.text));
+    for p in &st.peers {
+        out.push_str(&format!("peer {} in_group={} paused={} buffering={} drift={:.0}ms fresh={}\n", p.user_name, p.in_group, p.paused, p.buffering, p.drift_ms, p.fresh));
+    }
+    if let Some(e) = &st.error { out.push_str(&format!("error={e}\n")); }
+    if let Some(m) = &st.message { out.push_str(&format!("message={m}\n")); }
+    out
+}
+
+pub fn copy_diagnostics(s: &mut State) {
+    let text = diagnostics_text(s);
+    s.watch.copied_until = wt::now_ms() + 1_600.0;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::thread::spawn(move || {
+            use std::io::Write;
+            if let Ok(mut child) = std::process::Command::new("pbcopy").stdin(std::process::Stdio::piped()).spawn() {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(text.as_bytes());
+                }
+                let _ = child.wait();
+            }
+        });
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        js_watch_copy(&text);
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen(inline_js = "export function watchCopy(text) { try { navigator.clipboard.writeText(text); } catch (e) {} }")]
+extern "C" {
+    #[wasm_bindgen::prelude::wasm_bindgen(js_name = watchCopy)]
+    fn js_watch_copy(text: &str);
+}
+
+// ── UI: toolbar button + status pill ────────────────────────────────────────────────────
+
+fn status_of(s: &State) -> Option<&Status> {
+    s.watch.status.as_ref()
+}
+
+pub fn toolbar_button(s: &State, ui: &Ui) -> El {
+    let st = status_of(s);
+    let active = st.is_some_and(|st| st.in_group);
+    let count = st.map(|st| st.participants.len().max(1)).unwrap_or(1);
+    let ink = if active { ui.accent() } else { Color::srgb(0xffffff) };
+    let mut b = row().key("player/watch").role("button").label("Watch Together").help("Watch Together")
+        .help_above().focusable(true).w(40.0).h(40.0).center().radius(20.0).cursor(Cursor::Pointer)
+        .hover_fill(Color::srgb(0xffffff).alpha(0.14)).press_fill(Color::srgb(0xffffff).alpha(0.22))
+        .has_popup(HasPopup::Menu).expanded(s.watch.open)
+        .fill(if active { ui.accent().alpha(0.24) } else if s.watch.open { Color::srgb(0xffffff).alpha(0.16) } else { Color::TRANSPARENT })
+        .on_press(|s: &mut State, tx: &mut Tx| toggle_popover(s, tx))
+        .child(icon(&crate::player_icons::WATCH_TOGETHER, 22.0).color(ink).a11y_hidden());
+    if active {
+        b = b.child(el().pin(None, Some(3.0), Some(3.0), None).h(14.0).min_w(14.0).px(3.0).center().radius(7.0)
+            .fill(ui.danger()).child(text(format!("{count}")).font(TextStyle::new(9.5, 700.0)).color(Color::srgb(0xffffff))));
+    }
+    b
+}
+
+pub fn status_pill(s: &State, _ui: &Ui) -> Option<El> {
+    let st = status_of(s)?;
+    if !st.in_group { return None; }
+    let label = if st.label.text.is_empty() { "Watching together".to_string() } else { st.label.text.clone() };
+    let kind = st.label.kind;
+    let dot = match kind {
+        UiLabelKind::WatchingTogether => crate::view::online_green(),
+        UiLabelKind::CatchingUp | UiLabelKind::WaitingFor | UiLabelKind::Reconnecting => Color::srgb(0xF2B01D),
+        UiLabelKind::None => crate::view::online_green(),
+    };
+    Some(row().key("player/watch-pill").role("button").label(label.clone()).help("Watch Together")
+        .focusable(true).h(30.0).w(196.0).px(11.0).gap(8.0).items_center().radius(8.0).cursor(Cursor::Pointer)
+        .fill(Color::srgb(0xffffff).alpha(0.1)).hover_fill(Color::srgb(0xffffff).alpha(0.18))
+        .has_popup(HasPopup::Menu).expanded(s.watch.open)
+        .on_press(|s: &mut State, tx: &mut Tx| toggle_popover(s, tx))
+        .child(el().size(8.0, 8.0).radius(4.0).fill(dot).a11y_hidden())
+        .child(text(label).key(format!("watch-pill-text/{kind:?}")).font(TextStyle::new(12.5, 500.0))
+            .color(Color::srgb(0xffffff)).truncate().grow(1.0).shrink().min_w(0.0).a11y_hidden()
+            .transition(Transition::opacity().springs(rune::SpringPair::new(Spring::new(0.16, 0.0), Spring::new(0.16, 0.0)))))
+    )
+}
+
+// ── UI: anchored popover ────────────────────────────────────────────────────────────────
+
+fn initial_avatar(name: &str, size: f32) -> El {
+    let initial = name.chars().next().unwrap_or('?').to_uppercase().next().unwrap_or('?');
+    let hash = name.bytes().fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
+    let palette = [0x4f6bedu32, 0x8b5cf6, 0x0ea5e9, 0x10b981, 0xf59e0b, 0xef4444];
+    let c = palette[(hash as usize) % palette.len()];
+    el().size(size, size).radius(size / 2.0).center().fill(Color::srgb(c))
+        .child(text(initial.to_string()).font(TextStyle::new((size * 0.42).max(9.0), 600.0)).color(Color::srgb(0xffffff)))
+        .a11y_hidden()
+}
+
+fn avatar(s: &State, ui: &Ui, name: &str, size: f32) -> El {
+    if let Some(p) = s.profiles.list().iter().find(|p| p.name.eq_ignore_ascii_case(name)) {
+        let a = crate::profiles::avatar(s, ui, p, size);
+        return a.a11y_hidden();
+    }
+    initial_avatar(name, size)
+}
+
+fn join_row(s: &State, ui: &Ui, g: &GroupRow) -> El {
+    let t = &ui.t;
+    let gid = g.group_id.clone();
+    let names = if g.participants.is_empty() { "No one yet".to_string() } else { g.participants.join(", ") };
+    let line2 = if g.subtitle.is_empty() { names.clone() } else { format!("{names} · {}", g.subtitle) };
+    let first = g.participants.first().map(String::as_str).unwrap_or("?");
+    let mut r = row().key(format!("watch/join/{gid}")).role("button")
+        .label(format!("Join {} — {}. {}", g.group_name, g.title, line2))
+        .focusable(true).w_full().h(ROW_H).px(10.0).gap(10.0).items_center().radius(8.0)
+        .fill(Color::TRANSPARENT).hover_fill(popover::hover_bg(t)).press_fill(popover::hover_bg(t))
+        .cursor(Cursor::Pointer)
+        .on_press(move |s: &mut State, tx: &mut Tx| { join_group(s, gid.clone()); tx.instant(); })
+        .child(avatar(s, ui, first, 30.0))
+        .child(col().gap(2.0).grow(1.0).shrink().min_w(0.0)
+            .child(text(g.title.as_str()).font(TextStyle::new(13.0, 500.0)).color(popover::menu_text(t)).truncate())
+            .child(text(line2).font(TextStyle::new(11.0, 400.0)).color(t.text_secondary).truncate()))
+        .child(icon(if g.paused { &crate::player_icons::PAUSE } else { &crate::player_icons::PLAY }, 12.0)
+            .color(t.text_secondary).a11y_hidden());
+    if s.watch.open { r = r.fill(Color::TRANSPARENT); }
+    r
+}
+
+fn start_button(ui: &Ui) -> El {
+    Button::new("Start a watch party").variant(ButtonVariant::Submit).press_on_return(true)
+        .on_press(|s: &mut State| create_group(s))
+        .build(&ui.k).key("watch/start").w_full().h(34.0)
+}
+
+pub fn popover_overlay(s: &State, ui: &Ui) -> Option<El> {
     if !s.watch.open { return None; }
     let t = &ui.t;
     let st = s.watch.status.clone();
     let in_group = st.as_ref().is_some_and(|x| x.in_group);
-    let mut body = col().w_full().gap(12.0);
+    let mut body = col().w_full().gap(8.0);
+    let now = wt::now_ms();
+    let note: Option<String> = st.as_ref().and_then(|st| st.error.clone().or_else(|| {
+        if now < s.watch.message_until { st.message.clone() } else { None }
+    }));
 
     if !in_group {
-        let desc = "Watch in sync with other Splice or Jellyfin viewers on this server. Create a group from what you're watching, or join an open one.";
-        body = body.child(text(desc).font(SMALL).color(t.text_secondary).wrap());
-        if let Some(st) = &st {
-            if let Some(err) = &st.error {
-                body = body.child(text(err.as_str()).font(SMALL).color(ui.danger()).wrap());
-            } else if let Some(msg) = &st.message {
-                body = body.child(text(msg.as_str()).font(SMALL).color(t.text_secondary).wrap());
-            }
-        }
-        let mut name_row = row().w_full().gap(8.0).items_center();
-        let input = text_input(&s.watch.name_in, BODY).key("watch/name").label("Group name")
-            .placeholder("Group name (optional)", t.text_secondary).color(t.text)
-            .single_line().grow(1.0).shrink().min_w(0.0).h(34.0).px(9.0)
-            .radius(7.0).fill(t.control_off).border(1.0, t.card_border)
-            .on_edit(|s: &mut State| &mut s.watch.name_in);
-        name_row = name_row.child(input)
-            .child(button(ui, "Create group", "watch/create", ButtonVariant::Submit)
-                .on_press(|s: &mut State, tx: &mut Tx| { create_group(s); tx.animated(); }));
-        body = body.child(name_row);
-
-        let mut head = row().w_full().items_center().gap(8.0)
-            .child(text("Open groups").font(TITLE).color(t.text).grow(1.0));
-        head = head.child(button(ui, if s.watch.groups_loading { "Refreshing…" } else { "Refresh" }, "watch/refresh", ButtonVariant::Ghost)
-            .on_press(|s: &mut State, tx: &mut Tx| { refresh_groups(s); tx.animated(); }));
-        body = body.child(head);
-        if s.watch.groups.is_empty() {
-            body = body.child(text(if s.watch.groups_loading { "Looking for groups…" } else { "No open watch groups yet." })
-                .font(SMALL).color(t.text_secondary));
+        body = body.child(start_button(ui));
+        body = body.child(popover::divider(t));
+        let groups = st.as_ref().map(|st| st.groups.clone()).unwrap_or_default();
+        let loading = st.is_none() || s.watch.engine.as_ref().is_some_and(|e| e.groups_loading());
+        let first_load = groups.is_empty() && loading && note.is_none();
+        let mut list = col().w_full().min_h(LIST_MIN_H).gap(2.0);
+        if first_load {
+            list = list.child(row().w_full().h(LIST_MIN_H).center().gap(8.0)
+                .child(crate::player_view::spinner())
+                .child(text("Finding watch parties…").font(TextStyle::new(12.0, 400.0)).color(t.text_secondary)));
+        } else if groups.is_empty() {
+            list = list.child(col().w_full().h(LIST_MIN_H).center().gap(4.0)
+                .child(text("No one else is watching right now").font(TextStyle::new(13.0, 500.0)).color(popover::menu_text(t)))
+                .child(text("Start a party and invite others to join.").font(TextStyle::new(11.5, 400.0)).color(t.text_secondary)));
         } else {
-            let mut list = col().w_full().gap(6.0).max_h(220.0).scroll(ScrollSpec::default());
-            for g in &s.watch.groups {
-                let gid = g.group_id.clone();
-                let joined = g.state == splice_core::watch_together::protocol::GroupState::Idle;
-                let detail = format!("{} · {}", g.state.label(), if g.participants.is_empty() { "no viewers".into() } else { g.participants.join(", ") });
-                let _ = joined;
-                list = list.child(row().w_full().gap(8.0).items_center().px(10.0).py(8.0).radius(8.0).fill(t.control_off)
-                    .child(col().gap(2.0).grow(1.0).shrink().min_w(0.0)
-                        .child(text(g.group_name.as_str()).font(BODY).color(t.text).truncate())
-                        .child(text(detail).font(TINY).color(t.text_secondary).truncate()))
-                    .child(button(ui, "Join", &format!("watch/join/{gid}"), ButtonVariant::Contrast)
-                        .on_press(move |s: &mut State, tx: &mut Tx| { join_group(s, gid.clone()); tx.animated(); })));
+            let mut rows = col().w_full().gap(1.0).max_h(252.0).scroll(ScrollSpec::default());
+            for g in &groups {
+                rows = rows.child(join_row(s, ui, g));
             }
-            body = body.child(list);
+            list = list.child(rows);
         }
-        if let Some(st) = &st {
-            body = body.child(health_line(ui, st));
+        body = body.child(list);
+        if let Some(note) = note {
+            body = body.child(row().w_full().min_h(18.0).px(4.0)
+                .child(text(note).font(TextStyle::new(11.5, 400.0)).color(ui.danger())));
+        } else {
+            body = body.child(el().w_full().min_h(18.0));
         }
     } else if let Some(st) = &st {
-        let state = st.group_state.label();
-        let title = if st.group_name.is_empty() { "Watch Together" } else { st.group_name.as_str() };
-        body = body.child(row().w_full().gap(8.0).items_center()
-            .child(text(title).font(TITLE).color(t.text).grow(1.0).truncate())
-            .child(text(state).font(TINY).color(t.text_secondary)));
-
-        // Participants and their sync status.
-        let mut people = col().w_full().gap(5.0);
+        let mut people = col().w_full().gap(2.0).pt(4.0);
         for name in &st.participants {
             let is_me = s.session.as_ref().is_some_and(|sess| sess.user_name.eq_ignore_ascii_case(name));
             let peer = st.peers.iter().find(|p| p.in_group && p.fresh && p.user_name.eq_ignore_ascii_case(name));
-            let (status, color) = match peer {
-                Some(p) if p.paused => ("Paused".to_string(), t.text_secondary),
-                Some(p) if p.buffering => ("Buffering…".to_string(), ui.danger()),
-                Some(_) => ("Playing · synced".to_string(), crate::view::online_green()),
-                None if is_me => (if st.paused { "You · paused".to_string() } else { "You · playing".to_string() }, t.text_secondary),
-                None => ("In group (SyncPlay client)".to_string(), t.text_secondary),
+            let (state_text, state_color) = if is_me {
+                if st.buffering || st.paused && st.group_state == splice_core::watch_together::protocol::GroupState::Paused {
+                    (if st.buffering { "Buffering…" } else { "Paused" }.to_string(), t.text_secondary)
+                } else {
+                    ("Watching".to_string(), t.text_secondary)
+                }
+            } else if let Some(p) = peer {
+                if p.buffering { ("Buffering…".to_string(), Color::srgb(0xF2B01D)) }
+                else if p.paused { ("Paused".to_string(), t.text_secondary) }
+                else { ("Watching".to_string(), t.text_secondary) }
+            } else if st.group_state == splice_core::watch_together::protocol::GroupState::Paused {
+                ("Paused".to_string(), t.text_secondary)
+            } else if st.group_state == splice_core::watch_together::protocol::GroupState::Waiting {
+                ("Buffering…".to_string(), Color::srgb(0xF2B01D))
+            } else {
+                ("Watching".to_string(), t.text_secondary)
             };
-            people = people.child(row().w_full().gap(8.0).items_center().px(10.0).py(6.0).radius(7.0).fill(t.control_off)
-                .child(text(if is_me { format!("{name} (you)") } else { name.clone() }).font(BODY).color(t.text).grow(1.0).truncate())
-                .child(text(status).font(TINY).color(color)));
+            let label = if is_me { format!("{name} (you)") } else { name.clone() };
+            people = people.child(row().w_full().h(44.0).px(6.0).gap(10.0).items_center()
+                .child(avatar(s, ui, name, 28.0))
+                .child(text(label).font(TextStyle::new(13.0, 500.0)).color(popover::menu_text(t)).grow(1.0).shrink().min_w(0.0).truncate())
+                .child(text(state_text).font(TextStyle::new(11.5, 400.0)).color(state_color)));
         }
-        // Splice peers that reported a different/no group are still useful context while offline.
-        for p in st.peers.iter().filter(|p| p.fresh && !p.in_group) {
-            people = people.child(row().w_full().gap(8.0).items_center().px(10.0).py(6.0).radius(7.0).fill(t.control_off)
-                .child(text(format!("{} · elsewhere", p.user_name)).font(SMALL).color(t.text_secondary).grow(1.0).truncate()));
+        if st.participants.is_empty() {
+            people = people.child(el().w_full().min_h(44.0));
         }
         body = body.child(people);
-        body = body.child(health_details(ui, st));
-
-        if let Some(err) = &st.error {
-            body = body.child(text(err.as_str()).font(SMALL).color(ui.danger()).wrap());
-        } else if let Some(msg) = &st.message {
-            body = body.child(text(msg.as_str()).font(SMALL).color(t.text_secondary).wrap());
+        if let Some(note) = note {
+            body = body.child(text(note).font(TextStyle::new(11.5, 400.0)).color(ui.danger()).px(4.0));
         }
-        body = body.child(row().w_full().gap(8.0).items_center()
-            .child(button(ui, "Resync now", "watch/resync", ButtonVariant::Submit)
-                .on_press(|s: &mut State, tx: &mut Tx| { resync_now(s); tx.animated(); }))
-            .child(button(ui, "Leave group", "watch/leave", ButtonVariant::Danger)
-                .on_press(|s: &mut State, tx: &mut Tx| { leave_group(s); tx.animated(); })));
+        body = body.child(popover::divider(t));
+        body = body.child(row().w_full().justify_end()
+            .child(Button::new("Leave").variant(ButtonVariant::Danger)
+                .on_press(|s: &mut State, tx: &mut Tx| { leave_group(s); tx.animated(); })
+                .build(&ui.k).key("watch/leave")));
     }
 
-    Some(dialog_modal::build(ui, Modal {
-        key: "watch/dialog",
-        title: "Watch Together".into(),
-        subtitle: None,
-        width: 460.0,
-        max_height: ui.h * 0.78,
-        body,
-        footer: None,
-        on_close: close_modal,
-    }))
-}
-
-fn health_color(ui: &Ui, h: SyncHealth) -> Color {
-    match h {
-        SyncHealth::Synced => crate::view::online_green(),
-        SyncHealth::Adjusting | SyncHealth::Connecting => Color::srgb(0xF2B01D),
-        SyncHealth::Degraded => ui.danger(),
-        SyncHealth::Recovering => ui.accent(),
-        SyncHealth::Idle => ui.t.text_secondary,
-    }
-}
-
-/// Compact one-line sync indicator used in the dialog and the player top bar.
-pub fn health_label(st: &Status) -> String {
-    if !st.in_group {
-        return match st.health {
-            SyncHealth::Connecting => "Connecting…".into(),
-            _ => "Watch Together".into(),
-        };
-    }
-    let detail = match st.health {
-        SyncHealth::Synced => "In sync",
-        SyncHealth::Adjusting => "Adjusting",
-        SyncHealth::Connecting => "Connecting",
-        SyncHealth::Recovering => "Recovering",
-        SyncHealth::Degraded => "Degraded",
-        SyncHealth::Idle => "Idle",
+    let surface = popover::surface::<State>(&ui.k, t, "watch/popover", "Watch Together", POPOVER_W)
+        .focusable(true).on_escape(close_popover)
+        .child(col().w_full().px(popover::INSET as f32 + 10.0).py(10.0).gap(0.0).child(body))
+        .transition(Transition::none());
+    let placed = if ui.reduced {
+        surface.anchored_fit("player/watch".to_owned(), Side::Top, Align::End, 8.0).anchored_round()
+    } else {
+        popover::place(surface, "player/watch", Side::Top, Align::End, 8.0)
     };
-    format!("{} · {}", st.group_state.label(), detail)
+    Some(popover::scrim::<State>("watch/scrim", close_popover).child(placed))
 }
 
-fn health_line(ui: &Ui, st: &Status) -> El {
-    let color = health_color(ui, st.health);
-    let mut r = row().w_full().gap(8.0).items_center()
-        .child(el().size(8.0, 8.0).radius(4.0).fill(color))
-        .child(text(health_label(st)).font(SMALL).color(ui.t.text_secondary).grow(1.0));
-    if st.clock_samples > 0 {
-        let extra = format!("±{:.0} ms · {:.0} ms RTT", st.offset_ms, if st.rtt_ms.is_finite() { st.rtt_ms } else { 0.0 });
-        r = r.child(text(extra).font(TINY).color(ui.t.text_secondary));
-    }
-    r
-}
+// ── UI: developer diagnostics overlay ───────────────────────────────────────────────────
 
-fn health_details(ui: &Ui, st: &Status) -> El {
-    let t = &ui.t;
-    let rtt = if st.rtt_ms.is_finite() { format!("{:.0} ms", st.rtt_ms) } else { "—".into() };
-    let clock = if st.clock_synced { format!("Synced · offset {:+.0} ms · RTT {}", st.offset_ms, rtt) } else { format!("Syncing… ({} samples)", st.clock_samples) };
-    let drift = format!("{:+.0} ms · rate {:.3}×", st.drift_ms, st.rate);
-    let link = if st.ws_connected { "Connected".to_string() } else if st.ws_attempts > 0 { format!("Reconnecting (attempt {})", st.ws_attempts) } else { "Connecting…".into() };
-    let mut col = col().w_full().gap(4.0).px(10.0).py(8.0).radius(8.0).fill(t.bg.alpha(0.5)).border(1.0, t.card_border);
-    let line = |k: &'static str, v: String| row().w_full().gap(8.0).items_center()
-        .child(text(k).font(TINY).color(t.text_secondary).w(78.0))
-        .child(text(v).font(SMALL).color(t.text).grow(1.0).truncate());
-    col = col.child(row().w_full().gap(8.0).items_center()
-        .child(el().size(8.0, 8.0).radius(4.0).fill(health_color(ui, st.health)))
-        .child(text(format!("Sync health: {}", health_label(st))).font(TITLE).color(t.text).grow(1.0)));
-    col = col.child(line("Clock", clock));
-    col = col.child(line("Drift", drift));
-    col = col.child(line("Server link", link));
-    let stats = format!(
-        "{} pending · {} repairs{}",
-        st.pending_requests,
-        st.peer_repairs,
-        if st.watchdog_actions > 0 { format!(" · {} forced resumes", st.watchdog_actions) } else { String::new() },
-    );
-    col = col.child(line("Recovery", stats));
-    col
-}
-
-/// The player top bar's Watch Together control: a compact pill showing the live health state.
-pub fn top_bar_button(s: &State, ui: &Ui) -> El {
-    let st = s.watch.status.clone();
-    let (label, color) = match &st {
-        Some(st) if st.in_group => (health_label(st), health_color(ui, st.health)),
-        _ => ("Watch Together".to_string(), ui.t.text_secondary),
+pub fn diagnostics_overlay(s: &State, ui: &Ui) -> Option<El> {
+    if !s.watch.diag { return None; }
+    let st = s.watch.status.clone().unwrap_or_else(empty_status);
+    let mono = TextStyle::new(10.5, 400.0).lh(15.0).mono();
+    let faint = Color::srgb(0xffffff).alpha(0.62);
+    let ink = Color::srgb(0xffffff).alpha(0.92);
+    let line = |label: &'static str, value: String| row().w_full().gap(8.0)
+        .child(text(label).font(mono).color(faint).w(86.0))
+        .child(text(value).font(mono).color(ink).grow(1.0).shrink().min_w(0.0).truncate());
+    let corr = match &st.last_correction {
+        Some((k, size, age)) if k == "rate" => format!("rate → {size:.3}× · {:.1}s ago", age / 1000.0),
+        Some((k, _size, age)) if k == "rate reset" => format!("rate → 1.000× · {:.1}s ago", age / 1000.0),
+        Some((k, size, age)) => format!("{k} {size:+.0}ms · {:.1}s ago", age / 1000.0),
+        None => "none".into(),
     };
-    let mut r = row().key("player/watch").role("button").label("Watch Together").help("Watch Together")
-        .focusable(true).h(30.0).px(10.0).gap(7.0).items_center().radius(8.0).cursor(rune::Cursor::Pointer)
-        .fill(Color::srgb(0xffffff).alpha(0.1)).hover_fill(Color::srgb(0xffffff).alpha(0.18))
-        .on_press(|s: &mut State, tx: &mut Tx| open(s, tx))
-        .child(el().size(8.0, 8.0).radius(4.0).fill(color))
-        .child(text(label).font(TextStyle::new(12.5, 500.0)).color(Color::srgb(0xffffff)).a11y_hidden());
-    if s.watch.open {
-        r = r.fill(Color::srgb(0xffffff).alpha(0.2));
+    let peers = if st.peers.is_empty() {
+        "none".to_string()
+    } else {
+        st.peers.iter().map(|p| format!("{} {:.0}ms{}", p.user_name, p.drift_ms, if p.buffering { " buf" } else if p.paused { " paused" } else { "" })).collect::<Vec<_>>().join(", ")
+    };
+    let group = format!("{:?} · you {}", st.group_state, if st.buffering { "buffering" } else if st.paused { "paused" } else { "playing" });
+    let mut panel = col().key("player/watch-diag").w(352.0).gap(1.0).px(11.0).py(9.0).radius(9.0)
+        .fill(Color::srgb(0x0c0c0c).alpha(0.82)).border(1.0, Color::srgb(0xffffff).alpha(0.14))
+        .on_press(|_: &mut State| {});
+    panel = panel.child(row().w_full().items_center().gap(8.0)
+        .child(text("Watch Together · diagnostics").font(TextStyle::new(10.5, 600.0)).color(ink).grow(1.0)));
+    panel = panel.child(line("group", group));
+    panel = panel.child(line("drift", format!("{:.0} ms smoothed · {:.0} ms raw · {:.3}×", st.smoothed_drift_ms, st.raw_drift_ms, st.local_rate)));
+    panel = panel.child(line("last fix", corr));
+    panel = panel.child(line("corrections", format!("seeks {} · nudges {}", st.seeks, st.nudges)));
+    panel = panel.child(line("reliability", format!("dropped {} · retries {}", st.dropped_dupes_stale, st.retries)));
+    panel = panel.child(line("buffering", format!("reports {} · suppressed {}", st.buffering_reports, st.buffering_suppressed)));
+    panel = panel.child(line("clock", format!("jitter ±{:.1} ms · RTT {:.1} ms", st.clock_jitter_ms, if st.rtt_ms.is_finite() { st.rtt_ms } else { 0.0 })));
+    panel = panel.child(line("link", format!("{} · peers {}", if st.ws_connected { "WS connected" } else { "WS reconnecting" }, peers)));
+    let now = wt::now_ms();
+    let copied = now < s.watch.copied_until;
+    panel = panel.child(row().w_full().gap(6.0).pt(5.0)
+        .child(Button::new("Resync now").variant(ButtonVariant::Ghost)
+            .on_press(|s: &mut State| resync_now(s)).build(&ui.k).key("watch/diag/resync"))
+        .child(Button::new(if copied { "Copied" } else { "Copy log" }).variant(ButtonVariant::Ghost)
+            .on_press(|s: &mut State| copy_diagnostics(s)).build(&ui.k).key("watch/diag/copy")));
+    Some(panel.pin(Some(16.0), None, None, Some(84.0)))
+}
+
+fn empty_status() -> Status {
+    Status {
+        started: false, in_group: false, group_id: None, group_name: String::new(),
+        group_state: splice_core::watch_together::protocol::GroupState::Idle,
+        participants: Vec::new(), peers: Vec::new(), health: SyncHealth::Idle,
+        offset_ms: 0.0, rtt_ms: f64::INFINITY, clock_samples: 0, clock_synced: false,
+        ws_connected: false, ws_attempts: 0, drift_ms: 0.0, rate: 1.0, paused: false,
+        buffering: false, pending_requests: 0, watchdog_actions: 0, peer_repairs: 0,
+        malformed: 0, message: None, error: None,
+        label: UiLabel::default(), groups: Vec::new(), raw_drift_ms: 0.0, smoothed_drift_ms: 0.0,
+        last_correction: None, seeks: 0, nudges: 0, dropped_dupes_stale: 0,
+        retries: 0, buffering_reports: 0, buffering_suppressed: 0, clock_jitter_ms: 0.0, local_rate: 1.0,
     }
-    r
+}
+
+// ── Keyboard handling while the popover is open ─────────────────────────────────────────
+
+pub fn on_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
+    if !s.watch.open { return false; }
+    let plain = !ev.mods.alt && !ev.mods.cmd && !ev.mods.shift;
+    match &ev.key {
+        rune::Key::Escape | rune::Key::Tab => {
+            close_popover(s, tx);
+            true
+        }
+        _ if plain => true,
+        _ => false,
+    }
+}
+
+/// Headless screenshot scenes: inject a canned status without touching the network.
+pub fn seed_scene(s: &mut State, open: bool, status: Option<Status>, diag: bool) {
+    s.watch.open = open;
+    s.watch.scene_chrome = true;
+    s.watch.status = status;
+    s.watch.diag = diag;
+    s.watch.message_until = 0.0;
+    s.watch.last_message.clear();
+}
+
+pub fn make_status(
+    in_group: bool,
+    participants: &[&str],
+    label: UiLabel,
+    groups: Vec<GroupRow>,
+    paused: bool,
+    buffering: bool,
+) -> Status {
+    let mut st = empty_status();
+    st.started = true;
+    st.in_group = in_group;
+    st.group_id = if in_group { Some("demo-group".into()) } else { None };
+    st.group_name = "Friday movie night".into();
+    st.group_state = if !in_group {
+        splice_core::watch_together::protocol::GroupState::Idle
+    } else if paused {
+        splice_core::watch_together::protocol::GroupState::Paused
+    } else {
+        splice_core::watch_together::protocol::GroupState::Playing
+    };
+    st.participants = participants.iter().map(|s| (*s).to_string()).collect();
+    st.peers = participants.iter().skip(1).map(|name| wt::PeerStatus {
+        user_name: (*name).to_string(), device_id: format!("demo-{name}"), in_group: true,
+        paused, buffering: false, position: 42.0, heartbeat_server_ms: 0.0, score: 1, fresh: true, drift_ms: 4.0,
+    }).collect();
+    st.health = if in_group { SyncHealth::Synced } else { SyncHealth::Idle };
+    st.label = label;
+    st.groups = groups;
+    st.clock_synced = true;
+    st.clock_samples = 8;
+    st.clock_jitter_ms = 1.8;
+    st.rtt_ms = 22.0;
+    st.ws_connected = true;
+    st.paused = paused;
+    st.buffering = buffering;
+    st.local_rate = if in_group { 1.0 } else { 1.0 };
+    st.raw_drift_ms = 12.0;
+    st.smoothed_drift_ms = 7.0;
+    st.last_correction = if in_group { Some(("rate".into(), 0.996, 4200.0)) } else { None };
+    st.seeks = if in_group { 1 } else { 0 };
+    st.nudges = if in_group { 3 } else { 0 };
+    st.dropped_dupes_stale = if in_group { 2 } else { 0 };
+    st.retries = if in_group { 1 } else { 0 };
+    st.pending_requests = if in_group { 1 } else { 0 };
+    st.buffering_reports = if in_group { 0 } else { 0 };
+    st.buffering_suppressed = if in_group { 2 } else { 0 };
+    st
+}
+
+pub fn demo_groups() -> Vec<GroupRow> {
+    vec![
+        GroupRow {
+            group_id: "demo-1".into(), group_name: "Alex's watch party".into(),
+            state: splice_core::watch_together::protocol::GroupState::Playing,
+            participants: vec!["Alex".into(), "Sam".into()],
+            title: "Severance".into(), subtitle: "S1E2".into(), paused: false, watching: true,
+        },
+        GroupRow {
+            group_id: "demo-2".into(), group_name: "Movie night".into(),
+            state: splice_core::watch_together::protocol::GroupState::Paused,
+            participants: vec!["Priya".into()],
+            title: "Arrival".into(), subtitle: "Movie".into(), paused: true, watching: true,
+        },
+    ]
 }
 
 /// Snapshot helper for tests/headless scenes: a short description of the current state.
 #[allow(dead_code)]
 pub fn describe(s: &State) -> String {
     match &s.watch.status {
-        Some(st) => format!("{} · {} · in_group={} · participants={} · ws={} · clock={:.0}ms/{:.0}ms", health_label(st), st.group_name, st.in_group, st.participants.len(), st.ws_connected, st.offset_ms, if st.rtt_ms.is_finite() { st.rtt_ms } else { 0.0 }),
+        Some(st) => format!("{} · {} · in_group={} · participants={} · ws={}", st.label.text, st.group_name, st.in_group, st.participants.len(), st.ws_connected),
         None => "closed".into(),
     }
 }

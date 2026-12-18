@@ -275,6 +275,8 @@ pub enum GroupUpdate {
     NotInGroup,
     GroupDoesNotExist,
     LibraryAccessDenied,
+    /// A server-side join rejection (newer Jellyfin / proxy variants).
+    JoinGroupDenied,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -447,6 +449,7 @@ pub fn parse_group_update(data: &Value) -> Option<GroupUpdate> {
         "notingroup" => Some(GroupUpdate::NotInGroup),
         "groupdoesnotexist" => Some(GroupUpdate::GroupDoesNotExist),
         "libraryaccessdenied" => Some(GroupUpdate::LibraryAccessDenied),
+        "joingroupdenied" | "joindenied" | "groupjoindenied" => Some(GroupUpdate::JoinGroupDenied),
         _ => None,
     }
 }
@@ -463,6 +466,11 @@ pub struct SessionInfo {
     pub position_ticks: Option<i64>,
     pub paused: Option<bool>,
     pub play_session_id: Option<String>,
+    pub item_title: Option<String>,
+    pub item_kind: Option<String>,
+    pub series_name: Option<String>,
+    pub season: Option<i64>,
+    pub episode: Option<i64>,
 }
 
 pub fn parse_session(v: &Value) -> Option<SessionInfo> {
@@ -482,6 +490,11 @@ pub fn parse_session(v: &Value) -> Option<SessionInfo> {
         position_ticks: as_i64(field(state, "PositionTicks")),
         paused: as_bool(field(state, "IsPaused")),
         play_session_id: as_str(field(state, "PlaySessionId")).map(str::to_string),
+        item_title: now.and_then(|n| as_str(field(n, "Name"))).map(str::to_string),
+        item_kind: now.and_then(|n| as_str(field(n, "Type"))).map(str::to_string),
+        series_name: now.and_then(|n| as_str(field(n, "SeriesName"))).map(str::to_string),
+        season: now.and_then(|n| as_i64(field(n, "ParentIndexNumber"))),
+        episode: now.and_then(|n| as_i64(field(n, "IndexNumber"))),
     })
 }
 
@@ -508,6 +521,7 @@ pub struct PeerHeartbeat {
     pub item_id: Option<String>,
     pub position_ticks: i64,
     pub paused: bool,
+    pub buffering: bool,
     pub rate: f64,
     pub duration_secs: f64,
     /// Server UTC milliseconds (estimated by the sender) when the heartbeat was created.
@@ -526,6 +540,7 @@ impl PeerHeartbeat {
             "itemId": self.item_id,
             "positionTicks": self.position_ticks,
             "paused": self.paused,
+            "buffering": self.buffering,
             "rate": self.rate,
             "duration": self.duration_secs,
             "serverTime": self.server_time_ms,
@@ -550,6 +565,7 @@ impl PeerHeartbeat {
             item_id: as_str(field(&v, "itemId")).map(str::to_string),
             position_ticks: as_i64(field(&v, "positionTicks")).unwrap_or(0),
             paused: as_bool(field(&v, "paused")).unwrap_or(true),
+            buffering: as_bool(field(&v, "buffering")).unwrap_or(false),
             rate: if rate.is_finite() && (0.1..=8.0).contains(&rate) { rate } else { 1.0 },
             duration_secs: as_f64(field(&v, "duration")).unwrap_or(0.0).max(0.0),
             server_time_ms,

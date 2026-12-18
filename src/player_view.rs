@@ -45,7 +45,7 @@ static SPIN_DOTS: &[DotCycleDot] = &[
 
 /// The buffering indicator: a ring of dots chasing each other. Mounted only while the player
 /// has nothing to show, so its opacity transition fades it in and out as loading starts/stops.
-fn spinner() -> El {
+pub(crate) fn spinner() -> El {
     el().key("player/spinner").size(28.0, 28.0)
         .dot_cycle(DotCycle { view: 28.0, color: white(0.9), fps: 30.0, dots: SPIN_DOTS, essential: true })
         .transition(Transition::opacity().springs(SpringPair::new(Spring::new(0.18, 0.0), Spring::new(0.18, 0.0))))
@@ -106,7 +106,7 @@ fn click_bar(s: &mut State, tx: &mut Tx) {
 
 pub fn player(s: &State, p: &Playing, lead: f32, ui: &Ui) -> El {
     // A menu holding the subtitle or settings buttons keeps the bar up: its anchor must stay.
-    let visible = p.controls_visible() || s.menu.is_some();
+    let visible = p.controls_visible() || s.menu.is_some() || s.watch.open || s.watch.scene_chrome;
     let upnext_on = crate::playback::prefs().show_up_next_card();
     let upnext = upnext_on && p.skip.up_next_active() && p.next().is_some();
     let video = el().key("player/video-box").w_full().h_full();
@@ -130,7 +130,7 @@ pub fn player(s: &State, p: &Playing, lead: f32, ui: &Ui) -> El {
     } else if p.player.is_none() || !p.snap.loaded || p.snap.buffering {
         stage = stage.child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().child(spinner()));
     }
-    if visible { stage = stage.child(top_bar(s, p, lead, ui)).child(bottom_bar(s, p)); }
+    if visible { stage = stage.child(top_bar(s, p, lead, ui)).child(bottom_bar(s, p, ui)); }
     // Labs: the Skip Intro / Recap / Credits button and the Next Episode countdown card. With the
     // Up Next lab on, the credits card replaces the old Next Episode card (the old behaviour
     // stays exactly as it was when the lab is off).
@@ -161,6 +161,9 @@ pub fn player(s: &State, p: &Playing, lead: f32, ui: &Ui) -> El {
     // Developer Tools: the live playback info overlay (corner panel, pointer-transparent).
     if s.playback_info && (p.player.is_some() || p.snap.loaded) {
         stage = stage.child(playback_info_overlay(p));
+    }
+    if let Some(diag) = crate::watch::diagnostics_overlay(s, ui) {
+        stage = stage.child(diag);
     }
     // The transcode badge's info card: mounted while the badge is hovered, polled only then.
     if visible && p.transcode_state.open && let Some(details) = p.transcode_details() {
@@ -194,7 +197,7 @@ pub fn player(s: &State, p: &Playing, lead: f32, ui: &Ui) -> El {
         .focus_return(player_return_key(s, p));
     if !p.queue.is_empty() { root = root.child(queue_panel(p, ui)); }
     if crate::trickplay::has_chapters(s) { root = root.child(crate::trickplay::chapters_panel(s, p, ui)); }
-    if let Some(watch) = crate::watch::modal(s, ui) { root = root.child(watch); }
+    if let Some(pop) = crate::watch::popover_overlay(s, ui) { root = root.child(pop); }
     root
 }
 
@@ -231,7 +234,7 @@ fn top_bar(s: &State, p: &Playing, lead: f32, ui: &Ui) -> El {
             .child(text(p.title.as_str()).font(TITLE).color(white(1.0)).truncate())
             .child(text(p.subtitle.as_str()).font(SMALL).color(white(0.7)).truncate()))
         .child(el().grow(1.0))
-        .child(crate::watch::top_bar_button(s, ui))
+        .children(crate::watch::status_pill(s, ui))
 }
 
 /// A minimal translucent pill in the video's top-left corner (the speed and subtitles keys'
@@ -468,7 +471,7 @@ fn transcode_popover(d: &crate::player_api::TranscodeDetails, ui: &Ui) -> El {
     }
 }
 
-fn bottom_bar(s: &State, p: &Playing) -> El {
+fn bottom_bar(s: &State, p: &Playing, ui: &Ui) -> El {
     let (pos, dur) = (p.position(), p.snap.duration);
     let prefs = pb::prefs();
 
@@ -566,6 +569,7 @@ fn bottom_bar(s: &State, p: &Playing) -> El {
             .on_press(|s: &mut State, tx: &mut Tx| crate::pip::toggle(s, tx)));
     }
     right = right
+        .child(crate::watch::toolbar_button(s, ui))
         .child(round("player/settings", &ic::SETTINGS, "Settings", 22.0).has_popup(HasPopup::Menu).expanded(settings_open).on_press(settings_menu))
         .child(if p.full_screen { round("player/full", &ic::MINIMIZE, "Exit Full Screen", 22.0) } else { round("player/full", &ic::MAXIMIZE, "Full Screen", 22.0) }
             .on_press(|s: &mut State, tx: &mut Tx| pb::toggle_full_screen(s, tx)));
