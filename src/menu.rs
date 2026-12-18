@@ -355,7 +355,7 @@ pub fn render(s: &State, ui: &Ui, layer: &mut Vec<El>) {
         let surface = if p == 0 {
             let surface = surface.focusable(true).on_key(on_key).on_escape(close);
             match (&menu.anchor, point) {
-                (Anchor::Element { key, side, align }, _) => anchored(surface, key, *side, *align, 6.0),
+                (Anchor::Element { key, side, align }, _) => anchored(surface, key, *side, *align, popover::TOOLBAR_GAP),
                 (_, Some(at)) if !animate => surface.absolute(at.x, at.y),
                 (_, Some(at)) => surface.absolute(at.x, at.y).transition(crate::view::pop_transition(ui)),
                 _ => surface,

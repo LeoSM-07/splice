@@ -11,8 +11,8 @@ pub mod net;
 pub mod protocol;
 
 pub use engine::{
-    Effect, Engine, EngineConfig, GroupInfo, HttpKind, HttpRequest, Identity, PlayerCommand,
-    PlayerReport, Status, SyncHealth,
+    Effect, Engine, EngineConfig, GroupRow, GroupInfo, HttpKind, HttpRequest, Identity,
+    PeerStatus, PersonInfo, PlayerCommand, PlayerReport, Status, SyncHealth, UiLabel, UiLabelKind,
 };
 
 /// Reference epoch for the engine's monotonic local clock, in milliseconds.
@@ -30,6 +30,15 @@ pub fn now_ms() -> f64 {
     }
     #[cfg(target_arch = "wasm32")]
     {
-        js_sys::Date::now()
+        // performance.now() is monotonic, unlike Date.now(); the engine mixes this clock with
+        // server UTC only through ClockSync's measured offset, never directly.
+        watch_now()
     }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen(inline_js = "export function spliceWatchNow() { return typeof performance !== 'undefined' ? performance.now() : Date.now(); }")]
+extern "C" {
+    #[wasm_bindgen::prelude::wasm_bindgen(js_name = spliceWatchNow)]
+    fn watch_now() -> f64;
 }

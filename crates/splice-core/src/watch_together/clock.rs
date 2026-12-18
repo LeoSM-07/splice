@@ -172,6 +172,25 @@ impl ClockSync {
         if self.rtt_ms.is_finite() { self.rtt_ms * 0.5 + 5.0 } else { f64::INFINITY }
     }
 
+    /// Spread of offsets among the low-RTT samples in the window, in milliseconds. This is the
+    /// clock stability/jitter figure diagnostics show; the absolute offset (server UTC minus
+    /// the local monotonic clock) is intentionally kept internal.
+    pub fn jitter_ms(&self) -> f64 {
+        if !self.rtt_ms.is_finite() || self.samples.is_empty() {
+            return 0.0;
+        }
+        let cutoff = (self.rtt_ms * 1.5 + 15.0).min(self.max_rtt_ms);
+        let mut offs: Vec<f64> = self.samples.iter()
+            .filter(|s| s.sample.rtt_ms().max(0.0) <= cutoff)
+            .map(|s| s.sample.offset_ms())
+            .collect();
+        if offs.len() < 2 {
+            return 0.0;
+        }
+        offs.sort_by(|a, b| a.total_cmp(b));
+        (offs[offs.len() - 1] - offs[0]) * 0.5
+    }
+
     pub fn sample_count(&self) -> usize {
         self.samples.len()
     }

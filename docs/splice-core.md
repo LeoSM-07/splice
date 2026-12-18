@@ -25,6 +25,7 @@ crates/splice-core/          # rlib; no Rune UI dependency (rune-core only on wa
   src/skip_segments.rs       # media segment fetch/parse + Skip state machine (intro/recap/credits/Up Next)
   src/trickplay.rs           # trickplay sheet/chapter metadata + URLs
   src/sleep_timer.rs         # sleep-timer state machine
+  src/watch_together/        # Watch Together (SyncPlay) engine, clock sync, protocol, transport, harness example
   src/playback_session.rs    # UI-free AVKit-style session: prepare, reports, skip, track picks, next-up
   src/servers.rs             # Reach model + reachability probe
 crates/splice-ffi/           # UniFFI facade (cdylib/staticlib/rlib) + uniffi-bindgen-swift bin
