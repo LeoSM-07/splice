@@ -37,6 +37,10 @@ pub enum Kind {
     PlayFailed,
     /// A verified update is staged and offers Restart.
     UpdateReady,
+    /// A bulk or selection action finished.
+    Action,
+    /// A bulk or selection action couldn't fully finish.
+    ActionFailed,
 }
 
 impl Kind {
@@ -46,6 +50,8 @@ impl Kind {
             Kind::Online => "Back online",
             Kind::PlayFailed => "This video couldn't be played",
             Kind::UpdateReady => "Update ready",
+            Kind::Action => "Done",
+            Kind::ActionFailed => "Couldn't finish",
         }
     }
     pub(crate) fn glyph(self) -> &'static Icon {
@@ -54,6 +60,8 @@ impl Kind {
             Kind::Online => &CIRCLE_CHECK,
             Kind::PlayFailed => &icons::PLAY,
             Kind::UpdateReady => &icons::DOWNLOAD,
+            Kind::Action => &CIRCLE_CHECK,
+            Kind::ActionFailed => &rune_kit_core::glyphs::INFO,
         }
     }
     /// The glyph's ink alone: a reconnect wears the online green, a drop the app's danger red.
@@ -64,6 +72,8 @@ impl Kind {
             Kind::Online => crate::view::online_green(),
             Kind::PlayFailed => ui.danger(),
             Kind::UpdateReady => ui.accent(),
+            Kind::Action => crate::view::online_green(),
+            Kind::ActionFailed => ui.danger(),
         }
     }
 }
@@ -73,6 +83,8 @@ pub struct Toast {
     pub kind: Kind,
     /// The update version for [`Kind::UpdateReady`].
     pub version: Option<String>,
+    /// An action's own short message for [`Kind::Action`] / [`Kind::ActionFailed`].
+    pub text: Option<String>,
     pub shown: Instant,
     /// Tells two notices of the same kind apart, so a replacement plays its entrance again.
     id: u64,
@@ -81,6 +93,7 @@ pub struct Toast {
 impl Toast {
     /// The sentence a notice reads; the update notice names its version.
     pub fn message(&self) -> String {
+        if let Some(text) = &self.text { return text.clone(); }
         match (self.kind, self.version.as_deref()) {
             (Kind::UpdateReady, Some(v)) => format!("Splice {v} is ready"),
             _ => self.kind.label().into(),
@@ -104,11 +117,15 @@ pub struct Notices {
 impl Notices {
     fn show(&mut self, kind: Kind) {
         self.next_id += 1;
-        self.current = Some(Toast { kind, version: None, shown: Instant::now(), id: self.next_id });
+        self.current = Some(Toast { kind, version: None, text: None, shown: Instant::now(), id: self.next_id });
+    }
+    fn show_action(&mut self, kind: Kind, text: String) {
+        self.next_id += 1;
+        self.current = Some(Toast { kind, version: None, text: Some(text), shown: Instant::now(), id: self.next_id });
     }
     fn show_update(&mut self, version: String) {
         self.next_id += 1;
-        self.current = Some(Toast { kind: Kind::UpdateReady, version: Some(version), shown: Instant::now(), id: self.next_id });
+        self.current = Some(Toast { kind: Kind::UpdateReady, version: Some(version), text: None, shown: Instant::now(), id: self.next_id });
     }
 }
 
@@ -117,6 +134,16 @@ impl Notices {
 #[cfg(not(target_os = "ios"))]
 pub fn update_ready(s: &mut State, version: String) {
     s.toast.show_update(version);
+}
+
+/// A short confirmation that an action finished (selection actions, metadata refresh, copy).
+pub fn action(s: &mut State, text: impl Into<String>) {
+    s.toast.show_action(Kind::Action, text.into());
+}
+
+/// A short note that an action failed or only partly finished.
+pub fn action_failed(s: &mut State, text: impl Into<String>) {
+    s.toast.show_action(Kind::ActionFailed, text.into());
 }
 
 /// The connection dropped: hold the notice for a moment so a blip stays quiet.
@@ -238,14 +265,15 @@ fn update_toast(s: &State, t: &Toast, ui: &Ui) -> El {
 
 fn toast(t: &Toast, ui: &Ui) -> El {
     let theme = &ui.t;
+    let message = t.message();
     let mut pill = row().key(format!("toast/pill/{}/{}", t.kind.label(), t.id))
-        .role("status").label(t.kind.label())
+        .role("status").label(message.clone())
         .h(38.0).px(15.0).gap(9.0).items_center().radius(19.0)
         .fill(crate::popover::menu_bg(theme))
         // Visual only: every press goes through to the page under it.
         .inert()
         .child(icon(t.kind.glyph(), 15.0).color(t.kind.glyph_color(ui)).a11y_hidden())
-        .child(text(t.kind.label()).font(LABEL).color(theme.text).max_w(440.0).truncate());
+        .child(text(message).font(LABEL).color(theme.text).max_w(440.0).truncate());
     pill = ui.k.elevate(pill, &crate::popover::menu_elevation(theme));
     // The wrapper's box is the pill's box. Watching presses there (the wrapper takes no hits)
     // makes the notice dismissible while it stays inert.

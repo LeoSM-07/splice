@@ -23,8 +23,11 @@ pub fn home(s: &State, u: &ui::Frame) -> El {
                 .on_press(|s: &mut State| s.ios.sheet = Some(Sheet::Account))
                 .child(ui::avatar(s, u, p, 32.0))
         });
+    let trailing = row().gap(4.0).items_center()
+        .child(super::selection::select_button(s, u, "ios/home/select", crate::selection::HOME_SCOPE))
+        .children(avatar);
     let mut body = col().w_full().gap(2.0)
-        .child(ui::large_header(u, "Home", avatar))
+        .child(ui::large_header(u, "Home", Some(trailing)))
         .child(el().h(4.0));
     match &s.home {
         None | Some(Load::Loading) => {
@@ -43,7 +46,7 @@ pub fn home(s: &State, u: &ui::Frame) -> El {
             for (title, items) in rows.iter().filter(|r| !r.1.is_empty()) {
                 body = body
                     .child(ui::section_header(u, title, None))
-                    .child(ui::poster_shelf(s, u, title, items, w));
+                    .child(ui::poster_shelf(s, u, title, items, w, crate::selection::HOME_SCOPE));
             }
         }
     }
@@ -53,17 +56,20 @@ pub fn home(s: &State, u: &ui::Frame) -> El {
 
 pub fn library(s: &State, u: &ui::Frame, tab: BrowseTab) -> El {
     let title = if tab == BrowseTab::Movies { "Movies" } else { "Shows" };
-    let refresh = Some(ui::icon_button(u, "ios/library/refresh", &icons::REFRESH, "Refresh")
-        .on_press(|s: &mut State, _: &mut rune::Tx| crate::refresh(s)));
+    let current: Option<Library> = crate::current_library(s);
+    let sel_scope = current.as_ref().map(|l| crate::selection::grid_scope(&l.id)).unwrap_or_default();
+    let trailing = Some(row().gap(4.0).items_center()
+        .child(super::selection::select_button(s, u, "ios/library/select", &sel_scope))
+        .child(ui::icon_button(u, "ios/library/refresh", &icons::REFRESH, "Refresh")
+            .on_press(|s: &mut State, _: &mut rune::Tx| crate::refresh(s))));
     if s.tab != tab {
         // The tab handler normally opens the shared page first; if a launch or profile switch
         // landed elsewhere, don't read the wrong library list.
-        return col().w_full().h_full().child(ui::large_header(u, title, refresh))
+        return col().w_full().h_full().child(ui::large_header(u, title, trailing))
             .child(ui::status(u, "This page is loading…", false, None));
     }
     let libs = crate::libraries_for(s, tab);
-    let current: Option<Library> = crate::current_library(s);
-    let mut body = col().w_full().child(ui::large_header(u, title, refresh));
+    let mut body = col().w_full().child(ui::large_header(u, title, trailing));
     if libs.len() > 1 {
         let chips = libs.iter().fold(row().w_full().gap(8.0).px(MARGIN).py(8.0), |r, l| {
             let id = l.id.clone();
@@ -105,7 +111,8 @@ fn grid(s: &State, u: &ui::Frame, _lib: &Library, g: &Grid) -> El {
     if g.items.is_empty() {
         return c.child(ui::status(u, "This library is empty.", false, Some(crate::retry)));
     }
-    let cards = g.items.iter().fold(row().w_full().gap(gap).flex_wrap(), |r, it| r.child(ui::poster(s, u, &_lib.id, it, w)));
+    let sel_scope = crate::selection::grid_scope(&_lib.id);
+    let cards = g.items.iter().fold(row().w_full().gap(gap).flex_wrap(), |r, it| r.child(ui::poster(s, u, &_lib.id, it, w, &sel_scope, false)));
     c = c.child(cards.px(MARGIN));
     if g.items.len() < g.total {
         let tail = match &g.more {
@@ -133,7 +140,8 @@ pub fn search(s: &State, u: &ui::Frame) -> El {
             .select_all_on_focus(true)
             .on_edit(|s: &mut State| &mut s.nav_search.search.query)
             .on_input_change(|s: &mut State, tx: &mut rune::Tx| { tx.animated(); crate::nav_query_changed(s); }));
-    let mut body = col().w_full().child(ui::large_header(u, "Search", None))
+    let trailing = Some(super::selection::select_button(s, u, "ios/search/select", crate::selection::SEARCH_SCOPE));
+    let mut body = col().w_full().child(ui::large_header(u, "Search", trailing))
         .child(field.px(MARGIN).pb(10.0));
     let term = s.nav_search.search.term();
     if term.chars().count() < crate::MIN_QUERY {
@@ -163,12 +171,43 @@ pub fn search(s: &State, u: &ui::Frame) -> El {
                 let hash = r.hash.clone();
                 let title = r.label.clone();
                 let pick = r.pick;
-                list = list.child(row().key(format!("ios/search/{}", r.key)).w_full().min_h(86.0)
+                let item_opt = match &pick { crate::Pick::Item(it) => Some(it.clone()), _ => None };
+                let sel_item = item_opt.as_ref().is_some_and(|it| s.selection.in_scope(crate::selection::SEARCH_SCOPE, &it.id));
+                let show_badge = item_opt.as_ref().is_some_and(|it| s.selection.shows_affordance(crate::selection::SEARCH_SCOPE, &it.id));
+                let thumb = ui::picture(s, u, format!("ios/search/{}", r.key), url, hash.as_ref(), &label, 52.0, 78.0, 8.0);
+                let thumb = if item_opt.is_some() && show_badge {
+                    el().size(52.0, 78.0).child(thumb).child(super::selection::search_badge(u, sel_item))
+                } else { thumb };
+                let mut row_el = row().key(format!("ios/search/{}", r.key)).w_full().min_h(86.0)
                     .px(MARGIN).py(7.0).gap(12.0).items_center()
                     .role("button").label(title.as_str()).focusable(true)
-                    .hover_fill(u.t.hover)
-                    .on_press(move |s: &mut State| if let crate::Pick::Item(it) = &pick { crate::ios::open_detail(s, it); })
-                    .child(ui::picture(s, u, format!("ios/search/{}", r.key), url, hash.as_ref(), &label, 52.0, 78.0, 8.0))
+                    .hover_fill(u.t.hover);
+                if let Some(item) = item_opt {
+                    let id = item.id.clone();
+                    let (scope_plain, id_plain) = (crate::selection::SEARCH_SCOPE.to_string(), id.clone());
+                    let (scope_toggle, id_toggle) = (crate::selection::SEARCH_SCOPE.to_string(), id.clone());
+                    let (scope_range, id_range) = (crate::selection::SEARCH_SCOPE.to_string(), id.clone());
+                    let (scope_range_add, id_range_add) = (crate::selection::SEARCH_SCOPE.to_string(), id.clone());
+                    let target = crate::card_menu::Target::item(&item);
+                    let (scope_long, id_long) = (crate::selection::SEARCH_SCOPE.to_string(), id);
+                    row_el = row_el
+                        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                            if crate::selection::click_plain(s, &scope_plain, &id_plain, tx) { return; }
+                            if let crate::Pick::Item(it) = &pick { crate::ios::open_detail(s, it); }
+                        })
+                        .on_press_with(rune::Mods::CMD, move |s: &mut State, tx: &mut rune::Tx| crate::selection::click_modified(s, &scope_toggle, &id_toggle, crate::selection::Modifier::Toggle, tx))
+                        .on_press_with(rune::Mods::SHIFT, move |s: &mut State, tx: &mut rune::Tx| crate::selection::click_modified(s, &scope_range, &id_range, crate::selection::Modifier::Range, tx))
+                        .on_press_with(rune::Mods::CMD.union(rune::Mods::SHIFT), move |s: &mut State, tx: &mut rune::Tx| crate::selection::click_modified(s, &scope_range_add, &id_range_add, crate::selection::Modifier::Range, tx))
+                        .on_long_press(move |s: &mut State, _: rune::PointerEvent, tx: &mut rune::Tx| crate::selection::long_press(s, &scope_long, &id_long, tx))
+                        .long_press_pointer_kinds([rune::PointerKind::Touch, rune::PointerKind::Pen])
+                        .on_secondary_press(move |s: &mut State, _: rune::PointerPress, _: &mut rune::Tx| {
+                            s.ios.sheet = Some(Sheet::Actions(target.clone()));
+                        });
+                } else {
+                    row_el = row_el.on_press(move |s: &mut State| if let crate::Pick::Item(it) = &pick { crate::ios::open_detail(s, it); });
+                }
+                list = list.child(row_el
+                    .child(thumb)
                     .child(col().gap(4.0).grow(1.0).shrink().min_w(0.0)
                         .child(text(label).font(BODY_STRONG).color(u.t.text).truncate())
                         .child(text(info).font(SMALL).color(u.t.text_secondary).truncate())));

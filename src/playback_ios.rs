@@ -7,6 +7,7 @@
 //! executing the core's player actions on the main thread.
 
 use crate::api::Session;
+use crate::player_api::QueueEp;
 use crate::ios::player::{self, Snap};
 use crate::playback_session::{
     PlaybackAction, PlaybackEvent, PlaybackOptions, PlaybackSession, PlayerSnapshot, TICK,
@@ -97,6 +98,34 @@ fn start(
     });
     true
 }
+
+/// One item in a multi-item play/shuffle action (iOS plays the first; AVKit has no queue panel).
+#[derive(Clone)]
+pub struct PlayEntry {
+    pub id: String,
+    pub title: String,
+    pub subtitle: String,
+    pub resume: f64,
+    pub queue: QueueEp,
+}
+
+pub fn play_many(s: &mut State, mut entries: Vec<PlayEntry>, shuffle: bool) {
+    if entries.is_empty() { return; }
+    if shuffle && entries.len() > 1 {
+        let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0x9e3779b97f4a7c15) ^ entries.len() as u64;
+        let mut x = seed | 1;
+        for i in (1..entries.len()).rev() {
+            x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+            let j = (x as usize) % (i + 1);
+            entries.swap(i, j);
+        }
+    }
+    let first = entries.remove(0);
+    play(s, first.id, first.title, first.subtitle, first.resume);
+}
+
+pub fn queue_add(_s: &mut State, _entries: Vec<QueueEp>, _play_next: bool) -> bool { false }
+pub fn has_queue(_s: &State) -> bool { false }
 
 /// Reports and closes whichever playback is current (`keep_open` leaves the controller up for a
 /// new item). The core sends the Stopped report / stops the HLS job in the background.
