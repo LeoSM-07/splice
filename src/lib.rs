@@ -61,6 +61,9 @@ mod trickplay;
 mod update;
 mod view;
 mod watch_stats;
+// Watch Together (SyncPlay) host wiring and dialog. Desktop and web players only.
+#[cfg(not(target_os = "ios"))]
+mod watch;
 // The iOS edition's native UI (bottom tabs, push navigation, sheets). Desktop and web keep
 // `view.rs`; this module only exists when building for iOS.
 #[cfg(target_os = "ios")]
@@ -410,6 +413,9 @@ pub struct State {
     pub admin: admin::Admin,
     /// Watch stats (Labs): selected range and loaded history for the current profile.
     pub watch_stats: watch_stats::WatchUi,
+    /// Watch Together (Jellyfin SyncPlay) engine, transport and dialog state.
+    #[cfg(not(target_os = "ios"))]
+    pub watch: watch::Watch,
     /// The About page's app icon, decoded once after the image cache exists.
     pub app_icon: Option<Image>,
     /// The account popover, when open.
@@ -506,6 +512,8 @@ impl State {
             settings: settings::Settings::default(),
             admin: admin::Admin::default(),
             watch_stats: watch_stats::WatchUi::default(),
+            #[cfg(not(target_os = "ios"))]
+            watch: watch::Watch::default(),
             app_icon: None,
             account: None,
             adding: false,
@@ -537,6 +545,10 @@ impl State {
     }
 
     fn set_session(&mut self, session: Session) {
+        #[cfg(not(target_os = "ios"))]
+        if self.watch.session_key != watch::key_for(&session) && self.watch.engine.is_some() {
+            watch::reset(self, false);
+        }
         self.store = Some(cache::Store::new(&session.server, &session.user_id));
         self.server = Some((session.server.clone(), session.server_name.clone()));
         self.server_in = TextEdit::new(&session.server);

@@ -861,9 +861,11 @@ pub fn jump(s: &mut State, id: &str) {
 }
 
 pub fn play_prev(s: &mut State) {
+    if crate::watch::previous_item(s) { return; }
     if let Some(id) = s.playing.as_ref().and_then(|p| p.prev()).map(|e| e.id.clone()) { jump(s, &id); }
 }
 pub fn play_next(s: &mut State) {
+    if crate::watch::next_item(s) { return; }
     if let Some(id) = s.playing.as_ref().and_then(|p| p.next()).map(|e| e.id.clone()) { jump(s, &id); }
 }
 
@@ -950,6 +952,8 @@ fn report(s: &mut State, path: &'static str, event: Option<&str>) {
 
 /// Leaves the player: reports where it stopped and refreshes resume points.
 pub fn stop(s: &mut State, tx: Option<&mut Tx>) {
+    #[cfg(not(target_os = "ios"))]
+    crate::watch::on_player_closed(s);
     crate::pip::shutdown();
     let Some(mut p) = s.playing.take() else { return };
     crate::subtitle_search::close(s);
@@ -991,7 +995,37 @@ fn with(s: &mut State, f: impl FnOnce(&mut Playing)) {
     if let Some(p) = s.playing.as_mut() { p.active = Instant::now(); f(p); }
 }
 
+pub fn watch_set_paused(s: &mut State, paused: bool) {
+    with(s, |p| {
+        if p.snap.paused != paused {
+            p.snap.paused = paused;
+            p.cmd(if paused { "pause" } else { "play" }, "");
+            if !paused { p.sleep.resume(Instant::now()); }
+        }
+    });
+    crate::now_playing::sync(s);
+}
+
+pub fn watch_seek(s: &mut State, secs: f64) {
+    with(s, |p| {
+        let t = secs.max(0.0);
+        p.snap.time = t;
+        p.cmd("seek", &format!("{t:.3}"));
+        p.last_report = Instant::now() - Duration::from_secs(11);
+    });
+    crate::now_playing::sync(s);
+}
+
+pub fn watch_set_rate(s: &mut State, rate: f64) {
+    with(s, |p| {
+        let r = rate.clamp(0.25, 4.0);
+        p.snap.speed = r;
+        p.cmd("rate", &format!("{r:.4}"));
+    });
+}
+
 pub fn toggle_pause(s: &mut State) {
+    if crate::watch::toggle_pause(s) { return; }
     with(s, |p| {
         p.pending_click = None;
         p.snap.paused = !p.snap.paused;
@@ -1026,6 +1060,7 @@ pub fn take_pending_click(s: &mut State, tx: &mut Tx) -> bool {
 }
 
 pub fn seek_by(s: &mut State, secs: f64) {
+    if crate::watch::seek_by(s, secs) { return; }
     with(s, |p| {
         let at = (p.snap.time + secs).clamp(0.0, p.snap.duration.max(0.0));
         p.snap.time = at;
@@ -1037,6 +1072,7 @@ pub fn seek_by(s: &mut State, secs: f64) {
 }
 
 pub fn seek_to(s: &mut State, secs: f64) {
+    if crate::watch::seek(s, secs) { return; }
     with(s, |p| {
         p.snap.time = secs;
         p.cmd("seek", &format!("{secs:.3}"));
@@ -1447,6 +1483,8 @@ pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
     let mut what: Option<(&'static str, Option<&'static str>)> = None;
     let mut stop_now = false;
     let mut play_next_on_end = false;
+    let watch_group = crate::watch::in_group(s);
+    let mut watch_ended = false;
     let snapshot = s.playing.as_mut().and_then(|p| {
         let (snap, ended, error) = p.player.as_ref()?.snapshot();
         Some((p.snap.tracks.clone(), snap, ended, error))
@@ -1464,7 +1502,11 @@ pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
         }
         let (wt, paused, started) = (p.snap.time, p.snap.paused, p.started && p.snap.loaded);
         p.watch.observe(wt, paused, started, false);
-        if ended {
+        if ended && watch_group {
+            p.snap.paused = true;
+            changed = true;
+            watch_ended = true;
+        } else if ended {
             // End of episode parks paused on the last frame instead of rolling on; a timer that
             // already fired also blocks autoplay.
             if sleep_on && p.sleep.choice == crate::sleep_timer::Choice::EndOfEpisode && !p.sleep.fired() {
@@ -1497,6 +1539,9 @@ pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
                 if p.info.mark(now, stats) { changed = true; }
             }
         }
+    }
+    if watch_ended {
+        crate::watch::on_ended(s);
     }
     if stop_now {
         // A series episode followed by another in the queue rolls on by itself, even when the
@@ -1552,6 +1597,7 @@ pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
             return true;
         }
     }
+    changed |= crate::watch::tick(s, tx);
     crate::now_playing::sync(s);
     changed
 }
