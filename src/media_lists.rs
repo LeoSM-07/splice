@@ -1373,7 +1373,7 @@ pub fn detail_collections(s: &State, ui: &Ui, info: &Info) -> El {
         let (id, name) = (m.id.clone(), m.name.clone());
         let (id_sec, name_sec) = (id.clone(), name.clone());
         let card = row().key(format!("detail/collection/{}", m.id)).role("button").label(format!("View collection {}", m.name)).focusable(true)
-            .w_full().max_w(820.0 + 64.0).padding(14.0).gap(14.0).items_center().radius(12.0)
+            .w_full().max_w(720.0).padding(14.0).gap(14.0).items_center().radius(12.0)
             .fill(t.control_track).border(1.0, t.card_border).cursor(rune::Cursor::Pointer)
             .hover_brightness(1.06)
             .on_press(move |s: &mut State, tx: &mut Tx| open_collection(s, &id, &name, Some(tx)))

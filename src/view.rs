@@ -1459,7 +1459,6 @@ const REC_W: f32 = 132.0;
 const REC_H: f32 = 246.0;
 const CAST_W: f32 = 108.0;
 const CAST_D: f32 = 76.0;
-const CAST_H: f32 = 158.0;
 
 /// A crossfade between whatever `key` names: a new key fades in where the old one fades out.
 pub(crate) fn swap(key: String, e: El) -> El {
@@ -1560,7 +1559,12 @@ fn cast(s: &State, ui: &Ui, info: &Info) -> El {
     people.truncate(24);
     if people.is_empty() { return el(); }
     let strip = people.iter().fold(row().gap(14.0), |r, p| r.child(person_card(s, ui, p, &info.id)));
-    shelf(ui, "cast", "Cast & Crew", CAST_H, swap("cast/list".into(), strip))
+    // The cards have their own fixed sizes; let the shelf take their natural height instead of
+    // reserving the two-line maximum, so a one-line credit doesn't leave a gap before the next
+    // section (the collection card below uses the same 28 pt section spacing as More Like This).
+    col().w_full().pt(28.0).gap(12.0)
+        .child(text("Cast & Crew").font(H2).color(ui.t.text).px(32.0))
+        .child(el().key("detail/cast/row").w_full().scroll_x().child(swap("cast/list".into(), strip).px(32.0).py(6.0)))
 }
 
 /// A round avatar with the person's initial when Jellyfin has no picture, their name and role.
