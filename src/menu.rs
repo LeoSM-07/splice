@@ -52,6 +52,8 @@ pub enum Action {
     Server { url: String },
     /// A select control on the Settings screen (quality, skip lengths, subtitle style).
     SettingsPick,
+    /// A genre/studio page's sort or watched menu.
+    Hub,
 }
 
 /// The open menu: its model and what its rows act on.
@@ -235,6 +237,7 @@ fn choose(s: &mut State, id: &str, tx: &mut Tx) {
         Action::Smart { series } => crate::smart_downloads::pick_menu(s, series.as_deref(), id),
         Action::Server { url } => crate::servers::pick_menu(s, &url, id, tx),
         Action::SettingsPick => crate::settings::pick_menu(s, id, tx),
+        Action::Hub => crate::hubs::pick_menu(s, id, tx),
     }
 }
 
@@ -271,7 +274,7 @@ pub fn render(s: &State, ui: &Ui, layer: &mut Vec<El>) {
         if p == 0 && let Some(header) = &menu.header {
             body = body.child(row().key("menu/header").w_full().h(popover::HEADER_H)
                 .pl(popover::INSET + popover::ROW_PX).pr(popover::INSET + popover::ROW_PR).items_center()
-                .child(rune::text(header.clone()).font(popover::HEADER).color(t.text_secondary).truncate()));
+                .child(rune::text(header.clone()).font(crate::view::SMALL).color(t.text_secondary).truncate()));
         }
         for (i, item) in rows.iter().enumerate() {
             if i > 0 && rows[i - 1].group != item.group { body = body.child(popover::divider(t)); }

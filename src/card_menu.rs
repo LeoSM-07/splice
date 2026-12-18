@@ -34,6 +34,8 @@ pub enum Place {
     /// The item's own detail page: Play / Resume and Download already sit in its action row,
     /// and nothing there should navigate to the page the person is already looking at.
     Detail,
+    /// A person page's "…" menu: favourite and external links only (no watch state).
+    Person,
 }
 
 /// What a menu acts on: a card's item or an episode row.
@@ -55,6 +57,8 @@ pub struct Target {
     pub(crate) series: Option<(Info, Option<String>, Episode)>,
     /// The full info of a detail page's item, for the Add to collection/playlist pickers.
     info: Option<Info>,
+    /// External links shown on a person page's menu: (label, url).
+    links: Vec<(&'static str, String)>,
 }
 
 impl Target {
@@ -62,7 +66,7 @@ impl Target {
         Target {
             id: it.id.clone(), kind: it.kind.clone(), title: it.title.clone(), sub: it.sub.clone(),
             played: it.played, favorite: it.favorite, position: it.position, can_delete: it.can_delete,
-            item: Some(it.clone()), series: None, info: None,
+            item: Some(it.clone()), series: None, info: None, links: Vec::new(),
         }
     }
 
@@ -70,7 +74,7 @@ impl Target {
         Target {
             id: e.id.clone(), kind: "Episode".into(), title: info.title.clone(), sub: e.title.clone(),
             played: e.played, favorite: e.favorite, position: e.resume, can_delete: e.can_delete, item: None,
-            series: Some((info.clone(), season_id, e.clone())), info: Some(info.clone()),
+            series: Some((info.clone(), season_id, e.clone())), info: Some(info.clone()), links: Vec::new(),
         }
     }
 
@@ -80,7 +84,18 @@ impl Target {
         Target {
             id: info.id.clone(), kind: info.kind.clone(), title: info.title.clone(), sub: info.year.clone(),
             played: info.played, favorite: info.favorite, position: info.resume, can_delete: info.can_delete,
-            item: None, series: None, info: Some(info.clone()),
+            item: None, series: None, info: Some(info.clone()), links: Vec::new(),
+        }
+    }
+
+    /// A person's own actions: favourite (the page has the button too) and external links.
+    pub fn person(info: &api::PersonInfo) -> Target {
+        let mut links = Vec::new();
+        if let Some(imdb) = &info.imdb { links.push(("Open on IMDb", format!("https://www.imdb.com/name/{imdb}/"))); }
+        if let Some(tmdb) = &info.tmdb { links.push(("Open on TMDB", format!("https://www.themoviedb.org/person/{tmdb}"))); }
+        Target {
+            id: info.id.clone(), kind: "Person".into(), title: info.name.clone(), sub: String::new(),
+            played: false, favorite: info.favorite, position: 0.0, can_delete: false, item: None, series: None, info: None, links,
         }
     }
 
@@ -158,6 +173,15 @@ pub(crate) fn menu_rows(s: &State, t: &Target, place: Place) -> Vec<popover::Ite
 /// The menu's rows, grouped in the shared order: play, navigation, marks, provider rows
 /// (collections/playlists), download, clipboard, admin metadata, then destructive Delete last.
 fn items(s: &State, t: &Target, place: Place, downloading: Vec<popover::Item>) -> Vec<popover::Item> {
+    if place == Place::Person {
+        let fav = if t.favorite { popover::Item::new("unfavorite", "Remove from favorites").glyph(&icons::STAR) }
+        else { popover::Item::new("favorite", "Add to favorites").glyph(&icons::STAR_FILLED) };
+        let mut rows = vec![fav.group(0)];
+        for (i, (label, _)) in t.links.iter().enumerate() {
+            rows.push(popover::Item::new(format!("link:{i}"), *label).glyph(&icons::LINK).group(1));
+        }
+        return rows;
+    }
     // The detail page's own action row already carries Play / Resume and Download, and there is
     // nowhere for "Go to" to go: its menu is only the marks and what changes the item itself.
     let detail = place == Place::Detail;
@@ -201,20 +225,22 @@ fn items(s: &State, t: &Target, place: Place, downloading: Vec<popover::Item>) -
 
     // The action row already has the detail page's own Download control.
     let downloading = if detail { Vec::new() } else { downloading };
-    let clipping = vec![
-        popover::Item::new("copy-link", "Copy link").glyph(&icons::LINK),
-        popover::Item::new("copy-id", "Copy ID").glyph(&icons::COPY),
-    ];
-    // Server metadata/edit actions are admin-only and live behind a guard in `selection::pick`
-    // as well as being hidden from non-admin menus. Delete is its own last group.
-    let (admin, delete) = if crate::admin::is_admin(s) {
+    // TODO: re-add Copy link when deep linking exists.
+    // Server metadata/edit actions are gated behind the Server administration lab and admin
+    // identity (the same check as the Server > Admin pages) and guarded in `selection::pick`.
+    let admin = if crate::admin::is_allowed(s) {
         let mut rows = vec![popover::Item::new("refresh-metadata", "Refresh metadata").glyph(&icons::REFRESH)];
         if crate::selection::identifiable(&t.kind) {
             rows.push(popover::Item::new("identify", "Identify…").glyph(&icons::SEARCH));
         }
         rows.push(popover::Item::new("edit-metadata", "Edit metadata…").glyph(&icons::PENCIL));
-        (rows, vec![popover::Item::new("delete", "Delete from server…").glyph(&icons::TRASH).danger()])
-    } else { (Vec::new(), Vec::new()) };
+        rows
+    } else { Vec::new() };
+    // Delete is ungated by lab/role as it behaved before the selection feature; CanDelete and
+    // the confirmation dialog guard it. It is always the last group.
+    let delete = if t.can_delete {
+        vec![popover::Item::new("delete", "Delete from server…").glyph(&icons::TRASH).danger()]
+    } else { Vec::new() };
 
     let mut out = Vec::new();
     let mut group = 0;
@@ -238,7 +264,7 @@ fn items(s: &State, t: &Target, place: Place, downloading: Vec<popover::Item>) -
         }
         group += 1;
     }
-    for group_items in [downloading, clipping, admin, delete] {
+    for group_items in [downloading, admin, delete] {
         if group_items.is_empty() { continue; }
         out.extend(group_items.into_iter().map(|r| r.group(group)));
         group += 1;
@@ -250,6 +276,7 @@ fn items(s: &State, t: &Target, place: Place, downloading: Vec<popover::Item>) -
 pub fn open(s: &mut State, t: Target, place: Place, press: PointerPress, tx: &mut Tx) {
     let rows = menu_rows(s, &t, place.clone());
     if rows.is_empty() { return; }
+    crate::selection::prefetch_item(s, &t.id);
     let menu = popover::Menu::new("Menu", 160.0, popover::Anchor::Point(Vec2::new(press.x, press.y)), rows).instant();
     let action = if matches!(place, Place::Collection(_)) { crate::menu::Action::CardIn(t, place) } else { crate::menu::Action::Card(t) };
     crate::menu::open(s, menu, action, tx);
@@ -260,7 +287,17 @@ pub fn open(s: &mut State, t: Target, place: Place, press: PointerPress, tx: &mu
 pub fn open_button(s: &mut State, t: Target, anchor: &str, tx: &mut Tx) {
     let rows = items(s, &t, Place::Detail, Vec::new());
     if rows.is_empty() { return; }
+    crate::selection::prefetch_item(s, &t.id);
     let menu = popover::Menu::new("Actions", 256.0,
+        popover::Anchor::Element { key: anchor.to_owned(), side: Side::Bottom, align: Align::End }, rows);
+    crate::menu::open(s, menu, crate::menu::Action::Card(t), tx);
+}
+
+/// Opens a person page's "…" menu against its button.
+pub fn open_person_button(s: &mut State, t: Target, anchor: &str, tx: &mut Tx) {
+    let rows = items(s, &t, Place::Person, Vec::new());
+    if rows.is_empty() { return; }
+    let menu = popover::Menu::new("Actions", 240.0,
         popover::Anchor::Element { key: anchor.to_owned(), side: Side::Bottom, align: Align::End }, rows);
     crate::menu::open(s, menu, crate::menu::Action::Card(t), tx);
 }
@@ -276,7 +313,15 @@ pub fn open_button(s: &mut State, t: Target, anchor: &str, tx: &mut Tx) {
 pub fn pick(s: &mut State, t: &Target, id: &str, tx: &mut Tx) { pick_in(s, t, id, tx, None); }
 
 pub fn pick_in(s: &mut State, t: &Target, id: &str, tx: &mut Tx, place: Option<&Place>) {
+    if let Some(i) = id.strip_prefix("link:").and_then(|x| x.parse::<usize>().ok()) {
+        if let Some((_, url)) = t.links.get(i) { let _ = tx.open_url(url.as_str()); }
+        return;
+    }
     if matches!(id, "show" | "season" | "details" | "watched" | "unwatched" | "favorite" | "unfavorite" | "remove-resume" | "remove-from-collection") { tx.animated(); }
+    if t.kind == "Person" && matches!(id, "favorite" | "unfavorite") {
+        crate::hubs::set_person_favorite(s, &t.id, id == "favorite");
+        return;
+    }
     match id {
         "play" => crate::playback::play(s, t.id.clone(), t.title.clone(), t.sub.clone(), if t.played { 0.0 } else { t.position }),
         "restart" => crate::playback::play(s, t.id.clone(), t.title.clone(), t.sub.clone(), 0.0),
@@ -315,7 +360,6 @@ pub fn pick_in(s: &mut State, t: &Target, id: &str, tx: &mut Tx, place: Option<&
         "resume-download" => dl::resume(s, &t.id),
         #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
         "delete-download" => dl::ask_delete(s, vec![t.id.clone()], t.name()),
-        // The server-side delete is an admin action; hide it and guard it in `pick` too.
         "delete" => if crate::admin::is_admin(s) { s.confirm_delete = Some(t.clone()); },
         "remove-from-collection" => if let Some(Place::Collection(cid)) = place {
             crate::media_lists::remove_from_collection_id(s, cid, &t.id);
@@ -368,10 +412,12 @@ pub fn confirm_delete(s: &mut State) {
         }
     }
     for eps in s.episodes.values_mut() { eps.retain(|e| e.id != id); }
-    if let Some(d) = &mut s.detail {
-        for e in d.episodes.values_mut() { if let Load::Ready(eps) = e { eps.retain(|e| e.id != id); } }
+    for o in s.overlays.iter_mut() {
+        if let crate::Overlay::Item(d) = o {
+            for e in d.episodes.values_mut() { if let Load::Ready(eps) = e { eps.retain(|e| e.id != id); } }
+        }
     }
-    if s.detail.as_ref().is_some_and(|d| d.id == id) { crate::close_detail(s); }
+    if s.top_item().is_some_and(|d| d.id == id) { crate::close_detail(s); }
     write(s, "DELETE", format!("/Items/{id}"), None);
 }
 
@@ -408,14 +454,18 @@ pub(crate) fn marks_of(s: &State, id: &str) -> Option<Marks> {
     }
     let from_ep = |e: &Episode| (e.id == id).then_some(Marks { played: e.played, favorite: e.favorite, position: e.resume, progress: e.progress });
     for eps in s.episodes.values() { if let Some(m) = eps.iter().find_map(from_ep) { return Some(m); } }
-    if let Some(d) = &s.detail {
-        for e in d.episodes.values() { if let Load::Ready(eps) = e && let Some(m) = eps.iter().find_map(from_ep) { return Some(m); } }
+    for o in &s.overlays {
+        if let crate::Overlay::Item(d) = o {
+            for e in d.episodes.values() { if let Load::Ready(eps) = e && let Some(m) = eps.iter().find_map(from_ep) { return Some(m); } }
+        }
     }
     if let Some(i) = s.infos.get(id) {
         return Some(Marks { played: i.played, favorite: i.favorite, position: i.resume, progress: None });
     }
-    if let Some(d) = &s.detail && let Load::Ready(i) = &d.info && i.id == id {
-        return Some(Marks { played: i.played, favorite: i.favorite, position: i.resume, progress: None });
+    for o in &s.overlays {
+        if let crate::Overlay::Item(d) = o && let Load::Ready(i) = &d.info && i.id == id {
+            return Some(Marks { played: i.played, favorite: i.favorite, position: i.resume, progress: None });
+        }
     }
     None
 }
@@ -452,8 +502,10 @@ pub(crate) fn patch(s: &mut State, id: &str, f: impl Fn(&mut Marks)) {
         (e.played, e.favorite, e.resume, e.progress) = (m.played, m.favorite, m.position, m.progress);
     };
     for eps in s.episodes.values_mut() { eps.iter_mut().for_each(&on_episode); }
-    if let Some(d) = &mut s.detail {
-        for e in d.episodes.values_mut() { if let Load::Ready(eps) = e { eps.iter_mut().for_each(&on_episode); } }
+    for o in s.overlays.iter_mut() {
+        if let crate::Overlay::Item(d) = o {
+            for e in d.episodes.values_mut() { if let Load::Ready(eps) = e { eps.iter_mut().for_each(&on_episode); } }
+        }
     }
     // A movie's page resumes from where its card now says, and its own menu toggles the marks.
     let resume = |info: &mut api::Info| if info.id == id {
@@ -462,7 +514,9 @@ pub(crate) fn patch(s: &mut State, id: &str, f: impl Fn(&mut Marks)) {
         (info.played, info.favorite, info.resume) = (m.played, m.favorite, m.position);
     };
     if let Some(i) = s.infos.get_mut(id) { resume(i); }
-    if let Some(d) = &mut s.detail && let Load::Ready(i) = &mut d.info { resume(i); }
+    for o in s.overlays.iter_mut() {
+        if let crate::Overlay::Item(d) = o && let Load::Ready(i) = &mut d.info { resume(i); }
+    }
 }
 
 pub(crate) fn drop_from_resume(s: &mut State, id: &str) {

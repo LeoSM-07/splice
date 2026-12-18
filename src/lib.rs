@@ -8,6 +8,7 @@ mod changelog;
 mod dialog_modal;
 mod edition;
 mod filters;
+mod hubs;
 // Downloads (files on disk, offline playback, the Downloads page) are the macOS app's. The web
 // and iOS builds have none of it: the modules are compiled out there and the shared UI asks
 // [`DOWNLOADS`] before it offers any of it.
@@ -205,6 +206,16 @@ pub struct CardSource {
     pub card: String,
 }
 
+/// A page layered over the browse view. The stack stays mounted so Back returns to the exact page
+/// it left (scroll included) and shared-element handovers can run between two layers.
+pub enum Overlay {
+    Item(Box<Detail>),
+    Person(hubs::PersonPage),
+    Hub(hubs::HubPage),
+    List(Box<media_lists::ListPage>),
+    Browse(media_lists::BrowsePage),
+}
+
 /// How long a poster handover is still *in the air*. The picture looks landed after ~0.3 s, but
 /// Rune keeps a matched flight raised above the whole window (outside every clip and above every
 /// later sibling, a full-screen page included) until its screen path ends — measured at ~0.6 s,
@@ -224,15 +235,14 @@ fn plaque_busy(s: &State) -> bool {
 /// poster the reader has scrolled out of the viewport: it has no shared id to fly back from, and
 /// starting the flight at its off-screen rect would send the card in from above the window.
 fn plaque_close(s: &mut State) {
-    let flying = s.detail.as_ref().is_some_and(|d| d.from.is_some());
+    let flying = s.top_item().is_some_and(|d| d.from.is_some());
     if flying {
         if plaque_busy(s) || !s.plaque_onscreen {
-            if let Some(d) = s.detail.as_mut() { d.from = None; }
+            if let Some(d) = s.top_item_mut() { d.from = None; }
         } else {
             s.plaque = Some(Instant::now());
         }
     }
-    s.detail = None;
 }
 
 /// The query and answer shared by the ⌘K palette and the titlebar search: optimistic (local
@@ -358,10 +368,15 @@ pub struct State {
     near_end: HashMap<String, bool>,
     /// Memory caches behind the detail page, so reopening shows at once.
     infos: HashMap<String, Info>,
+    /// Fresh full item DTOs from `/Users/{userId}/Items/{id}`, prefetched from context menus
+    /// (also cached on disk under `item-dto-{id}`) for edit-metadata and detail pages.
+    pub(crate) item_dtos: HashMap<String, serde_json::Value>,
     seasons: HashMap<String, Vec<Season>>,
     episodes: HashMap<String, Vec<Episode>>,
     similar: HashMap<String, Vec<Item>>,
-    pub detail: Option<Detail>,
+    pub overlays: Vec<Overlay>,
+    /// Person, studio/network and genre pages: caches, per-page filter/sort, handover state.
+    pub hubs: hubs::Hubs,
     /// When the current poster handover started (see `PLAQUE_SETTLE`).
     plaque: Option<Instant>,
     /// Whether the open page's poster is in the window's viewport (see `view::hero`): the shared
@@ -477,6 +492,47 @@ impl State {
         { self.playing.is_some() }
     }
 
+    /// Whether any page is layered over the browse view.
+    pub fn has_overlay(&self) -> bool { !self.overlays.is_empty() }
+    /// The topmost page when it is an item (movie/series) detail page.
+    pub fn top_item(&self) -> Option<&Detail> {
+        match self.overlays.last() { Some(Overlay::Item(d)) => Some(d), _ => None }
+    }
+    pub fn top_item_mut(&mut self) -> Option<&mut Detail> {
+        match self.overlays.last_mut() { Some(Overlay::Item(d)) => Some(d), _ => None }
+    }
+    /// An item page anywhere in the stack, by id.
+    pub fn item_page(&self, id: &str) -> Option<&Detail> {
+        self.overlays.iter().rev().find_map(|o| match o { Overlay::Item(d) if d.id == id => Some(d.as_ref()), _ => None })
+    }
+    pub fn item_page_mut(&mut self, id: &str) -> Option<&mut Detail> {
+        self.overlays.iter_mut().rev().find_map(|o| match o { Overlay::Item(d) if d.id == id => Some(d.as_mut()), _ => None })
+    }
+    pub fn top_list_page(&self) -> Option<&media_lists::ListPage> {
+        match self.overlays.last() { Some(Overlay::List(p)) => Some(p.as_ref()), _ => None }
+    }
+    pub fn top_list_page_mut(&mut self) -> Option<&mut media_lists::ListPage> {
+        match self.overlays.last_mut() { Some(Overlay::List(p)) => Some(p.as_mut()), _ => None }
+    }
+    /// Removes a list page from the overlay stack wherever it sits, returning its index and page
+    /// so a failed optimistic delete can put it back where it was.
+    pub fn take_list_page(&mut self, kind: media_lists::Kind, id: &str) -> Option<(usize, media_lists::ListPage)> {
+        let at = self.overlays.iter().position(|o| matches!(o, Overlay::List(p) if p.kind == kind && p.id == id))?;
+        match self.overlays.remove(at) { Overlay::List(p) => Some((at, *p)), _ => None }
+    }
+    pub fn list_page(&self, kind: media_lists::Kind, id: &str) -> Option<&media_lists::ListPage> {
+        self.overlays.iter().rev().find_map(|o| match o { Overlay::List(p) if p.kind == kind && p.id == id => Some(p.as_ref()), _ => None })
+    }
+    pub fn list_page_mut(&mut self, kind: media_lists::Kind, id: &str) -> Option<&mut media_lists::ListPage> {
+        self.overlays.iter_mut().rev().find_map(|o| match o { Overlay::List(p) if p.kind == kind && p.id == id => Some(p.as_mut()), _ => None })
+    }
+    pub fn browse_page(&self) -> Option<media_lists::BrowsePage> {
+        self.overlays.iter().rev().find_map(|o| match o { Overlay::Browse(b) => Some(*b), _ => None })
+    }
+    pub fn browse_page_mut(&mut self, kind: media_lists::Kind) -> Option<&mut media_lists::BrowsePage> {
+        self.overlays.iter_mut().rev().find_map(|o| match o { Overlay::Browse(b) if b.kind == kind => Some(b), _ => None })
+    }
+
     fn new(handle: Option<AppHandle<State>>) -> Self {
         let profiles = profiles::Profiles::load();
         let mut s = State {
@@ -497,10 +553,12 @@ impl State {
             filters: filters::Filters::new(),
             near_end: HashMap::new(),
             infos: HashMap::new(),
+            item_dtos: HashMap::new(),
             seasons: HashMap::new(),
             episodes: HashMap::new(),
             similar: HashMap::new(),
-            detail: None,
+            overlays: Vec::new(),
+            hubs: hubs::Hubs::default(),
             plaque: None,
             plaque_onscreen: false,
             playing: None,
@@ -669,11 +727,18 @@ impl State {
             let mut items: Vec<Item> = match &s.home { Some(Load::Ready(rows)) => rows.iter().flat_map(|r| r.items().iter().cloned()).collect(), _ => vec![] };
             for g in s.grids.values() { if let Load::Ready(g) = g { items.extend(g.items.iter().cloned()); } }
             s.want_images(&items);
-            let info = s.detail.as_ref().and_then(|d| match &d.info { Load::Ready(i) => Some(i.clone()), _ => None });
-            if let Some(i) = info { want_hero(s, &i); }
-            let similar = s.detail.as_ref().and_then(|d| match &d.similar { Load::Ready(l) => Some(l.clone()), _ => None });
-            if let Some(list) = similar { s.want_images(&list); }
-            let eps: Vec<Episode> = s.detail.as_ref().map(|d| d.episodes.values().filter_map(|e| match e { Load::Ready(v) => Some(v.clone()), _ => None }).flatten().collect()).unwrap_or_default();
+            let mut infos = Vec::new();
+            let mut similar = Vec::new();
+            let mut eps: Vec<Episode> = Vec::new();
+            for o in &s.overlays {
+                if let Overlay::Item(d) = o {
+                    if let Load::Ready(i) = &d.info { infos.push(i.clone()); }
+                    if let Load::Ready(l) = &d.similar { similar.extend(l.iter().cloned()); }
+                    eps.extend(d.episodes.values().filter_map(|e| match e { Load::Ready(v) => Some(v.clone()), _ => None }).flatten());
+                }
+            }
+            for i in &infos { want_hero(s, i); }
+            if !similar.is_empty() { s.want_images(&similar); }
             let urls = eps.iter().filter_map(|e| s.still_url(e.still.as_ref())).collect();
             s.want_urls(urls, false);
         });
@@ -750,6 +815,13 @@ impl State {
         self.image_url("Primary", image, px, px, api::QUALITY_AVATAR)
     }
     pub fn avatar_url(&self, image: Option<&(String, String)>) -> Option<String> { self.avatar_url_w(image, 76.0) }
+    /// A genre/studio page's logo or backdrop at `width_pt` wide.
+    pub fn hub_image_url_w(&self, hub: api::HubKind, kind: &str, image: Option<&(String, String)>, width_pt: f32, height_pt: f32) -> Option<String> {
+        let w = bucket(width_pt * scale());
+        let h = if height_pt > 0.0 { (height_pt * scale()).round() as u32 } else { 0 };
+        let quality = if kind == "Logo" { api::QUALITY_LOGO } else { api::QUALITY_BACKDROP };
+        Some(api::hub_image_url(self.session.as_ref()?, hub, kind, image?, w, h, quality))
+    }
 
     /// Loads `items`' posters immediately in headless scenes. Normal async rendering lets the
     /// views' visibility watchers request exactly what is on screen (or next to it).
@@ -915,6 +987,7 @@ pub(crate) fn clear(s: &mut State) {
     s.filters.reset();
     s.near_end.clear();
     s.infos.clear();
+    s.item_dtos.clear();
     s.seasons.clear();
     s.episodes.clear();
     s.similar.clear();
@@ -922,7 +995,8 @@ pub(crate) fn clear(s: &mut State) {
     // A fetch from the old profile will be dropped by its generation, never clearing this gate.
     s.home_refreshing = false;
     s.home_again = false;
-    s.detail = None;
+    s.overlays.clear();
+    s.hubs = hubs::Hubs::default();
     s.plaque = None;
     s.palette = None;
     s.nav_search = NavSearch::default();
@@ -962,8 +1036,7 @@ pub fn open_tab(s: &mut State, tab: Tab) {
     selection::clear(s);
     s.filters.close_ui();
     plaque_close(s);
-    media_lists::close_page(s);
-    media_lists::close_browse(s);
+    s.overlays.clear();
     s.palette = None;
     s.filters.close_ui();
     s.nav_search.open = false;
@@ -989,7 +1062,7 @@ pub fn open_tab(s: &mut State, tab: Tab) {
 /// up when the user bounces between pages quickly.
 pub fn refresh_home(s: &mut State) {
     if s.offline { return; }
-    if s.screen != Screen::Main || s.tab != Tab::Home || s.detail.is_some() || s.player_visible() { return; }
+    if s.screen != Screen::Main || s.tab != Tab::Home || s.has_overlay() || s.player_visible() { return; }
     if s.session.is_none() || s.store.is_none() { return; }
     s.fresh.remove("home");
     load_home(s, true);
@@ -1086,6 +1159,7 @@ pub fn clear_caches(s: &mut State) {
     s.fresh.clear();
     s.index.clear();
     s.infos.clear();
+    s.item_dtos.clear();
     s.seasons.clear();
     s.episodes.clear();
     s.similar.clear();
@@ -1142,7 +1216,7 @@ pub fn near_end(s: &mut State, lib: String, near: bool) {
 /// keep fetching until it isn't or the library runs out.
 fn keep_filling(s: &mut State, lib: &str) {
     let current = current_library(s).is_some_and(|l| l.id == lib);
-    if current && s.near_end.get(lib) == Some(&true) && s.detail.is_none() {
+    if current && s.near_end.get(lib) == Some(&true) && !s.has_overlay() {
         load_more(s);
     }
 }
@@ -1177,7 +1251,7 @@ fn seed(it: &Item, id: &str) -> Info {
         rating: None, score: None, runtime: None, genres: vec![], overview: String::new(),
         poster: it.image.clone(), backdrop: it.backdrop.clone(), logo: it.logo.clone(), resume: 0.0,
         played: it.played, favorite: it.favorite, can_delete: it.can_delete,
-        poster_hash: it.image_hash.clone(), backdrop_hash: it.backdrop_hash.clone(), people: vec![],
+        poster_hash: it.image_hash.clone(), backdrop_hash: it.backdrop_hash.clone(), people: vec![], studios: vec![],
     }
 }
 
@@ -1226,7 +1300,10 @@ pub fn open_from(s: &mut State, it: &Item, from: Option<CardSource>, mut tx: Opt
         if !s.offline { s.infos.insert(id.clone(), info.clone()); }
         want_hero(s, &info);
     }
-    s.detail = Some(Detail { id: id.clone(), info: Load::Ready(info), partial, seasons: None, season: None, prev_season: None, overview_open: false, season_dir: 1.0, season_scroll_animate: false, season_scroll_w: None, want_season, episodes: HashMap::new(), similar: Load::Loading, from });
+    // Opening an item from a card while the same item is already on top just returns to it.
+    if matches!(s.overlays.last(), Some(Overlay::Item(d)) if d.id == id) { return; }
+    let page = Detail { id: id.clone(), info: Load::Ready(info), partial, seasons: None, season: None, prev_season: None, overview_open: false, season_dir: 1.0, season_scroll_animate: false, season_scroll_w: None, want_season, episodes: HashMap::new(), similar: Load::Loading, from };
+    s.overlays.push(Overlay::Item(Box::new(page)));
     if series { load_seasons(s, false); }
     load_similar(s, false);
     // Keyboard focus moves with the page: the detail sheet itself takes focus (announcing its
@@ -1238,7 +1315,7 @@ pub fn open_from(s: &mut State, it: &Item, from: Option<CardSource>, mut tx: Opt
     let fetch = id.clone();
     s.revalidate(key, false, move |ss| api::info(ss, &fetch), move |s, r| {
         if let Ok(i) = &r { s.infos.insert(id.clone(), i.clone()); want_hero(s, i); }
-        let Some(d) = s.detail.as_mut().filter(|d| d.id == id) else { return };
+        let Some(d) = s.item_page_mut(&id) else { return };
         match r {
             Ok(i) => {
                 let was_series = matches!(&d.info, Load::Ready(old) if old.kind == "Series");
@@ -1263,8 +1340,7 @@ fn want_hero(s: &mut State, i: &Info) {
 }
 
 fn load_seasons(s: &mut State, force: bool) {
-    let Some(d) = s.detail.as_ref() else { return };
-    let id = d.id.clone();
+    let Some(id) = s.top_item().map(|d| d.id.clone()) else { return };
     // Offline the picker is the downloads: only seasons with a downloaded episode, never the
     // server's list nor a stale cached one. (The web build has no downloads, so no offline.)
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
@@ -1276,11 +1352,11 @@ fn load_seasons(s: &mut State, force: bool) {
     let key = format!("seasons-{id}");
     let known = s.seasons.get(&id).cloned().or_else(|| s.cached::<Vec<Season>>(&key));
     if let Some(list) = known { set_seasons(s, &id, list); }
-    else if let Some(d) = s.detail.as_mut() { d.seasons = Some(Load::Loading); }
+    else if let Some(d) = s.item_page_mut(&id) { d.seasons = Some(Load::Loading); }
     let fetch = id.clone();
     s.revalidate(key, force, move |ss| api::seasons(ss, &fetch), move |s, r| match r {
         Ok(list) => set_seasons(s, &id, list),
-        Err(e) => if let Some(d) = s.detail.as_mut().filter(|d| d.id == id && !matches!(d.seasons, Some(Load::Ready(_)))) {
+        Err(e) => if let Some(d) = s.item_page_mut(&id) && !matches!(d.seasons, Some(Load::Ready(_))) {
             d.seasons = Some(Load::Failed(e));
         },
     });
@@ -1290,16 +1366,18 @@ fn set_seasons(s: &mut State, series: &str, list: Vec<Season>) {
     // Offline the list is the downloads' and stands in for nothing else: it must not be what an
     // online page reads back first.
     if !s.offline { s.seasons.insert(series.to_string(), list.clone()); }
-    let Some(d) = s.detail.as_mut().filter(|d| d.id == series) else { return };
-    if !matches!(&d.seasons, Some(Load::Ready(old)) if *old == list) { d.seasons = Some(Load::Ready(list.clone())); }
-    let keep = d.season.clone().filter(|id| list.iter().any(|x| &x.id == id));
-    let want = d.want_season.take();
+    let want = {
+        let Some(d) = s.item_page_mut(series) else { return };
+        if !matches!(&d.seasons, Some(Load::Ready(old)) if *old == list) { d.seasons = Some(Load::Ready(list.clone())); }
+        d.want_season.take()
+    };
+    let keep = s.item_page(series).and_then(|d| d.season.clone().filter(|id| list.iter().any(|x| &x.id == id)));
     let season = keep.or_else(|| list.iter().find(|x| Some(&x.id) == want.as_ref()).map(|x| x.id.clone())).or(list.first().map(|x| x.id.clone()));
     if let Some(season) = season { pick_season(s, season); }
 }
 
 pub fn pick_season(s: &mut State, season: String) {
-    let Some(d) = s.detail.as_mut() else { return };
+    let Some(d) = s.top_item_mut() else { return };
     if let (Some(old), Some(Load::Ready(list))) = (d.season.as_ref(), d.seasons.as_ref()) && *old != season {
         let at = |id: &str| list.iter().position(|x| x.id == id);
         d.season_dir = if at(&season) >= at(old) { 1.0 } else { -1.0 };
@@ -1320,14 +1398,14 @@ pub fn pick_season(s: &mut State, season: String) {
     let known = s.episodes.get(&season).cloned().or_else(|| s.cached::<Vec<Episode>>(&key));
     match known {
         Some(eps) => set_episodes(s, &id, &season, eps),
-        None => if let Some(d) = s.detail.as_mut() && !matches!(d.episodes.get(&season), Some(Load::Ready(_))) {
+        None => if let Some(d) = s.item_page_mut(&id) && !matches!(d.episodes.get(&season), Some(Load::Ready(_))) {
             d.episodes.insert(season.clone(), Load::Loading);
         },
     }
     let (fetch_id, fetch_season) = (id.clone(), season.clone());
     s.revalidate(key, false, move |ss| api::episodes(ss, &fetch_id, &fetch_season), move |s, r| match r {
         Ok(eps) => set_episodes(s, &id, &season, eps),
-        Err(e) => if let Some(d) = s.detail.as_mut().filter(|d| d.id == id) && !matches!(d.episodes.get(&season), Some(Load::Ready(_))) {
+        Err(e) => if let Some(d) = s.item_page_mut(&id) && !matches!(d.episodes.get(&season), Some(Load::Ready(_))) {
             d.episodes.insert(season, Load::Failed(e));
         },
     });
@@ -1338,7 +1416,7 @@ fn set_episodes(s: &mut State, series: &str, season: &str, eps: Vec<Episode>) {
     s.want_urls(urls, false);
     // Offline these are the downloads, which the online page must refetch rather than reuse.
     if !s.offline { s.episodes.insert(season.to_string(), eps.clone()); }
-    let Some(d) = s.detail.as_mut().filter(|d| d.id == series) else { return };
+    let Some(d) = s.item_page_mut(series) else { return };
     if !matches!(d.episodes.get(season), Some(Load::Ready(old)) if *old == eps) {
         d.episodes.insert(season.to_string(), Load::Ready(eps));
     }
@@ -1346,17 +1424,16 @@ fn set_episodes(s: &mut State, series: &str, season: &str, eps: Vec<Episode>) {
 
 /// The bottom "More Like This" row: cached first, refreshed in the background.
 fn load_similar(s: &mut State, force: bool) {
-    let Some(d) = s.detail.as_ref() else { return };
-    let id = d.id.clone();
+    let Some(id) = s.top_item().map(|d| d.id.clone()) else { return };
     let key = format!("similar-{id}");
     let known = s.similar.get(&id).cloned().or_else(|| s.cached::<Vec<Item>>(&key));
     let offline = s.offline;
     if let Some(list) = known { set_similar(s, &id, list); }
-    else if let Some(d) = s.detail.as_mut() { d.similar = if offline { Load::Failed("Recommendations aren't saved for offline.".into()) } else { Load::Loading }; }
+    else if let Some(d) = s.item_page_mut(&id) { d.similar = if offline { Load::Failed("Recommendations aren't saved for offline.".into()) } else { Load::Loading }; }
     let fetch = id.clone();
     s.revalidate(key, force, move |ss| api::similar(ss, &fetch), move |s, r| match r {
         Ok(list) => set_similar(s, &id, list),
-        Err(e) => if let Some(d) = s.detail.as_mut().filter(|d| d.id == id && !matches!(d.similar, Load::Ready(_))) {
+        Err(e) => if let Some(d) = s.item_page_mut(&id) && !matches!(d.similar, Load::Ready(_)) {
             d.similar = Load::Failed(e);
         },
     });
@@ -1365,13 +1442,13 @@ fn load_similar(s: &mut State, force: bool) {
 fn set_similar(s: &mut State, id: &str, list: Vec<Item>) {
     s.want_images(&list);
     s.similar.insert(id.to_string(), list.clone());
-    let Some(d) = s.detail.as_mut().filter(|d| d.id == id) else { return };
+    let Some(d) = s.item_page_mut(id) else { return };
     if !matches!(&d.similar, Load::Ready(old) if *old == list) { d.similar = Load::Ready(list); }
 }
 
 /// Try the recommendations row again after a failed load.
 pub fn retry_similar(s: &mut State) {
-    let Some(d) = s.detail.as_ref() else { return };
+    let Some(d) = s.top_item() else { return };
     let (id, failed) = (d.id.clone(), matches!(d.similar, Load::Failed(_)));
     if !failed { return; }
     s.fresh.remove(&format!("similar-{id}"));
@@ -1379,12 +1456,13 @@ pub fn retry_similar(s: &mut State) {
 }
 
 pub fn retry_detail(s: &mut State) {
-    let Some(d) = &s.detail else { return };
+    let Some(d) = s.top_item() else { return };
     let (info_failed, seasons_failed, id, season) =
         (matches!(d.info, Load::Failed(_)), matches!(d.seasons, Some(Load::Failed(_))), d.id.clone(), d.season.clone());
     if info_failed {
         s.fresh.remove(&format!("info-{id}"));
         let it = Item { id, ..Default::default() };
+        s.overlays.pop();
         open_item(s, &it, None);
     } else if seasons_failed {
         load_seasons(s, true);
@@ -1398,7 +1476,7 @@ pub fn retry_detail(s: &mut State) {
 /// offline-only view), so the page is opened again from the item itself — cached info first,
 /// then the server's own seasons and recommendations.
 pub fn reopen_detail(s: &mut State) {
-    let Some(d) = s.detail.as_ref() else { return };
+    let Some(d) = s.top_item() else { return };
     let (id, kind) = (d.id.clone(), match &d.info { Load::Ready(i) => i.kind.clone(), _ => "Series".into() });
     let it = match &d.info {
         Load::Ready(i) => Item {
@@ -1410,6 +1488,7 @@ pub fn reopen_detail(s: &mut State) {
     };
     // The page stays where it was opened from, so its poster still flies back to that card.
     let from = d.from.clone();
+    s.overlays.pop();
     open_from(s, &it, from, None);
 }
 
@@ -1419,14 +1498,14 @@ pub fn refresh_after_playback(s: &mut State) {
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
     crate::smart_downloads::after_playback(s);
     refresh_home(s);
-    let Some(d) = s.detail.as_ref() else { return };
+    let Some(d) = s.top_item() else { return };
     let (id, season) = (d.id.clone(), d.season.clone());
     s.fresh.remove(&format!("info-{id}"));
     let fetch = id.clone();
     s.revalidate(format!("info-{id}"), true, move |ss| api::info(ss, &fetch), move |s, r| {
         if let Ok(info) = r {
             s.infos.insert(id.clone(), info.clone());
-            if let Some(d) = s.detail.as_mut().filter(|d| d.id == id) { d.info = Load::Ready(info); }
+            if let Some(d) = s.item_page_mut(&id) { d.info = Load::Ready(info); }
         }
     });
     if let Some(season) = season {
@@ -1436,12 +1515,20 @@ pub fn refresh_after_playback(s: &mut State) {
 }
 
 pub fn toggle_overview(s: &mut State) {
-    if let Some(d) = s.detail.as_mut() { d.overview_open = !d.overview_open; }
+    if let Some(d) = s.top_item_mut() { d.overview_open = !d.overview_open; }
 }
 
+/// Closes the top layered page: an item, person or hub detail pops back to the page beneath it
+/// (the browse view when it was the first layer).
 pub fn close_detail(s: &mut State) {
+    match s.overlays.last() {
+        Some(Overlay::Item(_)) => plaque_close(s),
+        Some(Overlay::Person(_)) => hubs::close_person(s),
+        Some(Overlay::Hub(_)) | Some(Overlay::List(_)) | Some(Overlay::Browse(_)) | None => {}
+    }
+    s.overlays.pop();
+    s.menu = None;
     selection::clear(s);
-    plaque_close(s);
     refresh_home(s);
 }
 
@@ -2255,6 +2342,8 @@ pub fn palette_results(s: &State) -> Vec<Row> {
         });
     }
     if q.chars().count() < MIN_QUERY { return out; }
+    // Best matches first, then Collections, then Playlists.
+    out.extend(item_rows(s, &q, &p.search.hits));
     // Collections and playlists join the search results alongside titles, with their mosaic
     // thumbnails and a type label. They are loaded with Home; a missing list just contributes
     // no rows.
@@ -2279,7 +2368,6 @@ pub fn palette_results(s: &State) -> Vec<Row> {
             });
         }
     }
-    out.extend(item_rows(s, &q, &p.search.hits));
     out
 }
 
@@ -2412,14 +2500,12 @@ fn nav_focused(tx: &rune::Tx) -> bool {
 /// beneath it: while it is open, Escape and ⌘[ belong to the player (closing its own menu, queue
 /// or chapters first, then leaving playback), never to the hidden page underneath.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ScreenBack { Settings, Detail, ListPage, Browse }
+enum ScreenBack { Settings, Detail }
 
 fn screen_back(
     playing: bool,
     screen: Screen,
     detail: bool,
-    list_page: bool,
-    browse: bool,
     menu: bool,
     palette: bool,
     nav_search: bool,
@@ -2433,14 +2519,6 @@ fn screen_back(
     if screen == Screen::Main && detail && !menu && !palette && !nav_search
         && *key == rune::Key::Escape {
         return Some(ScreenBack::Detail);
-    }
-    if screen == Screen::Main && !detail && list_page && !menu && !palette && !nav_search
-        && *key == rune::Key::Escape {
-        return Some(ScreenBack::ListPage);
-    }
-    if screen == Screen::Main && !detail && !list_page && browse && !menu && !palette && !nav_search
-        && *key == rune::Key::Escape {
-        return Some(ScreenBack::Browse);
     }
     None
 }
@@ -2491,13 +2569,13 @@ fn on_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
         && s.screen == Screen::Main && !s.player_visible()
         && s.selection.active() && !s.selection.dialogs_open()
         && s.menu.is_none() && s.palette.is_none() && !s.nav_search.open
-        && s.detail.is_none() && s.lists.page.is_none() && s.lists.browse.is_none()
+        && !s.has_overlay()
     {
         selection::clear(s);
         tx.animated();
         return true;
     }
-    match screen_back(s.player_visible(), s.screen, s.detail.is_some(), s.lists.page.is_some(), s.lists.browse.is_some(), s.menu.is_some(),
+    match screen_back(s.player_visible(), s.screen, s.has_overlay(), s.menu.is_some(),
         s.palette.is_some(), s.nav_search.open, &ev.key)
     {
         // Settings' Back: Escape and ⌘[ leave it, exactly as they leave a detail page. A focused
@@ -2517,24 +2595,12 @@ fn on_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
             tx.animated();
             return true;
         }
-        Some(ScreenBack::ListPage) => {
-            media_lists::close_page(s);
-            tx.animated();
-            return true;
-        }
-        Some(ScreenBack::Browse) => {
-            media_lists::close_browse(s);
-            tx.animated();
-            return true;
-        }
         None => {}
     }
     match ev.key {
         // ⌘[ goes back: out of the player, else off the detail page.
         rune::Key::Command('[') if s.player_visible() => { playback::stop(s, Some(tx)); return true; }
-        rune::Key::Command('[') if s.detail.is_some() => { close_detail(s); return true; }
-        rune::Key::Command('[') if s.lists.page.is_some() => { media_lists::close_page(s); return true; }
-        rune::Key::Command('[') if s.lists.browse.is_some() => { media_lists::close_browse(s); return true; }
+        rune::Key::Command('[') if s.has_overlay() => { close_detail(s); return true; }
         rune::Key::Command(c @ '1'..='4') if s.screen == Screen::Main && !s.player_visible() => {
             // The page shortcuts, in the nav's order. The web build has no Downloads page, so
             // its ⌘4 has nothing to open and falls through.
@@ -2663,16 +2729,20 @@ fn run_desktop() {
             ("selection-menu", |s| {
                 scene_session(s);
                 open_tab(s, Tab::Movies);
+                crate::labs::set(s, crate::labs::Lab::ServerAdmin, true);
                 s.admin.is_admin = Some(true);
+                for g in s.grids.values_mut() { if let Load::Ready(g) = g { for it in &mut g.items { it.can_delete = true; } } }
                 let _ = selection::seed_grid_selection(s, 4);
                 selection::open_headless(s, rune::Vec2::new(350.0, 220.0));
             }),
             ("selection-card-menu", |s| {
                 scene_session(s);
                 open_tab(s, Tab::Movies);
+                crate::labs::set(s, crate::labs::Lab::ServerAdmin, true);
                 s.admin.is_admin = Some(true);
-                let _ = selection::seed_grid_selection(s, 1);
-                let _ = selection::open_card_headless(s, rune::Vec2::new(350.0, 220.0));
+                for g in s.grids.values_mut() { if let Load::Ready(g) = g { for it in &mut g.items { it.can_delete = true; } } }
+                let _ = selection::seed_grid_selection(s, 4);
+                let _ = selection::open_card_headless(s, 4, rune::Vec2::new(680.0, 350.0));
             }),
             ("selection-delete", |s| {
                 scene_session(s);
@@ -2685,6 +2755,7 @@ fn run_desktop() {
             ("selection-edit", |s| {
                 scene_session(s);
                 open_tab(s, Tab::Movies);
+                crate::labs::set(s, crate::labs::Lab::ServerAdmin, true);
                 s.admin.is_admin = Some(true);
                 let _ = selection::seed_grid_selection(s, 1);
                 let _ = selection::open_edit_headless(s);
@@ -2840,9 +2911,41 @@ fn run_desktop() {
                     image: Some(("m1".into(), "m1-tag".into())), backdrop: Some(("m1".into(), "m1-back".into())), ..Default::default()
                 };
                 open_item(s, &item, None);
-                if let Some(Load::Ready(info)) = s.detail.as_ref().map(|d| d.info.clone()) {
+                if let Some(Load::Ready(info)) = s.top_item().map(|d| d.info.clone()) {
                     card_menu::open_detail_menu_headless(s, card_menu::Target::detail(&info));
                 }
+            }),
+            // A movie/show with cast, for the clickable Cast & Crew row.
+            ("detail-cast", |s| {
+                scene_session(s);
+                open_tab(s, Tab::Movies);
+                let found = match s.grids.values().next() { Some(Load::Ready(g)) => g.items.iter().find(|i| i.title == "Arrival").cloned(), _ => None };
+                if let Some(it) = found { open_item(s, &it, None); }
+            }),
+            ("detail-show-cast", |s| {
+                scene_session(s);
+                open_tab(s, Tab::Shows);
+                let it = Item { id: "s1".into(), kind: "Series".into(), title: "Severance".into(), ..Default::default() };
+                open_item(s, &it, None);
+            }),
+            // People, studios and genres (dev fixture PEOPLE + Studios/Genres metadata).
+            ("person", |s| {
+                scene_session(s);
+                let p = api::Person { id: "p3".into(), name: "Sofia Vergara".into(), ..Default::default() };
+                hubs::open_person(s, &p, None, None);
+            }),
+            ("person-deceased", |s| {
+                scene_session(s);
+                let p = api::Person { id: "p4".into(), name: "Chadwick Boseman".into(), ..Default::default() };
+                hubs::open_person(s, &p, None, None);
+            }),
+            ("studio", |s| {
+                scene_session(s);
+                hubs::open_hub(s, api::HubKind::Studio, "Netflix".into(), None);
+            }),
+            ("genre", |s| {
+                scene_session(s);
+                hubs::open_hub(s, api::HubKind::Genre, "Drama".into(), None);
             }),
             // A movie's page, for its action row and "…" menu (the dev fixture has no F9).
             ("detail-more", |s| {
@@ -2907,12 +3010,12 @@ fn run_desktop() {
                 };
                 let mut episodes_by_season = HashMap::new();
                 episodes_by_season.insert(season.clone(), Load::Ready(episodes));
-                s.detail = Some(Detail {
+                s.overlays.push(Overlay::Item(Box::new(Detail {
                     id: id.into(), info: Load::Ready(info), partial: false,
                     seasons: Some(Load::Ready(seasons)), season: Some(season), prev_season: None,
                     overview_open: false, season_dir: 1.0, season_scroll_animate: false, season_scroll_w: None, want_season: None,
                     episodes: episodes_by_season, similar: Load::Ready(Vec::new()), from: None,
-                });
+                })));
             }),
             ("detail-episode", |s| {
                 scene_session(s);

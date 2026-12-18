@@ -11,13 +11,13 @@
 //! Bulk writes are optimistic: the UI changes at once, requests run with bounded concurrency, and
 //! failed items are rolled back (or refetched) with a short partial-failure notice.
 
-use crate::api::{self, Episode, Item, Session};
+use crate::api::{self, Episode, Info, Item, Session};
 use crate::card_menu::{self, Marks, Place, Target};
 use crate::icons;
 use crate::popover;
 use crate::view::Ui;
 use crate::{Load, State, Tab};
-use rune::{Color, El, Spring, SpringPair, Transition, Tx, Vec2, col, el, icon, row, text};
+use rune::{Color, El, Spring, SpringPair, Transition, Tx, Vec2, col, el, row, text};
 use rune_kit_core::glyphs::{CIRCLE_CHECK, CLOCK, EYE_OFF, INFO, MINUS};
 use rune_kit_core::{Button, ButtonVariant};
 use serde_json::{Value, json};
@@ -84,8 +84,18 @@ pub struct EditMeta {
     pub name: rune::TextEdit,
     pub overview: rune::TextEdit,
     pub year: rune::TextEdit,
-    pub loaded: bool,
+    /// The values last populated (from the card/cache or the fresh DTO). A field whose live
+    /// text still equals its seed has not been touched by the user and may be revalidated.
+    pub name_seed: String,
+    pub overview_seed: String,
+    pub year_seed: String,
+    pub name_known: bool,
+    pub overview_known: bool,
+    pub year_known: bool,
+    /// The full item DTO has arrived from the network this session (ready to POST).
+    pub fresh: bool,
     pub busy: bool,
+    pub save_waiting: bool,
     pub error: Option<String>,
 }
 
@@ -120,7 +130,7 @@ pub fn order(s: &State, scope: &str) -> Vec<String> {
             for id in episode_ids(s, series, season) { push(&id); }
         }
     } else if let Some(id) = scope.strip_prefix("similar::") {
-        if let Some(d) = s.detail.as_ref().filter(|d| d.id == id)
+        if let Some(d) = s.item_page(id)
             && let Load::Ready(list) = &d.similar
         {
             for it in list { push(&it.id); }
@@ -130,7 +140,7 @@ pub fn order(s: &State, scope: &str) -> Vec<String> {
 }
 
 fn episode_list(s: &State, series: &str, season: &str) -> Option<Vec<Episode>> {
-    if let Some(d) = s.detail.as_ref().filter(|d| d.id == series)
+    if let Some(d) = s.item_page(series)
         && let Some(Load::Ready(eps)) = d.episodes.get(season)
     {
         return Some(eps.clone());
@@ -168,7 +178,7 @@ fn find_item(s: &State, scope: &str, id: &str) -> Option<Item> {
     } else if let Some(lib) = scope.strip_prefix("grid::") {
         if let Some(Load::Ready(g)) = s.grids.get(lib) && let Some(it) = g.items.iter().find(|i| i.id == id) { return Some(it.clone()); }
     } else if let Some(sim) = scope.strip_prefix("similar::") {
-        if let Some(d) = s.detail.as_ref().filter(|d| d.id == sim)
+        if let Some(d) = s.item_page(sim)
             && let Load::Ready(list) = &d.similar && let Some(it) = list.iter().find(|i| i.id == id) { return Some(it.clone()); }
     }
     None
@@ -178,7 +188,7 @@ pub fn target_for(s: &State, scope: &str, id: &str) -> Option<Target> {
     if let Some(rest) = scope.strip_prefix("episodes::")
         && let Some((series, season)) = rest.split_once("::")
     {
-        let info = match s.detail.as_ref().filter(|d| d.id == series).map(|d| &d.info) {
+        let info = match s.item_page(series).map(|d| &d.info) {
             Some(Load::Ready(i)) => Some(i.clone()),
             _ => s.infos.get(series).cloned(),
         }?;
@@ -319,9 +329,11 @@ pub fn toggle_select_mode(s: &mut State, scope: &str, tx: &mut Tx) {
 
 fn default_scope(s: &State) -> Option<String> {
     if s.palette.is_some() || s.nav_search.open { return Some(SEARCH_SCOPE.to_string()); }
-    if let Some(d) = &s.detail {
-        if let Load::Ready(info) = &d.info && info.kind == "Series" {
-            return d.season.as_ref().map(|season| episodes_scope(&d.id, season));
+    if s.has_overlay() {
+        if let Some(d) = s.top_item() {
+            if let Load::Ready(info) = &d.info && info.kind == "Series" {
+                return d.season.as_ref().map(|season| episodes_scope(&d.id, season));
+            }
         }
         return None;
     }
@@ -359,6 +371,7 @@ pub fn card_secondary(s: &mut State, target: Target, place: Place, scope: &str, 
     if s.selection.active() && selected {
         let ts = targets(s);
         if !ts.is_empty() {
+            if ts.len() == 1 { prefetch_item(s, &ts[0].id); }
             let rows = menu_rows(s, &ts, place_for_selection(s, place));
             if !rows.is_empty() {
                 let menu = popover::Menu::new("Selection", 190.0, popover::Anchor::Point(Vec2::new(press.x, press.y)), rows)
@@ -368,10 +381,7 @@ pub fn card_secondary(s: &mut State, target: Target, place: Place, scope: &str, 
         }
         return;
     }
-    if s.selection.scope != scope { reset_selection(s); s.selection.scope = scope.to_string(); }
-    s.selection.ids = vec![target.id.clone()];
-    s.selection.anchor = Some(target.id.clone());
-    tx.animated();
+    // Plain right-click on an unselected item never touches the existing selection.
     crate::card_menu::open(s, target, place, press, tx);
 }
 
@@ -493,14 +503,11 @@ pub fn menu_rows(s: &State, targets: &[Target], place: Place) -> Vec<popover::It
         push_group(&mut out, &mut group, dl);
     }
 
-    // Clipboard
-    push_group(&mut out, &mut group, vec![
-        popover::Item::new("copy-link", if single { "Copy link".to_string() } else { format!("Copy {n} links") }).glyph(&icons::LINK),
-        popover::Item::new("copy-id", if single { "Copy ID".to_string() } else { format!("Copy {n} IDs") }).glyph(&icons::COPY),
-    ]);
+    // TODO: re-add Copy link when deep linking exists.
 
-    // Server admin: metadata actions, then Delete last.
-    if crate::admin::is_admin(s) {
+    // Server admin metadata actions are gated behind the Server administration lab and admin
+    // identity (the same check as the Server > Admin pages).
+    if crate::admin::is_allowed(s) {
         let mut admin = vec![
             popover::Item::new("refresh-metadata", if single { "Refresh metadata".to_string() } else { format!("Refresh metadata for {n} items") }).glyph(&icons::REFRESH),
         ];
@@ -510,6 +517,10 @@ pub fn menu_rows(s: &State, targets: &[Target], place: Place) -> Vec<popover::It
             admin.push(popover::Item::new("edit-metadata", "Edit metadata…").glyph(&icons::PENCIL));
         }
         push_group(&mut out, &mut group, admin);
+    }
+    // Delete is ungated by lab/role as before the selection feature; the server's CanDelete and
+    // the confirmation dialog guard it.
+    if !targets.is_empty() && targets.iter().all(|t| t.can_delete) {
         push_group(&mut out, &mut group, vec![
             popover::Item::new("delete", if single { "Delete from server…".to_string() } else { format!("Delete {n} items from server…") }).glyph(&icons::TRASH).danger(),
         ]);
@@ -527,7 +538,7 @@ pub fn menu_rows_for_selection(s: &State, targets: &[Target]) -> Vec<popover::It
 
 /// Runs a picked menu/bar action for `targets`. Returns `true` when handled.
 pub fn pick(s: &mut State, targets: &[Target], id: &str, tx: &mut Tx) -> bool {
-    if targets.is_empty() && !matches!(id, "copy-link" | "copy-id") { return false; }
+    if targets.is_empty() { return false; }
     tx.animated();
     match id {
         "play" => { play_targets(s, targets, false, false); true }
@@ -539,7 +550,6 @@ pub fn pick(s: &mut State, targets: &[Target], id: &str, tx: &mut Tx) -> bool {
         "favorite" | "unfavorite" => { mark_favorite(s, targets, id == "favorite"); true }
         "remove-resume" => { reset_resume(s, targets); true }
         "show" | "season" | "details" => { go_to(s, targets, id, tx); true }
-        "copy-link" | "copy-id" => { copy_ids(s, targets, id, tx); true }
         "download" => { download_targets(s, targets); true }
         "remove-download" | "delete-download" => { remove_downloads(s, targets); true }
         "refresh-metadata" => { refresh_metadata(s, targets); true }
@@ -605,25 +615,6 @@ fn go_to(s: &mut State, targets: &[Target], id: &str, tx: &mut Tx) {
     }
 }
 
-fn copy_ids(s: &mut State, targets: &[Target], id: &str, tx: &mut Tx) {
-    if targets.is_empty() { return; }
-    let server = s.session.as_ref().map(|x| x.server.trim_end_matches('/').to_string()).unwrap_or_default();
-    let text = if id == "copy-link" {
-        targets.iter().map(|t| format!("{server}/web/#/details?id={}", t.id)).collect::<Vec<_>>().join("
-")
-    } else {
-        targets.iter().map(|t| t.id.clone()).collect::<Vec<_>>().join("
-")
-    };
-    tx.copy(text);
-    let n = targets.len();
-    crate::toast::action(s, match (id, n) {
-        ("copy-link", 1) => "Copied link".to_string(),
-        ("copy-id", 1) => "Copied ID".to_string(),
-        ("copy-link", _) => format!("Copied {n} links"),
-        _ => format!("Copied {n} IDs"),
-    });
-}
 
 // ── Optimistic bulk actions with rollback ───────────────────────────────────────────
 
@@ -847,7 +838,7 @@ fn remove_downloads(_s: &mut State, _targets: &[Target]) {}
 // ── Server-admin metadata actions ───────────────────────────────────────────────────
 
 fn refresh_metadata(s: &mut State, targets: &[Target]) {
-    if !crate::admin::is_admin(s) { return; }
+    if !crate::admin::is_allowed(s) { return; }
     let ids: Vec<String> = targets.iter().map(|t| t.id.clone()).collect();
     let n = ids.len();
     if n == 0 { return; }
@@ -865,73 +856,227 @@ fn refresh_metadata(s: &mut State, targets: &[Target]) {
         });
 }
 
-fn fetch_edit(s: &mut State) {
-    let Some(session) = s.session.clone() else { return };
-    let Some(id) = s.selection.dialogs.edit.as_ref().map(|e| e.id.clone()) else { return };
-    let fetch_id = id.clone();
-    s.run(move || api::get(&session, &format!("/Items/{fetch_id}?userId={}", session.user_id)), move |s, r| {
-        let Some(edit) = s.selection.dialogs.edit.as_mut().filter(|e| e.id == id) else { return };
-        match r {
+fn dto_key(id: &str) -> String { format!("item-dto-{id}") }
+
+/// Seeds/fetches the full item DTO (`/Users/{userId}/Items/{id}`): stale-while-revalidate against
+/// the item cache, storing the fresh DTO for edit-metadata, the detail page cache and disk. Called
+/// when a context menu opens so the result is normally in hand before Edit metadata is picked.
+pub fn prefetch_item(s: &mut State, id: &str) {
+    if id.is_empty() || s.session.is_none() { return; }
+    let key = dto_key(id);
+    let fetch_id = id.to_string();
+    let done_id = id.to_string();
+    s.revalidate(key, false,
+        move |session| api::get(session, &format!("/Users/{}/Items/{}", session.user_id, fetch_id)),
+        move |s, r| match r {
             Ok(v) => {
-                let name = v["Name"].as_str().map(String::from).unwrap_or_else(|| edit.name.text.clone());
-                let overview = v["Overview"].as_str().map(String::from).unwrap_or_default();
-                let year = v["ProductionYear"].as_u64().map(|y| y.to_string()).unwrap_or_default();
-                edit.name = rune::TextEdit::new(&name);
-                edit.overview = rune::TextEdit::new(&overview);
-                edit.year = rune::TextEdit::new(&year);
-                edit.loaded = true;
-                edit.error = None;
+                s.item_dtos.insert(done_id.clone(), v.clone());
+                // Keep the detail page cache warm too (memory and disk).
+                let info = api::info_from_dto(&done_id, &v);
+                if !s.offline { s.infos.insert(done_id.clone(), info.clone()); }
+                if let Some(store) = &s.store { store.write(&format!("info-{done_id}"), &info); }
+                if s.selection.dialogs.edit.as_ref().is_some_and(|e| e.id == done_id) {
+                    apply_fresh_edit(s, &v);
+                }
             }
-            Err(e) => edit.error = Some(e),
+            Err(e) => {
+                eprintln!("splice: prefetch item {done_id}: {e}");
+                if let Some(edit) = s.selection.dialogs.edit.as_mut().filter(|e| e.id == done_id) {
+                    if edit.save_waiting || !edit.fresh {
+                        edit.error = Some(e);
+                        edit.busy = false;
+                        edit.save_waiting = false;
+                    }
+                }
+            }
+        });
+}
+
+fn dto_fields(v: &Value) -> (String, String, String) {
+    let name = v["Name"].as_str().unwrap_or_default().to_string();
+    let overview = v["Overview"].as_str().unwrap_or_default().to_string();
+    let year = v["ProductionYear"].as_u64().map(|y| y.to_string()).unwrap_or_default();
+    (name, overview, year)
+}
+
+fn year_from_label(raw: &str) -> Option<String> {
+    let head = raw.split(|c| c == '–' || c == '-').next().unwrap_or(raw).trim();
+    head.parse::<u32>().ok().map(|y| y.to_string())
+}
+
+fn apply_dto_seed(edit: &mut EditMeta, v: &Value) {
+    let (name, overview, year) = dto_fields(v);
+    edit.name = rune::TextEdit::new(&name);
+    edit.name_seed = name;
+    edit.name_known = true;
+    edit.overview = rune::TextEdit::new(&overview);
+    edit.overview_seed = overview;
+    edit.overview_known = true;
+    edit.year = rune::TextEdit::new(&year);
+    edit.year_seed = year;
+    edit.year_known = true;
+}
+
+fn seed_edit(s: &State, t: &Target) -> EditMeta {
+    let id = t.id.clone();
+    let display = t.name();
+    let mut name = if let Some((_, _, e)) = &t.series {
+        e.title.clone()
+    } else if let Some(it) = t.item_ref() {
+        if it.kind == "Episode" { it.sub.rsplit(" · ").next().unwrap_or(&it.sub).to_string() }
+        else { it.title.clone() }
+    } else { display.clone() };
+    let mut year = String::new();
+    let mut year_known = false;
+    let mut overview = String::new();
+    let mut overview_known = false;
+    if let Some(it) = t.item_ref() {
+        if let Some(y) = year_from_label(&it.year) { year = y; year_known = true; }
+    }
+    if let Some((info, _, e)) = &t.series {
+        if !year_known && let Some(y) = year_from_label(&info.year) { year = y; year_known = true; }
+        overview = e.overview.clone();
+        overview_known = true;
+    }
+    // Cached detail item (memory, the open page, or disk).
+    if !year_known || !overview_known {
+        let cached = s.infos.get(&id).cloned()
+            .or_else(|| s.item_page(&id).filter(|d| !d.partial).and_then(|d| match &d.info { Load::Ready(i) => Some(i.clone()), _ => None }))
+            .or_else(|| s.cached::<Info>(&format!("info-{id}")));
+        if let Some(info) = cached {
+            if name.is_empty() && !info.title.is_empty() { name = info.title.clone(); }
+            if !year_known && let Some(y) = year_from_label(&info.year) { year = y; year_known = true; }
+            if !overview_known { overview = info.overview.clone(); overview_known = true; }
         }
+    }
+    let mut edit = EditMeta {
+        id: id.clone(), display, name: rune::TextEdit::new(&name), overview: rune::TextEdit::new(&overview), year: rune::TextEdit::new(&year),
+        name_seed: name, overview_seed: overview, year_seed: year,
+        name_known: true, overview_known, year_known,
+        fresh: false, busy: false, save_waiting: false, error: None,
+    };
+    // Seed immediately from a cached full DTO (stale); mark fresh only when it came from the
+    // network this session.
+    if let Some(v) = s.item_dtos.get(&id).cloned() {
+        apply_dto_seed(&mut edit, &v);
+        edit.fresh = true;
+    } else if let Some(v) = s.cached::<Value>(&dto_key(&id)) {
+        apply_dto_seed(&mut edit, &v);
+    }
+    edit
+}
+
+/// Applies a fresh DTO to an open edit dialog, updating only fields the user hasn't touched.
+fn apply_fresh_edit(s: &mut State, v: &Value) {
+    let (fresh_name, fresh_overview, fresh_year) = dto_fields(v);
+    let Some(edit) = s.selection.dialogs.edit.as_mut() else { return };
+    if edit.name.text == edit.name_seed {
+        edit.name = rune::TextEdit::new(&fresh_name);
+        edit.name_seed = fresh_name;
+    }
+    edit.name_known = true;
+    if edit.year.text == edit.year_seed {
+        edit.year = rune::TextEdit::new(&fresh_year);
+        edit.year_seed = fresh_year;
+    }
+    edit.year_known = true;
+    if edit.overview.text == edit.overview_seed {
+        edit.overview = rune::TextEdit::new(&fresh_overview);
+        edit.overview_seed = fresh_overview;
+    }
+    edit.overview_known = true;
+    edit.fresh = true;
+    edit.error = None;
+    let waiting = edit.save_waiting;
+    edit.save_waiting = false;
+    if waiting { continue_edit_save(s); }
+}
+
+fn parse_edit_year(raw: &str) -> Result<Option<u32>, String> {
+    if raw.is_empty() { return Ok(None); }
+    raw.parse::<u32>().map(Some).map_err(|_| "The year must be a number.".to_string())
+}
+
+fn apply_edit_error(s: &mut State, id: &str, message: String) {
+    if let Some(edit) = s.selection.dialogs.edit.as_mut().filter(|e| e.id == id) {
+        edit.busy = false;
+        edit.save_waiting = false;
+        edit.error = Some(message);
+    }
+}
+
+fn continue_edit_save(s: &mut State) {
+    let Some(edit) = s.selection.dialogs.edit.as_ref() else { return };
+    let id = edit.id.clone();
+    let name = edit.name.text.trim().to_string();
+    let overview = edit.overview.text.clone();
+    let year = match parse_edit_year(edit.year.text.trim()) {
+        Ok(y) => y,
+        Err(e) => { apply_edit_error(s, &id, e); return; }
+    };
+    let Some(mut dto) = s.item_dtos.get(&id).cloned() else {
+        apply_edit_error(s, &id, "Couldn't load the full item from the server.".into());
+        return;
+    };
+    let Some(obj) = dto.as_object_mut() else {
+        apply_edit_error(s, &id, "The server sent an item that couldn't be edited.".into());
+        return;
+    };
+    obj.insert("Name".into(), json!(name));
+    obj.insert("Overview".into(), json!(overview));
+    match year {
+        Some(y) => { obj.insert("ProductionYear".into(), json!(y)); }
+        None => { obj.insert("ProductionYear".into(), Value::Null); }
+    }
+    let Some(session) = s.session.clone() else { return };
+    let posted = dto.clone();
+    let (done_id, done_name, done_overview) = (id.clone(), name.clone(), overview.clone());
+    let done_year = year.map(|y| y.to_string()).unwrap_or_default();
+    s.run(move || api::send(&session, "POST", &format!("/Items/{id}"), Some(dto)), move |s, r| match r {
+        Ok(()) => {
+            s.selection.dialogs.edit = None;
+            s.item_dtos.insert(done_id.clone(), posted.clone());
+            if let Some(store) = &s.store { store.write(&dto_key(&done_id), &posted); }
+            let info = api::info_from_dto(&done_id, &posted);
+            if !s.offline {
+                s.infos.insert(done_id.clone(), info.clone());
+                if let Some(store) = &s.store { store.write(&format!("info-{done_id}"), &info); }
+            }
+            crate::toast::action(s, "Metadata saved");
+            patch_metadata(s, &done_id, &done_name, &done_overview, &done_year);
+            card_menu::refresh_after_write(s);
+        }
+        Err(e) => apply_edit_error(s, &done_id, e),
     });
 }
 
 fn open_edit(s: &mut State, targets: &[Target]) {
-    if !crate::admin::is_admin(s) || targets.len() != 1 { return; }
+    if !crate::admin::is_allowed(s) || targets.len() != 1 { return; }
     let t = &targets[0];
-    let display = t.name();
-    s.selection.dialogs.edit = Some(EditMeta {
-        id: t.id.clone(), display: display.clone(),
-        name: rune::TextEdit::new(&display), overview: rune::TextEdit::new(""), year: rune::TextEdit::new(""),
-        loaded: false, busy: false, error: None,
-    });
-    fetch_edit(s);
-}
-
-pub fn retry_edit(s: &mut State) {
-    if let Some(e) = s.selection.dialogs.edit.as_mut() { e.error = None; e.loaded = false; }
-    fetch_edit(s);
+    // Normally already started when the context menu opened; this also covers direct/headless
+    // entry and retries after a failed prefetch.
+    prefetch_item(s, &t.id);
+    let edit = seed_edit(s, t);
+    s.selection.dialogs.edit = Some(edit);
 }
 
 pub fn save_edit(s: &mut State, tx: &mut Tx) {
-    let Some(edit) = s.selection.dialogs.edit.as_ref().filter(|e| e.loaded && !e.busy) else { return };
-    let (id, name, overview, year) = (edit.id.clone(), edit.name.text.trim().to_string(), edit.overview.text.clone(), edit.year.text.trim().to_string());
-    let Some(session) = s.session.clone() else { return };
-    if let Some(e) = s.selection.dialogs.edit.as_mut() { e.busy = true; e.error = None; }
+    let Some(edit) = s.selection.dialogs.edit.as_ref() else { return };
+    if edit.busy { return; }
+    let id = edit.id.clone();
+    if !edit.fresh {
+        if let Some(edit) = s.selection.dialogs.edit.as_mut() { edit.busy = true; edit.save_waiting = true; edit.error = None; }
+        tx.animated();
+        if s.offline {
+            apply_edit_error(s, &id, "Couldn't reach the server.".into());
+            return;
+        }
+        prefetch_item(s, &id);
+        return;
+    }
+    if let Some(edit) = s.selection.dialogs.edit.as_mut() { edit.busy = true; edit.save_waiting = false; edit.error = None; }
     tx.animated();
-    let (send_id, send_name, send_overview, send_year) = (id.clone(), name.clone(), overview.clone(), year.clone());
-    s.run(move || {
-        let mut v = api::get(&session, &format!("/Items/{send_id}?userId={}", session.user_id))?;
-        let Some(obj) = v.as_object_mut() else { return Err("The server sent an item that couldn't be edited.".to_string()); };
-        obj.insert("Name".into(), json!(send_name));
-        obj.insert("Overview".into(), json!(send_overview));
-        if send_year.is_empty() {
-            obj.insert("ProductionYear".into(), Value::Null);
-        } else {
-            let y: u32 = send_year.parse().map_err(|_| "The year must be a number.".to_string())?;
-            obj.insert("ProductionYear".into(), json!(y));
-        }
-        api::send(&session, "POST", &format!("/Items/{send_id}"), Some(v))
-    }, move |s, r| match r {
-        Ok(()) => {
-            s.selection.dialogs.edit = None;
-            crate::toast::action(s, "Metadata saved");
-            patch_metadata(s, &id, &name, &overview, &year);
-            card_menu::refresh_after_write(s);
-        }
-        Err(e) => if let Some(edit) = s.selection.dialogs.edit.as_mut() { edit.busy = false; edit.error = Some(e); },
-    });
+    continue_edit_save(s);
 }
 
 fn patch_metadata(s: &mut State, id: &str, name: &str, overview: &str, year: &str) {
@@ -949,12 +1094,14 @@ fn patch_metadata(s: &mut State, id: &str, name: &str, overview: &str, year: &st
         for e in eps.iter_mut() { if e.id == id { e.title = name.to_string(); } }
     }
     if let Some(i) = s.infos.get_mut(id) { i.title = name.to_string(); i.overview = overview.to_string(); if !year.is_empty() { i.year = year.to_string(); } }
-    if let Some(d) = &mut s.detail {
-        for eps in d.episodes.values_mut() {
-            if let Load::Ready(eps) = eps { for e in eps.iter_mut() { if e.id == id { e.title = name.to_string(); } } }
-        }
-        if d.id == id && let Load::Ready(i) = &mut d.info {
-            i.title = name.to_string(); i.overview = overview.to_string(); if !year.is_empty() { i.year = year.to_string(); }
+    for o in s.overlays.iter_mut() {
+        if let crate::Overlay::Item(d) = o {
+            for eps in d.episodes.values_mut() {
+                if let Load::Ready(eps) = eps { for e in eps.iter_mut() { if e.id == id { e.title = name.to_string(); } } }
+            }
+            if d.id == id && let Load::Ready(i) = &mut d.info {
+                i.title = name.to_string(); i.overview = overview.to_string(); if !year.is_empty() { i.year = year.to_string(); }
+            }
         }
     }
 }
@@ -998,7 +1145,7 @@ fn fetch_identify(s: &mut State) {
 }
 
 fn open_identify(s: &mut State, targets: &[Target]) {
-    if !crate::admin::is_admin(s) || targets.len() != 1 { return; }
+    if !crate::admin::is_allowed(s) || targets.len() != 1 { return; }
     let t = &targets[0];
     if !identifiable(&t.kind) { return; }
     let display = t.name();
@@ -1030,7 +1177,7 @@ pub fn apply_identify(s: &mut State, value: Value, tx: &mut Tx) {
 // ── Delete (admin-only, confirmed and clearly guarded) ──────────────────────────────
 
 fn open_delete(s: &mut State, targets: &[Target]) {
-    if !crate::admin::is_admin(s) || targets.is_empty() { return; }
+    if targets.is_empty() { return; }
     s.selection.dialogs.delete = Some(DeleteConfirm { targets: targets.to_vec() });
 }
 
@@ -1048,10 +1195,12 @@ fn remove_from_lists(s: &mut State, ids: &[String]) {
     }
     for eps in s.episodes.values_mut() { eps.retain(|e| !has(&e.id)); }
     let mut closed = false;
-    if let Some(d) = &mut s.detail {
-        for e in d.episodes.values_mut() { if let Load::Ready(eps) = e { eps.retain(|e| !has(&e.id)); } }
-        if let Load::Ready(list) = &mut d.similar { list.retain(|i| !has(&i.id)); }
-        if has(&d.id) { closed = true; }
+    for o in s.overlays.iter_mut() {
+        if let crate::Overlay::Item(d) = o {
+            for e in d.episodes.values_mut() { if let Load::Ready(eps) = e { eps.retain(|e| !has(&e.id)); } }
+            if let Load::Ready(list) = &mut d.similar { list.retain(|i| !has(&i.id)); }
+            if has(&d.id) { closed = true; }
+        }
     }
     s.index.retain(|i| !has(&i.id));
     if closed { crate::close_detail(s); }
@@ -1085,31 +1234,25 @@ pub fn short_springs() -> SpringPair {
     SpringPair::new(Spring::new(0.16, 0.0), Spring::new(0.12, 0.0))
 }
 
-/// The circular check badge drawn on selected cards/thumbnails. It is a white disc with an
-/// accent check so it reads distinctly from the existing watched badge (an accent disc with a
-/// white check) when both sit on the same card.
-pub fn check_circle(ui: &Ui, selected: bool, size: f32) -> El {
-    let mut badge = el().key("selection-check").size(size, size).radius(size / 2.0)
-        .fill(if selected { Color::srgb(0xffffff) } else { Color::srgb(0).alpha(0.55) })
-        .center()
-        .border(if selected { 1.5 } else { 1.0 }, if selected { ui.accent() } else { Color::srgb(0xffffff).alpha(0.8) })
-        .transition(Transition::opacity().combined(Transition::scale(0.85)).springs(short_springs()))
-        .inert().a11y_hidden();
-    if selected { badge = badge.child(icon(&icons::CHECK, (size * 0.58).round()).color(ui.accent())); }
-    badge
+/// Short, no-bounce fade for selection overlays; instant when Reduce Motion is on.
+pub fn fade(ui: &Ui) -> Transition {
+    Transition::opacity().springs(if ui.reduced { SpringPair::NONE } else { short_springs() })
 }
 
-pub fn card_badge(ui: &Ui, selected: bool) -> El {
-    el().key("selection-badge").absolute(8.0, 8.0).child(check_circle(ui, selected, 22.0))
+/// The accent ring drawn outside a poster with a small transparent gap, following the poster's
+/// corner radius. It is absolutely positioned so it never changes the card's layout or size.
+pub fn outset_ring(ui: &Ui, w: f32, h: f32, radius: f32) -> El {
+    const GAP: f32 = 2.0;
+    const THICK: f32 = 3.0;
+    let outset = GAP + THICK;
+    el().key("selection-ring").absolute(-outset, -outset).w(w + 2.0 * outset).h(h + 2.0 * outset)
+        .radius(radius + outset).border(THICK, ui.accent())
+        .transition(fade(ui)).inert().a11y_hidden()
 }
 
-pub fn search_badge(ui: &Ui, selected: bool) -> El {
-    el().key("selection-badge").absolute(-4.0, -4.0).child(check_circle(ui, selected, 18.0))
-}
-
-pub fn select_ring(ui: &Ui, w: f32, h: f32, radius: f32) -> El {
-    el().key("selection-ring").absolute(0.0, 0.0).size(w, h).radius(radius).border(2.0, ui.accent())
-        .transition(Transition::opacity().springs(short_springs())).inert().a11y_hidden()
+/// The accent-tinted background used for selected list rows (episode rows, search results).
+pub fn row_tint(ui: &Ui) -> Color {
+    ui.accent().alpha(if ui.dark { 0.17 } else { 0.13 })
 }
 
 // ── Dialogs ─────────────────────────────────────────────────────────────────────────
@@ -1161,38 +1304,35 @@ pub fn dialogs(s: &State, ui: &Ui, layer: &mut Vec<El>) {
         if let Some(e) = &edit.error {
             body = body.child(text(e.as_str()).font(crate::view::SMALL).color(ui.danger()).wrap());
         }
-        if edit.loaded {
-            body = body
-                .child(col().w_full().gap(5.0)
-                    .child(text("Title").font(crate::view::SMALL).color(t.text_secondary))
-                    .child(dialog_field(ui, &edit.name, "Title", false)
-                        .on_edit(|s: &mut State| &mut s.selection.dialogs.edit.as_mut().unwrap().name)))
-                .child(col().w_full().gap(5.0)
-                    .child(text("Year").font(crate::view::SMALL).color(t.text_secondary))
-                    .child(dialog_field(ui, &edit.year, "Year", false)
-                        .on_edit(|s: &mut State| &mut s.selection.dialogs.edit.as_mut().unwrap().year)))
-                .child(col().w_full().gap(5.0)
-                    .child(text("Overview").font(crate::view::SMALL).color(t.text_secondary))
-                    .child(dialog_field(ui, &edit.overview, "Overview", true)
-                        .on_edit(|s: &mut State| &mut s.selection.dialogs.edit.as_mut().unwrap().overview)));
-        } else if edit.error.is_some() {
-            body = body.child(Button::new("Try Again").variant(ButtonVariant::Ghost)
-                .on_press(|s: &mut State, _: &mut Tx| retry_edit(s)).build(&ui.k).key("selection-edit/retry"));
-        } else {
-            body = body
-                .child(col().w_full().gap(5.0).child(el().w(70.0).h(10.0).radius(5.0).fill(t.control_track))
-                    .child(el().w_full().h(36.0).radius(8.0).fill(t.control_track)))
-                .child(col().w_full().gap(5.0).child(el().w(70.0).h(10.0).radius(5.0).fill(t.control_track))
-                    .child(el().w_full().h(36.0).radius(8.0).fill(t.control_track)))
-                .child(col().w_full().gap(5.0).child(el().w(80.0).h(10.0).radius(5.0).fill(t.control_track))
-                    .child(el().w_full().h(96.0).radius(8.0).fill(t.control_track)));
-        }
-        let save_enabled = edit.loaded && !edit.busy;
+        let title_known = edit.name_known;
+        let title_input = dialog_field(ui, &edit.name, "Title", false)
+            .disabled(!title_known).opacity(if title_known { 1.0 } else { 0.65 })
+            .on_edit(|s: &mut State| &mut s.selection.dialogs.edit.as_mut().unwrap().name);
+        body = body.child(col().key(format!("selection-edit/title/{title_known}")).w_full().gap(5.0)
+            .transition(crate::selection::fade(ui))
+            .child(text("Title").font(crate::view::SMALL).color(t.text_secondary))
+            .child(title_input));
+        let year_known = edit.year_known;
+        let year_input = dialog_field(ui, &edit.year, "Year", false)
+            .disabled(!year_known).opacity(if year_known { 1.0 } else { 0.65 })
+            .on_edit(|s: &mut State| &mut s.selection.dialogs.edit.as_mut().unwrap().year);
+        body = body.child(col().key(format!("selection-edit/year/{year_known}")).w_full().gap(5.0)
+            .transition(crate::selection::fade(ui))
+            .child(text("Year").font(crate::view::SMALL).color(t.text_secondary))
+            .child(year_input));
+        let overview_known = edit.overview_known;
+        let overview_input = dialog_field(ui, &edit.overview, "Overview", true)
+            .disabled(!overview_known).opacity(if overview_known { 1.0 } else { 0.65 })
+            .on_edit(|s: &mut State| &mut s.selection.dialogs.edit.as_mut().unwrap().overview);
+        body = body.child(col().key(format!("selection-edit/overview/{overview_known}")).w_full().gap(5.0)
+            .transition(crate::selection::fade(ui))
+            .child(text("Overview").font(crate::view::SMALL).color(t.text_secondary))
+            .child(overview_input));
         let footer = row().gap(8.0).justify_end()
             .child(Button::new("Cancel").variant(ButtonVariant::Ghost)
                 .on_press(|s: &mut State| s.selection.dialogs.edit = None).build(&ui.k).key("selection-edit/cancel"))
             .child(Button::new(if edit.busy { "Saving…" } else { "Save" }).variant(ButtonVariant::Submit)
-                .disabled(!save_enabled)
+                .disabled(edit.busy)
                 .on_press(|s: &mut State, tx: &mut Tx| save_edit(s, tx)).build(&ui.k).key("selection-edit/save"));
         layer.push(crate::dialog_modal::build(ui, crate::dialog_modal::Modal {
             key: "selection-edit/dialog", title: "Edit metadata".into(),
@@ -1261,14 +1401,15 @@ pub fn dialogs(s: &State, ui: &Ui, layer: &mut Vec<El>) {
 
 // ── Headless scene helpers ──────────────────────────────────────────────────────────
 
-/// Opens the single-card context menu on the current grid's first item at `at` (headless).
-pub fn open_card_headless(s: &mut State, at: Vec2) -> bool {
+/// Opens the single-card context menu on the current grid's item at `index` (headless).
+pub fn open_card_headless(s: &mut State, index: usize, at: Vec2) -> bool {
     let Some(lib) = crate::current_library(s) else { return false; };
     let scope = grid_scope(&lib.id);
-    let Some(id) = order(s, &scope).into_iter().next() else { return false; };
+    let Some(id) = order(s, &scope).into_iter().nth(index) else { return false; };
     let Some(target) = target_for(s, &scope, &id) else { return false; };
     let rows = card_menu::menu_rows(s, &target, Place::Card(false));
     if rows.is_empty() { return false; }
+    prefetch_item(s, &target.id);
     let menu = popover::Menu::new("Menu", 160.0, popover::Anchor::Point(at), rows).instant();
     s.menu = Some(crate::menu::Open { menu, action: crate::menu::Action::Card(target) });
     true
