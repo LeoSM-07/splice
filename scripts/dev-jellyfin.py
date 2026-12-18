@@ -894,15 +894,17 @@ def playlist_fixture(id, name, media_type, overview, item_ids):
     return {"item": d, "entries": entries}
 
 COLLECTIONS = [
-    boxset("col1", "Sci-Fi Essentials", "Big ideas, far-off worlds and a few quiet futures — a starter shelf for when you want to think after the credits roll.", ["m1", "m2", "m3", "s3"]),
+    boxset("col1", "Sci-Fi Essentials", "Big ideas, far-off worlds and a few quiet futures — a starter shelf for when you want to think after the credits roll.", ["m1", "m2", "s3"]),
     boxset("col2", "A24 Gems", "Quiet, particular films from the A24 shelf, from Past Lives to Perfect Days.", ["m4", "m5", "m8", "m9", "m11"]),
     boxset("col3", "Comfort Rewatches", "Easy favourites for a Sunday afternoon on the couch.", ["m4", "m7", "m9", "s2"]),
     boxset("col4", "Weekend Marathon", "Shows worth clearing a weekend for.", ["s1", "s2", "s3"]),
+    boxset("col5", "Dune Collection", "Dune and its neighbouring desert epics, gathered in one place.", ["m3", "m2"]),
 ]
 PLAYLISTS = [
     playlist_fixture("pl1", "Friday Night Queue", "Video", "A few big-screen favourites queued up for the end of the week.", ["m2", "s1-1-1", "m11", "m3"]),
     playlist_fixture("pl2", "Mixed Bag", "Video", "A little of everything: two films and three songs for when you can't decide.", ["m9", "a1", "a4", "s2-1-1", "a3"]),
     playlist_fixture("pl3", "Rainy Day Mix", "Audio", "Slow, hazy songs for grey afternoons.", ["a3", "a5", "a6", "a2"]),
+    playlist_fixture("pl4", "Dune Weekend", "Video", "A long weekend in the desert: Dune, Blade Runner 2049 and Arrival.", ["m3", "m2", "m1"]),
 ]
 NEXT_COLLECTION = [10]
 NEXT_PLAYLIST = [10]
@@ -1798,6 +1800,12 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({})
         path = parsed.path
         query = parse_qs(parsed.query)
+        m = re.match(r"^/Items/([^/]+)$", path)
+        if m:
+            iid = m.group(1)
+            COLLECTIONS[:] = [c for c in COLLECTIONS if c["item"]["Id"] != iid]
+            PLAYLISTS[:] = [pl for pl in PLAYLISTS if pl["item"]["Id"] != iid]
+            return self.send_empty()
         m = re.match(r"^/Collections/([^/]+)/Items$", path)
         if m:
             c = collection_by_id(m.group(1))
@@ -1918,6 +1926,13 @@ class Handler(BaseHTTPRequestHandler):
                 if c is None: return self.send_json({}, 404)
                 name = (query.get("name") or [(body.get("Name") if isinstance(body, dict) else "") or ""])[0]
                 if name: c["item"]["Name"] = str(name)
+                return self.send_empty()
+            m = re.match(r"^/Items/([^/]+)$", path)
+            if m:
+                c = collection_by_id(m.group(1))
+                if c is not None and isinstance(body, dict):
+                    if body.get("Name"): c["item"]["Name"] = str(body["Name"])
+                    if body.get("Overview") is not None: c["item"]["Overview"] = str(body["Overview"])
                 return self.send_empty()
             m = re.match(r"^/Playlists$", path)
             if m:

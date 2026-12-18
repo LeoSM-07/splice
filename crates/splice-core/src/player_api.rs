@@ -30,6 +30,9 @@ pub struct Meta {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct QueueEp {
     pub id: String,
+    /// Series title when the queue came from a collection/playlist with a series inside it.
+    #[serde(default)]
+    pub series: Option<String>,
     pub season: Option<u64>,
     pub number: Option<u64>,
     pub title: String,
@@ -76,6 +79,7 @@ pub fn series_episodes(s: &Session, series: &str) -> Result<Vec<QueueEp>, String
         let id = x["Id"].as_str().unwrap_or_default().to_string();
         let ud = &x["UserData"];
         QueueEp {
+            series: None,
             season: x["ParentIndexNumber"].as_u64(),
             number: x["IndexNumber"].as_u64(),
             title: x["Name"].as_str().unwrap_or_default().into(),

@@ -701,6 +701,15 @@ pub fn library_page(s: &Session, lib: &Library, start: usize, limit: usize) -> R
 /// sizes the app asks for and meaningfully smaller than Jellyfin's default 90.
 // ── Collections (BoxSets) and Playlists ──────────────────────────────────────────────
 
+/// One cover tile for a collection/playlist mosaic.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct Cover {
+    #[serde(default)]
+    pub image: Option<(String, String)>,
+    #[serde(default)]
+    pub hash: Option<String>,
+}
+
 /// A collection (Jellyfin BoxSet) or playlist card in the browse grids.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct MediaSummary {
@@ -719,6 +728,33 @@ pub struct MediaSummary {
     pub poster_hash: Option<String>,
     #[serde(default)]
     pub backdrop_hash: Option<String>,
+    /// The first four items' covers, for the mosaic card art.
+    #[serde(default)]
+    pub covers: Vec<Cover>,
+    /// Every contained media item id (in order; duplicates kept for playlists).
+    #[serde(default)]
+    pub item_ids: Vec<String>,
+    /// Total runtime of the contained items, in seconds.
+    #[serde(default)]
+    pub runtime_secs: f64,
+    /// Counts by broad type, for "4 films" / "3 series" / "6 titles" subtitles.
+    #[serde(default)]
+    pub film_count: usize,
+    #[serde(default)]
+    pub series_count: usize,
+    /// The first few contained item names, for the detail-page collection card.
+    #[serde(default)]
+    pub names: Vec<String>,
+}
+
+fn fill_covers(summary: &mut MediaSummary, items: &[Item]) {
+    summary.child_count = items.len();
+    summary.item_ids = items.iter().map(|i| i.id.clone()).collect();
+    summary.runtime_secs = items.iter().map(|i| i.runtime_secs).sum();
+    summary.film_count = items.iter().filter(|i| i.kind == "Movie").count();
+    summary.series_count = items.iter().filter(|i| i.kind == "Series").count();
+    summary.covers = items.iter().take(4).map(|i| Cover { image: i.image.clone(), hash: i.image_hash.clone() }).collect();
+    summary.names = items.iter().take(4).map(|i| i.title.clone()).collect();
 }
 
 fn summary(v: &Value) -> MediaSummary {
@@ -735,6 +771,7 @@ fn summary(v: &Value) -> MediaSummary {
         backdrop_hash: backdrop.as_ref().and_then(|(_, t)| blur(v, "Backdrop", t)),
         poster,
         backdrop,
+        ..Default::default()
     }
 }
 
@@ -743,10 +780,14 @@ fn summaries(v: &Value) -> Vec<MediaSummary> {
     list.iter().map(summary).collect()
 }
 
-/// Every collection (BoxSet) visible to the signed-in user.
+/// Every collection (BoxSet) visible to the signed-in user, with its first covers.
 pub fn collections(s: &Session) -> Result<Vec<MediaSummary>, String> {
     let v = get(s, &format!("/Collections?userId={}&Fields=PrimaryImageAspectRatio,Overview,ChildCount", enc(&s.user_id)))?;
-    Ok(summaries(&v))
+    let mut list = summaries(&v);
+    for m in &mut list {
+        if let Ok(items) = collection_items(s, &m.id) { fill_covers(m, &items); }
+    }
+    Ok(list)
 }
 
 /// The items inside a collection, in the collection's displayed order.
@@ -762,10 +803,17 @@ pub struct PlaylistEntry {
     pub item: Item,
 }
 
-/// Every playlist visible to the signed-in user.
+/// Every playlist visible to the signed-in user, with its first covers.
 pub fn playlists(s: &Session) -> Result<Vec<MediaSummary>, String> {
     let v = get(s, &format!("/Playlists?userId={}&Fields=PrimaryImageAspectRatio,Overview", enc(&s.user_id)))?;
-    Ok(summaries(&v))
+    let mut list = summaries(&v);
+    for m in &mut list {
+        if let Ok(entries) = playlist_items(s, &m.id) {
+            let items: Vec<Item> = entries.into_iter().map(|e| e.item).collect();
+            fill_covers(m, &items);
+        }
+    }
+    Ok(list)
 }
 
 /// A playlist's entries, in playlist order (mixed audio/video allowed).
@@ -811,14 +859,21 @@ pub fn create_collection(s: &Session, name: &str) -> Result<String, String> {
     found.ok_or_else(|| "The server created the collection but didn't say which one it is.".into())
 }
 
-/// Renames a collection.
+/// Renames a collection. Jellyfin 10.11 has no collection-update route; a BoxSet is renamed
+/// through the generic item metadata endpoint, which expects the item's full BaseItemDto, so
+/// fetch it, change Name, and post it back (preserving the rest of the item's metadata).
 pub fn rename_collection(s: &Session, id: &str, name: &str) -> Result<(), String> {
-    send(s, "POST", &format!("/Collections/{}?name={}", enc(id), enc(name)), Some(json!({ "Name": name })))
+    let mut item = get(s, &format!("/Items/{}?userId={}", enc(id), enc(&s.user_id)))?;
+    if let Some(obj) = item.as_object_mut() {
+        obj.insert("Name".into(), Value::String(name.to_string()));
+    }
+    send(s, "POST", &format!("/Items/{}", enc(id)), Some(item))
 }
 
-/// Deletes a collection (its titles stay in the library).
+/// Deletes a collection (its titles stay in the library). Collections have no dedicated delete
+/// route in Jellyfin 10.11; deleting the BoxSet item removes it.
 pub fn delete_collection(s: &Session, id: &str) -> Result<(), String> {
-    send(s, "DELETE", &format!("/Collections/{}", enc(id)), None)
+    send(s, "DELETE", &format!("/Items/{}", enc(id)), None)
 }
 
 /// Adds items to a collection.
@@ -838,7 +893,7 @@ pub fn remove_from_collection(s: &Session, id: &str, ids: &[String]) -> Result<(
 pub fn create_playlist(s: &Session, name: &str, ids: &[String], media_type: &str) -> Result<String, String> {
     let mut body = json!({ "Name": name, "Ids": ids, "UserId": s.user_id });
     if !media_type.is_empty() { body["MediaType"] = json!(media_type); }
-    let v = response(s, "POST", &format!("/Playlists?userId={}", enc(&s.user_id)), Some(body))?;
+    let v = response(s, "POST", "/Playlists", Some(body))?;
     if let Some(id) = created_id(&v) { return Ok(id); }
     let found = playlists(s)?.into_iter().rev().find(|c| c.name == name).map(|c| c.id);
     found.ok_or_else(|| "The server created the playlist but didn't say which one it is.".into())

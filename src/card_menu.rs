@@ -329,7 +329,7 @@ pub fn confirm_delete(s: &mut State) {
     let Some(t) = s.confirm_delete.take() else { return };
     let id = t.id.clone();
     if let Some(Load::Ready(rows)) = &mut s.home {
-        for (_, items) in rows.iter_mut() { items.retain(|i| i.id != id); }
+        for row in rows.iter_mut() { if let crate::HomeRow::Items { items, .. } = row { items.retain(|i| i.id != id); } }
     }
     for g in s.grids.values_mut() {
         if let Load::Ready(g) = g {
@@ -358,7 +358,7 @@ fn patch(s: &mut State, id: &str, f: impl Fn(&mut Marks)) {
         (i.played, i.favorite, i.position, i.progress) = (m.played, m.favorite, m.position, m.progress);
     };
     if let Some(Load::Ready(rows)) = &mut s.home {
-        for (_, items) in rows.iter_mut() { items.iter_mut().for_each(&mut on_item); }
+        for row in rows.iter_mut() { if let crate::HomeRow::Items { items, .. } = row { items.iter_mut().for_each(&mut on_item); } }
     }
     for g in s.grids.values_mut() {
         if let Load::Ready(g) = g { g.items.iter_mut().for_each(&mut on_item); }
@@ -386,8 +386,8 @@ fn patch(s: &mut State, id: &str, f: impl Fn(&mut Marks)) {
 
 fn drop_from_resume(s: &mut State, id: &str) {
     if let Some(Load::Ready(rows)) = &mut s.home {
-        for (title, items) in rows.iter_mut() {
-            if title == CONTINUE_WATCHING { items.retain(|i| i.id != id); }
+        for row in rows.iter_mut() {
+            if let crate::HomeRow::Items { title, items } = row && title == CONTINUE_WATCHING { items.retain(|i| i.id != id); }
         }
     }
 }

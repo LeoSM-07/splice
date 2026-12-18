@@ -26,18 +26,34 @@ const LIST_ROW_GAP: f32 = 6.0;
 const LIST_PITCH: f32 = LIST_ROW_H + LIST_ROW_GAP;
 const TITLE_BOX_H: f32 = 96.0;
 
-/// Which provisional section of the library page is showing.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Section { Library, Collections, Playlists }
-
 /// The two kinds of media list this module edits.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Kind { Collection, Playlist }
+
+/// The sort order of a Collections/Playlists "See all" page.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SortKey { TitleAsc, TitleDesc, CountDesc, CountAsc }
+
+impl SortKey {
+    pub fn label(self) -> &'static str {
+        match self { SortKey::TitleAsc => "Title A–Z", SortKey::TitleDesc => "Title Z–A", SortKey::CountDesc => "Most items", SortKey::CountAsc => "Fewest items" }
+    }
+    fn id(self) -> &'static str {
+        match self { SortKey::TitleAsc => "title-asc", SortKey::TitleDesc => "title-desc", SortKey::CountDesc => "count-desc", SortKey::CountAsc => "count-asc" }
+    }
+    fn from_id(id: &str) -> SortKey {
+        match id { "title-desc" => SortKey::TitleDesc, "count-desc" => SortKey::CountDesc, "count-asc" => SortKey::CountAsc, _ => SortKey::TitleAsc }
+    }
+}
+
+/// A full grid page for one kind of list, opened from a Home row's "See all".
+#[derive(Clone, Copy)]
+pub struct BrowsePage { pub kind: Kind, pub sort: SortKey }
 
 impl Kind {
     fn label(self) -> &'static str { match self { Kind::Collection => "Collection", Kind::Playlist => "Playlist" } }
-    fn lower(self) -> &'static str { match self { Kind::Collection => "collection", Kind::Playlist => "playlist" } }
-    fn plural(self) -> &'static str { match self { Kind::Collection => "Collections", Kind::Playlist => "Playlists" } }
+    pub fn lower(self) -> &'static str { match self { Kind::Collection => "collection", Kind::Playlist => "playlist" } }
+    pub fn plural(self) -> &'static str { match self { Kind::Collection => "Collections", Kind::Playlist => "Playlists" } }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -70,6 +86,8 @@ pub struct Picker {
     pub kind: Kind,
     pub items: Vec<Item>,
     pub query: TextEdit,
+    /// Whether the dialog should stay open while collection rows are toggled.
+    pub toggled: bool,
 }
 
 /// The searchable item chooser opened from a collection/playlist page's "Add items" button.
@@ -79,6 +97,9 @@ pub struct ItemPicker {
     pub name: String,
     pub query: TextEdit,
     pub selected: HashSet<String>,
+    /// Items already in the target list (checked and disabled for collections; a quiet hint for
+    /// playlists, where duplicates are allowed).
+    pub existing: HashSet<String>,
 }
 
 /// The New collection / New playlist dialog.
@@ -113,9 +134,9 @@ pub struct DeleteDialog {
 
 /// All Collections/Playlists state, kept together so the whole feature can be relocated.
 pub struct Lists {
-    pub section: Section,
     pub collections: Option<Load<Vec<MediaSummary>>>,
     pub playlists: Option<Load<Vec<MediaSummary>>>,
+    pub browse: Option<BrowsePage>,
     pub page: Option<ListPage>,
     pub picker: Option<Picker>,
     pub item_picker: Option<ItemPicker>,
@@ -128,9 +149,9 @@ pub struct Lists {
 impl Default for Lists {
     fn default() -> Self {
         Lists {
-            section: Section::Library,
             collections: None,
             playlists: None,
+            browse: None,
             page: None,
             picker: None,
             item_picker: None,
@@ -153,13 +174,56 @@ impl State {
     }
 }
 
-/// Closing a collection/playlist page drops it and refreshes nothing else; the browse view was
-/// kept mounted underneath so its scroll position and cached cards are intact.
+/// Closing a collection/playlist page drops it and refreshes nothing else; the view underneath
+/// was kept mounted so its scroll position and cached cards are intact.
 pub fn close_page(s: &mut State) {
     s.lists.page = None;
 }
 
+/// Closes the "See all" grid page.
+pub fn close_browse(s: &mut State) {
+    s.lists.browse = None;
+}
+
+/// Opens the full grid for one kind ("See all" on a Home row).
+pub fn open_browse(s: &mut State, kind: Kind, tx: Option<&mut Tx>) {
+    s.lists.browse = Some(BrowsePage { kind, sort: SortKey::TitleAsc });
+    ensure_kind(s, kind, false);
+    if let Some(tx) = tx {
+        let ring = tx.focus_visible();
+        tx.focus_when_shown(format!("list-browse/{}", kind.lower()), ring);
+    }
+}
+
+/// Headless helper for a sort menu selection.
+pub fn sort_pick(s: &mut State, kind: Kind, pick: &str) {
+    if let Some(b) = s.lists.browse.as_mut().filter(|b| b.kind == kind) {
+        b.sort = SortKey::from_id(pick);
+    }
+}
+
 // ── Loading browse lists and detail pages ─────────────────────────────────────────────
+
+fn want_covers(s: &mut State, list: &[MediaSummary]) {
+    if !s.sync { return; }
+    let mut urls = Vec::new();
+    for m in list {
+        for c in &m.covers {
+            for w in [75.0f32, 44.0, 13.0] {
+                if let Some(u) = s.poster_url_w(c.image.as_ref(), w) { urls.push(u); }
+            }
+        }
+    }
+    s.want_urls(urls, false);
+}
+
+/// Loads both list collections for the Home shelves, the palette and detail-page collection
+/// cards. Cheap when already fresh.
+pub fn ensure_home_lists(s: &mut State) {
+    if s.offline || s.session.is_none() { return; }
+    ensure_collections(s, false);
+    ensure_playlists(s, false);
+}
 
 fn ensure_collections(s: &mut State, force: bool) {
     if let Some(c) = s.cached::<Vec<MediaSummary>>("lists-collections") {
@@ -169,11 +233,7 @@ fn ensure_collections(s: &mut State, force: bool) {
     }
     s.revalidate("lists-collections".into(), force, api::collections, |s, r| match r {
         Ok(list) => {
-            if s.sync {
-                let w = grid_card_w(crate::images::viewport_w());
-                let urls: Vec<String> = list.iter().filter_map(|m| s.poster_url_w(m.poster.as_ref(), w)).collect();
-                s.want_urls(urls, false);
-            }
+            want_covers(s, &list);
             s.lists.collections = Some(Load::Ready(list));
         }
         Err(e) => if !matches!(s.lists.collections, Some(Load::Ready(_))) { s.lists.collections = Some(Load::Failed(e)); },
@@ -188,11 +248,7 @@ fn ensure_playlists(s: &mut State, force: bool) {
     }
     s.revalidate("lists-playlists".into(), force, api::playlists, |s, r| match r {
         Ok(list) => {
-            if s.sync {
-                let w = grid_card_w(crate::images::viewport_w());
-                let urls: Vec<String> = list.iter().filter_map(|m| s.poster_url_w(m.poster.as_ref(), w)).collect();
-                s.want_urls(urls, false);
-            }
+            want_covers(s, &list);
             s.lists.playlists = Some(Load::Ready(list));
         }
         Err(e) => if !matches!(s.lists.playlists, Some(Load::Ready(_))) { s.lists.playlists = Some(Load::Failed(e)); },
@@ -206,21 +262,8 @@ fn ensure_kind(s: &mut State, kind: Kind, force: bool) {
     }
 }
 
-pub fn set_section(s: &mut State, section: Section) {
-    s.lists.section = section;
-    match section {
-        Section::Library => {}
-        Section::Collections => ensure_collections(s, false),
-        Section::Playlists => ensure_playlists(s, false),
-    }
-}
-
 pub fn retry_browse(s: &mut State) {
-    match s.lists.section {
-        Section::Collections => ensure_collections(s, true),
-        Section::Playlists => ensure_playlists(s, true),
-        Section::Library => {}
-    }
+    if let Some(b) = s.lists.browse { ensure_kind(s, b.kind, true); }
 }
 
 pub fn retry_page(s: &mut State) {
@@ -383,16 +426,27 @@ fn reload_open_page(s: &mut State, kind: Kind, id: &str, force: bool) {
 
 /// Called by the card menu's "Remove from collection" on a collection detail page.
 pub fn remove_from_collection_id(s: &mut State, collection_id: &str, item_id: &str) {
+    remove_items_from_collection(s, collection_id, &[item_id.to_string()]);
+}
+
+fn remove_items_from_collection(s: &mut State, collection_id: &str, ids: &[String]) {
+    if ids.is_empty() { return; }
     let Some(session) = s.session.clone() else { return };
     let cid_owned = collection_id.to_string();
     let prev_page = s.lists.page.clone();
     let prev_list = s.lists.collections.clone();
+    let id_set: HashSet<&str> = ids.iter().map(|x| x.as_str()).collect();
     if let Some(p) = s.lists.page.as_mut().filter(|p| p.kind == Kind::Collection && p.id == collection_id) {
-        if let PageData::Collection(Load::Ready(items)) = &mut p.data { items.retain(|i| i.id != item_id); }
+        if let PageData::Collection(Load::Ready(items)) = &mut p.data { items.retain(|i| !id_set.contains(i.id.as_str())); }
     }
-    patch_summary(s, Kind::Collection, collection_id, |m| { m.child_count = m.child_count.saturating_sub(1); });
-    let (cid, iid) = (cid_owned.clone(), item_id.to_string());
-    s.run(move || api::remove_from_collection(&session, &cid, &[iid]), move |s, r| match r {
+    patch_summary(s, Kind::Collection, collection_id, |m| {
+        let before = m.item_ids.len();
+        m.item_ids.retain(|id| !id_set.contains(id.as_str()));
+        let removed = before - m.item_ids.len();
+        m.child_count = m.child_count.saturating_sub(removed);
+    });
+    let (cid, work_ids) = (cid_owned.clone(), ids.to_vec());
+    s.run(move || api::remove_from_collection(&session, &cid, &work_ids), move |s, r| match r {
         Ok(()) => {
             crate::toast::notice(s, "Removed from collection");
             reload_open_page(s, Kind::Collection, &cid_owned, true);
@@ -413,8 +467,11 @@ fn add_items_to(s: &mut State, kind: Kind, target_id: &str, target_name: &str, i
     let prev_page = s.lists.page.clone();
     let prev_list = summary_list_read(s, kind).cloned();
     let n = items.len();
-    // Optimistic browse count.
-    patch_summary(s, kind, target_id, |m| m.child_count += n);
+    // Optimistic browse count and membership.
+    patch_summary(s, kind, target_id, |m| {
+        m.child_count += n;
+        m.item_ids.extend(ids.iter().cloned());
+    });
     // Optimistic open page update.
     if let Some(p) = s.lists.page.as_mut().filter(|p| p.kind == kind && p.id == target_id) {
         match (&mut p.data, kind) {
@@ -693,16 +750,14 @@ fn confirm_delete(s: &mut State) {
 pub fn open_add_picker(s: &mut State, kind: Kind, items: Vec<Item>) {
     ensure_kind(s, kind, false);
     if s.sync {
+        // Mosaic row thumbs use the 13pt cover bucket already preloaded with the list.
         let list = match kind {
-            Kind::Collection => s.lists.collections.as_ref().and_then(|l| match l { Load::Ready(v) => Some(v.clone()), _ => None }),
-            Kind::Playlist => s.lists.playlists.as_ref().and_then(|l| match l { Load::Ready(v) => Some(v.clone()), _ => None }),
+            Kind::Collection => s.lists.collections.clone(),
+            Kind::Playlist => s.lists.playlists.clone(),
         };
-        if let Some(list) = list {
-            let urls: Vec<String> = list.iter().filter_map(|m| s.poster_url_w(m.poster.as_ref(), 30.0)).collect();
-            s.want_urls(urls, false);
-        }
+        if let Some(Load::Ready(list)) = list { want_covers(s, &list); }
     }
-    s.lists.picker = Some(Picker { kind, items, query: TextEdit::new("") });
+    s.lists.picker = Some(Picker { kind, items, query: TextEdit::new(""), toggled: kind == Kind::Collection });
 }
 
 fn picker_query_mut(s: &mut State) -> &mut TextEdit {
@@ -710,7 +765,26 @@ fn picker_query_mut(s: &mut State) -> &mut TextEdit {
 }
 
 pub fn open_item_picker(s: &mut State, kind: Kind, id: &str, name: &str) {
-    s.lists.item_picker = Some(ItemPicker { kind, id: id.to_string(), name: name.to_string(), query: TextEdit::new(""), selected: HashSet::new() });
+    let mut existing: HashSet<String> = HashSet::new();
+    if let Some(p) = s.lists.page.as_ref().filter(|p| p.kind == kind && p.id == id) {
+        match (&p.data, kind) {
+            (PageData::Collection(Load::Ready(items)), Kind::Collection) => existing.extend(items.iter().map(|i| i.id.clone())),
+            (PageData::Playlist(Load::Ready(entries)), Kind::Playlist) => existing.extend(entries.iter().map(|e| e.item.id.clone())),
+            _ => {}
+        }
+    }
+    if existing.is_empty() {
+        let summary = match kind {
+            Kind::Collection => s.lists.collections.as_ref().and_then(|l| match l { Load::Ready(v) => v.iter().find(|m| m.id == id), _ => None }),
+            Kind::Playlist => s.lists.playlists.as_ref().and_then(|l| match l { Load::Ready(v) => v.iter().find(|m| m.id == id), _ => None }),
+        };
+        if let Some(m) = summary { existing.extend(m.item_ids.iter().cloned()); }
+    }
+    if s.sync {
+        let urls: Vec<String> = s.index.iter().take(80).filter_map(|i| s.poster_url_w(i.image.as_ref(), 32.0)).collect();
+        s.want_urls(urls, false);
+    }
+    s.lists.item_picker = Some(ItemPicker { kind, id: id.to_string(), name: name.to_string(), query: TextEdit::new(""), selected: HashSet::new(), existing });
 }
 
 fn item_picker_query_mut(s: &mut State) -> &mut TextEdit {
@@ -720,7 +794,9 @@ fn item_picker_query_mut(s: &mut State) -> &mut TextEdit {
 fn submit_item_picker(s: &mut State) {
     let Some(p) = s.lists.item_picker.take() else { return };
     if p.selected.is_empty() { return; }
-    let items: Vec<Item> = s.index.iter().filter(|i| p.selected.contains(&i.id)).cloned().collect();
+    let items: Vec<Item> = s.index.iter()
+        .filter(|i| p.selected.contains(&i.id) && (p.kind != Kind::Collection || !p.existing.contains(&i.id)))
+        .cloned().collect();
     if items.is_empty() { return; }
     add_items_to(s, p.kind, &p.id, &p.name, &items);
 }
@@ -728,6 +804,24 @@ fn submit_item_picker(s: &mut State) {
 fn submit_picker_row(s: &mut State, kind: Kind, id: String, name: String) {
     let Some(p) = s.lists.picker.take() else { return };
     add_items_to(s, kind, &id, &name, &p.items);
+}
+
+/// Clicking a collection row in the picker: adds missing subject items or removes all present
+/// ones, keeping the picker open so the check/Added state flips in place.
+fn toggle_collection_picker(s: &mut State, collection_id: &str, collection_name: &str) {
+    let Some(subject) = s.lists.picker.as_ref().map(|p| p.items.clone()) else { return };
+    if subject.is_empty() { return; }
+    let existing: HashSet<String> = s.lists.collections.as_ref()
+        .and_then(|l| match l { Load::Ready(v) => v.iter().find(|m| m.id == collection_id).map(|m| m.item_ids.clone()), _ => None })
+        .map(|ids| ids.into_iter().collect()).unwrap_or_default();
+    let present: Vec<&Item> = subject.iter().filter(|it| existing.contains(&it.id)).collect();
+    if present.len() == subject.len() {
+        let ids: Vec<String> = subject.iter().map(|it| it.id.clone()).collect();
+        remove_items_from_collection(s, collection_id, &ids);
+    } else {
+        let missing: Vec<Item> = subject.iter().filter(|it| !existing.contains(&it.id)).cloned().collect();
+        add_items_to(s, Kind::Collection, collection_id, collection_name, &missing);
+    }
 }
 
 // ── Menu plumbing ──────────────────────────────────────────────────────────────────────
@@ -767,39 +861,23 @@ pub fn open_more_menu(s: &mut State, kind: Kind, id: &str, name: &str, anchor: &
     crate::menu::open(s, menu, crate::menu::Action::ListCard { kind, id: id.to_string(), name: name.to_string() }, tx);
 }
 
+pub fn open_sort_menu(s: &mut State, kind: Kind, current: SortKey, tx: &mut Tx) {
+    let rows = [SortKey::TitleAsc, SortKey::TitleDesc, SortKey::CountDesc, SortKey::CountAsc].into_iter()
+        .map(|k| popover::Item::new(k.id(), k.label()).checked(k == current)).collect();
+    let menu = popover::Menu::new("Sort", 176.0,
+        popover::Anchor::Element { key: "lists/sort".into(), side: Side::Bottom, align: Align::End }, rows);
+    crate::menu::open(s, menu, crate::menu::Action::ListSort { kind }, tx);
+}
+
 /// Headless helper: opens a card menu for a collection/playlist at a fixed point.
 pub fn open_card_menu_headless(s: &mut State, kind: Kind, id: &str, name: &str) {
     let menu = list_menu(name, popover::Anchor::Point(rune::Vec2::new(360.0, 220.0)), true, false);
     s.menu = Some(crate::menu::Open { menu, action: crate::menu::Action::ListCard { kind, id: id.to_string(), name: name.to_string() } });
 }
-// ── Browse: section bar + Collections/Playlists grids ────────────────────────────────
-
-/// The provisional section chooser at the top of the library page. Moving Collections and
-/// Playlists later is just moving this one call.
-pub fn section_bar(s: &State, ui: &Ui) -> El {
-    let idx = match s.lists.section {
-        Section::Library => 0,
-        Section::Collections => 1,
-        Section::Playlists => 2,
-    };
-    let picker = crate::segmented::picker(ui, "lists/section", "Library section", &["Library", "Collections", "Playlists"], Some(idx), true,
-        |s: &mut State, i: usize, _: &mut Tx| {
-            let section = match i { 0 => Section::Library, 1 => Section::Collections, _ => Section::Playlists };
-            set_section(s, section);
-        });
-    row().key("lists/section-row").w_full().child(picker)
-}
+// ── Cover mosaics, cards and list pages ────────────────────────────────────────────────
 
 fn plural_lower(kind: Kind) -> &'static str {
     match kind { Kind::Collection => "collections", Kind::Playlist => "playlists" }
-}
-
-fn count_label(kind: Kind, n: usize) -> String {
-    let noun = match kind {
-        Kind::Collection => if n == 1 { "collection" } else { "collections" },
-        Kind::Playlist => if n == 1 { "playlist" } else { "playlists" },
-    };
-    format!("{n} {noun}")
 }
 
 fn card_sub(kind: Kind, n: usize) -> String {
@@ -813,13 +891,162 @@ fn browse_state<'a>(s: &'a State, kind: Kind) -> Option<&'a Load<Vec<MediaSummar
     match kind { Kind::Collection => s.lists.collections.as_ref(), Kind::Playlist => s.lists.playlists.as_ref() }
 }
 
-pub fn browse(s: &State, ui: &Ui) -> El {
-    let kind = if s.lists.section == Section::Collections { Kind::Collection } else { Kind::Playlist };
-    let root = format!("scroll/media-{}", if kind == Kind::Collection { "collections" } else { "playlists" });
+fn count_label(kind: Kind, n: usize) -> String {
+    let noun = match kind {
+        Kind::Collection => if n == 1 { "collection" } else { "collections" },
+        Kind::Playlist => if n == 1 { "playlist" } else { "playlists" },
+    };
+    format!("{n} {noun}")
+}
+
+pub fn collection_subtitle(m: &MediaSummary) -> String {
+    if m.child_count == 0 { return "Empty".into(); }
+    if m.series_count > 0 && m.film_count == 0 {
+        return format!("{} series", m.series_count);
+    }
+    if m.film_count > 0 && m.series_count == 0 {
+        return format!("{} {}", m.film_count, if m.film_count == 1 { "film" } else { "films" });
+    }
+    format!("{} {}", m.child_count, if m.child_count == 1 { "title" } else { "titles" })
+}
+
+pub fn playlist_subtitle(m: &MediaSummary) -> String {
+    if m.child_count == 0 { return "Empty".into(); }
+    let base = format!("{} {}", m.child_count, if m.child_count == 1 { "title" } else { "titles" });
+    if m.runtime_secs > 0.0 { format!("{base} · {}", fmt_total(m.runtime_secs)) } else { base }
+}
+
+pub fn palette_info(kind: Kind, m: &MediaSummary) -> String {
+    match kind {
+        Kind::Collection => format!("{} · Collection", collection_subtitle(m)),
+        Kind::Playlist => format!("{} titles · Playlist", m.child_count),
+    }
+}
+
+fn play_badge(ui: &Ui, d: f32) -> El {
+    el().size(d, d).radius(d / 2.0).fill(Color::srgb(0x000000).alpha(0.72)).center()
+        .child(icon(&icons::PLAY, d * 0.38).color(ui.t.text))
+}
+
+fn cover_cell(s: &State, ui: &Ui, key: String, cover: &api::Cover, w: f32, h: f32, fallback: &str) -> El {
+    let url = s.poster_url_w(cover.image.as_ref(), w);
+    view::picture(s, ui, key, url, cover.hash.as_ref(), fallback).size(w, h)
+}
+
+/// A collection/playlist cover mosaic: one poster for one cover, two side-by-side halves for
+/// two, a 1+2 bento for three, and the 2×2 grid for four or more. Playlists carry the small
+/// play badge in the lower-left corner.
+pub fn mosaic(s: &State, ui: &Ui, key: String, covers: &[api::Cover], w: f32, h: f32, r: f32, playlist: bool, fallback_name: &str) -> El {
+    let gap = 2.0;
+    let mut root = el().key(key).size(w, h).radius(r).clip_rounded(r).fill(Color::srgb(0x080808));
+    let n = covers.len();
+    if n == 0 {
+        let glyph = if playlist { &icons::LIST } else { &icons::COLLECTION };
+        root = root.center().child(icon(glyph, (w.min(h) * 0.34).clamp(16.0, 40.0)).color(ui.t.text_secondary));
+    } else if n == 1 {
+        root = root.child(cover_cell(s, ui, "cell/0".into(), &covers[0], w, h, fallback_name));
+    } else if n == 2 {
+        let cw = (w - gap) / 2.0;
+        root = root.child(row().gap(gap)
+            .child(cover_cell(s, ui, "cell/0".into(), &covers[0], cw, h, fallback_name))
+            .child(cover_cell(s, ui, "cell/1".into(), &covers[1], cw, h, fallback_name)));
+    } else if n == 3 {
+        let cw = (w - gap) / 2.0;
+        let ch = (h - gap) / 2.0;
+        root = root.child(row().gap(gap)
+            .child(cover_cell(s, ui, "cell/0".into(), &covers[0], cw, h, fallback_name))
+            .child(col().gap(gap)
+                .child(cover_cell(s, ui, "cell/1".into(), &covers[1], cw, ch, fallback_name))
+                .child(cover_cell(s, ui, "cell/2".into(), &covers[2], cw, ch, fallback_name))));
+    } else {
+        let cw = (w - gap) / 2.0;
+        let ch = (h - gap) / 2.0;
+        root = root.child(col().gap(gap)
+            .child(row().gap(gap)
+                .child(cover_cell(s, ui, "cell/0".into(), &covers[0], cw, ch, fallback_name))
+                .child(cover_cell(s, ui, "cell/1".into(), &covers[1], cw, ch, fallback_name)))
+            .child(row().gap(gap)
+                .child(cover_cell(s, ui, "cell/2".into(), &covers[2], cw, ch, fallback_name))
+                .child(cover_cell(s, ui, "cell/3".into(), &covers[3], cw, ch, fallback_name))));
+    }
+    if playlist {
+        root = root.child(el().absolute(8.0, (h - 8.0 - 26.0).max(0.0)).inert().a11y_hidden().child(play_badge(ui, 26.0)));
+    }
+    root
+}
+
+/// One collection/playlist card: mosaic art (2:3 for collections, square for playlists), title
+/// and a count/runtime subtitle. Used on Home shelves, "See all" grids and search pickers.
+pub fn list_card(s: &State, ui: &Ui, kind: Kind, m: &MediaSummary, w: f32, key_prefix: &str) -> El {
     let t = &ui.t;
-    let shell = |key: String, body: El| col().key(key).w_full().h_full().scroll(ScrollSpec::default()).scroll_margin(4.0)
-        .on_scroll_offset(|pos| crate::images::note_scroll_y(pos.offset[1]))
-        .child(body.w_full().padding(PAD));
+    let h = if kind == Kind::Collection { w * 1.5 } else { w };
+    let art = mosaic(s, ui, format!("{key_prefix}/art/{}", m.id), &m.covers, w, h, 8.0, kind == Kind::Playlist, &m.name);
+    let sub = match kind { Kind::Collection => collection_subtitle(m), Kind::Playlist => playlist_subtitle(m) };
+    let (id, name) = (m.id.clone(), m.name.clone());
+    let (id_sec, name_sec) = (id.clone(), name.clone());
+    let focus = el().absolute(0.0, 0.0).size(w, h).radius(8.0)
+        .focus_ring(view::FOCUS_RING_W, -view::FOCUS_RING_W, ui.focus).inert().a11y_hidden();
+    col().key(format!("{key_prefix}/{}/{}", kind.lower(), m.id)).role("button").label(name.clone()).focusable(true)
+        .w(w).gap(6.0).cursor(rune::Cursor::Pointer)
+        .on_press(move |s: &mut State, tx: &mut Tx| match kind {
+            Kind::Collection => open_collection(s, &id, &name, Some(tx)),
+            Kind::Playlist => open_playlist(s, &id, &name, Some(tx)),
+        })
+        .on_secondary_press(move |s: &mut State, press: rune::PointerPress, tx: &mut Tx| open_card_menu(s, kind, &id_sec, &name_sec, press, tx))
+        .child(art)
+        .child(text(m.name.as_str()).font(view::BODY).color(t.text).truncate())
+        .child(text(sub).font(view::SMALL).color(t.text_secondary).truncate())
+        .child(focus)
+}
+
+/// The Home shelf heading for "Your Playlists" / "Collections": title on the left, a quiet
+/// "See all ›" link on the right.
+pub fn home_row_head(ui: &Ui, title: &str, kind: Kind) -> El {
+    let t = &ui.t;
+    let link = row().key(format!("home/see-all/{}", kind.lower())).role("link").label(format!("See all {}", plural_lower(kind)))
+        .focusable(true).gap(3.0).items_center().cursor(rune::Cursor::Pointer)
+        .on_press(move |s: &mut State, tx: &mut Tx| open_browse(s, kind, Some(tx)))
+        .child(text("See all").font(TextStyle::new(12.5, 500.0)).color(t.text_secondary))
+        .child(icon(&rune_kit_core::glyphs::CHEVRON_RIGHT, 12.0).color(t.text_secondary));
+    row().key(format!("rowhead/{title}")).w_full().px(PAD).gap(8.0).items_center()
+        .child(text(title).font(view::H2).color(t.text).grow(1.0))
+        .child(link)
+}
+
+/// A compact mosaic thumbnail for the ⌘K palette rows.
+pub fn palette_thumb(s: &State, ui: &Ui, kind: Kind, m: &MediaSummary) -> El {
+    let (w, h) = match kind { Kind::Collection => (26.0, 39.0), Kind::Playlist => (26.0, 26.0) };
+    mosaic(s, ui, format!("palette/mosaic/{}", m.id), &m.covers, w, h, 4.0, kind == Kind::Playlist, &m.name)
+}
+
+// ── "See all" grid pages ───────────────────────────────────────────────────────────────
+
+fn sorted_summaries(s: &State, kind: Kind, sort: SortKey) -> Vec<MediaSummary> {
+    let mut list = match browse_state(s, kind) {
+        Some(Load::Ready(v)) => v.clone(),
+        _ => Vec::new(),
+    };
+    match sort {
+        SortKey::TitleAsc => list.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then_with(|| a.id.cmp(&b.id))),
+        SortKey::TitleDesc => list.sort_by(|a, b| b.name.to_lowercase().cmp(&a.name.to_lowercase()).then_with(|| a.id.cmp(&b.id))),
+        SortKey::CountDesc => list.sort_by(|a, b| b.child_count.cmp(&a.child_count).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))),
+        SortKey::CountAsc => list.sort_by(|a, b| a.child_count.cmp(&b.child_count).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))),
+    }
+    list
+}
+
+pub fn browse_page(s: &State, ui: &Ui, b: BrowsePage) -> El {
+    let t = &ui.t;
+    let kind = b.kind;
+    let mut root = el().key(format!("list-browse/{}", kind.lower())).role("region").label(kind.plural())
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(t.card)
+        .focusable(true).tab_index(-1).no_focus_ring()
+        .transition(view::sheet_transition());
+    if s.detail.is_some() || s.lists.page.is_some() || s.screen != Screen::Main || s.player_visible() {
+        root = root.inert();
+    } else {
+        root = root.on_escape(|s: &mut State, _: &mut Tx| close_browse(s));
+    }
     let state = browse_state(s, kind);
     let count = match state {
         Some(Load::Ready(list)) => count_label(kind, list.len()),
@@ -828,37 +1055,48 @@ pub fn browse(s: &State, ui: &Ui) -> El {
     let title = kind.plural();
     let new_label = format!("New {}", kind.lower());
     let new_key = format!("lists/new/{}", kind.lower());
-    let kind_copy = kind;
-    let head = row().key("lists/header").w_full().items_center().gap(12.0)
+    let sort_key = "lists/sort";
+    let sort_label = format!("Sort: {}", b.sort.label());
+    let header = row().key("list-browse/header").w_full().items_center().gap(12.0)
         .child(col().gap(3.0).grow(1.0).shrink().min_w(0.0)
             .child(text(title).font(view::PAGE_TITLE).color(t.text))
             .child(view::swap(format!("lists/count/{}/{}", kind.lower(), count), text(count.as_str()).font(view::SMALL).color(t.text_secondary))))
+        .child(el().key(sort_key).role("button").label(sort_label.as_str()).help("Sort").focusable(true)
+            .h(38.0).px(12.0).center().radius(8.0).fill(t.control_off).hover_fill(t.control_track).cursor(rune::Cursor::Pointer)
+            .on_press(move |s: &mut State, tx: &mut Tx| open_sort_menu(s, kind, b.sort, tx))
+            .child(row().gap(7.0).items_center()
+                .child(icon(&icons::SLIDERS, 14.0).color(t.text).a11y_hidden())
+                .child(text(sort_label.as_str()).font(view::BUTTON).color(t.text))))
         .child(view::button_icon(ui, &new_key, Some(&icons::PLUS), &new_label, true)
-            .on_press(move |s: &mut State| open_create(s, kind_copy)));
+            .on_press(move |s: &mut State| open_create(s, kind)));
     let body = match state {
         None | Some(Load::Loading) => browse_skeleton(ui, kind),
-        Some(Load::Failed(e)) => view::failed(s, ui, e, retry_browse)
+        Some(Load::Failed(e)) => view::failed(s, ui, &e, retry_browse)
             .key(format!("lists/failed/{}", kind.lower())).transition(Transition::none()),
         Some(Load::Ready(list)) if list.is_empty() => browse_empty(ui, kind, &new_label),
-        Some(Load::Ready(list)) => browse_grid(s, ui, kind, list),
+        Some(Load::Ready(_)) => {
+            let entries = sorted_summaries(s, kind, b.sort);
+            browse_grid(s, ui, kind, &entries)
+        }
     };
-    let c = col().key(format!("lists/browse/{}", kind.lower())).w_full().gap(18.0)
-        .child(section_bar(s, ui))
-        .child(head)
-        .child(body);
-    shell(root, c)
+    let body = col().key(format!("list-browse/body/{}", kind.lower())).w_full().gap(18.0).padding(PAD)
+        .child(header).child(body);
+    let scroll = el().key("list-browse/scroll").w_full().h_full().scroll(ScrollSpec::default()).scroll_margin(4.0)
+        .on_scroll_offset(|pos| crate::images::note_scroll_y(pos.offset[1]))
+        .child(body.pb(16.0));
+    root.child(scroll)
 }
 
 fn browse_skeleton(ui: &Ui, kind: Kind) -> El {
     let t = &ui.t;
-    let avail = ui.w - 2.0 * (PAD + INSET);
-    let cols = ((avail + GAP) / (POSTER_W + GAP)).floor().max(2.0);
-    let card_w = ((avail - (cols - 1.0) * GAP) / cols).floor();
-    let count = (cols as usize * 2).max(8);
+    let card_w = grid_card_w(ui.w);
+    let h = if kind == Kind::Collection { card_w * 1.5 } else { card_w };
+    let cols = ((ui.w - 2.0 * (PAD + INSET) + GAP) / (POSTER_W + GAP)).floor().max(2.0) as usize;
+    let count = (cols * 2).max(8);
     let mut cards = row().key(format!("lists/skeleton-cards/{}", kind.lower())).w_full().gap(GAP).flex_wrap();
     for i in 0..count {
         cards = cards.child(col().key(format!("lists/skeleton/{}/{i}", kind.lower())).w(card_w).gap(6.0)
-            .child(el().size(card_w, card_w * 1.5).radius(8.0).fill(t.control_track))
+            .child(el().size(card_w, h).radius(8.0).fill(t.control_track))
             .child(row().h(20.0).items_center().child(view::bar(ui, card_w * 0.82, 11.0)))
             .child(row().h(18.0).items_center().child(view::bar(ui, card_w * 0.45, 9.0))));
     }
@@ -890,41 +1128,19 @@ fn browse_empty(ui: &Ui, kind: Kind, new_label: &str) -> El {
 }
 
 fn browse_grid(s: &State, ui: &Ui, kind: Kind, list: &[MediaSummary]) -> El {
-    let t = &ui.t;
     let card_w = grid_card_w(ui.w);
     let motion = crate::filters::grid_move_motion(ui);
     let presence = crate::filters::poster_motion(ui);
     let mut grid = row().key(format!("lists/grid/{}", kind.lower())).w_full().gap(GAP).flex_wrap()
         .child_exit(presence);
     for m in list {
-        let id = m.id.clone();
-        let name = m.name.clone();
-        let url = s.poster_url_w(m.poster.as_ref(), card_w);
-        let pic = view::picture(s, ui, format!("lists/{}/pic/{}", kind.lower(), m.id), url, m.poster_hash.as_ref(), &m.name)
-            .size(card_w, card_w * 1.5).radius(8.0).clip_rounded(8.0);
-        let (pid, pname) = (id.clone(), name.clone());
-        let name_sec = name.clone();
-        let id_sec = id.clone();
-        let focus = el().absolute(0.0, 0.0).size(card_w, card_w * 1.5).radius(8.0)
-            .focus_ring(view::FOCUS_RING_W, -view::FOCUS_RING_W, ui.focus).inert().a11y_hidden();
-        let sub = card_sub(kind, m.child_count);
-        let card = col().key(format!("lists/card/{}/{}", kind.lower(), m.id)).role("button").label(name.clone()).focusable(true)
-            .w(card_w).gap(6.0).cursor(rune::Cursor::Pointer)
-            .motion(motion).transition(presence)
-            .on_press(move |s: &mut State, tx: &mut Tx| match kind {
-                Kind::Collection => open_collection(s, &pid, &pname, Some(tx)),
-                Kind::Playlist => open_playlist(s, &pid, &pname, Some(tx)),
-            })
-            .on_secondary_press(move |s: &mut State, press: rune::PointerPress, tx: &mut Tx| open_card_menu(s, kind, &id_sec, &name_sec, press, tx))
-            .child(pic)
-            .child(text(name).font(view::BODY).color(t.text).truncate())
-            .child(text(sub).font(view::SMALL).color(t.text_secondary).truncate())
-            .child(focus);
-        grid = grid.child(card);
+        grid = grid.child(list_card(s, ui, kind, m, card_w, "lists/browse-card")
+            .motion(motion).transition(presence));
     }
     grid
 }
 
+pub fn retry_inline_browse(s: &mut State) { retry_browse(s); }
 // ── Collection and Playlist detail pages ──────────────────────────────────────────────
 
 pub fn toggle_overview(s: &mut State) {
@@ -953,25 +1169,94 @@ fn fmt_total(secs: f64) -> String {
 
 fn page_playable(s: &State) -> Vec<Item> {
     let Some(p) = s.lists.page.as_ref() else { return Vec::new() };
+    let want = |i: &&Item| is_playable_kind(&i.kind) || i.kind == "Series";
     match &p.data {
-        PageData::Collection(Load::Ready(items)) => items.iter().filter(|i| is_playable_kind(&i.kind)).cloned().collect(),
-        PageData::Playlist(Load::Ready(entries)) => entries.iter().map(|e| &e.item).filter(|i| is_playable_kind(&i.kind)).cloned().collect(),
+        PageData::Collection(Load::Ready(items)) => items.iter().filter(want).cloned().collect(),
+        PageData::Playlist(Load::Ready(entries)) => entries.iter().map(|e| &e.item).filter(want).cloned().collect(),
         _ => Vec::new(),
     }
+}
+
+/// Turns a movie/episode playlist entry into a player queue entry (series entries are resolved
+/// separately through series_episodes).
+fn queue_entry_from_item(it: &Item) -> Option<crate::player_api::QueueEp> {
+    if !is_playable_kind(&it.kind) { return None; }
+    let (series, season, number, title) = if it.kind == "Episode" {
+        let (se, t) = it.sub.split_once(" · ").map(|(a, b)| (a, b.to_string())).unwrap_or(("", it.sub.clone()));
+        let mut season = None;
+        let mut number = None;
+        if let Some(rest) = se.strip_prefix('S') && let Some((a, b)) = rest.split_once(":E") {
+            season = a.parse().ok();
+            number = b.parse().ok();
+        }
+        let title = if t.is_empty() { it.title.clone() } else { t };
+        (if it.title.is_empty() { None } else { Some(it.title.clone()) }, season, number, title)
+    } else {
+        (None, None, None, it.title.clone())
+    };
+    Some(crate::player_api::QueueEp {
+        id: it.id.clone(),
+        series,
+        season,
+        number,
+        title,
+        still: it.image.clone(),
+        played: it.played,
+        progress: it.progress,
+        resume: if it.played { 0.0 } else { it.position },
+        runtime: it.runtime_secs,
+    })
+}
+
+fn pick_next_episode(eps: &[crate::player_api::QueueEp]) -> Option<crate::player_api::QueueEp> {
+    eps.iter().find(|e| !e.played && e.resume > 0.0)
+        .or_else(|| eps.iter().find(|e| !e.played))
+        .or_else(|| eps.first())
+        .cloned()
+}
+
+fn shuffled<T>(items: &mut [T], mut seed: u64) {
+    let mut state = seed | 1;
+    for i in (1..items.len()).rev() {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let j = (state as usize) % (i + 1);
+        items.swap(i, j);
+    }
+    let _ = &mut seed;
 }
 
 fn play_page(s: &mut State, shuffle: bool) {
     let items = page_playable(s);
     if items.is_empty() { return; }
-    let idx = if shuffle {
-        let n = items.len();
+    let Some(session) = s.session.clone() else { return };
+    if shuffle {
         s.lists.shuffle_seq = s.lists.shuffle_seq.wrapping_mul(6364136223846793005).wrapping_add(1);
-        (s.lists.shuffle_seq >> 33) as usize % n
-    } else {
-        0
-    };
-    let it = &items[idx];
-    crate::playback::play(s, it.id.clone(), it.title.clone(), it.sub.clone(), if it.played { 0.0 } else { it.position });
+    }
+    let seed = s.lists.shuffle_seq;
+    s.run(move || {
+        let mut items = items;
+        if shuffle { shuffled(&mut items, seed); }
+        let mut queue: Vec<crate::player_api::QueueEp> = Vec::new();
+        for it in &items {
+            if it.kind == "Series" {
+                if let Ok(eps) = crate::player_api::series_episodes(&session, &it.id) {
+                    if let Some(mut ep) = pick_next_episode(&eps) {
+                        ep.series = Some(it.title.clone());
+                        queue.push(ep);
+                    }
+                }
+            } else if let Some(ep) = queue_entry_from_item(it) {
+                queue.push(ep);
+            }
+        }
+        Ok(queue)
+    }, move |s, r| match r {
+        Ok(queue) if !queue.is_empty() => crate::playback::play_queue(s, queue),
+        Ok(_) => crate::toast::notice(s, "Nothing to play here yet."),
+        Err(e) => crate::toast::error(s, format!("Couldn't start playback: {e}")),
+    });
 }
 
 fn play_entry(s: &mut State, item: &Item) {
@@ -1064,6 +1349,47 @@ fn page_skeleton(ui: &Ui, kind: Kind) -> El {
         .child(actions.pt(18.0))
         .child(overview)
         .child(body)
+}
+
+/// The collection membership card(s) on a movie/show detail page: at most two collections that
+/// contain this item, each with its mini mosaic, name, "2 films · A, B" subtitle and a
+/// "View Collection ›" button. The whole card opens the collection.
+pub fn detail_collections(s: &State, ui: &Ui, info: &Info) -> El {
+    let Load::Ready(list) = (match &s.lists.collections { Some(l) => l.clone(), None => return el() }) else { return el() };
+    let t = &ui.t;
+    let found: Vec<&MediaSummary> = list.iter().filter(|m| m.item_ids.iter().any(|id| id == &info.id)).take(2).collect();
+    if found.is_empty() { return el(); }
+    let mut cards = col().key("detail/collections/list").w_full().gap(10.0);
+    for m in found {
+        let mini = if m.covers.is_empty() {
+            el().w(44.0).h(66.0).radius(6.0).fill(t.control_off).center().child(icon(&icons::COLLECTION, 18.0).color(t.text_secondary))
+        } else if m.covers.len() == 1 {
+            cover_cell(s, ui, format!("detail/collection/{}/cover/0", m.id), &m.covers[0], 44.0, 66.0, &m.name).radius(6.0).clip_rounded(6.0)
+        } else {
+            row().gap(6.0)
+                .child(cover_cell(s, ui, format!("detail/collection/{}/cover/0", m.id), &m.covers[0], 44.0, 66.0, &m.name).radius(6.0).clip_rounded(6.0))
+                .child(cover_cell(s, ui, format!("detail/collection/{}/cover/1", m.id), &m.covers[1], 44.0, 66.0, &m.name).radius(6.0).clip_rounded(6.0))
+        };
+        let names = m.names.join(", ");
+        let sub = if names.is_empty() { collection_subtitle(m) } else { format!("{} · {names}", collection_subtitle(m)) };
+        let (id, name) = (m.id.clone(), m.name.clone());
+        let (id_sec, name_sec) = (id.clone(), name.clone());
+        let card = row().key(format!("detail/collection/{}", m.id)).role("button").label(format!("View collection {}", m.name)).focusable(true)
+            .w_full().max_w(884.0).padding(14.0).gap(14.0).items_center().radius(12.0)
+            .fill(t.control_track).border(1.0, t.card_border).cursor(rune::Cursor::Pointer)
+            .hover_brightness(1.06)
+            .on_press(move |s: &mut State, tx: &mut Tx| open_collection(s, &id, &name, Some(tx)))
+            .on_secondary_press(move |s: &mut State, press: rune::PointerPress, tx: &mut Tx| open_card_menu(s, Kind::Collection, &id_sec, &name_sec, press, tx))
+            .child(row().gap(6.0).child(mini))
+            .child(col().gap(3.0).grow(1.0).shrink().min_w(0.0)
+                .child(text(m.name.as_str()).font(TextStyle::new(15.0, 600.0)).color(t.text).truncate())
+                .child(text(sub).font(view::SMALL).color(t.text_secondary).truncate()))
+            .child(row().h(32.0).px(12.0).gap(5.0).items_center().radius(8.0).fill(t.card)
+                .child(text("View Collection").font(TextStyle::new(12.5, 500.0)).color(t.text))
+                .child(icon(&rune_kit_core::glyphs::CHEVRON_RIGHT, 12.0).color(t.text_secondary).a11y_hidden()));
+        cards = cards.child(card);
+    }
+    col().key("detail/collections").w_full().px(DETAIL_PX).pt(22.0).child(cards)
 }
 
 /// The detail hero (backdrop, poster, title, meta), shared by collections and playlists and by
@@ -1214,10 +1540,12 @@ fn overview_block(_s: &State, ui: &Ui, p: &ListPage, info: &Info) -> El {
     let open = p.overview_open;
     let mut txt = text(info.overview.as_str()).font(view::BODY.lh(lh)).color(t.text).wrap().w_full()
         .selectable(true).selection_color(t.text.alpha(0.22));
-    if !open { txt = txt.max_lines(3); }
+    if !open { txt = txt.max_lines(4); }
+    // Natural height (the overview arrives with the page, so there is no loading shift), matching
+    // the movie/show detail page's paragraph and leaving no dead space before the next section.
     let mut c = col().key("list/overview").w_full().max_w(820.0 + 64.0).px(DETAIL_PX).gap(6.0)
-        .child(el().w_full().h(lh * 3.0).child(view::swap(format!("list/overview/{}", info.overview.len()), txt)));
-    if info.overview.len() > 320 {
+        .child(view::swap(format!("list/overview/{}", info.overview.len()), txt));
+    if info.overview.len() > 380 {
         let label = if open { "Show less" } else { "Show more" };
         c = c.child(row().child(text(label).key("list/overview/more")
             .role("button").label(label).focusable(true).cursor(rune::Cursor::Pointer)
@@ -1260,9 +1588,8 @@ fn collection_body(s: &State, ui: &Ui, p: &ListPage, info: &Info) -> El {
     let t = &ui.t;
     let items: &[Item] = match &p.data { PageData::Collection(Load::Ready(items)) => items, _ => &[] };
     let (pid, pname) = (p.id.clone(), info.title.clone());
-    let header = detail_header(s, ui, p, info)
-        .child(detail_actions(s, ui, p, info))
-        .child(overview_block(s, ui, p, info));
+    let mut header = detail_header(s, ui, p, info).child(detail_actions(s, ui, p, info));
+    if !info.overview.trim().is_empty() { header = header.child(overview_block(s, ui, p, info)); }
     let grid = if items.is_empty() {
         col().key("collection/empty").w_full().py(36.0).gap(10.0).items_center()
             .child(text("No titles yet").font(view::H2).color(t.text))
@@ -1284,9 +1611,9 @@ fn collection_body(s: &State, ui: &Ui, p: &ListPage, info: &Info) -> El {
                 .child(text(card_sub(Kind::Collection, items.len())).font(view::SMALL).color(t.text_secondary)))
             .child(cards)
     };
-    col().key(format!("collection/body/{}", p.id)).w_full().gap(18.0)
+    col().key(format!("collection/body/{}", p.id)).w_full()
         .child(header)
-        .child(grid.px(DETAIL_PX).pt(10.0))
+        .child(grid.px(DETAIL_PX).pt(28.0))
 }
 
 thread_local! {
@@ -1336,7 +1663,9 @@ fn playlist_body(s: &State, ui: &Ui, p: &ListPage, info: &Info) -> El {
     let note = has_audio.then(|| row().key("playlist/audio-note").px(DETAIL_PX).items_center().gap(7.0)
         .child(icon(&icons::MUSIC, 13.0).color(t.text_secondary).a11y_hidden())
         .child(text("Audio tracks are listed here, but can't be played in Splice yet.").font(view::SMALL).color(t.text_secondary)));
-    let header = if let Some(note) = note { header.child(note).child(overview_block(s, ui, p, info)) } else { header.child(overview_block(s, ui, p, info)) };
+    let mut header = header;
+    if let Some(note) = note { header = header.child(note); }
+    if !info.overview.trim().is_empty() { header = header.child(overview_block(s, ui, p, info)); }
     let list = if entries.is_empty() {
         let (pid, pname) = (p.id.clone(), info.title.clone());
         col().key("playlist/empty").w_full().py(36.0).gap(10.0).items_center()
@@ -1416,11 +1745,11 @@ fn playlist_body(s: &State, ui: &Ui, p: &ListPage, info: &Info) -> El {
             }
             col_rows = col_rows.child(row_el);
         }
-        col().key("playlist/list").w_full().pt(8.0).child(col_rows)
+        col().key("playlist/list").w_full().child(col_rows)
     };
-    col().key(format!("playlist/body/{}", p.id)).w_full().gap(18.0)
+    col().key(format!("playlist/body/{}", p.id)).w_full()
         .child(header)
-        .child(list.px(DETAIL_PX))
+        .child(list.pt(28.0).px(DETAIL_PX))
 }
 // ── Overlay: pickers and dialogs ───────────────────────────────────────────────────────
 
@@ -1444,9 +1773,10 @@ fn checkbox(ui: &Ui, checked: bool) -> El {
 }
 
 pub fn overlay(s: &State, ui: &Ui, layer: &mut Vec<El>) {
+    let surface_bg = popover::menu_bg(&ui.t);
     if let Some(ip) = &s.lists.item_picker {
-        let k = ip.kind;
         let name = ip.name.clone();
+        let kind = ip.kind;
         let q = ip.query.text.trim().to_lowercase();
         let matches: Vec<&Item> = s.index.iter()
             .filter(|i| q.is_empty() || i.title.to_lowercase().contains(&q))
@@ -1454,60 +1784,87 @@ pub fn overlay(s: &State, ui: &Ui, layer: &mut Vec<El>) {
         let selected_count = ip.selected.len();
         let mut rows = col().key("lists/item-picker/list").w_full().gap(2.0);
         if matches.is_empty() {
-            rows = rows.child(text(if s.index.is_empty() { "Your library index hasn't loaded yet." } else { "No matching titles." })
-                .font(view::SMALL).color(ui.t.text_secondary).py(18.0).center().w_full());
+            rows = rows.child(el().w_full().h(64.0).center()
+                .child(text(if s.index.is_empty() { "Your library index hasn't loaded yet." } else { "No matching titles." })
+                    .font(view::SMALL).color(ui.t.text_secondary)));
         }
-        for it in matches {
+        for it in &matches {
             let id = it.id.clone();
-            let sel = ip.selected.contains(&it.id);
+            let existing = ip.existing.contains(&it.id);
+            let locked = kind == Kind::Collection && existing;
+            let sel = !locked && (ip.selected.contains(&it.id) || locked);
             let sub = match it.kind.as_str() {
                 "Series" => if it.year.is_empty() { "Series".into() } else { format!("Series · {}", it.year) },
-                _ => if it.year.is_empty() { it.kind.clone() } else { format!("{} · {}", if it.kind.is_empty() { "Title" } else { &it.kind }, it.year) },
+                _ => if it.year.is_empty() { if it.kind.is_empty() { "Title".into() } else { it.kind.clone() } }
+                     else { format!("{} · {}", if it.kind.is_empty() { "Title" } else { &it.kind }, it.year) },
             };
             let pic = view::picture(s, ui, format!("lists/item-picker/pic/{}", it.id),
-                s.poster_url_w(it.image.as_ref(), 28.0), it.image_hash.as_ref(), &it.title)
-                .size(28.0, 42.0).radius(4.0).clip_rounded(4.0);
+                s.poster_url_w(it.image.as_ref(), 32.0), it.image_hash.as_ref(), &it.title)
+                .size(32.0, 48.0).radius(4.0).clip_rounded(4.0);
             let title = it.title.clone();
-            let row_el = row().key(format!("lists/item-picker/row/{}", it.id)).role("checkbox").checked(sel).label(title.clone())
-                .focusable(true).w_full().h(52.0).gap(12.0).px(8.0).items_center().radius(8.0)
-                .fill(if sel { ui.t.control_off } else { Color::TRANSPARENT })
-                .hover_fill(ui.t.hover).cursor(rune::Cursor::Pointer)
-                .on_press(move |s: &mut State| {
-                    if let Some(p) = s.lists.item_picker.as_mut() {
-                        if !p.selected.remove(&id) { p.selected.insert(id.clone()); }
-                    }
-                })
+            let mut row_el = row().key(format!("lists/item-picker/row/{}", it.id))
+                .role("checkbox").checked(sel).label(title.clone())
+                .w_full().h(52.0).gap(12.0).px(8.0).items_center().radius(8.0)
+                .fill(if sel { ui.t.control_off } else { Color::TRANSPARENT });
+            if locked {
+                row_el = row_el.opacity(0.72).aria_disabled(true).focusable(false);
+            } else {
+                row_el = row_el.focusable(true).hover_fill(ui.t.hover).cursor(rune::Cursor::Pointer)
+                    .on_press(move |s: &mut State| {
+                        if let Some(p) = s.lists.item_picker.as_mut() {
+                            if !p.selected.remove(&id) { p.selected.insert(id.clone()); }
+                        }
+                    });
+            }
+            let trailing = if locked {
+                row().gap(8.0).items_center()
+                    .child(text("In collection").font(view::SMALL).color(ui.t.text_secondary))
+                    .child(checkbox(ui, true))
+            } else if existing && kind == Kind::Playlist {
+                row().gap(8.0).items_center()
+                    .child(text("Already in playlist").font(view::SMALL).color(ui.t.text_secondary))
+                    .child(checkbox(ui, sel))
+            } else {
+                row().child(checkbox(ui, sel))
+            };
+            row_el = row_el
                 .child(pic)
                 .child(col().gap(2.0).grow(1.0).shrink().min_w(0.0)
                     .child(text(title).font(view::BODY).color(ui.t.text).truncate())
                     .child(text(sub).font(view::SMALL).color(ui.t.text_secondary).truncate()))
-                .child(checkbox(ui, sel));
+                .child(trailing);
             rows = rows.child(row_el);
+        }
+        let visible_h = if matches.is_empty() { 64.0 } else { (matches.len() as f32 * 52.0).min(360.0) };
+        let overflow = matches.len() as f32 * 52.0 > 360.5;
+        let scroll = col().key("lists/item-picker/scroll").w_full().h(visible_h).scroll(ScrollSpec::default()).scroll_margin(4.0).child(rows);
+        let mut list_wrap = el().key("lists/item-picker/list-wrap").w_full().h(visible_h).child(scroll);
+        if overflow {
+            let fade = el().key("lists/item-picker/fade").pin(Some(0.0), None, Some(0.0), Some(0.0))
+                .w_full().h(40.0).inert().a11y_hidden()
+                .linear_gradient(std::f32::consts::PI, [(0.0, surface_bg.alpha(0.0)), (1.0, surface_bg)]);
+            list_wrap = list_wrap.child(fade);
         }
         let body = col().w_full().gap(12.0)
             .child(dialog_input(ui, "lists/item-picker/search", &ip.query, "Search", "Search movies and shows")
                 .on_edit(item_picker_query_mut)
                 .on_input_change(|_: &mut State, tx: &mut Tx| tx.instant()))
-            .child(col().key("lists/item-picker/scroll").w_full().max_h(360.0).scroll(ScrollSpec::default()).scroll_margin(4.0).child(rows));
+            .child(list_wrap);
         let add_label = if selected_count == 0 { "Add".to_string() } else {
             format!("Add {selected_count} {}", if selected_count == 1 { "item" } else { "items" })
         };
-        let footer = row().gap(8.0).items_center()
+        let footer = row().gap(10.0).items_center()
             .child(Button::new("Cancel").variant(ButtonVariant::Ghost)
-                .on_press(|s: &mut State| s.lists.item_picker = None).build(&ui.k).key("lists/item-picker/cancel"))
+                .on_press(|s: &mut State, _: &mut Tx| s.lists.item_picker = None).build(&ui.k).key("lists/item-picker/cancel"))
             .child(if selected_count == 0 {
                 Button::new(add_label).variant(ButtonVariant::Submit).disabled(true).build(&ui.k).key("lists/item-picker/add")
             } else {
                 Button::new(add_label).variant(ButtonVariant::Submit)
                     .on_press(|s: &mut State, _: &mut Tx| submit_item_picker(s)).build(&ui.k).key("lists/item-picker/add")
             });
-        let _ = k;
         let title = format!("Add items to “{name}”");
-        Dialog::new("lists/item-picker", title)
-            .description("Choose titles from your library.")
-            .width(540.0).fit().open(true).body_padded(true)
-            .on_close(|s: &mut State| s.lists.item_picker = None)
-            .child(body).footer(footer).build(&ui.k, layer);
+        layer.push(crate::dialog_modal::modal(ui, "lists/item-picker", title,
+            Some("Choose titles from your library.".into()), 540.0, ui.h * 0.78, Some(body), Some(footer), close_item_picker));
     }
     if let Some(p) = &s.lists.picker {
         let kind = p.kind;
@@ -1518,6 +1875,7 @@ pub fn overlay(s: &State, ui: &Ui, layer: &mut Vec<El>) {
             1 => format!("Choose a {} for “{}”.", kind.lower(), items[0].title),
             n => format!("Choose a {} for {n} items.", kind.lower()),
         };
+        let subject_ids: Vec<&str> = items.iter().map(|i| i.id.as_str()).collect();
         let mut body = col().w_full().gap(10.0)
             .child(dialog_input(ui, "lists/picker/search", &p.query, "Search", &format!("Search {}", plural_lower(kind)))
                 .on_edit(picker_query_mut)
@@ -1526,8 +1884,8 @@ pub fn overlay(s: &State, ui: &Ui, layer: &mut Vec<El>) {
             None | Some(Load::Loading) => {
                 let mut sk = col().key("lists/picker/skeleton").w_full().gap(4.0).transition(Transition::none()).instant_entrances();
                 for i in 0..3 {
-                    sk = sk.child(row().key(format!("lists/picker/skeleton/{i}")).w_full().h(52.0).gap(12.0).px(8.0).items_center()
-                        .child(el().size(28.0, 42.0).radius(4.0).fill(ui.t.control_track))
+                    sk = sk.child(row().key(format!("lists/picker/skeleton/{i}")).w_full().h(56.0).gap(12.0).px(8.0).items_center()
+                        .child(el().size(30.0, 45.0).radius(4.0).fill(ui.t.control_track))
                         .child(col().gap(7.0).grow(1.0)
                             .child(view::bar(ui, 140.0, 11.0))
                             .child(view::bar(ui, 70.0, 9.0))));
@@ -1547,7 +1905,7 @@ pub fn overlay(s: &State, ui: &Ui, layer: &mut Vec<El>) {
             Some(Load::Ready(list)) if list.is_empty() => {
                 col().key("lists/picker/empty").w_full().py(20.0).gap(4.0).items_center()
                     .child(text(format!("No {} yet", plural_lower(kind))).font(view::BODY).color(ui.t.text))
-                    .child(text(format!("Create one below and it'll be added right away.")).font(view::SMALL).color(ui.t.text_secondary))
+                    .child(text("Create one below and it'll be added right away.").font(view::SMALL).color(ui.t.text_secondary))
             }
             Some(Load::Ready(list)) => {
                 let filtered: Vec<&MediaSummary> = list.iter()
@@ -1562,37 +1920,69 @@ pub fn overlay(s: &State, ui: &Ui, layer: &mut Vec<El>) {
                     let id = m.id.clone();
                     let name = m.name.clone();
                     let name_for_click = name.clone();
-                    let sub = card_sub(kind, m.child_count);
-                    let pic = view::picture(s, ui, format!("lists/picker/pic/{}", m.id),
-                        s.poster_url_w(m.poster.as_ref(), 30.0), m.poster_hash.as_ref(), &m.name)
-                        .size(30.0, 45.0).radius(4.0).clip_rounded(4.0);
-                    let row_el = row().key(format!("lists/picker/row/{}", m.id)).role("button").label(name.clone())
-                        .focusable(true).w_full().h(56.0).gap(12.0).px(8.0).items_center().radius(8.0)
-                        .hover_fill(ui.t.hover).cursor(rune::Cursor::Pointer)
-                        .on_press(move |s: &mut State| submit_picker_row(s, kind, id.clone(), name_for_click.clone()))
-                        .child(pic)
+                    let sub = match kind {
+                        Kind::Collection => collection_subtitle(m),
+                        Kind::Playlist => playlist_subtitle(m),
+                    };
+                    let thumb_w = 30.0;
+                    let thumb_h = if kind == Kind::Collection { 45.0 } else { 30.0 };
+                    let thumb = mosaic(s, ui, format!("lists/picker/mosaic/{}", m.id), &m.covers, thumb_w, thumb_h, 4.0, kind == Kind::Playlist, &m.name);
+                    let present = subject_ids.iter().filter(|sid| m.item_ids.iter().any(|x| x == *sid)).count();
+                    let all_present = present == subject_ids.len() && !subject_ids.is_empty();
+                    let trailing: El = match kind {
+                        Kind::Collection => {
+                            if all_present {
+                                row().gap(6.0).items_center()
+                                    .child(text("Added").font(view::SMALL).color(ui.t.text))
+                                    .child(icon(&icons::CHECK, 15.0).color(ui.accent()).a11y_hidden())
+                            } else if present > 0 {
+                                row().gap(6.0).items_center()
+                                    .child(text(format!("{present} of {} added", subject_ids.len())).font(view::SMALL).color(ui.t.text_secondary))
+                                    .child(icon(&icons::CHECK, 15.0).color(ui.t.text_secondary).a11y_hidden())
+                            } else {
+                                icon(&icons::PLUS, 15.0).color(ui.t.text_secondary).a11y_hidden()
+                            }
+                        }
+                        Kind::Playlist => {
+                            let mut tail = row().gap(8.0).items_center();
+                            if present > 0 {
+                                tail = tail.child(text("Already in playlist").font(view::SMALL).color(ui.t.text_secondary));
+                            }
+                            tail.child(icon(&icons::PLUS, 15.0).color(ui.t.text_secondary).a11y_hidden())
+                        }
+                    };
+                    let mut row_el = row().key(format!("lists/picker/row/{}", m.id))
+                        .role("button").label(name.clone()).focusable(true)
+                        .w_full().h(56.0).gap(12.0).px(8.0).items_center().radius(8.0)
+                        .hover_fill(ui.t.hover).cursor(rune::Cursor::Pointer);
+                    if kind == Kind::Collection {
+                        let id_click = id.clone();
+                        let name_click = name.clone();
+                        row_el = row_el.on_press(move |s: &mut State| toggle_collection_picker(s, &id_click, &name_click));
+                    } else {
+                        row_el = row_el.on_press(move |s: &mut State| submit_picker_row(s, kind, id.clone(), name_for_click.clone()));
+                    }
+                    rows = rows.child(row_el
+                        .child(thumb)
                         .child(col().gap(2.0).grow(1.0).shrink().min_w(0.0)
                             .child(text(name).font(view::BODY).color(ui.t.text).truncate())
                             .child(text(sub).font(view::SMALL).color(ui.t.text_secondary).truncate()))
-                        .child(icon(&icons::PLUS, 15.0).color(ui.t.text_secondary).a11y_hidden());
-                    rows = rows.child(row_el);
+                        .child(trailing));
                 }
-                col().key("lists/picker/scroll").w_full().max_h(300.0).scroll(ScrollSpec::default()).scroll_margin(4.0).child(rows)
+                col().key("lists/picker/scroll").w_full().max_h(336.0).scroll(ScrollSpec::default()).scroll_margin(4.0).child(rows)
             }
         };
         body = body.child(list_el);
-        let footer = row().gap(8.0).items_center()
-            .child(Button::new("Cancel").variant(ButtonVariant::Ghost)
-                .on_press(|s: &mut State| s.lists.picker = None).build(&ui.k).key("lists/picker/cancel"))
+        let footer = row().gap(10.0).items_center()
+            .child(Button::new("Done").variant(ButtonVariant::Ghost)
+                .on_press(|s: &mut State, _: &mut Tx| s.lists.picker = None).build(&ui.k).key("lists/picker/cancel"))
             .child(Button::new(format!("New {}…", kind.lower())).variant(ButtonVariant::Submit)
-                .on_press(move |s: &mut State| {
+                .on_press(move |s: &mut State, _: &mut Tx| {
                     let Some(p) = s.lists.picker.take() else { return };
                     open_create_for_subject(s, kind, p.items);
                 }).build(&ui.k).key("lists/picker/new"));
-        Dialog::new("lists/picker", format!("Add to {}", kind.lower()))
-            .description(desc).width(500.0).fit().open(true).body_padded(true)
-            .on_close(|s: &mut State| s.lists.picker = None)
-            .child(body).footer(footer).build(&ui.k, layer);
+        layer.push(crate::dialog_modal::modal(ui, "lists/picker", format!("Add to {}", kind.lower()),
+            Some(desc), 500.0, ui.h * 0.78, Some(body), Some(footer), close_picker));
     }
     if let Some(d) = &s.lists.create {
         let kind = d.kind;
@@ -1604,9 +1994,9 @@ pub fn overlay(s: &State, ui: &Ui, layer: &mut Vec<El>) {
         if let Some(err) = &d.error {
             body = body.child(text(err.as_str()).key("lists/create/error").font(view::SMALL).color(ui.danger()).wrap());
         }
-        let mut footer = row().gap(8.0).items_center()
+        let mut footer = row().gap(10.0).items_center()
             .child(Button::new("Cancel").variant(ButtonVariant::Ghost)
-                .on_press(|s: &mut State| s.lists.create = None).build(&ui.k).key("lists/create/cancel"));
+                .on_press(|s: &mut State, _: &mut Tx| s.lists.create = None).build(&ui.k).key("lists/create/cancel"));
         if d.busy {
             footer = footer.child(Spinner::new().size(14.0).color(ui.t.text_secondary).build(&ui.k));
             footer = footer.child(Button::new("Create").variant(ButtonVariant::Submit).disabled(true).build(&ui.k).key("lists/create/submit"));
@@ -1616,12 +2006,10 @@ pub fn overlay(s: &State, ui: &Ui, layer: &mut Vec<El>) {
         }
         let desc = match &d.subject {
             Some(items) if !items.is_empty() => format!("Creates the {} and adds {} {}.", kind.lower(), items.len(), if items.len() == 1 { "item" } else { "items" }),
-            _ => format!("Give it a name. You can add items afterwards."),
+            _ => "Give it a name. You can add items afterwards.".to_string(),
         };
-        Dialog::new("lists/create", format!("New {}", kind.lower()))
-            .description(desc).width(420.0).fit().open(true).body_padded(true)
-            .on_close(|s: &mut State| s.lists.create = None)
-            .child(body).footer(footer).build(&ui.k, layer);
+        layer.push(crate::dialog_modal::modal(ui, "lists/create", format!("New {}", kind.lower()),
+            Some(desc), 420.0, ui.h * 0.8, Some(body), Some(footer), close_create));
     }
     if let Some(d) = &s.lists.rename {
         let kind = d.kind;
@@ -1633,16 +2021,13 @@ pub fn overlay(s: &State, ui: &Ui, layer: &mut Vec<El>) {
         if let Some(err) = &d.error {
             body = body.child(text(err.as_str()).key("lists/rename/error").font(view::SMALL).color(ui.danger()).wrap());
         }
-        let footer = row().gap(8.0).items_center()
+        let footer = row().gap(10.0).items_center()
             .child(Button::new("Cancel").variant(ButtonVariant::Ghost)
-                .on_press(|s: &mut State| s.lists.rename = None).build(&ui.k).key("lists/rename/cancel"))
+                .on_press(|s: &mut State, _: &mut Tx| s.lists.rename = None).build(&ui.k).key("lists/rename/cancel"))
             .child(Button::new("Save").variant(ButtonVariant::Submit)
                 .on_press(|s: &mut State, tx: &mut Tx| submit_rename(s, tx)).build(&ui.k).key("lists/rename/save"));
-        Dialog::new("lists/rename", format!("Rename {}", kind.lower()))
-            .description(format!("Choose a new name for this {}.", kind.lower()))
-            .width(420.0).fit().open(true).body_padded(true)
-            .on_close(|s: &mut State| s.lists.rename = None)
-            .child(body).footer(footer).build(&ui.k, layer);
+        layer.push(crate::dialog_modal::modal(ui, "lists/rename", format!("Rename {}", kind.lower()),
+            Some(format!("Choose a new name for this {}.", kind.lower())), 420.0, ui.h * 0.8, Some(body), Some(footer), close_rename));
     }
     if let Some(d) = &s.lists.delete {
         let kind = d.kind;
@@ -1655,14 +2040,18 @@ pub fn overlay(s: &State, ui: &Ui, layer: &mut Vec<El>) {
             Kind::Collection => format!("Delete collection “{name}”?"),
             Kind::Playlist => format!("Delete playlist “{name}”?"),
         };
-        let footer = row().gap(8.0).items_center()
+        let footer = row().gap(10.0).items_center()
             .child(Button::new("Cancel").variant(ButtonVariant::Ghost)
-                .on_press(|s: &mut State| s.lists.delete = None).build(&ui.k).key("lists/delete/cancel"))
+                .on_press(|s: &mut State, _: &mut Tx| s.lists.delete = None).build(&ui.k).key("lists/delete/cancel"))
             .child(Button::new("Delete").variant(ButtonVariant::Danger)
-                .on_press(|s: &mut State| confirm_delete(s)).build(&ui.k).key("lists/delete/confirm"));
-        Dialog::new("lists/delete", title).description(what)
-            .width(420.0).fit().open(true)
-            .on_close(|s: &mut State| s.lists.delete = None)
-            .footer(footer).build(&ui.k, layer);
+                .on_press(|s: &mut State, _: &mut Tx| confirm_delete(s)).build(&ui.k).key("lists/delete/confirm"));
+        layer.push(crate::dialog_modal::modal(ui, "lists/delete", title, Some(what.to_string()),
+            420.0, ui.h * 0.8, None, Some(footer), close_delete));
     }
 }
+
+fn close_item_picker(s: &mut State, _: &mut Tx) { s.lists.item_picker = None; }
+fn close_picker(s: &mut State, _: &mut Tx) { s.lists.picker = None; }
+fn close_create(s: &mut State, _: &mut Tx) { s.lists.create = None; }
+fn close_rename(s: &mut State, _: &mut Tx) { s.lists.rename = None; }
+fn close_delete(s: &mut State, _: &mut Tx) { s.lists.delete = None; }

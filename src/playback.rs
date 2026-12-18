@@ -42,6 +42,9 @@ pub struct Playing {
     pub favorite: bool,
     /// The series' episodes (empty for a movie, or until they arrive).
     pub queue: Vec<QueueEp>,
+    /// The queue was seeded by a collection/playlist, so series-episode loading must not
+    /// replace it (and jumping between its entries uses their own titles).
+    pub list_queue: bool,
     pub queue_open: bool,
     /// The chapters drawer is open.
     pub chapters_open: bool,
@@ -392,6 +395,29 @@ pub fn play(s: &mut State, item_id: String, title: String, subtitle: String, res
     start(s, item_id, title, subtitle, resume, None, None, None, None, crate::sleep_timer::Timer::default());
 }
 
+/// Plays a queue built from a collection or playlist: the first entry starts now, the rest
+/// roll on at the end of each item (the player's existing queue panel, next/previous and
+/// credits countdown all work on it unchanged).
+pub fn play_queue(s: &mut State, queue: Vec<QueueEp>) {
+    let Some(first) = queue.first().cloned() else { return };
+    let (title, subtitle) = queue_labels(&first);
+    let resume = if first.played { 0.0 } else { first.resume };
+    start_with_queue(s, first.id, title, subtitle, resume, None, None, None, None, crate::sleep_timer::Timer::default(), Some(queue));
+}
+
+fn queue_labels(e: &QueueEp) -> (String, String) {
+    if let Some(series) = &e.series {
+        let se = match (e.season, e.number) {
+            (Some(a), Some(b)) => format!("S{a}:E{b}"),
+            (None, Some(b)) => format!("E{b}"),
+            _ => String::new(),
+        };
+        (series.clone(), if se.is_empty() { e.title.clone() } else { format!("{se} · {}", e.title) })
+    } else {
+        (e.title.clone(), String::new())
+    }
+}
+
 /// [`play`], asking for a particular subtitle stream up front (headless tests).
 pub fn play_sub(s: &mut State, item_id: String, title: String, subtitle: String, resume: f64, sub: i64) {
     start(s, item_id, title, subtitle, resume, None, Some(sub), None, None, crate::sleep_timer::Timer::default());
@@ -410,7 +436,23 @@ fn start(
     sub: Option<i64>,
     source: Option<String>,
     seed: Option<Vec<seg::Segment>>,
+    sleep: crate::sleep_timer::Timer,
+) {
+    start_with_queue(s, item_id, title, subtitle, resume, audio, sub, source, seed, sleep, None);
+}
+
+fn start_with_queue(
+    s: &mut State,
+    item_id: String,
+    title: String,
+    subtitle: String,
+    resume: f64,
+    audio: Option<i64>,
+    sub: Option<i64>,
+    source: Option<String>,
+    seed: Option<Vec<seg::Segment>>,
     mut sleep: crate::sleep_timer::Timer,
+    queue: Option<Vec<QueueEp>>,
 ) {
     if s.playing.is_some() { stop(s, None); }
     // A restart (next episode, quality or track change) keeps the sleep countdown, but the new
@@ -432,11 +474,12 @@ fn start(
     let choices = prefs().remember_choices();
     let prefs = crate::series_prefs::Session::new(choices, &session, &item_id, &title);
     let watch = crate::watch_stats::Recorder::begin(crate::watch_stats::enabled(s), &session, &item_id);
+    let list_queue = queue.is_some();
     s.playing = Some(Playing {
         instance, item_id: item_id.clone(), title, subtitle, resume, surface, player: None, pb: None,
         snap: Snapshot { paused: false, speed: 1.0, volume: gp.volume, muted: gp.muted, ..Default::default() },
         error: None, scrub: None, vol_scrub: None, active: Instant::now(), keyboard_focus: false, pending_click: None, full_screen: false, pip: false,
-        meta: None, favorite: false, queue: Vec::new(), queue_open: false, chapters_open: false, hover: None, drag: None,
+        meta: None, favorite: false, queue: queue.unwrap_or_default(), list_queue, queue_open: false, chapters_open: false, hover: None, drag: None,
         speed_notice: None, sub_notice: None, mode_notice: None,
         transcode_state: TranscodeState::default(), info: PlaybackInfoState::default(), audio_af: String::new(),
         last_scrub_seek: Instant::now(), sheets: Vec::new(),        started: false, last_report: Instant::now(), last_paused: false, local: local.is_some(),
@@ -495,7 +538,7 @@ pub fn set_quality(s: &mut State, bits: u32) {
     if p.local || s.offline { return; }
     let (item_id, title, subtitle) = (p.item_id.clone(), p.title.clone(), p.subtitle.clone());
     let at = if p.snap.loaded { p.snap.time } else { p.resume };
-    let (queue, open, full) = (p.queue.clone(), p.queue_open, p.full_screen);
+    let (queue, list_queue, open, full) = (p.queue.clone(), p.list_queue, p.queue_open, p.full_screen);
     let (audio, sub) = picks(p);
     let source = p.pb.as_ref().map(|pb| pb.media_source_id.clone());
     let choices = p.prefs.clone();
@@ -504,6 +547,7 @@ pub fn set_quality(s: &mut State, bits: u32) {
     start(s, item_id, title, subtitle, at, audio, sub, source, None, sleep);
     if let Some(n) = s.playing.as_mut() {
         n.queue = queue;
+        n.list_queue = list_queue;
         n.queue_open = open;
         n.full_screen = full;
         n.prefs = choices;
@@ -895,7 +939,7 @@ fn load_meta(s: &mut State, instance: u64, item_id: String, lab: bool, local_pat
                     s.request_images(urls, crate::images::TIER_BACKGROUND);
                     {
                         let Some(p) = s.playing.as_mut().filter(|p| p.instance == instance) else { return };
-                        if p.queue != eps { p.queue = eps; }
+                        if !p.list_queue && p.queue != eps { p.queue = eps; }
                     }
                     // The queue just arrived: the credits may now know there's a next episode.
                     if lab { skip_observe(s); }
@@ -914,13 +958,15 @@ pub fn jump(s: &mut State, id: &str) {
         if p.item_id == id { return; }
         let Some(ep) = p.queue.iter().find(|e| e.id == id).cloned() else { return };
         let seed = if lab { p.skip.take_prefetched(&ep.id) } else { None };
-        Some((ep, p.queue.clone(), p.queue_open, p.full_screen, p.title.clone(), seed, p.sleep))
+        Some((ep, p.queue.clone(), p.list_queue, p.queue_open, p.full_screen, p.title.clone(), seed, p.sleep))
     };
-    let Some((ep, queue, open, full, title, seed, sleep)) = found else { return };
+    let Some((ep, queue, list_queue, open, full, title, seed, sleep)) = found else { return };
     let resume = if ep.played { 0.0 } else { ep.resume };
-    start(s, ep.id.clone(), title, ep.title.clone(), resume, None, None, None, seed, sleep);
+    let (title, subtitle) = if list_queue { queue_labels(&ep) } else { (title, ep.title.clone()) };
+    start(s, ep.id.clone(), title, subtitle, resume, None, None, None, seed, sleep);
     if let Some(n) = s.playing.as_mut() {
         n.queue = queue;
+        n.list_queue = list_queue;
         n.queue_open = open;
         n.full_screen = full;
     }

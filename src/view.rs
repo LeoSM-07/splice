@@ -9,7 +9,7 @@
 use crate::api::{Episode, Info, Item, Person};
 use crate::icons;
 use crate::popover;
-use crate::{Detail, Grid, Load, Screen, State, Tab};
+use crate::{Detail, Grid, HomeRow, Load, Screen, State, Tab};
 use rune::tok::{self, TextStyle, Theme};
 use rune::{Align, Anim, AutoComplete, Color, Cx, El, HasPopup, Icon, IntersectionSpec, PixelsWrap, ScrollSpec, Side, Span, Spring, SpringPair, SurfaceFit, Transition, Tx, col, el, icon, row, text, text_input};
 use rune_kit_core::{IconButton, Kit, Palette, ScrollBar, ScrollBarStyle, SegmentedControl};
@@ -594,7 +594,10 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
     } else {
         match &s.detail {
             Some(d) => match &d.info { Load::Ready(i) => i.title.clone(), _ => String::new() },
-            None => s.page_name().unwrap_or_default(),
+            None => match s.page_name() {
+                Some(name) if !name.is_empty() => name,
+                _ => s.lists.browse.map(|b| b.kind.plural().to_string()).unwrap_or_default(),
+            },
         }
     };
     let has_context = settings || !context.is_empty();
@@ -616,6 +619,8 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
         Some(crate::view::titlebar_back(ui, |s: &mut State, _: &mut Tx| crate::close_detail(s)))
     } else if s.lists.page.is_some() {
         Some(crate::view::titlebar_back(ui, |s: &mut State, _: &mut Tx| crate::media_lists::close_page(s)))
+    } else if s.lists.browse.is_some() {
+        Some(crate::view::titlebar_back(ui, |s: &mut State, _: &mut Tx| crate::media_lists::close_browse(s)))
     } else {
         None
     };
@@ -671,17 +676,11 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
             .on_scroll_offset(|pos| crate::images::note_scroll_y(pos.offset[1]))
             .child(crate::downloads_view::page(s, ui).w_full().padding(PAD)))),
         _ => {
-            // The provisional Collections/Playlists placement lives inside the library page,
-            // so its scroll root follows the section shown there.
-            let root = match s.lists.section {
-                crate::media_lists::Section::Library => format!("scroll/{}", crate::kind(s.tab)),
-                crate::media_lists::Section::Collections => "scroll/media-collections".into(),
-                crate::media_lists::Section::Playlists => "scroll/media-playlists".into(),
-            };
+            let root = format!("scroll/{}", crate::kind(s.tab));
             crate::images::with_root(&root, || library(s, ui))
         }
     };
-    if s.detail.is_some() || s.lists.page.is_some() || settings { browse = browse.inert(); }
+    if s.detail.is_some() || s.lists.page.is_some() || s.lists.browse.is_some() || settings { browse = browse.inert(); }
     // Key the page by the signed-in user too. Switching profiles keeps the tab, so with only the
     // tab in the key Rune treats it as the same page and just swaps its contents: no entrance.
     // A new key makes the old page leave and the new Home play its transition again. `page_transition`
@@ -691,6 +690,9 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
     let mut panel = ui.panel_rim(el().key("panel").grow(1.0).min_h(0.0).mx(INSET).mb(INSET).radius(PANEL_R).clip_rounded(PANEL_R)
         .fill(t.card))
         .child(page);
+    if let Some(browse_page) = s.lists.browse {
+        panel = panel.child(crate::media_lists::browse_page(s, ui, browse_page));
+    }
     if let Some(page) = &s.lists.page {
         panel = panel.child(crate::media_lists::page(s, ui, page));
     }
@@ -882,6 +884,11 @@ fn result_rows(
         if i == sel { hl_y = Some(y); }
         let thumb: El = match &r.pick {
             crate::Pick::Item(_) => picture(s, ui, format!("{prefix}/{}", r.key), s.poster_url_w(r.image.as_ref(), 26.0), r.hash.as_ref(), &r.label).size(26.0, 39.0).radius(4.0).clip_rounded(4.0),
+            crate::Pick::List { kind, .. } => {
+                let (w, h) = match kind { crate::media_lists::Kind::Collection => (26.0, 39.0), crate::media_lists::Kind::Playlist => (26.0, 26.0) };
+                el().size(26.0, 39.0).center().child(crate::media_lists::mosaic(s, ui, format!("{prefix}/{}", r.key),
+                    r.covers.as_deref().unwrap_or(&[]), w, h, 4.0, *kind == crate::media_lists::Kind::Playlist, &r.label))
+            }
             crate::Pick::Tab(tab) => el().size(26.0, 26.0).center().child(icon(match tab { Tab::Home => &icons::HOME, Tab::Movies => &icons::FILM, Tab::Shows => &icons::TV, Tab::Downloads => &icons::DOWNLOAD }, 15.0).color(t.text_secondary)),
             // A profile shows the same avatar (or initials) as the account menu.
             crate::Pick::Profile(id) => s.profiles.get(id).map_or_else(|| el().size(26.0, 26.0),
@@ -970,7 +977,7 @@ fn palette(s: &State, ui: &Ui) -> El {
 
     // Local matches show at once; only a stale server answer with nothing local dims.
     // Profiles count as matches: a name that only hits a profile must not also read "No results".
-    let has_items = results.iter().any(|r| matches!(r.pick, crate::Pick::Item(_) | crate::Pick::Profile(_)));
+    let has_items = results.iter().any(|r| matches!(r.pick, crate::Pick::Item(_) | crate::Pick::Profile(_) | crate::Pick::List { .. }));
     let note = search_note(ui, &p.search, has_items, &term, "palette", s.offline);
     let dim = p.search.waiting && p.search.hits.is_some() && !has_items;
     let rows = result_rows(s, ui, &results, p.sel, "palette", crate::palette_hover, crate::palette_pick, dim, note, 6.0, 0.0);
@@ -1041,12 +1048,26 @@ fn home(s: &State, ui: &Ui) -> El {
     // The loading/empty note and the rows are separate keyed nodes: an unkeyed note in the same
     // slot as the rows would lend its centred rect to the first row, which would then slide in
     // from the middle of the page.
-    let rows = match &s.home {
+    let base = match &s.home {
         None | Some(Load::Loading) => return home_skeleton(ui),
         Some(Load::Failed(e)) => return failed(s, ui, e, crate::retry).key("home/status").transition(Transition::none()),
-        Some(Load::Ready(rows)) => rows,
+        Some(Load::Ready(rows)) => rows.clone(),
     };
-    if rows.iter().all(|r| r.1.is_empty()) {
+    // Collections and Playlists are ordinary Home rows, inserted together right after Continue
+    // Watching / Next Up (or at the top when those are absent) and hidden while empty.
+    let mut extra: Vec<HomeRow> = Vec::new();
+    if let Some(Load::Ready(list)) = &s.lists.playlists && !list.is_empty() {
+        extra.push(HomeRow::Lists { kind: crate::media_lists::Kind::Playlist, title: "Your Playlists".into(), entries: list.clone() });
+    }
+    if let Some(Load::Ready(list)) = &s.lists.collections && !list.is_empty() {
+        extra.push(HomeRow::Lists { kind: crate::media_lists::Kind::Collection, title: "Collections".into(), entries: list.clone() });
+    }
+    let insert_at = base.iter().position(|r| r.title() == "Next Up").map(|i| i + 1)
+        .or_else(|| base.iter().position(|r| r.title() == "Continue Watching").map(|i| i + 1))
+        .unwrap_or(0);
+    let mut rows = base;
+    for (offset, row) in extra.into_iter().enumerate() { rows.insert(insert_at + offset, row); }
+    if rows.iter().all(|r| r.is_empty()) {
         return status(ui, "Nothing here yet.", false, crate::retry).key("home/status").transition(Transition::none());
     }
     // Shared-element ids carry the signed-in user. Within one user's Home a revalidated row can
@@ -1059,20 +1080,31 @@ fn home(s: &State, ui: &Ui) -> El {
     let mut c = col().key("home/rows").gap(32.0).motion(motion);
     // Each row is its own page scope for the poster↔detail handover (`poster`), so an item in two
     // rows is two ids and the one pressed is the one that flies.
-    for (title, items) in rows.iter().filter(|r| !r.1.is_empty()) {
-        let page = format!("row/{title}");
-        let strip = items.iter().fold(row().gap(16.0), |r, it| r.child(
-            poster(s, ui, title, it, POSTER_W, Some(&page)).matched(format!("item/{who}/{}", it.id))));
-        // Full-bleed like the detail page's shelves: the viewport spans the panel edge to edge
-        // and the strip carries the page inset itself, so the first card lines up with the row
-        // title at rest and the row scrolls out under both edges instead of clipping inside it.
-        c = c.child(col().key(format!("rowcol/{title}")).w_full().gap(12.0).motion(motion)
-            .child(text(title.as_str()).font(H2).color(ui.t.text).px(PAD))
-            .child(el().key(format!("row/{title}")).w_full().scroll_x().child(strip.px(PAD))));
+    for hrow in rows.iter().filter(|r| !r.is_empty()) {
+        match hrow {
+            HomeRow::Items { title, items } => {
+                let page = format!("row/{title}");
+                let strip = items.iter().fold(row().gap(16.0), |r, it| r.child(
+                    poster(s, ui, title, it, POSTER_W, Some(&page)).matched(format!("item/{who}/{}", it.id))));
+                // Full-bleed like the detail page's shelves: the viewport spans the panel edge to edge
+                // and the strip carries the page inset itself, so the first card lines up with the row
+                // title at rest and the row scrolls out under both edges instead of clipping inside it.
+                c = c.child(col().key(format!("rowcol/{title}")).w_full().gap(12.0).motion(motion)
+                    .child(text(title.as_str()).font(H2).color(ui.t.text).px(PAD))
+                    .child(el().key(format!("row/{title}")).w_full().scroll_x().child(strip.px(PAD))));
+            }
+            HomeRow::Lists { kind, title, entries } => {
+                let width = if *kind == crate::media_lists::Kind::Collection { POSTER_W } else { 132.0 };
+                let strip = entries.iter().fold(row().gap(16.0), |r, m| r.child(
+                    crate::media_lists::list_card(s, ui, *kind, m, width, &format!("lists/home/{}", kind.lower()))));
+                c = c.child(col().key(format!("rowcol/{title}")).w_full().gap(12.0).motion(motion)
+                    .child(crate::media_lists::home_row_head(ui, title, *kind))
+                    .child(el().key(format!("row/{title}")).w_full().scroll_x().child(strip.px(PAD))));
+            }
+        }
     }
     c
 }
-
 /// The page viewport, with the thin overlay scroll bar the pages share on its right edge, as
 /// `@opencode/ui`'s ScrollView draws one: a 4 pt pill inset from the panel's edge, up while the
 /// page scrolls or the pointer is over it, wider and brighter under the pointer, faded out when
@@ -1118,9 +1150,6 @@ fn library_page_skeleton(ui: &Ui) -> El {
 }
 
 fn library(s: &State, ui: &Ui) -> El {
-    if s.lists.section != crate::media_lists::Section::Library {
-        return crate::media_lists::browse(s, ui);
-    }
     let shell = |key: String, body: El| col().key(key).w_full().h_full().scroll(ScrollSpec::default()).scroll_margin(4.0)
         .on_scroll_offset(|pos| crate::images::note_scroll_y(pos.offset[1]))
         .child(body.w_full().padding(PAD));
@@ -1137,7 +1166,7 @@ fn library(s: &State, ui: &Ui) -> El {
         return shell(format!("scroll/{kind}"),
             status(ui, msg, false, crate::retry).key("library/status").transition(Transition::none()));
     };
-    let mut c = col().gap(18.0).child(crate::media_lists::section_bar(s, ui));
+    let mut c = col().gap(18.0);
     if libs.len() > 1 {
         c = c.child(libs.iter().fold(row().gap(8.0).flex_wrap(), |r, l| {
             let id = l.id.clone();
@@ -1363,8 +1392,12 @@ fn detail(s: &State, ui: &Ui, d: &Detail) -> El {
             .key("detail/failed").transition(Transition::none()),
         Load::Ready(info) => {
             let mut c = col().key(format!("detail/body/{}", d.id)).w_full().child(hero(s, ui, d, info));
+            if info.kind != "Series" {
+                c = c.child(crate::media_lists::detail_collections(s, ui, info));
+            }
             if info.kind == "Series" {
                 c = c.child(seasons(s, ui, d, info));
+                c = c.child(crate::media_lists::detail_collections(s, ui, info));
             }
             c.child(recommendations(s, ui, d)).child(cast(s, ui, info))
         }

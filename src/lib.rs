@@ -128,7 +128,29 @@ pub enum Screen {
     Servers,
 }
 
-pub type Rows = Vec<(String, Vec<Item>)>;
+/// One row on Home: either ordinary library items (Continue Watching, Next Up, Recently Added)
+/// or one of the Collections/Playlists shelves. Modelled as rows from the start so the coming
+/// Home customization (reorder / hide) can treat every row the same way.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq)]
+pub enum HomeRow {
+    Items { title: String, items: Vec<Item> },
+    Lists { kind: media_lists::Kind, title: String, entries: Vec<api::MediaSummary> },
+}
+
+impl HomeRow {
+    pub fn title(&self) -> &str {
+        match self { HomeRow::Items { title, .. } | HomeRow::Lists { title, .. } => title }
+    }
+    pub fn items(&self) -> &[Item] {
+        match self { HomeRow::Items { items, .. } => items, HomeRow::Lists { .. } => &[] }
+    }
+    pub fn len(&self) -> usize {
+        match self { HomeRow::Items { items, .. } => items.len(), HomeRow::Lists { entries, .. } => entries.len() }
+    }
+    pub fn is_empty(&self) -> bool { self.len() == 0 }
+}
+
+pub type Rows = Vec<HomeRow>;
 
 pub struct Grid { pub items: Vec<Item>, pub total: usize, pub more: Option<Load<()>>, pub query: String }
 
@@ -623,7 +645,7 @@ impl State {
         if !self.sync { return; }
         let Some(h) = &self.handle else { return };
         h.update(|s, _| {
-            let mut items: Vec<Item> = match &s.home { Some(Load::Ready(rows)) => rows.iter().flat_map(|r| r.1.iter().cloned()).collect(), _ => vec![] };
+            let mut items: Vec<Item> = match &s.home { Some(Load::Ready(rows)) => rows.iter().flat_map(|r| r.items().iter().cloned()).collect(), _ => vec![] };
             for g in s.grids.values() { if let Load::Ready(g) = g { items.extend(g.items.iter().cloned()); } }
             s.want_images(&items);
             let info = s.detail.as_ref().and_then(|d| match &d.info { Load::Ready(i) => Some(i.clone()), _ => None });
@@ -918,6 +940,7 @@ pub fn open_tab(s: &mut State, tab: Tab) {
     s.filters.close_ui();
     plaque_close(s);
     media_lists::close_page(s);
+    media_lists::close_browse(s);
     s.palette = None;
     s.filters.close_ui();
     s.nav_search.open = false;
@@ -951,11 +974,12 @@ pub fn refresh_home(s: &mut State) {
 
 fn load_home(s: &mut State, force: bool) {
     if s.offline { return; }
+    media_lists::ensure_home_lists(s);
     if !matches!(s.home, Some(Load::Ready(_))) {
         s.home = Some(match s.cached::<Rows>("home") { Some(rows) => Load::Ready(rows), None => Load::Loading });
     }
     if let Some(Load::Ready(rows)) = &s.home {
-        let all: Vec<Item> = rows.iter().flat_map(|r| r.1.iter().cloned()).collect();
+        let all: Vec<Item> = rows.iter().flat_map(|r| r.items().iter().cloned()).collect();
         s.want_images(&all);
     }
     // Cards move between rows by item id (see `poster` in the view); swapping the whole `Rows`
@@ -970,8 +994,9 @@ fn load_home(s: &mut State, force: bool) {
     let started = s.revalidate("home".into(), force, api::home, |s, r| {
         s.home_refreshing = false;
         match r {
-            Ok(rows) => {
-                let all: Vec<Item> = rows.iter().flat_map(|r| r.1.iter().cloned()).collect();
+            Ok(raw) => {
+                let rows: Rows = raw.into_iter().map(|(title, items)| HomeRow::Items { title, items }).collect();
+                let all: Vec<Item> = rows.iter().flat_map(|r| r.items().iter().cloned()).collect();
                 s.want_images(&all);
                 // Swap in only what changed, so an unchanged Home doesn't redraw.
                 if !matches!(&s.home, Some(Load::Ready(old)) if *old == rows) { s.home = Some(Load::Ready(rows)); }
@@ -1160,6 +1185,7 @@ pub fn open_from(s: &mut State, it: &Item, from: Option<CardSource>, mut tx: Opt
     s.palette = None;
     s.nav_search.open = false;
     s.nav_search.search.waiting = false;
+    media_lists::ensure_home_lists(s);
     prefetch(s, it);
     let key = format!("info-{id}");
     let known = s.infos.get(&id).cloned().or_else(|| s.cached::<Info>(&key));
@@ -1406,6 +1432,7 @@ pub fn toggle_palette(s: &mut State, tx: &mut rune::Tx) {
     // The player keeps the palette closed, except that the Picture in Picture command
     // is reachable over it (the palette then offers only that command).
     if s.screen != Screen::Main || (s.player_visible() && !crate::pip::supported()) { return; }
+    media_lists::ensure_home_lists(s);
     if s.palette.take().is_none() {
         // Only one search is open at a time; the titlebar field keeps its query for later.
         s.nav_search.open = false;
@@ -1581,10 +1608,10 @@ fn poll(s: &mut State, _: f64, tx: &mut rune::Tx) -> bool {
     true
 }
 
-pub enum Pick { Tab(Tab), Item(Item), Refresh, ClearCache, PlaybackInfo, Developer, SignOut, Profile(String), CheckUpdates, WhatsNew, Settings, WatchStats, PictureInPicture }
+pub enum Pick { Tab(Tab), Item(Item), List { kind: media_lists::Kind, id: String, name: String }, Refresh, ClearCache, PlaybackInfo, Developer, SignOut, Profile(String), CheckUpdates, WhatsNew, Settings, WatchStats, PictureInPicture }
 
 /// One row of the palette.
-pub struct Row { pub key: String, pub group: &'static str, pub label: String, pub info: String, pub image: Option<(String, String)>, pub hash: Option<String>, pub pick: Pick, pub enabled: bool, pub score: i32 }
+pub struct Row { pub key: String, pub group: &'static str, pub label: String, pub info: String, pub image: Option<(String, String)>, pub hash: Option<String>, pub covers: Option<Vec<api::Cover>>, pub pick: Pick, pub enabled: bool, pub score: i32 }
 
 /// Fold one character to its plain lowercase form, so matching ignores case and the accents
 /// (é, ü, ł…) titles carry. Only the Latin ranges titles actually use are folded; anything else
@@ -1964,7 +1991,7 @@ fn sort_matches(found: &mut [(i32, Item)]) {
 /// The local library items a search looks through: the library index, then anything loaded
 /// (Home rows, grids, opened items).
 fn local_item_refs(s: &State) -> Vec<&Item> {
-    let home: Vec<&Item> = match &s.home { Some(Load::Ready(rows)) => rows.iter().flat_map(|r| r.1.iter()).collect(), _ => Vec::new() };
+    let home: Vec<&Item> = match &s.home { Some(Load::Ready(rows)) => rows.iter().flat_map(|r| r.items().iter()).collect(), _ => Vec::new() };
     let grids = s.grids.values().filter_map(|g| match g { Load::Ready(g) => Some(g.items.iter()), _ => None }).flatten();
     s.index.iter().chain(grids).chain(home).collect()
 }
@@ -2054,7 +2081,7 @@ fn item_result_rows(ranked: Vec<(i32, Item)>) -> Vec<Row> {
         let info = if it.year.is_empty() { what.to_string() } else if what.is_empty() { it.year.clone() } else { format!("{} · {what}", it.year) };
         Row {
             key: format!("item/{}", it.id), group: ITEM_GROUP, label: it.title.clone(), info,
-            image: it.image.clone(), hash: it.image_hash.clone(), pick: Pick::Item(it), enabled: true, score,
+            image: it.image.clone(), hash: it.image_hash.clone(), covers: None, pick: Pick::Item(it), enabled: true, score,
         }
     }).collect()
 }
@@ -2101,7 +2128,7 @@ pub fn palette_results(s: &State) -> Vec<Row> {
         {
             return vec![Row {
                 key: "cmd/Picture in Picture".into(), group: "Go to", label: "Picture in Picture".into(),
-                info: "Player".into(), image: None, hash: None, pick: Pick::PictureInPicture, enabled: true, score: 0,
+                info: "Player".into(), image: None, hash: None, covers: None, pick: Pick::PictureInPicture, enabled: true, score: 0,
             }];
         }
         return vec![];
@@ -2175,7 +2202,7 @@ pub fn palette_results(s: &State) -> Vec<Row> {
         };
         // The update row still says what it would do, dimmed, when no feed is configured.
         let enabled = !matches!(pick, Pick::CheckUpdates) || updates;
-        out.push(Row { key: format!("cmd/{label}"), group: "Go to", label: label.into(), info, image: None, hash: None, pick, enabled, score });
+        out.push(Row { key: format!("cmd/{label}"), group: "Go to", label: label.into(), info, image: None, hash: None, covers: None, pick, enabled, score });
     }
     // The signed-in profiles: local, so they are listed at once (empty query too) and never wait
     // on the server. The one in use is marked; picking another is the account menu's switch.
@@ -2196,10 +2223,34 @@ pub fn palette_results(s: &State) -> Vec<Row> {
         out.push(Row {
             key: format!("profile/{}", p.user_id), group: "Profiles", label: p.name.clone(),
             info: if current { "Current profile" } else { "Profile" }.into(),
-            image: None, hash: None, pick: Pick::Profile(p.user_id.clone()), enabled: true, score,
+            image: None, hash: None, covers: None, pick: Pick::Profile(p.user_id.clone()), enabled: true, score,
         });
     }
     if q.chars().count() < MIN_QUERY { return out; }
+    // Collections and playlists join the search results alongside titles, with their mosaic
+    // thumbnails and a type label. They are loaded with Home; a missing list just contributes
+    // no rows.
+    for (kind, list, group) in [
+        (media_lists::Kind::Collection, &s.lists.collections, "Collections"),
+        (media_lists::Kind::Playlist, &s.lists.playlists, "Playlists"),
+    ] {
+        let Some(Load::Ready(list)) = list else { continue };
+        let mut found: Vec<(i32, &api::MediaSummary)> = list.iter()
+            .filter_map(|m| Some((title_score(&m.name, &q)?, m)))
+            .collect();
+        found.sort_by(|a, b| b.0.cmp(&a.0)
+            .then_with(|| a.1.name.to_lowercase().cmp(&b.1.name.to_lowercase()))
+            .then_with(|| a.1.id.cmp(&b.1.id)));
+        for (score, m) in found.into_iter().take(6) {
+            out.push(Row {
+                key: format!("list/{}/{}", kind.lower(), m.id), group, label: m.name.clone(),
+                info: media_lists::palette_info(kind, m),
+                image: m.poster.clone(), hash: m.poster_hash.clone(), covers: Some(m.covers.clone()),
+                pick: Pick::List { kind, id: m.id.clone(), name: m.name.clone() },
+                enabled: true, score,
+            });
+        }
+    }
     out.extend(item_rows(s, &q, &p.search.hits));
     out
 }
@@ -2222,7 +2273,7 @@ fn developer_rows(q: &str, info_on: bool) -> Vec<Row> {
             let score = if q.is_empty() { 0 } else { fuzzy_score(label, q)? };
             Some(Row {
                 key: key.into(), group: "Developer Tools", label: label.into(), info: info.into(),
-                image: None, hash: None, pick, enabled: true, score,
+                image: None, hash: None, covers: None, pick, enabled: true, score,
             })
         })
         .collect()
@@ -2281,6 +2332,10 @@ fn choose(s: &mut State, pick: Pick, tx: &mut rune::Tx) {
     match pick {
         Pick::Tab(t) => open_tab(s, t),
         Pick::Item(it) => open_item(s, &it, Some(tx)),
+        Pick::List { kind, id, name } => match kind {
+            media_lists::Kind::Collection => media_lists::open_collection(s, &id, &name, Some(tx)),
+            media_lists::Kind::Playlist => media_lists::open_playlist(s, &id, &name, Some(tx)),
+        },
         Pick::Refresh => refresh(s),
         Pick::ClearCache => clear_caches(s),
         Pick::PlaybackInfo => toggle_playback_info(s),
@@ -2329,13 +2384,14 @@ fn nav_focused(tx: &rune::Tx) -> bool {
 /// beneath it: while it is open, Escape and ⌘[ belong to the player (closing its own menu, queue
 /// or chapters first, then leaving playback), never to the hidden page underneath.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ScreenBack { Settings, Detail, ListPage }
+enum ScreenBack { Settings, Detail, ListPage, Browse }
 
 fn screen_back(
     playing: bool,
     screen: Screen,
     detail: bool,
     list_page: bool,
+    browse: bool,
     menu: bool,
     palette: bool,
     nav_search: bool,
@@ -2353,6 +2409,10 @@ fn screen_back(
     if screen == Screen::Main && !detail && list_page && !menu && !palette && !nav_search
         && *key == rune::Key::Escape {
         return Some(ScreenBack::ListPage);
+    }
+    if screen == Screen::Main && !detail && !list_page && browse && !menu && !palette && !nav_search
+        && *key == rune::Key::Escape {
+        return Some(ScreenBack::Browse);
     }
     None
 }
@@ -2386,7 +2446,7 @@ fn on_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
         playback::poke(s);
         tx.animated();
     }
-    match screen_back(s.player_visible(), s.screen, s.detail.is_some(), s.lists.page.is_some(), s.menu.is_some(),
+    match screen_back(s.player_visible(), s.screen, s.detail.is_some(), s.lists.page.is_some(), s.lists.browse.is_some(), s.menu.is_some(),
         s.palette.is_some(), s.nav_search.open, &ev.key)
     {
         // Settings' Back: Escape and ⌘[ leave it, exactly as they leave a detail page. A focused
@@ -2411,6 +2471,11 @@ fn on_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
             tx.animated();
             return true;
         }
+        Some(ScreenBack::Browse) => {
+            media_lists::close_browse(s);
+            tx.animated();
+            return true;
+        }
         None => {}
     }
     match ev.key {
@@ -2418,6 +2483,7 @@ fn on_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
         rune::Key::Command('[') if s.player_visible() => { playback::stop(s, Some(tx)); return true; }
         rune::Key::Command('[') if s.detail.is_some() => { close_detail(s); return true; }
         rune::Key::Command('[') if s.lists.page.is_some() => { media_lists::close_page(s); return true; }
+        rune::Key::Command('[') if s.lists.browse.is_some() => { media_lists::close_browse(s); return true; }
         rune::Key::Command(c @ '1'..='4') if s.screen == Screen::Main && !s.player_visible() => {
             // The page shortcuts, in the nav's order. The web build has no Downloads page, so
             // its ⌘4 has nothing to open and falls through.
@@ -2551,12 +2617,12 @@ fn run_desktop() {
             ("collections-browse", |s| {
                 scene_session(s);
                 open_tab(s, Tab::Movies);
-                media_lists::set_section(s, media_lists::Section::Collections);
+                media_lists::open_browse(s, media_lists::Kind::Collection, None);
             }),
             ("playlists-browse", |s| {
                 scene_session(s);
                 open_tab(s, Tab::Movies);
-                media_lists::set_section(s, media_lists::Section::Playlists);
+                media_lists::open_browse(s, media_lists::Kind::Playlist, None);
             }),
             ("collection-detail", |s| {
                 scene_session(s);
@@ -2598,44 +2664,60 @@ fn run_desktop() {
                 open_item(s, &item, None);
                 media_lists::open_add_picker(s, media_lists::Kind::Playlist, vec![item]);
             }),
+            ("detail-dune-collections", |s| {
+                scene_session(s);
+                let item = Item {
+                    id: "m3".into(), kind: "Movie".into(), title: "Dune".into(), year: "2021".into(),
+                    image: Some(("m3".into(), "m3-tag".into())), backdrop: Some(("m3".into(), "m3-back".into())), ..Default::default()
+                };
+                open_item(s, &item, None);
+            }),
+            ("palette-lists", |s| {
+                scene_session(s);
+                media_lists::ensure_home_lists(s);
+                s.palette = Some(Palette { search: Search::new(), sel: 0, page: PalettePage::Root });
+                if let Some(p) = s.palette.as_mut() { p.search.query = TextEdit::new("dune"); }
+                let sel = default_selection(&palette_results(s));
+                if let Some(p) = s.palette.as_mut() { p.sel = sel; }
+            }),
             ("collection-item-picker", |s| {
                 scene_session(s);
                 open_tab(s, Tab::Movies);
                 media_lists::open_collection(s, "col1", "Sci-Fi Essentials", None);
                 media_lists::open_item_picker(s, media_lists::Kind::Collection, "col1", "Sci-Fi Essentials");
-                if let Some(p) = s.lists.item_picker.as_mut() { p.selected.insert("m1".into()); }
+                if let Some(p) = s.lists.item_picker.as_mut() { p.selected.insert("m4".into()); }
             }),
             ("collection-delete", |s| {
                 scene_session(s);
                 open_tab(s, Tab::Movies);
-                media_lists::set_section(s, media_lists::Section::Collections);
+                media_lists::open_browse(s, media_lists::Kind::Collection, None);
                 media_lists::open_delete(s, media_lists::Kind::Collection, "col2", "A24 Gems");
             }),
             ("collection-rename", |s| {
                 scene_session(s);
                 open_tab(s, Tab::Movies);
-                media_lists::set_section(s, media_lists::Section::Collections);
+                media_lists::open_browse(s, media_lists::Kind::Collection, None);
                 media_lists::open_rename(s, media_lists::Kind::Collection, "col1", "Sci-Fi Essentials");
             }),
             ("collection-create", |s| {
                 scene_session(s);
                 open_tab(s, Tab::Movies);
-                media_lists::set_section(s, media_lists::Section::Collections);
+                media_lists::open_browse(s, media_lists::Kind::Collection, None);
                 media_lists::open_create(s, media_lists::Kind::Collection);
                 if let Some(d) = s.lists.create.as_mut() { d.name = TextEdit::new("Autumn Rewatches"); }
             }),
             ("playlist-create", |s| {
                 scene_session(s);
                 open_tab(s, Tab::Movies);
-                media_lists::set_section(s, media_lists::Section::Playlists);
+                media_lists::open_browse(s, media_lists::Kind::Playlist, None);
                 media_lists::open_create(s, media_lists::Kind::Playlist);
                 if let Some(d) = s.lists.create.as_mut() { d.name = TextEdit::new("Sunday Slow Burners"); }
             }),
             ("collections-menu", |s| {
                 scene_session(s);
                 open_tab(s, Tab::Movies);
-                media_lists::set_section(s, media_lists::Section::Collections);
-                media_lists::open_card_menu_headless(s, media_lists::Kind::Collection, "col1", "Sci-Fi Essentials");
+                media_lists::open_browse(s, media_lists::Kind::Collection, None);
+                media_lists::open_card_menu_headless(s, media_lists::Kind::Collection, "col5", "Dune Collection");
             }),
             ("item-context-menu", |s| {
                 scene_session(s);
@@ -2683,7 +2765,7 @@ fn run_desktop() {
             ("detail-async", |s| {
                 scene_session(s);
                 s.sync = false;
-                let ep = match &s.home { Some(Load::Ready(rows)) => rows.iter().flat_map(|r| r.1.iter()).find(|i| i.kind == "Episode").cloned(), _ => None };
+                let ep = match &s.home { Some(Load::Ready(rows)) => rows.iter().flat_map(|r| r.items().iter()).find(|i| i.kind == "Episode").cloned(), _ => None };
                 if let Some(it) = ep { open_item(s, &it, None); }
             }),
             // SPLICE_TEST_ITEM's series with its first season loaded (pick another from a script).
@@ -2729,7 +2811,7 @@ fn run_desktop() {
             }),
             ("detail-episode", |s| {
                 scene_session(s);
-                let ep = match &s.home { Some(Load::Ready(rows)) => rows[1].1.first().cloned(), _ => None };
+                let ep = match &s.home { Some(Load::Ready(rows)) => rows.get(1).and_then(|r| r.items().first().cloned()), _ => None };
                 if let Some(it) = ep { open_item(s, &it, None); }
             }),
             // Plays the first Continue Watching item: run with --realtime and SPLICE_TEST_SILENT=1.
@@ -2739,7 +2821,7 @@ fn run_desktop() {
                 // SPLICE_TEST_INFO turns on the Developer Tools playback info overlay.
                 if api::env_os("SPLICE_TEST_INFO").is_some() { s.playback_info = true; }
                 // SPLICE_TEST_ITEM / SPLICE_TEST_START pick the item and start point.
-                let first = match &s.home { Some(Load::Ready(rows)) => rows.iter().find_map(|r| r.1.first().cloned()), _ => None };
+                let first = match &s.home { Some(Load::Ready(rows)) => rows.iter().find_map(|r| r.items().first().cloned()), _ => None };
                 let id = api::env_var("SPLICE_TEST_ITEM").or(first.map(|i| i.id));
                 let start = api::env_var("SPLICE_TEST_START").and_then(|v| v.parse().ok()).unwrap_or(0.0);
                 #[cfg(not(target_arch = "wasm32"))]
