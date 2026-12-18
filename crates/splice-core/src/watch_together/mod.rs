@@ -13,6 +13,7 @@ pub mod protocol;
 pub use engine::{
     Effect, Engine, EngineConfig, GroupRow, GroupInfo, HttpKind, HttpRequest, Identity,
     PeerStatus, PersonInfo, PlayerCommand, PlayerReport, Status, SyncHealth, UiLabel, UiLabelKind,
+    WatchEvent,
 };
 
 /// Reference epoch for the engine's monotonic local clock, in milliseconds.

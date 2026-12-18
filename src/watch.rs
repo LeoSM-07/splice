@@ -18,7 +18,7 @@ use rune::{Align, Color, Cursor, El, HasPopup, ScrollSpec, Side, Spring, Transit
 use rune_kit_core::{Button, ButtonVariant};
 use splice_core::watch_together::{
     self as wt, Effect, Engine, EngineConfig, GroupRow, HttpRequest, Identity, PersonInfo,
-    PlayerCommand, PlayerReport, Status, SyncHealth,
+    PlayerCommand, PlayerReport, Status, SyncHealth, WatchEvent,
 };
 pub use splice_core::watch_together::{UiLabel, UiLabelKind};
 use std::cell::Cell;
@@ -43,6 +43,22 @@ pub fn in_group(s: &State) -> bool {
         || s.watch.status.as_ref().is_some_and(|st| st.in_group)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToastKind { Action, Buffering, Failure }
+
+/// The single transient player toast (remote action, buffering, failure). Coalesces into one
+/// slot so rapid events replace the label with a crossfade, never stacking.
+struct WatchToast {
+    label: String,
+    kind: ToastKind,
+    sticky: bool,
+    until: f64,
+}
+
+/// How long a remote pause/resume or a failure toast stays up.
+const REMOTE_TOAST_MS: f64 = 1_600.0;
+const FAILURE_TOAST_MS: f64 = 2_400.0;
+
 pub struct Watch {
     pub open: bool,
     pub diag: bool,
@@ -55,8 +71,7 @@ pub struct Watch {
     pub(crate) session_key: String,
     generation: u64,
     pending_pause: Option<bool>,
-    last_message: String,
-    message_until: f64,
+    toast: Option<WatchToast>,
     pub copied_until: f64,
     /// Headless screenshot scenes keep the player chrome up even without pointer motion.
     pub scene_chrome: bool,
@@ -78,8 +93,7 @@ impl Default for Watch {
             session_key: String::new(),
             generation: 0,
             pending_pause: None,
-            last_message: String::new(),
-            message_until: 0.0,
+            toast: None,
             copied_until: 0.0,
             scene_chrome: false,
         }
@@ -106,7 +120,7 @@ pub fn reset(s: &mut State, leave: bool) {
     s.watch.open = false;
     s.watch.status = None;
     s.watch.pending_pause = None;
-    s.watch.last_message.clear();
+    s.watch.toast = None;
     s.watch.session_key.clear();
 }
 
@@ -198,7 +212,6 @@ pub fn on_player_closed(s: &mut State) {
 pub fn create_group(s: &mut State) {
     ensure_started(s);
     let now = wt::now_ms();
-    s.watch.last_message.clear();
     if let Some(e) = s.watch.engine.as_mut() {
         e.set_ui_open(true);
         let fx = e.user_create_group(now, "");
@@ -210,7 +223,6 @@ pub fn create_group(s: &mut State) {
 pub fn join_group(s: &mut State, group_id: String) {
     ensure_started(s);
     let now = wt::now_ms();
-    s.watch.last_message.clear();
     if let Some(e) = s.watch.engine.as_mut() {
         e.set_ui_open(true);
         let fx = e.user_join_group(now, &group_id);
@@ -376,11 +388,14 @@ fn execute_http(s: &mut State, req: HttpRequest, queue: &mut VecDeque<Effect>) {
             }
             let now = wt::now_ms();
             let fx = s.watch.engine.as_mut().map(|e| e.on_http(now, id, outcome)).unwrap_or_default();
-            if !fx.is_empty() {
-                tx.animated();
+            let had_fx = !fx.is_empty();
+            if had_fx {
                 pump(s, fx);
             }
-            refresh_cache(s);
+            let toast_changed = refresh_cache(s);
+            if had_fx || toast_changed {
+                tx.animated();
+            }
         });
     });
 }
@@ -453,17 +468,48 @@ fn load_item(s: &mut State, item_id: String, position: f64, paused: bool) {
     });
 }
 
-fn refresh_cache(s: &mut State) {
-    let Some(engine) = s.watch.engine.as_ref() else { return };
-    let now = wt::now_ms();
-    let status = engine.status(now);
-    if let Some(msg) = &status.message {
-        if *msg != s.watch.last_message {
-            s.watch.last_message = msg.clone();
-            s.watch.message_until = now + 6_000.0;
+fn show_toast(s: &mut State, label: String, kind: ToastKind, sticky: bool, now: f64) -> bool {
+    let life = match kind {
+        ToastKind::Failure => FAILURE_TOAST_MS,
+        ToastKind::Action | ToastKind::Buffering => REMOTE_TOAST_MS,
+    };
+    s.watch.toast = Some(WatchToast { label, kind, sticky, until: now + life });
+    true
+}
+
+fn apply_watch_event(s: &mut State, ev: WatchEvent, now: f64) -> bool {
+    match ev {
+        WatchEvent::Failure(message) => show_toast(s, message, ToastKind::Failure, false, now),
+        WatchEvent::Paused { who } => show_toast(
+            s, who.map(|n| format!("{n} paused")).unwrap_or_else(|| "Paused".into()), ToastKind::Action, false, now),
+        WatchEvent::Resumed { who } => show_toast(
+            s, who.map(|n| format!("{n} resumed")).unwrap_or_else(|| "Resumed".into()), ToastKind::Action, false, now),
+        WatchEvent::Buffering { who } => show_toast(
+            s, who.map(|n| format!("{n} is buffering…")).unwrap_or_else(|| "Someone is buffering…".into()),
+            ToastKind::Buffering, true, now),
+        WatchEvent::BufferingEnded => {
+            if s.watch.toast.as_ref().is_some_and(|t| t.kind == ToastKind::Buffering) {
+                s.watch.toast = None;
+                true
+            } else {
+                false
+            }
         }
     }
+}
+
+fn refresh_cache(s: &mut State) -> bool {
+    let now = wt::now_ms();
+    let (status, events) = {
+        let Some(engine) = s.watch.engine.as_mut() else { return false };
+        (engine.status(now), engine.drain_events())
+    };
     s.watch.status = Some(status);
+    let mut changed = false;
+    for ev in events {
+        changed |= apply_watch_event(s, ev, now);
+    }
+    changed
 }
 
 // ── Per-tick driver (called from the player tick) ──────────────────────────────────────
@@ -476,17 +522,21 @@ pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
     } else {
         return false;
     }
+    let now = wt::now_ms();
+    let mut changed = false;
+    if s.watch.toast.as_ref().is_some_and(|t| !t.sticky && now >= t.until) {
+        s.watch.toast = None;
+        changed = true;
+    }
     if s.watch.engine.is_none() {
         // With diagnostics on, keep the engine live while the player is open even if the
         // popover has not been opened yet (the overlay shows live clock/link/peer state).
         if s.watch.diag && !s.watch.scene_chrome && s.playing.is_some() {
             ensure_started(s);
         } else {
-            return false;
+            return changed;
         }
     }
-    let mut changed = false;
-    let now = wt::now_ms();
 
     #[cfg(target_arch = "wasm32")]
     if s.watch.web_ws_active {
@@ -512,8 +562,8 @@ pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
         changed = true;
     }
     let prev = s.watch.status.clone();
-    refresh_cache(s);
-    if s.watch.status != prev {
+    let toast_changed = refresh_cache(s);
+    if s.watch.status != prev || toast_changed {
         changed = true;
     }
     let delay = if in_group(s) { 80 } else if s.watch.open { 200 } else { 400 };
@@ -572,7 +622,6 @@ fn diagnostics_text(s: &State) -> String {
         out.push_str(&format!("peer {} in_group={} paused={} buffering={} drift={:.0}ms fresh={}\n", p.user_name, p.in_group, p.paused, p.buffering, p.drift_ms, p.fresh));
     }
     if let Some(e) = &st.error { out.push_str(&format!("error={e}\n")); }
-    if let Some(m) = &st.message { out.push_str(&format!("message={m}\n")); }
     out
 }
 
@@ -638,15 +687,12 @@ pub fn status_pill(s: &State, ui: &Ui) -> Option<El> {
         UiLabelKind::CatchingUp | UiLabelKind::WaitingFor | UiLabelKind::Reconnecting => crate::view::gold(),
         UiLabelKind::None => crate::view::online_green(),
     };
-    Some(row().key("player/watch-pill").role("button").label(label.clone()).help("Watch Together")
-        .focusable(true).h(40.0).px(14.0).gap(8.0).items_center().radius(20.0).cursor(Cursor::Pointer)
+    Some(row().key("player/watch-pill").role("status").label(label.clone())
+        .h(40.0).px(14.0).gap(8.0).items_center().radius(20.0).inert()
         // Content-sized and right-anchored: the pill and its contents spring their layout as
         // the width grows or shrinks leftward, alongside the label crossfade.
         .motion(if ui.reduced { Spring::NONE } else { Spring::new(0.22, 0.0) })
-        .fill(Color::srgb(0xffffff).alpha(0.1)).hover_fill(Color::srgb(0xffffff).alpha(0.14))
-        .press_fill(Color::srgb(0xffffff).alpha(0.22))
-        .has_popup(HasPopup::Menu).expanded(s.watch.open)
-        .on_press(|s: &mut State, tx: &mut Tx| toggle_popover(s, tx))
+        .fill(Color::srgb(0xffffff).alpha(0.1))
         .child(el().size(8.0, 8.0).radius(4.0).fill(dot).a11y_hidden())
         .child(text(label.clone()).key(format!("watch-pill-text/{kind:?}/{label}")).font(TextStyle::new(12.5, 400.0))
             .color(Color::srgb(0xffffff)).a11y_hidden()
@@ -717,8 +763,13 @@ fn join_row(s: &State, ui: &Ui, g: &GroupRow) -> El {
             .child(text(line2.clone()).font(TextStyle::new(11.5, 400.0)).color(t.text_secondary).truncate()))
         .child(icon(if g.paused { &crate::player_icons::PAUSE } else { &crate::player_icons::PLAY }, 12.0)
             .color(t.text_secondary).a11y_hidden());
+    let motion = if ui.reduced { Spring::NONE } else { Spring::new(0.22, 0.0) };
+    let presence = if ui.reduced { Transition::none() } else {
+        Transition::opacity().springs(rune::SpringPair::new(Spring::new(0.22, 0.0), Spring::new(0.17, 0.0)))
+    };
     popover::custom_row(t, format!("watch/join/{gid}"), format!("Join {} — {}. {}", g.group_name, g.title, line2), content, 42.0,
         move |s: &mut State, tx: &mut Tx| { join_group(s, gid.clone()); tx.instant(); })
+        .motion(motion).transition(presence)
 }
 
 fn start_row(ui: &Ui) -> El {
@@ -735,7 +786,7 @@ fn leave_row(ui: &Ui) -> El {
     let t = &ui.t;
     popover::option(t, "watch/leave".into(), "Leave watch party",
         Some(popover::glyph(&crate::icons::SIGN_OUT, t.text_secondary)), false, None,
-        |s: &mut State, tx: &mut Tx| { leave_group(s); tx.animated(); })
+        |s: &mut State, tx: &mut Tx| { leave_group(s); close_popover(s, tx); })
 }
 
 fn empty_row(ui: &Ui) -> El {
@@ -746,16 +797,13 @@ fn empty_row(ui: &Ui) -> El {
         .child(text("No one else is watching").font(popover::LABEL).color(t.text_secondary))
 }
 
-fn loading_row() -> El {
-    row().key("watch/loading").h(popover::ROW_H).mx(popover::INSET).pl(popover::ROW_PX).pr(popover::ROW_PR)
-        .items_center().child(crate::player_view::spinner())
-}
-
-fn note_row(ui: &Ui, key: &str, note: &str) -> El {
-    let t = &ui.t;
-    row().key(key).role("note").h(popover::ROW_H).mx(popover::INSET).pl(popover::ROW_PX).pr(popover::ROW_PR)
-        .items_center()
-        .child(text(note.to_string()).font(TextStyle::new(12.0, 400.0)).color(t.text_secondary).truncate())
+fn loading_row(show_spinner: bool) -> El {
+    let mut r = row().key("watch/loading").h(popover::ROW_H).mx(popover::INSET).pl(popover::ROW_PX).pr(popover::ROW_PR)
+        .items_center();
+    if show_spinner {
+        r = r.child(crate::player_view::spinner());
+    }
+    r
 }
 
 pub fn popover_overlay(s: &State, ui: &Ui) -> Option<El> {
@@ -764,30 +812,25 @@ pub fn popover_overlay(s: &State, ui: &Ui) -> Option<El> {
     let st = s.watch.status.clone();
     let in_group = st.as_ref().is_some_and(|x| x.in_group);
     let mut body = col().w_full();
-    let now = wt::now_ms();
-    let note: Option<String> = st.as_ref().and_then(|st| st.error.clone().or_else(|| {
-        if now < s.watch.message_until { st.message.clone() } else { None }
-    }));
+    let motion = if ui.reduced { Spring::NONE } else { Spring::new(0.22, 0.0) };
 
     if !in_group {
         body = body.child(start_row(ui));
         let groups = st.as_ref().map(|st| st.groups.clone()).unwrap_or_default();
-        let loading = st.is_none() || s.watch.engine.as_ref().is_some_and(|e| e.groups_loading());
-        let first_load = groups.is_empty() && loading && note.is_none();
+        let (loaded, loading, spinner) = st.as_ref()
+            .map(|st| (st.groups_loaded, st.groups_loading, st.groups_spinner))
+            .unwrap_or((false, false, false));
         if !groups.is_empty() {
             body = body.child(popover::divider(t));
-            let mut rows = col().w_full().max_h(252.0).scroll(ScrollSpec::default());
+            let mut rows = col().key("watch/groups").w_full().max_h(252.0).scroll(ScrollSpec::default()).motion(motion);
             for g in &groups {
                 rows = rows.child(join_row(s, ui, g));
             }
             body = body.child(rows);
-        } else if first_load {
-            body = body.child(loading_row());
+        } else if !loaded && loading {
+            body = body.child(loading_row(spinner));
         } else {
             body = body.child(empty_row(ui));
-        }
-        if let Some(note) = note {
-            body = body.child(note_row(ui, "watch/note", &note));
         }
     } else if let Some(st) = &st {
         let people = people_of_status(st);
@@ -808,15 +851,13 @@ pub fn popover_overlay(s: &State, ui: &Ui) -> Option<El> {
             if let Some(text_state) = quiet_state { line = line.trailing(text_state); }
             body = body.child(popover::static_line(t, format!("watch/person/{i}"), line));
         }
-        if let Some(note) = note {
-            body = body.child(note_row(ui, "watch/note", &note));
-        }
         body = body.child(popover::divider(t));
         body = body.child(leave_row(ui));
     }
 
     let surface = popover::surface::<State>(&ui.k, t, "watch/popover", "Watch Together", POPOVER_W)
         .focusable(true).on_escape(close_popover)
+        .motion(motion)
         .child(body);
     let placed = if ui.reduced {
         surface.anchored_fit("player/watch".to_owned(), Side::Top, Align::End, popover::TOOLBAR_GAP).anchored_round()
@@ -880,8 +921,9 @@ fn empty_status() -> Status {
         offset_ms: 0.0, rtt_ms: f64::INFINITY, clock_samples: 0, clock_synced: false,
         ws_connected: false, ws_attempts: 0, drift_ms: 0.0, rate: 1.0, paused: false,
         buffering: false, pending_requests: 0, watchdog_actions: 0, peer_repairs: 0,
-        malformed: 0, message: None, error: None,
-        label: UiLabel::default(), groups: Vec::new(), raw_drift_ms: 0.0, smoothed_drift_ms: 0.0,
+        malformed: 0, error: None,
+        label: UiLabel::default(), groups: Vec::new(), groups_loaded: false, groups_loading: false, groups_spinner: false,
+        raw_drift_ms: 0.0, smoothed_drift_ms: 0.0,
         last_correction: None, seeks: 0, nudges: 0, dropped_dupes_stale: 0,
         retries: 0, buffering_reports: 0, buffering_suppressed: 0, clock_jitter_ms: 0.0, local_rate: 1.0,
     }
@@ -908,8 +950,18 @@ pub fn seed_scene(s: &mut State, open: bool, status: Option<Status>, diag: bool)
     s.watch.scene_chrome = true;
     s.watch.status = status;
     s.watch.diag = diag;
-    s.watch.message_until = 0.0;
-    s.watch.last_message.clear();
+    s.watch.toast = None;
+}
+
+/// Headless screenshot scenes: show a transient player toast label.
+pub fn seed_toast(s: &mut State, label: &str, sticky: bool) {
+    let now = wt::now_ms();
+    s.watch.toast = Some(WatchToast { label: label.to_string(), kind: if sticky { ToastKind::Buffering } else { ToastKind::Action }, sticky, until: now + 60_000.0 });
+}
+
+/// The single transient Watch Together toast label currently visible, if any.
+pub fn toast_label(s: &State) -> Option<&str> {
+    s.watch.toast.as_ref().map(|t| t.label.as_str())
 }
 
 pub fn make_status(
@@ -943,7 +995,10 @@ pub fn make_status(
     }).collect();
     st.health = if in_group { SyncHealth::Synced } else { SyncHealth::Idle };
     st.label = label;
+    st.groups_loaded = !groups.is_empty();
     st.groups = groups;
+    st.groups_loading = false;
+    st.groups_spinner = false;
     st.clock_synced = true;
     st.clock_samples = 8;
     st.clock_jitter_ms = 1.8;

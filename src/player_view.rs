@@ -160,6 +160,10 @@ pub fn player(s: &State, p: &Playing, lead: f32, ui: &Ui) -> El {
         stage = stage.child(speed_pill(speed.value, pill_top));
         pill_top += 32.0;
     }
+    if let Some(toast) = crate::watch::toast_label(s) {
+        stage = stage.child(notice_pill("player/watch-toast", toast, toast, pill_top));
+        pill_top += 32.0;
+    }
     if let Some(notice) = &p.mode_notice {
         stage = stage.child(mode_pill(notice.value, pill_top));
     }
@@ -252,7 +256,11 @@ fn notice_pill(key: &str, label: &str, status: &str, top: f32) -> El {
         .pin(Some(16.0), Some(top), None, None).h(26.0).min_w(60.0).px(10.0).center().radius(13.0)
         .fill(black(0.55)).inert()
         .transition(Transition::opacity().springs(fade))
-        .child(text(label.to_owned()).font(TINY).font_features([(*b"tnum", 1)]).color(white(0.92)).a11y_hidden())
+        // Keyed by the copy so a rapid change (two speeds, two party events) crossfades in place
+        // within the same pill instead of stacking or snapping.
+        .child(text(label.to_owned()).key(format!("{key}/text/{label}")).font(TINY).font_features([(*b"tnum", 1)])
+            .color(white(0.92)).a11y_hidden()
+            .transition(Transition::opacity().springs(fade)))
 }
 
 /// The speed key's pill ("1.25×") in the video's top-left corner.
