@@ -1261,10 +1261,26 @@ pub fn outset_ring(ui: &Ui, w: f32, h: f32, radius: f32, selected: bool) -> El {
         .radius(radius + outset).border(THICK, ink).inert().a11y_hidden()
 }
 
-/// The accent-tinted background used for selected list rows (episode rows, search results).
-pub fn row_tint(ui: &Ui) -> Color {
+/// The selected-row blue tint (episode rows, search results).
+pub fn selection_tint(ui: &Ui) -> Color {
     ui.accent().alpha(if ui.dark { 0.17 } else { 0.13 })
 }
+
+/// Composites an overlay colour (e.g. the theme's hover/press wash) over a translucent base,
+/// returning the resulting straight-alpha colour, so the selection tints follow the same hover /
+/// press steps as the theme's gray state colours.
+fn over(base: Color, overlay: Color) -> Color {
+    let ha = overlay.a;
+    let a = ha + base.a * (1.0 - ha);
+    if a <= 0.0 { return base; }
+    base.mix(overlay.alpha(1.0), ha / a).alpha(a)
+}
+
+/// Selected + hover: the selected tint with the theme's hover wash over it, one step lighter.
+pub fn selection_hover_tint(ui: &Ui) -> Color { over(selection_tint(ui), ui.t.hover) }
+
+/// Selected + pressed: the selected tint with the theme's press wash over it.
+pub fn selection_press_tint(ui: &Ui) -> Color { over(selection_tint(ui), ui.t.press) }
 
 // ── Dialogs ─────────────────────────────────────────────────────────────────────────
 

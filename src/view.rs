@@ -895,11 +895,18 @@ fn result_rows(
         let sel_item = item_opt.as_ref().is_some_and(|it| s.selection.in_scope(crate::selection::SEARCH_SCOPE, &it.id));
         let mut row_el = row().role("option").label(r.label.as_str()).checked(i == sel)
             .w_full().h(PALETTE_ROW_H).px(10.0).gap(11.0).items_center().radius(8.0)
-            .fill(if sel_item { crate::selection::row_tint(ui) } else { Color::TRANSPARENT })
+            .fill(if sel_item { crate::selection::selection_tint(ui) } else { Color::TRANSPARENT })
             .child(thumb)
             .child(col().gap(2.0).grow(1.0).shrink().min_w(0.0)
                 .child(text(r.label.as_str()).font(BODY).color(t.text).truncate())
                 .child(text(r.info.as_str()).font(SMALL).color(t.text_secondary).truncate()));
+        // Once selected, hover/press stay in the blue selection family instead of falling back to
+        // the gray state colours; unselected rows keep their existing palette highlight.
+        if sel_item {
+            row_el = row_el
+                .hover_fill(crate::selection::selection_hover_tint(ui))
+                .press_fill(crate::selection::selection_press_tint(ui));
+        }
         // A command that can't run here ("Check for Updates…" with no feed) still explains
         // itself, dimmed, but neither hovers nor picks.
         if r.enabled {
@@ -1923,8 +1930,10 @@ fn episode(s: &State, ui: &Ui, e: &Episode, info: &Info, season_id: Option<Strin
     let (scope_sec, target_sec) = (sel_scope.clone(), target.clone());
     row().key(format!("episode/{}", e.id)).role("button").label(title.as_str()).focusable(true).w_full().h(EP_ROW_H).gap(16.0)
         .padding(6.0).radius(10.0)
-        .fill(if selected { crate::selection::row_tint(ui) } else { Color::TRANSPARENT })
-        .hover_fill(t.hover).focus_inset(ui)
+        .fill(if selected { crate::selection::selection_tint(ui) } else { Color::TRANSPARENT })
+        .hover_fill(if selected { crate::selection::selection_hover_tint(ui) } else { t.hover })
+        .press_fill(if selected { crate::selection::selection_press_tint(ui) } else { t.press })
+        .focus_inset(ui)
         .cursor(rune::Cursor::Pointer)
         .on_press(move |s: &mut State, tx: &mut Tx| {
             if crate::selection::click_plain(s, &scope_plain, &id_plain, tx) { return; }
