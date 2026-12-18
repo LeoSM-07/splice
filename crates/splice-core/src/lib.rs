@@ -28,3 +28,4 @@ pub mod task;
 pub mod time;
 pub mod trickplay;
 pub mod watch_stats;
+pub mod watch_together;

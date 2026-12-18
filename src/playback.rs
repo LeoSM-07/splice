@@ -994,9 +994,11 @@ pub fn jump(s: &mut State, id: &str) {
 }
 
 pub fn play_prev(s: &mut State) {
+    if crate::watch::previous_item(s) { return; }
     if let Some(id) = s.playing.as_ref().and_then(|p| p.prev()).map(|e| e.id.clone()) { jump(s, &id); }
 }
 pub fn play_next(s: &mut State) {
+    if crate::watch::next_item(s) { return; }
     if let Some(id) = s.playing.as_ref().and_then(|p| p.next()).map(|e| e.id.clone()) { jump(s, &id); }
 }
 
@@ -1059,6 +1061,8 @@ pub fn drag_seek(s: &mut State, x: f32, w: f32, up: bool, cancelled: bool) {
 
 fn on_event(s: &mut State, instance: u64, ev: Event, tx: &mut Tx) {
     let up_next_on = prefs().show_up_next_card();
+    let watch_group = crate::watch::in_group(s);
+    let mut ended_in_group = false;
     let Some(p) = s.playing.as_mut().filter(|p| p.instance == instance) else { return };
     match ev {
         Event::Changed(snap) => {
@@ -1114,17 +1118,23 @@ fn on_event(s: &mut State, instance: u64, ev: Event, tx: &mut Tx) {
             // the server has no credits markers (the segment countdown's fallback). Keep
             // watching on the Up Next card opts out of autoplay for this episode.
             let kept_watching = up_next_on && p.skip.kept_watching();
-            let next = !kept_watching && s.session.as_ref().is_none_or(|sess| sess.auto_play) && p.next().is_some();
-            if next {
-                play_next(s);
+            if watch_group {
+                p.snap.paused = true;
+                ended_in_group = true;
             } else {
-                stop(s, Some(tx));
+                let next = !kept_watching && s.session.as_ref().is_none_or(|sess| sess.auto_play) && p.next().is_some();
+                if next {
+                    play_next(s);
+                } else {
+                    stop(s, Some(tx));
+                }
             }
         }
         Event::Ended { eof: false, error } => {
             p.error = Some(error.unwrap_or_else(|| "Playback stopped.".into()));
         }
     }
+    if ended_in_group { crate::watch::on_ended(s); }
     crate::now_playing::sync(s);
     crate::pip::state_changed(s);
 }
@@ -1164,6 +1174,8 @@ fn report(s: &mut State, path: &'static str, event: Option<&str>) {
 
 /// Leaves the player: reports where it stopped and refreshes resume points.
 pub fn stop(s: &mut State, tx: Option<&mut Tx>) {
+    #[cfg(not(target_os = "ios"))]
+    crate::watch::on_player_closed(s);
     crate::pip::shutdown();
     let Some(mut p) = s.playing.take() else { return };
     crate::subtitle_search::close(s);
@@ -1216,6 +1228,36 @@ pub fn stop(s: &mut State, tx: Option<&mut Tx>) {
     });
 }
 
+// ── Watch Together direct controls (bypass group interception) ──────────────────────
+
+pub fn watch_set_paused(s: &mut State, paused: bool) {
+    with(s, |p| {
+        if p.snap.paused != paused {
+            p.snap.paused = paused;
+            p.cmd(&["set", "pause", if paused { "yes" } else { "no" }]);
+            if !paused { p.sleep.resume(Instant::now()); }
+        }
+    });
+    crate::now_playing::sync(s);
+}
+
+pub fn watch_seek(s: &mut State, secs: f64) {
+    with(s, |p| {
+        let t = secs.max(0.0);
+        p.snap.time = t;
+        p.cmd(&["seek", &format!("{t:.3}"), "absolute+exact"]);
+    });
+    crate::now_playing::sync(s);
+}
+
+pub fn watch_set_rate(s: &mut State, rate: f64) {
+    with(s, |p| {
+        let r = rate.clamp(0.25, 4.0);
+        p.snap.speed = r;
+        if let Some(m) = &p.player { m.set("speed", &format!("{r:.4}")); }
+    });
+}
+
 // ── Commands ─────────────────────────────────────────────────────────────────────────
 
 fn with(s: &mut State, f: impl FnOnce(&mut Playing)) {
@@ -1223,6 +1265,7 @@ fn with(s: &mut State, f: impl FnOnce(&mut Playing)) {
 }
 
 pub fn toggle_pause(s: &mut State) {
+    if crate::watch::toggle_pause(s) { return; }
     with(s, |p| {
         p.pending_click = None;
         p.snap.paused = !p.snap.paused;
@@ -1257,10 +1300,12 @@ pub fn take_pending_click(s: &mut State, tx: &mut Tx) -> bool {
     }
 }
 pub fn seek_by(s: &mut State, secs: f64) {
+    if crate::watch::seek_by(s, secs) { return; }
     with(s, |p| p.cmd(&["seek", &format!("{secs}"), "relative+exact"]));
     crate::now_playing::sync(s);
 }
 pub fn seek_to(s: &mut State, secs: f64) {
+    if crate::watch::seek(s, secs) { return; }
     with(s, |p| { p.snap.time = secs; p.cmd(&["seek", &format!("{secs:.3}"), "absolute+exact"]) });
     crate::now_playing::sync(s);
 }
@@ -1809,6 +1854,7 @@ pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
         play_next(s);
         changed = true;
     }
+    changed |= crate::watch::tick(s, tx);
     if changed { tx.animated(); }
     if poll_now {
         changed |= poll_transcode(s);
