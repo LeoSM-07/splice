@@ -242,11 +242,13 @@ pub fn backdrop(s: &State, u: &Frame, id: String, url: Option<String>, hash: Opt
 }
 
 /// A poster card: 2:3 art, a progress bar and watched mark, title and subtitle. The whole card is
-/// one 44+ pt target; a long press opens the item's action sheet.
-pub fn poster(s: &State, u: &Frame, ctx: &str, it: &Item, w: f32) -> El {
+/// one 44+ pt target; a long press starts Select mode, a right-click opens its action sheet.
+pub fn poster(s: &State, u: &Frame, ctx: &str, it: &Item, w: f32, sel_scope: &str, related: bool) -> El {
     let h = (w * 1.5).round();
     let target = crate::card_menu::Target::item(it);
     let card = it.clone();
+    let selected = s.selection.in_scope(sel_scope, &it.id);
+    let show_badge = s.selection.shows_affordance(sel_scope, &it.id);
     let mut art = picture(s, u, format!("ios/poster/{ctx}/{}", it.id), s.poster_url_w(it.image.as_ref(), w), it.image_hash.as_ref(), &it.title, w, h, 10.0);
     if let Some(p) = it.progress.filter(|_| !it.played) {
         art = art
@@ -257,11 +259,27 @@ pub fn poster(s: &State, u: &Frame, ctx: &str, it: &Item, w: f32) -> El {
         art = art.child(el().absolute(w - 26.0, 8.0).size(18.0, 18.0).radius(9.0).fill(u.accent()).center()
             .label("Watched").child(icon(&crate::icons::CHECK, 11.0).color(Color::srgb(0xffffff))));
     }
+    if selected { art = art.child(super::selection::ring(u, w, h, 10.0)); }
+    if show_badge { art = art.child(super::selection::card_badge(u, selected)); }
+    let (scope_plain, id_plain) = (sel_scope.to_string(), it.id.clone());
+    let (scope_toggle, id_toggle) = (sel_scope.to_string(), it.id.clone());
+    let (scope_range, id_range) = (sel_scope.to_string(), it.id.clone());
+    let (scope_range_add, id_range_add) = (sel_scope.to_string(), it.id.clone());
+    let target_sec = target.clone();
+    let (scope_long, id_long) = (sel_scope.to_string(), it.id.clone());
     col().key(format!("ios/poster/{}", it.id)).w(w).gap(5.0)
         .role("button").label(it.title.as_str()).focusable(true)
-        .on_press(move |s: &mut State| crate::ios::open_detail(s, &card))
+        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+            if crate::selection::click_plain(s, &scope_plain, &id_plain, tx) { return; }
+            if related { crate::ios::open_related(s, &card); } else { crate::ios::open_detail(s, &card); }
+        })
+        .on_press_with(rune::Mods::CMD, move |s: &mut State, tx: &mut rune::Tx| crate::selection::click_modified(s, &scope_toggle, &id_toggle, crate::selection::Modifier::Toggle, tx))
+        .on_press_with(rune::Mods::SHIFT, move |s: &mut State, tx: &mut rune::Tx| crate::selection::click_modified(s, &scope_range, &id_range, crate::selection::Modifier::Range, tx))
+        .on_press_with(rune::Mods::CMD.union(rune::Mods::SHIFT), move |s: &mut State, tx: &mut rune::Tx| crate::selection::click_modified(s, &scope_range_add, &id_range_add, crate::selection::Modifier::Range, tx))
+        .on_long_press(move |s: &mut State, _: rune::PointerEvent, tx: &mut rune::Tx| crate::selection::long_press(s, &scope_long, &id_long, tx))
+        .long_press_pointer_kinds([rune::PointerKind::Touch, rune::PointerKind::Pen])
         .on_secondary_press(move |s: &mut State, _: rune::PointerPress, _: &mut rune::Tx| {
-            s.ios.sheet = Some(crate::ios::Sheet::Actions(target.clone()));
+            s.ios.sheet = Some(crate::ios::Sheet::Actions(target_sec.clone()));
         })
         .child(art)
         .child(text(it.title.as_str()).font(TextStyle::new(14.0, 550.0)).color(u.t.text).max_lines(2).wrap())
@@ -269,9 +287,9 @@ pub fn poster(s: &State, u: &Frame, ctx: &str, it: &Item, w: f32) -> El {
 }
 
 /// A horizontal shelf of poster cards, edge to edge with the page margin inside the strip.
-pub fn poster_shelf(s: &State, u: &Frame, ctx: &str, items: &[Item], w: f32) -> El {
+pub fn poster_shelf(s: &State, u: &Frame, ctx: &str, items: &[Item], w: f32, sel_scope: &str) -> El {
     el().w_full().scroll_x().child(
-        items.iter().fold(row().gap(12.0), |r, it| r.child(poster(s, u, ctx, it, w))).pl(MARGIN).pr(MARGIN),
+        items.iter().fold(row().gap(12.0), |r, it| r.child(poster(s, u, ctx, it, w, sel_scope, false))).pl(MARGIN).pr(MARGIN),
     )
 }
 

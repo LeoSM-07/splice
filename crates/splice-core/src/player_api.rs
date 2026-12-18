@@ -40,6 +40,12 @@ pub struct QueueEp {
     pub resume: f64,
     /// Seconds, 0 when unknown.
     pub runtime: f64,
+    /// For a queue entry added outside a series' episode list: the parent's title (series or
+    /// movie) and the subtitle line the player shows when jumping to it.
+    #[serde(skip)]
+    pub parent: Option<String>,
+    #[serde(skip)]
+    pub subtitle: Option<String>,
 }
 
 #[allow(dead_code)]
@@ -85,6 +91,8 @@ pub fn series_episodes(s: &Session, series: &str) -> Result<Vec<QueueEp>, String
             resume: ticks(&ud["PlaybackPositionTicks"]),
             runtime: ticks(&x["RunTimeTicks"]),
             id,
+            parent: None,
+            subtitle: None,
         }
     }).collect())
 }

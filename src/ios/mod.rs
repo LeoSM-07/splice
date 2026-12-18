@@ -21,6 +21,7 @@ mod browse;
 mod detail;
 pub(crate) mod host;
 pub mod player;
+mod selection;
 mod sheet;
 mod setup;
 mod tab_bar;
@@ -80,6 +81,8 @@ impl Tab {
 #[derive(Clone)]
 pub enum Sheet {
     Actions(crate::card_menu::Target),
+    DetailActions(crate::card_menu::Target),
+    Bulk(Vec<crate::card_menu::Target>),
     Account,
     Servers,
     AddServer,
@@ -137,7 +140,7 @@ fn page_item(it: &Item) -> Item {
 
 /// Opens a card's detail page from the browse pages or search. Starts a fresh trail.
 pub fn open_detail(s: &mut State, it: &Item) {
-    if s.detail.is_some() { return open_related(s, it); }
+    if s.has_overlay() { return open_related(s, it); }
     s.ios.sheet = None;
     s.ios.details.clear();
     s.ios.details.push(page_item(it));
@@ -149,7 +152,7 @@ pub fn open_detail(s: &mut State, it: &Item) {
 /// page before it in the trail so Back returns there.
 pub fn open_related(s: &mut State, it: &Item) {
     s.ios.sheet = None;
-    if let Some(d) = s.detail.as_ref() && s.ios.details.last().is_none_or(|last| last.id != d.id)
+    if let Some(d) = s.top_item() && s.ios.details.last().is_none_or(|last| last.id != d.id)
         && let Load::Ready(info) = &d.info
     {
         s.ios.details.push(item_from_info(info));
@@ -166,18 +169,10 @@ pub fn back(s: &mut State, tx: &mut Tx) {
         tx.animated();
         return;
     }
-    if s.detail.is_some() {
+    if s.has_overlay() {
         s.ios.detail_dir = -1.0;
-        let current = s.detail.as_ref().map(|d| d.id.clone());
-        if s.ios.details.last().is_some_and(|it| Some(it.id.as_str()) == current.as_deref()) {
-            s.ios.details.pop();
-        }
-        if let Some(prev) = s.ios.details.last().cloned() {
-            crate::open_item(s, &prev, None);
-        } else {
-            s.ios.details.clear();
-            crate::close_detail(s);
-        }
+        s.ios.details.pop();
+        crate::close_detail(s);
         tx.animated();
         return;
     }
@@ -193,6 +188,7 @@ pub fn back(s: &mut State, tx: &mut Tx) {
 /// Selects a bottom tab. Home/Movies/Shows go through the shared tab loaders; Search starts the
 /// shared nav-search pipeline; Profile just switches the visible page.
 pub fn select_tab(s: &mut State, tab: Tab, tx: &mut Tx) {
+    crate::selection::clear(s);
     if s.ios.tab == tab {
         // Re-selecting a tab: Home refreshes, search focuses nothing new.
         if let Some(browse) = tab.browse() { crate::open_tab(s, browse); }
@@ -281,6 +277,18 @@ fn debug_start(s: &mut State) {
     s.sync = true;
     match scene.as_str() {
         "movies" => { s.ios.tab = Tab::Movies; crate::open_tab(s, BrowseTab::Movies); }
+        "selection" => {
+            s.ios.tab = Tab::Movies;
+            crate::open_tab(s, BrowseTab::Movies);
+            let _ = crate::selection::seed_grid_selection(s, 3);
+        }
+        "selection-menu" => {
+            s.ios.tab = Tab::Movies;
+            crate::open_tab(s, BrowseTab::Movies);
+            let _ = crate::selection::seed_grid_selection(s, 3);
+            let ts = crate::selection::targets(s);
+            if !ts.is_empty() { s.ios.sheet = Some(Sheet::Bulk(ts)); }
+        }
         "shows" => { s.ios.tab = Tab::Shows; crate::open_tab(s, BrowseTab::Shows); }
         "search" => {
             s.ios.tab = Tab::Search;
@@ -304,7 +312,7 @@ fn debug_start(s: &mut State) {
             });
             if let Some(it) = item {
                 open_detail(s, &it);
-                if let Some(d) = s.detail.as_ref() && let Load::Ready(info) = &d.info {
+                if let Some(d) = s.top_item() && let Load::Ready(info) = &d.info {
                     let target = d.season.as_ref().and_then(|season| d.episodes.get(season)).and_then(|l| match l {
                         Load::Ready(eps) => eps.first().map(|e| crate::card_menu::Target::episode(e, info, d.season.clone())),
                         _ => None,
@@ -363,7 +371,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let [top, right, bottom, left] = cx.safe_area();
     // The bar is chrome only on the signed-in browse pages. Detail pages take the whole screen
     // (Back is in their nav bar) and a sheet dims the app behind it, so both hide the bar.
-    let show_bar = s.screen == Screen::Main && s.detail.is_none() && s.ios.sheet.is_none();
+    let show_bar = s.screen == Screen::Main && !s.has_overlay() && s.ios.sheet.is_none();
     tab_bar::sync(s.ios.tab, show_bar);
     // UIKit's measured bar height includes the home indicator. Reserve it as the page's bottom
     // padding, but keep the scroll view itself full height so content paints behind the glass.
@@ -387,8 +395,20 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         el().w_full().h_full().pl(u.left).pr(u.right).child(page)
     };
     let mut root = el().key(format!("ios/screen/{:?}", s.screen)).w_full().h_full().fill(u.t.bg).child(page);
+    if let Some(bar) = selection::bar(s, &u) { root = root.child(bar); }
     root = root.child(sheet::layer(s, &u));
     if let Some(toast) = toast(s, &u) { root = root.child(toast); }
+    // Selection and admin dialogs reuse the shared desktop dialog chrome (their own modal
+    // layers), drawn over the sheet layer so a pick that confirms something stays visible.
+    if s.screen == Screen::Main && (s.selection.dialogs_open() || s.confirm_delete.is_some()) {
+        let t = crate::view::theme(dark);
+        let k = crate::view::kit(dark, &t);
+        let dui = crate::view::Ui { k, t, dark, w, h, reduced: u.reduced, focus: cx.focus_color() };
+        let mut layer = Vec::new();
+        crate::card_menu::confirm(s, &dui, &mut layer);
+        crate::selection::dialogs(s, &dui, &mut layer);
+        for e in layer { root = root.child(e); }
+    }
     // The iOS edge-swipe back: a touch starting in the left 24 pt strip that travels right pops
     // the open detail page (or dismisses the sheet). The host defers the system's own edge
     // gesture (see Rune's `on_edge_drag` docs), so this can own it.
@@ -419,7 +439,7 @@ fn main(s: &State, u: &ui::Frame) -> El {
     // The detail page is a layer over the browse page (which stays mounted, so its scroll
     // position survives Back). It is only mounted while a page is open; an empty full-screen
     // layer would otherwise sit over the browse page and swallow touches.
-    if let Some(d) = &s.detail {
+    if let Some(d) = s.top_item() {
         let dir = s.ios.detail_dir;
         let layer = el().key("ios/detail-layer").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
             .transition(ui::fade())
@@ -436,8 +456,8 @@ fn main(s: &State, u: &ui::Frame) -> El {
 fn toast(s: &State, u: &ui::Frame) -> Option<El> {
     let t = s.toast.current.as_ref()?;
     let color = match t.kind {
-        crate::toast::Kind::Offline | crate::toast::Kind::PlayFailed => u.danger(),
-        crate::toast::Kind::Online => u.online(),
+        crate::toast::Kind::Offline | crate::toast::Kind::PlayFailed | crate::toast::Kind::ActionFailed => u.danger(),
+        crate::toast::Kind::Online | crate::toast::Kind::Action => u.online(),
         _ => u.t.text_secondary,
     };
     let message = t.message();

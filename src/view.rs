@@ -11,7 +11,7 @@ use crate::icons;
 use crate::popover;
 use crate::{Detail, Grid, Load, Screen, State, Tab};
 use rune::tok::{self, TextStyle, Theme};
-use rune::{Align, Anim, AutoComplete, Color, Cx, El, HasPopup, Icon, IntersectionSpec, PixelsWrap, ScrollSpec, Side, Span, Spring, SpringPair, SurfaceFit, Transition, Tx, col, el, icon, row, text, text_input};
+use rune::{Align, Anim, AnimExt, AutoComplete, Color, Cx, Curve, Easing, El, HasPopup, Icon, IntersectionSpec, PixelsWrap, ScrollSpec, Side, Span, Spring, SpringPair, SurfaceFit, Transition, Tx, col, el, icon, row, text, text_input};
 use rune_kit_core::{IconButton, Kit, Palette, ScrollBar, ScrollBarStyle, SegmentedControl};
 use std::collections::HashMap;
 
@@ -67,7 +67,7 @@ impl NavLayout {
     }
 }
 /// The inset panel's margin from the window and its corners.
-const INSET: f32 = 8.0;
+pub(crate) const INSET: f32 = 8.0;
 const PANEL_R: f32 = 12.0;
 pub(crate) const PAD: f32 = 24.0;
 const POSTER_W: f32 = 150.0;
@@ -81,6 +81,7 @@ const MOVE: Spring = Spring::new(0.22, 0.0);
 /// The poster's flight into (and out of) a detail page: a little slower than the sheet's own
 /// crossfade, so the picture is seen to travel rather than snap into place.
 const FLY: Spring = Spring::new(0.3, 0.0);
+pub(crate) fn fly_spring() -> Spring { FLY }
 /// A page enters by lifting a few points and fading. Deliberately scale-free: a scale needs an
 /// anchor, and when a keyed page is replaced that anchor can belong to the element that just
 /// left — it then appears to grow out of that element's corner instead of its own centre.
@@ -91,7 +92,7 @@ fn page_transition(ui: &Ui) -> Transition {
 /// The detail sheet enters as a plain crossfade. It used to lift in from the right, but its big
 /// hero image is then carried by that transform while its blurs and backdrops fade in underneath
 /// it; a crossfade keeps the hero perfectly still (the page's no-movement-while-loading rule).
-fn sheet_transition() -> Transition { Transition::opacity().springs(springs()) }
+pub(crate) fn sheet_transition() -> Transition { Transition::opacity().springs(springs()) }
 /// The entrance for in-app popups: a crossfade and a small scale, on the shared spring.
 pub(crate) fn pop_transition(ui: &Ui) -> Transition {
     if ui.reduced { Transition::opacity().springs(springs()) }
@@ -135,7 +136,7 @@ pub(crate) fn theme(dark: bool) -> Theme {
 /// `Kit::neutral` is built from the same tinted `tok::theme`, so point its greys at the neutral
 /// theme above as well. Accent, focus, danger and the state colours stay exactly as the kit set
 /// them; only the backgrounds, inks and borders are de-tinted.
-fn kit(dark: bool, t: &Theme) -> Kit {
+pub(crate) fn kit(dark: bool, t: &Theme) -> Kit {
     let mut k = Kit::neutral(dark);
     let Palette { page, bg_base, bg_deep, layer_01, layer_02, layer_03, layer_04,
         bg_inverse, bg_contrast, bg_button_neutral, bg_icon_button_contrast,
@@ -275,8 +276,10 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let (w, h) = cx.window_size();
     crate::images::set_viewport(w, h);
     if crate::set_scale(cx.env().scale) { s.scale_changed(); }
+    let reduced = cx.is_reduced_motion();
+    crate::selection::note_reduced_motion(reduced);
     let t = theme(dark);
-    let ui = Ui { k: kit(dark, &t), t, dark, w, h, reduced: cx.is_reduced_motion(), focus: cx.focus_color() };
+    let ui = Ui { k: kit(dark, &t), t, dark, w, h, reduced, focus: cx.focus_color() };
     let lead = cx.chrome_insets().leading;
     // How much room the titlebar's title has before the centred pages control. Measured from
     // last frame's layout (the control and the title both exist then), so it follows the window
@@ -332,7 +335,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     if crate::labs::enabled(s, crate::labs::Lab::SmartDownloads) {
         crate::smart_downloads::dialog(s, &ui, &mut layer);
     }
-    crate::card_menu::confirm(s, &ui.k, &mut layer);
+    crate::card_menu::confirm(s, &ui, &mut layer);
+    // Selection-owned dialogs: bulk/admin delete confirmation, edit metadata, identify, add-to.
+    crate::selection::dialogs(s, &ui, &mut layer);
     // The About pane's third-party notices dialog sits over the page, below What's New.
     crate::settings::dialog(s, &ui, &mut layer);
     // The "What's new" sheet is the last layer: it opens by itself after an update, and nothing
@@ -460,7 +465,7 @@ pub(crate) fn backdrop_blur(s: &State, hash: Option<&String>) -> Option<rune::Im
 }
 
 /// How a decoded picture comes in over its placeholder: a fade, no movement.
-fn image_fade() -> Transition { Transition::opacity().springs(SpringPair::new(Spring::new(0.3, 0.0), Spring::new(0.25, 0.0))) }
+pub(crate) fn image_fade() -> Transition { Transition::opacity().springs(SpringPair::new(Spring::new(0.3, 0.0), Spring::new(0.25, 0.0))) }
 
 /// A picture: its BlurHash at once, the image fading in over it once decoded (a letter when
 /// there's neither). `id` names its visibility watcher: the body is keyed by the URL so a URL
@@ -591,8 +596,10 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
     let context = if settings {
         s.settings.section.label().to_string()
     } else {
-        match &s.detail {
-            Some(d) => match &d.info { Load::Ready(i) => i.title.clone(), _ => String::new() },
+        match s.overlays.last() {
+            Some(crate::Overlay::Item(d)) => match &d.info { Load::Ready(i) => i.title.clone(), _ => String::new() },
+            Some(crate::Overlay::Person(p)) => p.name.clone(),
+            Some(crate::Overlay::Hub(h)) => h.name.clone(),
             None => String::new(),
         }
     };
@@ -611,7 +618,7 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
             let ring = tx.focus_visible();
             tx.focus_when_shown("titlebar/account", ring);
         }))
-    } else if s.detail.is_some() {
+    } else if s.has_overlay() {
         Some(crate::view::titlebar_back(ui, |s: &mut State, _: &mut Tx| crate::close_detail(s)))
     } else {
         None
@@ -672,18 +679,62 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
             crate::images::with_root(&root, || library(s, ui))
         }
     };
-    if s.detail.is_some() || settings { browse = browse.inert(); }
+    if s.has_overlay() || settings { browse = browse.inert(); }
     // Key the page by the signed-in user too. Switching profiles keeps the tab, so with only the
     // tab in the key Rune treats it as the same page and just swaps its contents: no entrance.
     // A new key makes the old page leave and the new Home play its transition again. `page_transition`
     // is scale-free (a fade and a 6 pt lift), so nothing here pivots on an element's corner.
+    // The browse page is part of the page stack too: pushing a page fades it out quickly (the
+    // first ~40% of the handover), and Back fades it back in under the departing page.
+    let show_browse = !s.has_overlay();
+    let browse_fade: Anim = if ui.reduced {
+        Anim::INSTANT
+    } else if show_browse {
+        Curve::tween(0.16, Easing::EASE_OUT).into()
+    } else {
+        Curve::tween(0.10, Easing::EASE_IN).into()
+    };
     let page = el().key(format!("page/{:?}/{}", s.tab, s.session.as_ref().map(|x| x.user_id.as_str()).unwrap_or_default()))
-        .w_full().h_full().transition(page_transition(ui)).enter_in_instant().child(browse);
+        .w_full().h_full().opacity(if show_browse { 1.0 } else { 0.0 }).opacity_motion(browse_fade)
+        .transition(page_transition(ui)).enter_in_instant().child(browse);
     let mut panel = ui.panel_rim(el().key("panel").grow(1.0).min_h(0.0).mx(INSET).mb(INSET).radius(PANEL_R).clip_rounded(PANEL_R)
-        .fill(t.card))
+        .fill(t.card)
+        .on_background_press(|s: &mut State, tx: &mut Tx| {
+            if s.selection.active() { crate::selection::clear_selection(s); crate::selection::animate_selection(tx); }
+        }))
         .child(page);
-    if let Some(d) = &s.detail {
-        panel = panel.child(crate::images::with_boost(0, || crate::images::with_root("detail/scroll", || detail(s, ui, d))));
+    let top = s.overlays.len().saturating_sub(1);
+    for (i, overlay) in s.overlays.iter().enumerate() {
+        let layer = match overlay {
+            crate::Overlay::Item(d) => crate::images::with_boost(0, || crate::images::with_root("detail/scroll", || detail(s, ui, d))),
+            crate::Overlay::Person(p) => crate::images::with_boost(0, || crate::images::with_root("person/scroll", || crate::hubs::person_view(s, ui, p))),
+            crate::Overlay::Hub(h) => crate::images::with_boost(1, || crate::images::with_root("hub/scroll", || crate::hubs::hub_view(s, ui, h))),
+        };
+        let active = i == top && !settings && !s.player_visible();
+        // The page underneath fades out quickly on a push (the first ~40% of the handover) and
+        // the page arriving fades in after it; on Back the departing page fades out first too.
+        let fade: Anim = if ui.reduced {
+            Anim::INSTANT
+        } else if active {
+            Curve::tween(0.16, Easing::EASE_OUT).into()
+        } else {
+            Curve::tween(0.10, Easing::EASE_IN).into()
+        };
+        let mut wrapper = el().key(format!("overlay/{i}")).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .opacity(if active { 1.0 } else { 0.0 })
+            .opacity_motion(fade);
+        wrapper = if active {
+            if ui.reduced {
+                wrapper.transition(sheet_transition())
+            } else {
+                let enter = Curve::tween(0.16, Easing::EASE_OUT).delay(0.18);
+                let exit = Curve::tween(0.10, Easing::EASE_IN);
+                wrapper.transition(Transition::opacity()).transition_motion(enter, exit)
+            }
+        } else {
+            wrapper.transition(Transition::none()).inert()
+        };
+        panel = panel.child(wrapper.child(layer));
     }
     // The shell appears at once and only the keyed page animates. Left on the default fade, a
     // shell that mounts (coming back from "Who's watching?" or sign-in) faded the whole window —
@@ -710,6 +761,7 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
         shell = shell.child(popover::scrim("nav-search/scrim", |s: &mut State, _: &mut Tx| {
             s.nav_search.open = false;
             s.nav_search.search.cancel(&mut s.search);
+            crate::selection::clear(s);
         }));
         shell = shell.child(nav_search_popover(s, ui));
     }
@@ -883,18 +935,46 @@ fn result_rows(
             crate::Pick::PlaybackInfo => el().size(26.0, 26.0).center().child(icon(&icons::INFO, 15.0).color(t.text_secondary)),
             _ => el().size(26.0, 26.0).center().child(icon(&icons::REFRESH, 15.0).color(t.text_secondary)),
         };
+        let item_opt = match &r.pick { crate::Pick::Item(it) => Some(it.clone()), _ => None };
+        let sel_item = item_opt.as_ref().is_some_and(|it| s.selection.in_scope(crate::selection::SEARCH_SCOPE, &it.id));
         let mut row_el = row().role("option").label(r.label.as_str()).checked(i == sel)
-            .w_full().h(PALETTE_ROW_H).px(10.0).gap(11.0).items_center()
+            .w_full().h(PALETTE_ROW_H).px(10.0).gap(11.0).items_center().radius(8.0)
+            .fill(if sel_item { crate::selection::selection_tint(ui) } else { Color::TRANSPARENT })
             .child(thumb)
             .child(col().gap(2.0).grow(1.0).shrink().min_w(0.0)
                 .child(text(r.label.as_str()).font(BODY).color(t.text).truncate())
                 .child(text(r.info.as_str()).font(SMALL).color(t.text_secondary).truncate()));
+        // Once selected, hover/press stay in the blue selection family instead of falling back to
+        // the gray state colours; unselected rows keep their existing palette highlight.
+        if sel_item {
+            row_el = row_el
+                .hover_fill(crate::selection::selection_hover_tint(ui))
+                .press_fill(crate::selection::selection_press_tint(ui));
+        }
         // A command that can't run here ("Check for Updates…" with no feed) still explains
         // itself, dimmed, but neither hovers nor picks.
         if r.enabled {
             row_el = row_el.cursor(rune::Cursor::Pointer)
-                .on_hover(move |s: &mut State| hover(s, i))
-                .on_press(move |s: &mut State, tx: &mut Tx| pick(s, i, tx));
+                .on_hover(move |s: &mut State| hover(s, i));
+            if let Some(item) = item_opt {
+                let id = item.id.clone();
+                let (scope_plain, id_plain) = (crate::selection::SEARCH_SCOPE.to_string(), id.clone());
+                let (scope_toggle, id_toggle) = (crate::selection::SEARCH_SCOPE.to_string(), id.clone());
+                let (scope_range, id_range) = (crate::selection::SEARCH_SCOPE.to_string(), id.clone());
+                let (scope_range_add, id_range_add) = (crate::selection::SEARCH_SCOPE.to_string(), id.clone());
+                let (scope_sec, target_sec) = (crate::selection::SEARCH_SCOPE.to_string(), crate::card_menu::Target::item(&item));
+                row_el = row_el
+                    .on_press(move |s: &mut State, tx: &mut Tx| {
+                        if crate::selection::click_plain(s, &scope_plain, &id_plain, tx) { return; }
+                        pick(s, i, tx);
+                    })
+                    .on_press_with(rune::Mods::CMD, move |s: &mut State, tx: &mut Tx| crate::selection::click_modified(s, &scope_toggle, &id_toggle, crate::selection::Modifier::Toggle, tx))
+                    .on_press_with(rune::Mods::SHIFT, move |s: &mut State, tx: &mut Tx| crate::selection::click_modified(s, &scope_range, &id_range, crate::selection::Modifier::Range, tx))
+                    .on_press_with(rune::Mods::CMD.union(rune::Mods::SHIFT), move |s: &mut State, tx: &mut Tx| crate::selection::click_modified(s, &scope_range_add, &id_range_add, crate::selection::Modifier::Range, tx))
+                    .on_secondary_press(move |s: &mut State, press: rune::PointerPress, tx: &mut Tx| crate::selection::card_secondary(s, target_sec.clone(), crate::card_menu::Place::Card(false), &scope_sec, press, tx));
+            } else {
+                row_el = row_el.on_press(move |s: &mut State, tx: &mut Tx| pick(s, i, tx));
+            }
         } else {
             row_el = row_el.opacity(0.45).aria_disabled(true);
         }
@@ -1050,13 +1130,13 @@ fn home(s: &State, ui: &Ui) -> El {
     for (title, items) in rows.iter().filter(|r| !r.1.is_empty()) {
         let page = format!("row/{title}");
         let strip = items.iter().fold(row().gap(16.0), |r, it| r.child(
-            poster(s, ui, title, it, POSTER_W, Some(&page)).matched(format!("item/{who}/{}", it.id))));
+            poster(s, ui, title, it, POSTER_W, Some(&page), crate::selection::HOME_SCOPE).matched(format!("item/{who}/{}", it.id))));
         // Full-bleed like the detail page's shelves: the viewport spans the panel edge to edge
         // and the strip carries the page inset itself, so the first card lines up with the row
         // title at rest and the row scrolls out under both edges instead of clipping inside it.
         c = c.child(col().key(format!("rowcol/{title}")).w_full().gap(12.0).motion(motion)
             .child(text(title.as_str()).font(H2).color(ui.t.text).px(PAD))
-            .child(el().key(format!("row/{title}")).w_full().scroll_x().child(strip.px(PAD))));
+            .child(el().key(format!("row/{title}")).w_full().scroll_x().child(strip.px(PAD).py(6.0))));
     }
     c
 }
@@ -1075,7 +1155,7 @@ fn page_scroll(ui: &Ui, viewport: El) -> El {
 /// Muted poster cards filling the same auto-fill grid as the real library, so a grid that has
 /// no cached page yet never shows a "Loading" screen or moves its header and columns when the
 /// first page lands.
-fn poster_grid_skeleton(ui: &Ui, key: &str, rows: usize) -> El {
+pub(crate) fn poster_grid_skeleton(ui: &Ui, key: &str, rows: usize) -> El {
     let t = &ui.t;
     let avail = ui.w - 2.0 * (PAD + INSET);
     let cols = ((avail + GAP) / (POSTER_W + GAP)).floor().max(2.0);
@@ -1183,11 +1263,12 @@ fn grid(s: &State, ui: &Ui, lib: &crate::api::Library, g: &Grid) -> El {
     // removed ones fade/scale out from where they stood, and nothing morphs between items.
     let motion = crate::filters::grid_move_motion(ui);
     let presence = crate::filters::poster_motion(ui);
+    let sel_scope = crate::selection::grid_scope(&lib.id);
     let posters = g.items.iter().fold(
         row().key(format!("grid/posters/{}", lib.id)).w_full().gap(GAP).flex_wrap()
             .child_exit(presence),
         |r, it| {
-            let card = poster(s, ui, &lib.id, it, card_w, Some(&page))
+            let card = poster(s, ui, &lib.id, it, card_w, Some(&page), &sel_scope)
                 .motion(motion)
                 .transition(presence);
             r.child(card)
@@ -1232,15 +1313,16 @@ fn plaque_id(who: &str, page: &str, card: &str) -> String { format!("plaque/{who
 /// A card. `page` is the page the card sits on (a Home row's title, or `grid/{library}`) and
 /// names the shared-element id its picture shares with the item's detail poster; `None` for a
 /// card that must not own one (the rows on a detail page share the tree with its own poster).
-fn poster(s: &State, ui: &Ui, scope: &str, it: &Item, w: f32, page: Option<&str>) -> El {
+pub(crate) fn poster(s: &State, ui: &Ui, scope: &str, it: &Item, w: f32, page: Option<&str>, sel_scope: &str) -> El {
     let url = s.poster_url_w(it.image.as_ref(), w);
     let (card, hover, target) = (it.clone(), it.clone(), crate::card_menu::Target::item(it));
     let place = crate::card_menu::Place::Card(scope == crate::card_menu::CONTINUE_WATCHING);
+    let selected = s.selection.in_scope(sel_scope, &it.id);
     let who = s.session.as_ref().map(|x| x.user_id.as_str()).unwrap_or_default();
     // The id exists only while no detail page is open: then its poster is the one element with
     // it, so opening a page from search or a related card (the browse page is inert then) hands
     // nothing back to a card hidden behind the sheet.
-    let plaque = if s.detail.is_none() { page.map(|page| plaque_id(who, page, &it.id)) } else { None };
+    let plaque = if !s.has_overlay() { page.map(|page| plaque_id(who, page, &it.id)) } else { None };
     // The picture is what a detail page's poster is matched to. While that page is open, this
     // card keeps its exact size but draws the grey fill its picture starts on: the picture then
     // leaves the tree in the same commit the page's poster mounts (and mounts again in the
@@ -1250,8 +1332,10 @@ fn poster(s: &State, ui: &Ui, scope: &str, it: &Item, w: f32, page: Option<&str>
     // Match the recorded source (page *and* card), not the page's id: an episode card opens its
     // series' page, so comparing the detail's id to the card's would never let it fly — and of
     // two episodes of one series in a row, only the card actually pressed may draw the gap.
-    let flying = page.is_some_and(|page| s.detail.as_ref().is_some_and(|d|
-        d.from.as_ref().is_some_and(|f| f.page == page && f.card == it.id)));
+    let flying = page.is_some_and(|page| s.overlays.iter().any(|o| match o {
+        crate::Overlay::Item(d) => d.from.as_ref().is_some_and(|f| f.page == page && f.card == it.id),
+        _ => false,
+    }));
     let art = if flying {
         el().key(format!("plaque-gap/{}", it.id)).size(w, w * 1.5).radius(8.0).clip_rounded(8.0)
             .fill(ui.t.control_track)
@@ -1265,19 +1349,38 @@ fn poster(s: &State, ui: &Ui, scope: &str, it: &Item, w: f32, page: Option<&str>
         match plaque { Some(id) => pic.matched(id), None => pic }
     };
     let source = page.map(|page| crate::CardSource { page: page.to_string(), card: it.id.clone() });
+    let art = marks(ui, art, w, it.played, it.progress);
+    let ring = crate::selection::outset_ring(ui, w, w * 1.5, 8.0, selected);
+    let title_w = (rune::text::measure(&it.title, &[], BODY, None).0 + 12.0).min(w + 12.0);
+    let title_el = row().key("poster/title").w_full().items_center()
+        .child(el().key("poster-title").ml(-6.0).w(title_w).px(6.0).py(1.0).radius(5.0)
+            .fill(if selected { ui.accent() } else { Color::TRANSPARENT })
+            .child(text(it.title.as_str()).font(BODY).color(ui.t.text).truncate()));
+    let (scope_plain, id_plain) = (sel_scope.to_string(), it.id.clone());
+    let (scope_toggle, id_toggle) = (sel_scope.to_string(), it.id.clone());
+    let (scope_range, id_range) = (sel_scope.to_string(), it.id.clone());
+    let (scope_range_add, id_range_add) = (sel_scope.to_string(), it.id.clone());
+    let (scope_sec, target_sec) = (sel_scope.to_string(), target.clone());
     // Keyed by item id (never by row), so the same episode keeps one identity when it moves from
     // Next Up to Continue Watching. `home` adds the matching id that flies it between rows.
     col().key(format!("poster/{}", it.id)).motion(move_spring(ui))
         .role("button").label(it.title.trim()).focusable(true)
         .w(w).gap(6.0)
-        .child(marks(ui, art, w, it.played, it.progress))
-        .child(text(it.title.as_str()).font(BODY).color(ui.t.text).truncate())
-        .child(text(it.sub.as_str()).font(SMALL).color(ui.t.text_secondary).truncate())
+        .child(art)
+        .child(ring)
+        .child(title_el)
+        .child(text(it.sub.as_str()).key("poster/sub").font(SMALL).color(ui.t.text_secondary).truncate())
         .cursor(rune::Cursor::Pointer)
         // The detail page's backdrop starts loading while the pointer rests on the card.
         .on_hover(move |s: &mut State| crate::prefetch(s, &hover))
-        .on_press(move |s: &mut State, tx: &mut Tx| crate::open_from(s, &card, source.clone(), Some(tx)))
-        .on_secondary_press(move |s: &mut State, press: rune::PointerPress, tx: &mut Tx| crate::card_menu::open(s, target.clone(), place, press, tx))
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            if crate::selection::click_plain(s, &scope_plain, &id_plain, tx) { return; }
+            crate::open_from(s, &card, source.clone(), Some(tx))
+        })
+        .on_press_with(rune::Mods::CMD, move |s: &mut State, tx: &mut Tx| crate::selection::click_modified(s, &scope_toggle, &id_toggle, crate::selection::Modifier::Toggle, tx))
+        .on_press_with(rune::Mods::SHIFT, move |s: &mut State, tx: &mut Tx| crate::selection::click_modified(s, &scope_range, &id_range, crate::selection::Modifier::Range, tx))
+        .on_press_with(rune::Mods::CMD.union(rune::Mods::SHIFT), move |s: &mut State, tx: &mut Tx| crate::selection::click_modified(s, &scope_range_add, &id_range_add, crate::selection::Modifier::Range, tx))
+        .on_secondary_press(move |s: &mut State, press: rune::PointerPress, tx: &mut Tx| crate::selection::card_secondary(s, target_sec.clone(), place, &scope_sec, press, tx))
         // A shelf viewport is exactly as tall as its cards, so the default outside ring is cut
         // top and bottom (and at the edges while a shelf scrolls). Draw the ring inset on the
         // poster art instead: a visual child painted last, so the picture never covers it and
@@ -1287,7 +1390,7 @@ fn poster(s: &State, ui: &Ui, scope: &str, it: &Item, w: f32, page: Option<&str>
 }
 
 /// A picture's progress bar (partly watched) or watched check, in its corner and foot.
-fn marks(ui: &Ui, mut pic: El, w: f32, played: bool, progress: Option<f64>) -> El {
+pub(crate) fn marks(ui: &Ui, mut pic: El, w: f32, played: bool, progress: Option<f64>) -> El {
     if let Some(p) = progress.filter(|_| !played) {
         pic = pic
             .child(el().pin(Some(0.0), None, Some(0.0), Some(0.0)).h(4.0).fill(ui.t.edge))
@@ -1308,7 +1411,7 @@ fn marks(ui: &Ui, mut pic: El, w: f32, played: bool, progress: Option<f64>) -> E
 
 const TITLE_BOX_H: f32 = 110.0;
 const META_H: f32 = 20.0;
-const GENRES_H: f32 = 18.0;
+const GENRES_H: f32 = 26.0;
 const OVERVIEW_LH: f32 = 21.0;
 const OVERVIEW_LINES: usize = 4;
 const PLAY_W: f32 = 300.0;
@@ -1328,12 +1431,12 @@ const CAST_D: f32 = 76.0;
 const CAST_H: f32 = 158.0;
 
 /// A crossfade between whatever `key` names: a new key fades in where the old one fades out.
-fn swap(key: String, e: El) -> El {
+pub(crate) fn swap(key: String, e: El) -> El {
     e.key(key).transition(Transition::opacity().springs(springs()))
 }
 
 /// A grey bar standing in for a line of text.
-fn bar(ui: &Ui, w: f32, h: f32) -> El { el().w(w).h(h).radius(h / 2.0).fill(ui.t.control_track) }
+pub(crate) fn bar(ui: &Ui, w: f32, h: f32) -> El { el().w(w).h(h).radius(h / 2.0).fill(ui.t.control_track) }
 
 fn detail(s: &State, ui: &Ui, d: &Detail) -> El {
     // The loading note and the detail body are separate keyed nodes, so the status's centred
@@ -1348,7 +1451,7 @@ fn detail(s: &State, ui: &Ui, d: &Detail) -> El {
             if info.kind == "Series" {
                 c = c.child(seasons(s, ui, d, info));
             }
-            c.child(recommendations(s, ui, d)).child(cast(s, ui, info))
+            c.child(cast(s, ui, info)).child(recommendations(s, ui, d))
         }
     };
     let detail_label = match &d.info { Load::Ready(i) => i.title.clone(), _ => "Details".to_string() };
@@ -1357,7 +1460,7 @@ fn detail(s: &State, ui: &Ui, d: &Detail) -> El {
         // Focusable only for programmatic focus (Tab skips it), so opening a card announces the
         // page; closing returns focus to the card it was opened from.
         .focusable(true).tab_index(-1).no_focus_ring()
-        .transition(sheet_transition());
+        .transition(Transition::none());
     if let Some(from) = &d.from {
         detail = detail.focus_return(format!("poster/{}", from.card));
     }
@@ -1383,7 +1486,7 @@ fn detail(s: &State, ui: &Ui, d: &Detail) -> El {
 fn shelf(ui: &Ui, key: &str, label: &str, height: f32, body: El) -> El {
     col().w_full().pt(28.0).gap(12.0)
         .child(text(label).font(H2).color(ui.t.text).px(32.0))
-        .child(el().key(format!("detail/{key}/row")).w_full().h(height).scroll_x().child(body.px(32.0)))
+        .child(el().key(format!("detail/{key}/row")).w_full().h(height + 12.0).scroll_x().child(body.px(32.0).py(6.0)))
 }
 
 /// The bottom "More Like This" row: the same poster cards as Home, with their hover prefetch
@@ -1406,7 +1509,10 @@ fn recommendations(s: &State, ui: &Ui, d: &Detail) -> El {
         Load::Ready(list) if list.is_empty() => return el(),
         Load::Ready(list) => (
             format!("list-{}-{}", list.len(), list.first().map(|i| i.id.as_str()).unwrap_or_default()),
-            list.iter().fold(row().gap(16.0), |r, it| r.child(poster(s, ui, "similar", it, REC_W, None))),
+            list.iter().fold(row().gap(16.0), |r, it| {
+                let sel_scope = crate::selection::similar_scope(&d.id);
+                r.child(poster(s, ui, "similar", it, REC_W, None, &sel_scope))
+            }),
         ),
     };
     shelf(ui, "similar", "More Like This", REC_H, swap(format!("similar/{key}"), strip))
@@ -1420,23 +1526,57 @@ fn cast(s: &State, ui: &Ui, info: &Info) -> El {
     people.sort_by_key(|p| rank(p));
     people.truncate(24);
     if people.is_empty() { return el(); }
-    let strip = people.iter().fold(row().gap(14.0), |r, p| r.child(person_card(s, ui, p)));
+    let strip = people.iter().fold(row().gap(14.0), |r, p| r.child(person_card(s, ui, p, &info.id)));
     shelf(ui, "cast", "Cast & Crew", CAST_H, swap("cast/list".into(), strip))
 }
 
 /// A round avatar with the person's initial when Jellyfin has no picture, their name and role.
-fn person_card(s: &State, ui: &Ui, p: &Person) -> El {
+/// Pressing it opens the person page, handing the headshot over to the page's portrait.
+fn person_card(s: &State, ui: &Ui, p: &Person, detail_id: &str) -> El {
+    let t = &ui.t;
     let key = format!("cast/{}:{}", p.id, p.role.as_deref().unwrap_or_default());
-    let mut c = col().key(key.clone()).w(CAST_W).gap(6.0).items_center();
-    c = c.child(picture(s, ui, format!("person/{key}"), s.avatar_url_w(p.image.as_ref(), CAST_D), None, &p.name)
-        .size(CAST_D, CAST_D).radius(CAST_D / 2.0).clip_rounded(CAST_D / 2.0));
-    c = c.child(text(p.name.as_str()).font(SMALL).color(ui.t.text).wrap().max_lines(2).center());
+    let who = s.session.as_ref().map(|x| x.user_id.as_str()).unwrap_or_default();
+    let flying = crate::hubs::person_flying_from(s, detail_id, &key);
+    let pic = if flying {
+        el().key(format!("cast-gap/{key}")).size(CAST_D, CAST_D).radius(CAST_D / 2.0).clip_rounded(CAST_D / 2.0)
+            .fill(t.control_track)
+    } else {
+        let morph = crate::hubs::cast_morph_id(who, detail_id, &key);
+        picture(s, ui, format!("person/{key}"), s.avatar_url_w(p.image.as_ref(), CAST_D), None, &p.name)
+            .key(format!("cast-pic/{key}"))
+            .size(CAST_D, CAST_D).radius(CAST_D / 2.0).clip_rounded(CAST_D / 2.0)
+            .matched(morph).matched_motion(if ui.reduced { Spring::NONE } else { FLY })
+    };
+    let target = p.clone();
+    let detail = detail_id.to_string();
+    let card_key = key.clone();
+    let mut c = col().key(key.clone()).role("button").label(p.name.as_str()).focusable(true)
+        .w(CAST_W).gap(6.0).items_center().cursor(rune::Cursor::Pointer)
+        .hover_brightness(1.12)
+        .focus_ring(FOCUS_RING_W, -FOCUS_RING_W, ui.focus)
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            let from = crate::hubs::CastSource { detail_id: detail.clone(), card_key: card_key.clone() };
+            crate::hubs::open_person(s, &target, Some(from), Some(tx));
+        });
+    c = c.child(pic);
+    c = c.child(text(p.name.as_str()).font(SMALL).color(t.text).wrap().max_lines(2).center());
     let sub = p.role.as_deref().filter(|r| !r.is_empty())
         .or_else(|| (!p.kind.is_empty()).then_some(p.kind.as_str()));
     if let Some(sub) = sub {
-        c = c.child(text(sub).font(SMALL).color(ui.t.text_secondary).wrap().max_lines(2).center());
+        c = c.child(text(sub).font(SMALL).color(t.text_secondary).wrap().max_lines(2).center());
     }
     c
+}
+
+/// A small clickable genre/studio chip in the detail hero.
+fn hero_chip(ui: &Ui, key: String, label: &str, glyph: Option<&'static Icon>, on_press: impl Fn(&mut State, &mut Tx) + 'static) -> El {
+    let t = &ui.t;
+    row().key(key).role("button").label(label).focusable(true).h(24.0).px(9.0).gap(5.0).items_center()
+        .radius(7.0).fill(t.control_track).hover_fill(t.hover).cursor(rune::Cursor::Pointer)
+        .focus_ring(FOCUS_RING_W, -FOCUS_RING_W, ui.focus)
+        .children(glyph.map(|g| icon(g, 11.0).color(t.text_secondary).a11y_hidden()))
+        .child(text(label).font(SMALL).color(t.text))
+        .on_press(move |s: &mut State, tx: &mut Tx| on_press(s, tx))
 }
 
 fn hero(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
@@ -1517,15 +1657,29 @@ fn hero(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
         if let Some(span) = star_span { line = line.spans([span]); }
         swap(format!("meta/{meta}"), line)
     });
-    let genres = info.genres.join(", ");
-    // Offline, a page whose cached metadata has no genres just leaves the line out.
-    let genre_line = if s.offline && genres.is_empty() { el() } else {
-        el().key("detail/genres").w_full().h(GENRES_H).items_center().child(if d.partial {
-            swap("genres/wait".into(), bar(ui, 110.0, 8.0))
-        } else {
-            swap(format!("genres/{genres}"), text(genres).font(SMALL).color(t.text_secondary).truncate())
-        })
-    };
+    let genre_line = el().key("detail/genres").w_full().h(GENRES_H).items_center().child(if d.partial {
+        swap("genres/wait".into(), bar(ui, 110.0, 10.0))
+    } else if info.genres.is_empty() && info.studios.is_empty() {
+        el()
+    } else {
+        let mut chips = row().gap(6.0).items_center();
+        for g in &info.genres {
+            let name = g.clone();
+            chips = chips.child(hero_chip(ui, format!("genre/{g}"), g, None, move |s, tx| {
+                crate::hubs::open_hub(s, crate::api::HubKind::Genre, name.clone(), Some(tx));
+            }));
+        }
+        let hub_kind = if info.kind == "Series" { crate::api::HubKind::Network } else { crate::api::HubKind::Studio };
+        let studio_glyph = if info.kind == "Series" { &icons::TV } else { &icons::FILM };
+        for st in &info.studios {
+            let name = st.clone();
+            chips = chips.child(hero_chip(ui, format!("studio/{st}"), st, Some(studio_glyph), move |s, tx| {
+                crate::hubs::open_hub(s, hub_kind, name.clone(), Some(tx));
+            }));
+        }
+        let key = format!("genres/{}/{}", info.genres.join("|"), info.studios.join("|"));
+        swap(key, el().w_full().h(GENRES_H).scroll_x().child(chips))
+    });
 
     // The card picture with the same id has just left the page behind this one (`poster` draws
     // its grey fill there while this page is open), so Rune starts this poster exactly where that
@@ -1579,7 +1733,11 @@ fn overview(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
     if s.offline && info.overview.is_empty() { return el(); }
     let reserved = OVERVIEW_LH * OVERVIEW_LINES as f32;
     let mut boxed = el().key("detail/overview").w_full().max_w(820.0 + 64.0).px(32.0);
-    boxed = if d.overview_open { boxed.min_h(reserved) } else { boxed.h(reserved) };
+    if d.partial {
+        boxed = boxed.h(reserved);
+    } else if d.overview_open {
+        boxed = boxed.min_h(reserved);
+    }
     let content = if d.partial {
         let mut lines = col().gap(OVERVIEW_LH - 10.0).pt(5.0);
         for w in [0.95f32, 0.9, 0.97, 0.6] { lines = lines.child(bar(ui, 700.0 * w, 10.0)); }
@@ -1714,6 +1872,7 @@ fn seasons(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
         // sideways to keep it in sight when there are many. The track's corners are the pill's
         // radius plus the padding, so the two roundings stay concentric.
         Some(Load::Ready(list)) => {
+            let layout_id = d.id.clone();
             let names: Vec<&str> = list.iter().map(|x| x.name.as_str()).collect();
             let ids: Vec<String> = list.iter().map(|x| x.id.clone()).collect();
             let at = d.season.as_ref().and_then(|id| ids.iter().position(|x| x == id));
@@ -1727,8 +1886,8 @@ fn seasons(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
             let mut track = crate::segmented::picker(ui, "seasons/track", "Seasons", &names, at, false,
                 move |s: &mut State, i: usize, _: &mut Tx| {
                     if let Some(id) = ids.get(i) {
-                        if s.detail.as_ref().and_then(|d| d.season.as_ref()) != Some(id)
-                            && let Some(d) = s.detail.as_mut() {
+                        if s.top_item().and_then(|d| d.season.as_ref()) != Some(id)
+                            && let Some(d) = s.top_item_mut() {
                             d.season_scroll_animate = true;
                         }
                         crate::pick_season(s, id.clone());
@@ -1739,12 +1898,12 @@ fn seasons(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
             let align = el().key(format!("seasons/align/{at:?}/{picked_id}"))
                 .absolute(0.0, 0.0).size(0.0, 0.0).a11y_hidden()
                 .on_mount(move |s: &mut State, tx: &mut Tx| {
-                    let animate = s.detail.as_mut().is_some_and(|d| {
+                    let animate = s.top_item_mut().is_some_and(|d| {
                         let a = d.season_scroll_animate;
                         d.season_scroll_animate = false;
                         a
                     });
-                    let viewport_w = s.detail.as_ref().and_then(|d| d.season_scroll_w).unwrap_or(viewport_est);
+                    let viewport_w = s.top_item().and_then(|d| d.season_scroll_w).unwrap_or(viewport_est);
                     let x = season_picker_offset(inset, seg_w, gap, content_w, count, at, viewport_w);
                     if animate {
                         tx.scroll_to(SEASON_SCROLL_KEY, x, 0.0);
@@ -1759,7 +1918,7 @@ fn seasons(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
                 // from the real rect; moves alone (the page scrolling) keep the user's offset.
                 .on_layout_tx(move |s: &mut State, r: [f32; 4], tx: &mut Tx| {
                     let viewport_w = (r[2] - 2.0 * crate::segmented::TRACK_PAD).max(0.0);
-                    let changed = s.detail.as_mut().is_some_and(|d| {
+                    let changed = s.item_page_mut(&layout_id).is_some_and(|d| {
                         let changed = d.season_scroll_w != Some(viewport_w);
                         d.season_scroll_w = Some(viewport_w);
                         changed
@@ -1850,6 +2009,8 @@ fn episode(s: &State, ui: &Ui, e: &Episode, info: &Info, season_id: Option<Strin
     let series = info.title.as_str();
     let t = &ui.t;
     let (w, h) = (STILL_W, STILL_H);
+    let sel_scope = crate::selection::episodes_scope(&info.id, season_id.as_deref().unwrap_or(""));
+    let selected = s.selection.in_scope(&sel_scope, &e.id);
     let still = marks(ui, picture(s, ui, format!("episode/{}", e.id), s.still_url_w(e.still.as_ref(), STILL_W), e.still_hash.as_ref(), &e.title)
         .size(w, h).radius(6.0).clip_rounded(6.0), w, e.played, e.progress);
     let title = match e.number {
@@ -1861,11 +2022,26 @@ fn episode(s: &State, ui: &Ui, e: &Episode, info: &Info, season_id: Option<Strin
     else if let Some(p) = e.progress { meta = format!("{meta} · {}% watched", (p * 100.0).round()); }
     let (id, series, name, resume) = (e.id.clone(), series.to_string(), e.title.clone(), if e.played { 0.0 } else { e.resume });
     let target = crate::card_menu::Target::episode(e, info, season_id.clone());
+    let (scope_plain, id_plain) = (sel_scope.clone(), e.id.clone());
+    let (scope_toggle, id_toggle) = (sel_scope.clone(), e.id.clone());
+    let (scope_range, id_range) = (sel_scope.clone(), e.id.clone());
+    let (scope_range_add, id_range_add) = (sel_scope.clone(), e.id.clone());
+    let (scope_sec, target_sec) = (sel_scope.clone(), target.clone());
     row().key(format!("episode/{}", e.id)).role("button").label(title.as_str()).focusable(true).w_full().h(EP_ROW_H).gap(16.0)
-        .padding(6.0).radius(10.0).hover_fill(t.hover).focus_inset(ui)
+        .padding(6.0).radius(10.0)
+        .fill(if selected { crate::selection::selection_tint(ui) } else { Color::TRANSPARENT })
+        .hover_fill(if selected { crate::selection::selection_hover_tint(ui) } else { t.hover })
+        .press_fill(if selected { crate::selection::selection_press_tint(ui) } else { t.press })
+        .focus_inset(ui)
         .cursor(rune::Cursor::Pointer)
-        .on_press(move |s: &mut State| crate::playback::play(s, id.clone(), series.clone(), name.clone(), resume))
-        .on_secondary_press(move |s: &mut State, press: rune::PointerPress, tx: &mut Tx| crate::card_menu::open(s, target.clone(), crate::card_menu::Place::Episode, press, tx))
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            if crate::selection::click_plain(s, &scope_plain, &id_plain, tx) { return; }
+            crate::playback::play(s, id.clone(), series.clone(), name.clone(), resume)
+        })
+        .on_press_with(rune::Mods::CMD, move |s: &mut State, tx: &mut Tx| crate::selection::click_modified(s, &scope_toggle, &id_toggle, crate::selection::Modifier::Toggle, tx))
+        .on_press_with(rune::Mods::SHIFT, move |s: &mut State, tx: &mut Tx| crate::selection::click_modified(s, &scope_range, &id_range, crate::selection::Modifier::Range, tx))
+        .on_press_with(rune::Mods::CMD.union(rune::Mods::SHIFT), move |s: &mut State, tx: &mut Tx| crate::selection::click_modified(s, &scope_range_add, &id_range_add, crate::selection::Modifier::Range, tx))
+        .on_secondary_press(move |s: &mut State, press: rune::PointerPress, tx: &mut Tx| crate::selection::card_secondary(s, target_sec.clone(), crate::card_menu::Place::Episode, &scope_sec, press, tx))
         .child(still)
         .child(col().gap(4.0).grow(1.0).shrink().min_w(0.0)
             .child(text(title).font(BODY).color(t.text).truncate())

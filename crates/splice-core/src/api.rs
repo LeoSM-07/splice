@@ -79,6 +79,11 @@ pub struct Item {
     pub backdrop_hash: Option<String>,
     #[serde(default)]
     pub original: String,
+    /// An episode's own still (Primary image), for landscape cards on person pages.
+    #[serde(default)]
+    pub still: Option<(String, String)>,
+    #[serde(default)]
+    pub still_hash: Option<String>,
 }
 
 /// One movie or series, for the detail page.
@@ -113,6 +118,82 @@ pub struct Info {
     /// Cast and crew from the item's `People` field (actors first, Jellyfin's order).
     #[serde(default)]
     pub people: Vec<Person>,
+    /// Studio / network names from the item's `Studios` field.
+    #[serde(default)]
+    pub studios: Vec<String>,
+}
+
+/// One person's detail page: bio, dates, links and filmography from the library.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct PersonInfo {
+    pub id: String,
+    pub name: String,
+    pub overview: String,
+    /// ISO date (YYYY-MM-DD) from `PremiereDate`.
+    #[serde(default)]
+    pub birth_date: Option<String>,
+    /// ISO date (YYYY-MM-DD) from `EndDate`.
+    #[serde(default)]
+    pub death_date: Option<String>,
+    #[serde(default)]
+    pub birth_place: Option<String>,
+    #[serde(default)]
+    pub image: Option<(String, String)>,
+    #[serde(default)]
+    pub backdrop: Option<(String, String)>,
+    #[serde(default)]
+    pub backdrop_hash: Option<String>,
+    #[serde(default)]
+    pub favorite: bool,
+    #[serde(default)]
+    pub imdb: Option<String>,
+    #[serde(default)]
+    pub tmdb: Option<String>,
+    #[serde(default)]
+    pub movies: Vec<Item>,
+    #[serde(default)]
+    pub shows: Vec<Item>,
+    #[serde(default)]
+    pub episodes: Vec<Item>,
+}
+
+/// What kind of hub page a genre/studio/network name opens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HubKind { Genre, Studio, Network }
+
+impl HubKind {
+    /// The Jellyfin collection segment for this hub's images and detail endpoint.
+    pub fn collection(self) -> &'static str {
+        match self { HubKind::Genre => "Genres", HubKind::Studio | HubKind::Network => "Studios" }
+    }
+    pub fn label(self) -> &'static str {
+        match self { HubKind::Genre => "Genre", HubKind::Studio => "Studio", HubKind::Network => "Network" }
+    }
+    pub fn id(self) -> &'static str {
+        match self { HubKind::Genre => "genre", HubKind::Studio => "studio", HubKind::Network => "network" }
+    }
+}
+
+/// A genre/studio page's optional brand art.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct HubMeta {
+    pub name: String,
+    pub logo: Option<(String, String)>,
+    pub backdrop: Option<(String, String)>,
+    pub backdrop_hash: Option<String>,
+}
+
+/// The movies and shows tagged with one genre or studio, with their totals.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct HubResults {
+    #[serde(default)]
+    pub movies: Vec<Item>,
+    #[serde(default)]
+    pub shows: Vec<Item>,
+    #[serde(default)]
+    pub movie_total: usize,
+    #[serde(default)]
+    pub show_total: usize,
 }
 
 /// A person on an item's `People` list, for the detail page's Cast & Crew row.
@@ -286,6 +367,8 @@ fn item(v: &Value) -> Item {
     };
     let own = v["ImageTags"]["Primary"].as_str().map(|t| (s("Id"), t.to_string()));
     let series = v["SeriesPrimaryImageTag"].as_str().map(|t| (s("SeriesId"), t.to_string()));
+    let still = if episode { own.clone() } else { None };
+    let still_hash = still.as_ref().and_then(|(_, t)| blur(v, "Primary", t));
     let image = if episode { series.or(own) } else { own };
     let opt = |k: &str| v[k].as_str().map(String::from);
     let backdrop = v["BackdropImageTags"][0].as_str().map(|t| (s("Id"), t.to_string()))
@@ -313,7 +396,7 @@ fn item(v: &Value) -> Item {
         position: ticks(&ud["PlaybackPositionTicks"]),
         progress: ud["PlayedPercentage"].as_f64().filter(|p| *p > 0.0).map(|p| p / 100.0),
         can_delete: v["CanDelete"].as_bool().unwrap_or(false),
-        season_name,
+        season_name, still, still_hash,
     }
 }
 
@@ -348,7 +431,12 @@ pub fn tag(v: &Value, id: &str, kind: &str) -> Option<(String, String)> {
 }
 
 pub fn info(s: &Session, id: &str) -> Result<Info, String> {
-    let v = get(s, &format!("/Items/{id}?userId={}&Fields=Genres,Overview,ChildCount,People,CanDelete", s.user_id))?;
+    let v = get(s, &format!("/Items/{}?userId={}&Fields=Genres,Overview,ChildCount,People,Studios,CanDelete", enc(id), enc(&s.user_id)))?;
+    Ok(info_from_dto(id, &v))
+}
+
+/// The detail-page `Info` parsed from a full Jellyfin item DTO (`/Users/{userId}/Items/{id}`).
+pub fn info_from_dto(id: &str, v: &Value) -> Info {
     let str_ = |k: &str| v[k].as_str().unwrap_or_default().to_string();
     let kind = str_("Type");
     let year = match (v["ProductionYear"].as_u64(), v["EndDate"].as_str(), v["Status"].as_str()) {
@@ -359,7 +447,7 @@ pub fn info(s: &Session, id: &str) -> Result<Info, String> {
     };
     let backdrop = v["BackdropImageTags"][0].as_str().map(|t| (id.to_string(), t.to_string()))
         .or_else(|| Some((v["ParentBackdropItemId"].as_str()?.to_string(), v["ParentBackdropImageTags"][0].as_str()?.to_string())));
-    Ok(Info {
+    Info {
         id: id.into(),
         title: str_("Name"),
         year,
@@ -378,8 +466,100 @@ pub fn info(s: &Session, id: &str) -> Result<Info, String> {
         poster_hash: v["ImageTags"]["Primary"].as_str().and_then(|t| blur(&v, "Primary", t)),
         backdrop_hash: v["BackdropImageTags"][0].as_str().or(v["ParentBackdropImageTags"][0].as_str()).and_then(|t| blur(&v, "Backdrop", t)),
         people: people(&v),
+        studios: v["Studios"].as_array().map(|a| a.iter().filter_map(|x| x["Name"].as_str().filter(|n| !n.is_empty()).map(String::from)).collect()).unwrap_or_default(),
         kind,
+    }
+}
+
+/// One person's details and filmography (movies, shows, episodes) for the person page.
+pub fn person(s: &Session, id: &str) -> Result<PersonInfo, String> {
+    let v = get(s, &format!("/Items/{}?userId={}&Fields=Overview,ProviderIds,ProductionLocations", enc(id), enc(&s.user_id)))?;
+    let s_str = |k: &str| v[k].as_str().unwrap_or_default().to_string();
+    let date = |k: &str| v[k].as_str().and_then(|d| {
+        let d = d.trim();
+        (d.len() >= 10 && d.as_bytes()[4] == b'-' && d.as_bytes()[7] == b'-').then(|| d[..10].to_string())
+    });
+    let providers = v["ProviderIds"].as_object();
+    let provider = |key: &str| providers.and_then(|m| m.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).and_then(|(_, val)| val.as_str().map(String::from)));
+    let birth_place = v["ProductionLocations"].as_array()
+        .and_then(|a| a.iter().filter_map(|x| x.as_str()).find(|x| !x.trim().is_empty()).map(String::from))
+        .or_else(|| v["PlaceOfBirth"].as_str().filter(|x| !x.trim().is_empty()).map(String::from));
+    let image = tag(&v, id, "Primary");
+    let backdrop = v["BackdropImageTags"][0].as_str().map(|t| (id.to_string(), t.to_string()));
+    let backdrop_hash = v["BackdropImageTags"][0].as_str().and_then(|t| blur(&v, "Backdrop", t));
+    let field = "Fields=ProductionYear,Status,EndDate,OriginalTitle,PrimaryImageAspectRatio,ParentIndexNumber,IndexNumber,SeriesName,SeasonName&EnableImageTypes=Primary,Backdrop,Logo&ImageTypeLimit=1";
+    let filmography = |ty: &str, limit: usize| -> Result<Vec<Item>, String> {
+        let sort = if ty == "Episode" { "PremiereDate,ProductionYear,SeriesSortName,IndexNumber" } else { "PremiereDate,ProductionYear,SortName" };
+        let v = get(s, &format!(
+            "/Items?userId={}&PersonIds={}&Recursive=true&IncludeItemTypes={ty}&SortBy={sort}&SortOrder=Descending&StartIndex=0&Limit={limit}&{field}",
+            enc(&s.user_id), enc(id)
+        ))?;
+        Ok(items(&v))
+    };
+    Ok(PersonInfo {
+        id: id.to_string(),
+        name: s_str("Name"),
+        overview: s_str("Overview"),
+        birth_date: date("PremiereDate"),
+        death_date: date("EndDate"),
+        birth_place,
+        image,
+        backdrop,
+        backdrop_hash,
+        favorite: v["UserData"]["IsFavorite"].as_bool().unwrap_or(false),
+        imdb: provider("IMDb"),
+        tmdb: provider("Tmdb").or_else(|| provider("TMDb")),
+        movies: filmography("Movie", 120)?,
+        shows: filmography("Series", 120)?,
+        episodes: filmography("Episode", 120)?,
     })
+}
+
+/// A studio or genre's optional logo/backdrop. Missing brand art is not an error.
+pub fn hub_meta(s: &Session, kind: HubKind, name: &str) -> HubMeta {
+    let mut meta = HubMeta { name: name.to_string(), ..Default::default() };
+    let Ok(v) = get(s, &format!("/{}/{}?userId={}", kind.collection(), enc(name), enc(&s.user_id))) else { return meta; };
+    let tag = v["ImageTags"]["Logo"].as_str().or_else(|| v["ImageTags"]["Primary"].as_str());
+    if let Some(t) = tag { meta.logo = Some((name.to_string(), t.to_string())); }
+    if let Some(t) = v["BackdropImageTags"][0].as_str() {
+        meta.backdrop = Some((name.to_string(), t.to_string()));
+        meta.backdrop_hash = v["ImageBlurHashes"]["Backdrop"][t].as_str().map(String::from);
+    }
+    meta
+}
+
+fn hub_query(s: &Session, kind: HubKind, name: &str, ty: &str, sort_by: &str, sort_order: &str, watched: Option<crate::filters::WatchedState>, favorites: bool) -> Result<(Vec<Item>, usize), String> {
+    let mut path = format!(
+        "/Items?userId={}&IncludeItemTypes={ty}&Recursive=true&SortBy={sort_by}&SortOrder={sort_order}&StartIndex=0&Limit=500&{FIELDS}",
+        enc(&s.user_id)
+    );
+    match kind {
+        HubKind::Genre => path.push_str(&format!("&Genres={}", enc(name))),
+        HubKind::Studio | HubKind::Network => path.push_str(&format!("&Studios={}", enc(name))),
+    }
+    use crate::filters::WatchedState;
+    match watched {
+        Some(WatchedState::Unwatched) => path.push_str("&Filters=IsUnplayed"),
+        Some(WatchedState::InProgress) => path.push_str("&Filters=IsResumable"),
+        Some(WatchedState::Watched) => path.push_str("&IsPlayed=true"),
+        None => {}
+    }
+    if favorites { path.push_str("&IsFavorite=true"); }
+    let v = get(s, &path)?;
+    Ok((items(&v), v["TotalRecordCount"].as_u64().unwrap_or(0) as usize))
+}
+
+/// The movies and shows on a genre/studio page, sorted and filtered like a library view.
+pub fn hub_items(s: &Session, kind: HubKind, name: &str, sort: crate::filters::Sort, watched: Option<crate::filters::WatchedState>, favorites: bool) -> Result<HubResults, String> {
+    let wire = if sort.key == crate::filters::SortKey::Random { "SortName" } else { sort.key.wire() };
+    let order = sort.dir.wire();
+    let (mut movies, movie_total) = hub_query(s, kind, name, "Movie", wire, order, watched, favorites)?;
+    let (mut shows, show_total) = hub_query(s, kind, name, "Series", wire, order, watched, favorites)?;
+    if sort.key == crate::filters::SortKey::Random {
+        crate::filters::shuffle_deterministic(&mut movies, &format!("hub-{}-{name}-movies", kind.id()));
+        crate::filters::shuffle_deterministic(&mut shows, &format!("hub-{}-{name}-shows", kind.id()));
+    }
+    Ok(HubResults { movies, shows, movie_total, show_total })
 }
 
 /// A resolved display name and Jellyfin type for one item, for the saved-shows list.
@@ -706,6 +886,13 @@ pub fn image_url(s: &Session, kind: &str, (id, tag): &(String, String), width: u
         format!("fillWidth={width}")
     };
     format!("{}/Items/{id}/Images/{kind}?{size}&quality={quality}&tag={tag}", s.server)
+}
+
+/// A studio/genre image at `/{Collection}/{name}/Images/{kind}` (brand art lives on the named
+/// hub item rather than under `/Items`).
+pub fn hub_image_url(s: &Session, hub: HubKind, kind: &str, (name, tag): &(String, String), width: u32, height: u32, quality: u32) -> String {
+    let size = if height > 0 { format!("fillWidth={width}&fillHeight={height}") } else { format!("fillWidth={width}") };
+    format!("{}/{}/{}/Images/{kind}?{size}&quality={quality}&tag={tag}", s.server, hub.collection(), enc(name))
 }
 
 pub fn ticks(v: &Value) -> f64 { v.as_f64().unwrap_or(0.0) / 10_000_000.0 }
@@ -1487,6 +1674,16 @@ pub fn report(s: &Session, path: &str, body: Value) -> Result<(), String> {
         .set("Authorization", &auth(&s.device_id, s.token.as_deref()))
         .send_json(body).map_err(describe)?;
     Ok(())
+}
+
+/// A `POST` with a JSON body whose JSON answer is needed (remote-search lookups, creates).
+pub fn post(s: &Session, path: &str, body: Value) -> Result<Value, String> {
+    let resp = crate::http::post(&format!("{}{path}", s.server))
+        .set("Authorization", &auth(&s.device_id, s.token.as_deref()))
+        .send_json(body).map_err(describe)?;
+    let bytes = resp.into_bytes()?;
+    if bytes.is_empty() { return Ok(Value::Null); }
+    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
 }
 
 /// A write (`POST` or `DELETE`, with an optional JSON body) whose answer isn't needed.
