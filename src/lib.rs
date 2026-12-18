@@ -334,6 +334,9 @@ pub struct State {
     near_end: HashMap<String, bool>,
     /// Memory caches behind the detail page, so reopening shows at once.
     infos: HashMap<String, Info>,
+    /// Fresh full item DTOs from `/Users/{userId}/Items/{id}`, prefetched from context menus
+    /// (also cached on disk under `item-dto-{id}`) for edit-metadata and detail pages.
+    pub(crate) item_dtos: HashMap<String, serde_json::Value>,
     seasons: HashMap<String, Vec<Season>>,
     episodes: HashMap<String, Vec<Episode>>,
     similar: HashMap<String, Vec<Item>>,
@@ -470,6 +473,7 @@ impl State {
             filters: filters::Filters::new(),
             near_end: HashMap::new(),
             infos: HashMap::new(),
+            item_dtos: HashMap::new(),
             seasons: HashMap::new(),
             episodes: HashMap::new(),
             similar: HashMap::new(),
@@ -887,6 +891,7 @@ pub(crate) fn clear(s: &mut State) {
     s.filters.reset();
     s.near_end.clear();
     s.infos.clear();
+    s.item_dtos.clear();
     s.seasons.clear();
     s.episodes.clear();
     s.similar.clear();
@@ -1053,6 +1058,7 @@ pub fn clear_caches(s: &mut State) {
     s.fresh.clear();
     s.index.clear();
     s.infos.clear();
+    s.item_dtos.clear();
     s.seasons.clear();
     s.episodes.clear();
     s.similar.clear();
@@ -2577,16 +2583,20 @@ fn run_desktop() {
             ("selection-menu", |s| {
                 scene_session(s);
                 open_tab(s, Tab::Movies);
+                crate::labs::set(s, crate::labs::Lab::ServerAdmin, true);
                 s.admin.is_admin = Some(true);
+                for g in s.grids.values_mut() { if let Load::Ready(g) = g { for it in &mut g.items { it.can_delete = true; } } }
                 let _ = selection::seed_grid_selection(s, 4);
                 selection::open_headless(s, rune::Vec2::new(350.0, 220.0));
             }),
             ("selection-card-menu", |s| {
                 scene_session(s);
                 open_tab(s, Tab::Movies);
+                crate::labs::set(s, crate::labs::Lab::ServerAdmin, true);
                 s.admin.is_admin = Some(true);
-                let _ = selection::seed_grid_selection(s, 1);
-                let _ = selection::open_card_headless(s, rune::Vec2::new(350.0, 220.0));
+                for g in s.grids.values_mut() { if let Load::Ready(g) = g { for it in &mut g.items { it.can_delete = true; } } }
+                let _ = selection::seed_grid_selection(s, 4);
+                let _ = selection::open_card_headless(s, 4, rune::Vec2::new(680.0, 350.0));
             }),
             ("selection-delete", |s| {
                 scene_session(s);
@@ -2599,6 +2609,7 @@ fn run_desktop() {
             ("selection-edit", |s| {
                 scene_session(s);
                 open_tab(s, Tab::Movies);
+                crate::labs::set(s, crate::labs::Lab::ServerAdmin, true);
                 s.admin.is_admin = Some(true);
                 let _ = selection::seed_grid_selection(s, 1);
                 let _ = selection::open_edit_headless(s);

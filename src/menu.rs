@@ -262,7 +262,7 @@ pub fn render(s: &State, ui: &Ui, layer: &mut Vec<El>) {
         if p == 0 && let Some(header) = &menu.header {
             body = body.child(row().key("menu/header").w_full().h(popover::HEADER_H)
                 .pl(popover::INSET + popover::ROW_PX).pr(popover::INSET + popover::ROW_PR).items_center()
-                .child(rune::text(header.clone()).font(popover::HEADER).color(t.text_secondary).truncate()));
+                .child(rune::text(header.clone()).font(crate::view::SMALL).color(t.text_secondary).truncate()));
         }
         for (i, item) in rows.iter().enumerate() {
             if i > 0 && rows[i - 1].group != item.group { body = body.child(popover::divider(t)); }

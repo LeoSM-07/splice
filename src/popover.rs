@@ -31,7 +31,6 @@ pub const ROW_PR: f32 = 6.0;
 pub const SEP_H: f32 = 9.0;
 /// The quiet count line at the top of a multi-selection menu ("4 items").
 pub const HEADER_H: f32 = 24.0;
-pub const HEADER: TextStyle = TextStyle::new(12.0, 500.0).tracking(-0.02);
 /// The gap between a row's icon, label and trailing mark; and the icon sizes.
 const GAP: f32 = 8.0;
 const GLYPH: f32 = 16.0;

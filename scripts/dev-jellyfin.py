@@ -2209,7 +2209,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json([])
             perfect = (query.get("isPerfectMatch") or [""])[0].lower() == "true"
             return self.send_json(remote_subtitle_results(lang, perfect))
-        m = re.match(r"^/Items/([^/]+)$", path)
+        m = re.match(r"^(?:/Users/[^/]+)?/Items/([^/]+)$", path)
         if m:
             wanted = m.group(1)
             for pool in (MOVIES, SERIES):

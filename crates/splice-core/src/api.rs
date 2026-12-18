@@ -349,6 +349,11 @@ pub fn tag(v: &Value, id: &str, kind: &str) -> Option<(String, String)> {
 
 pub fn info(s: &Session, id: &str) -> Result<Info, String> {
     let v = get(s, &format!("/Items/{id}?userId={}&Fields=Genres,Overview,ChildCount,People,CanDelete", s.user_id))?;
+    Ok(info_from_dto(id, &v))
+}
+
+/// The detail-page `Info` parsed from a full Jellyfin item DTO (`/Users/{userId}/Items/{id}`).
+pub fn info_from_dto(id: &str, v: &Value) -> Info {
     let str_ = |k: &str| v[k].as_str().unwrap_or_default().to_string();
     let kind = str_("Type");
     let year = match (v["ProductionYear"].as_u64(), v["EndDate"].as_str(), v["Status"].as_str()) {
@@ -359,7 +364,7 @@ pub fn info(s: &Session, id: &str) -> Result<Info, String> {
     };
     let backdrop = v["BackdropImageTags"][0].as_str().map(|t| (id.to_string(), t.to_string()))
         .or_else(|| Some((v["ParentBackdropItemId"].as_str()?.to_string(), v["ParentBackdropImageTags"][0].as_str()?.to_string())));
-    Ok(Info {
+    Info {
         id: id.into(),
         title: str_("Name"),
         year,
@@ -379,8 +384,9 @@ pub fn info(s: &Session, id: &str) -> Result<Info, String> {
         backdrop_hash: v["BackdropImageTags"][0].as_str().or(v["ParentBackdropImageTags"][0].as_str()).and_then(|t| blur(&v, "Backdrop", t)),
         people: people(&v),
         kind,
-    })
+    }
 }
+
 
 /// A resolved display name and Jellyfin type for one item, for the saved-shows list.
 #[derive(Clone, Debug, Default, PartialEq)]

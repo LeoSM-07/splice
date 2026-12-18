@@ -174,20 +174,22 @@ fn items(s: &State, t: &Target, place: Place, downloading: Vec<popover::Item>) -
 
     // The action row already has the detail page's own Download control.
     let downloading = if detail { Vec::new() } else { downloading };
-    let clipping = vec![
-        popover::Item::new("copy-link", "Copy link").glyph(&icons::LINK),
-        popover::Item::new("copy-id", "Copy ID").glyph(&icons::COPY),
-    ];
-    // Server metadata/edit actions are admin-only and live behind a guard in `selection::pick`
-    // as well as being hidden from non-admin menus. Delete is its own last group.
-    let (admin, delete) = if crate::admin::is_admin(s) {
+    // TODO: re-add Copy link when deep linking exists.
+    // Server metadata/edit actions are gated behind the Server administration lab and admin
+    // identity (the same check as the Server > Admin pages) and guarded in `selection::pick`.
+    let admin = if crate::admin::is_allowed(s) {
         let mut rows = vec![popover::Item::new("refresh-metadata", "Refresh metadata").glyph(&icons::REFRESH)];
         if crate::selection::identifiable(&t.kind) {
             rows.push(popover::Item::new("identify", "Identify…").glyph(&icons::SEARCH));
         }
         rows.push(popover::Item::new("edit-metadata", "Edit metadata…").glyph(&icons::PENCIL));
-        (rows, vec![popover::Item::new("delete", "Delete from server…").glyph(&icons::TRASH).danger()])
-    } else { (Vec::new(), Vec::new()) };
+        rows
+    } else { Vec::new() };
+    // Delete is ungated by lab/role as it behaved before the selection feature; CanDelete and
+    // the confirmation dialog guard it. It is always the last group.
+    let delete = if t.can_delete {
+        vec![popover::Item::new("delete", "Delete from server…").glyph(&icons::TRASH).danger()]
+    } else { Vec::new() };
 
     let mut out = Vec::new();
     let mut group = 0;
@@ -208,7 +210,7 @@ fn items(s: &State, t: &Target, place: Place, downloading: Vec<popover::Item>) -
         }
         group += 1;
     }
-    for group_items in [downloading, clipping, admin, delete] {
+    for group_items in [downloading, admin, delete] {
         if group_items.is_empty() { continue; }
         out.extend(group_items.into_iter().map(|r| r.group(group)));
         group += 1;
@@ -220,6 +222,7 @@ fn items(s: &State, t: &Target, place: Place, downloading: Vec<popover::Item>) -
 pub fn open(s: &mut State, t: Target, place: Place, press: PointerPress, tx: &mut Tx) {
     let rows = menu_rows(s, &t, place);
     if rows.is_empty() { return; }
+    crate::selection::prefetch_item(s, &t.id);
     let menu = popover::Menu::new("Menu", 160.0, popover::Anchor::Point(Vec2::new(press.x, press.y)), rows).instant();
     crate::menu::open(s, menu, crate::menu::Action::Card(t), tx);
 }
@@ -229,6 +232,7 @@ pub fn open(s: &mut State, t: Target, place: Place, press: PointerPress, tx: &mu
 pub fn open_button(s: &mut State, t: Target, anchor: &str, tx: &mut Tx) {
     let rows = items(s, &t, Place::Detail, Vec::new());
     if rows.is_empty() { return; }
+    crate::selection::prefetch_item(s, &t.id);
     let menu = popover::Menu::new("Actions", 256.0,
         popover::Anchor::Element { key: anchor.to_owned(), side: Side::Bottom, align: Align::End }, rows);
     crate::menu::open(s, menu, crate::menu::Action::Card(t), tx);
@@ -282,8 +286,7 @@ pub fn pick(s: &mut State, t: &Target, id: &str, tx: &mut Tx) {
         "resume-download" => dl::resume(s, &t.id),
         #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
         "delete-download" => dl::ask_delete(s, vec![t.id.clone()], t.name()),
-        // The server-side delete is an admin action; hide it and guard it in `pick` too.
-        "delete" => if crate::admin::is_admin(s) { s.confirm_delete = Some(t.clone()); },
+        "delete" => s.confirm_delete = Some(t.clone()),
         // Copy, metadata, identify and the collection/playlist hooks share one implementation
         // with multi-selection.
         _ => { let _ = crate::selection::pick(s, std::slice::from_ref(t), id, tx); }

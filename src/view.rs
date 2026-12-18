@@ -891,12 +891,10 @@ fn result_rows(
         };
         let item_opt = match &r.pick { crate::Pick::Item(it) => Some(it.clone()), _ => None };
         let sel_item = item_opt.as_ref().is_some_and(|it| s.selection.in_scope(crate::selection::SEARCH_SCOPE, &it.id));
-        let show_badge = item_opt.as_ref().is_some_and(|it| s.selection.shows_affordance(crate::selection::SEARCH_SCOPE, &it.id));
-        let thumb = if item_opt.is_some() && show_badge {
-            el().size(26.0, 39.0).child(thumb).child(crate::selection::search_badge(ui, sel_item))
-        } else { thumb };
         let mut row_el = row().role("option").label(r.label.as_str()).checked(i == sel)
-            .w_full().h(PALETTE_ROW_H).px(10.0).gap(11.0).items_center()
+            .w_full().h(PALETTE_ROW_H).px(10.0).gap(11.0).items_center().radius(8.0)
+            .fill(if sel_item { crate::selection::row_tint(ui) } else { Color::TRANSPARENT })
+            .transition(crate::selection::fade(ui))
             .child(thumb)
             .child(col().gap(2.0).grow(1.0).shrink().min_w(0.0)
                 .child(text(r.label.as_str()).font(BODY).color(t.text).truncate())
@@ -1086,7 +1084,7 @@ fn home(s: &State, ui: &Ui) -> El {
         // title at rest and the row scrolls out under both edges instead of clipping inside it.
         c = c.child(col().key(format!("rowcol/{title}")).w_full().gap(12.0).motion(motion)
             .child(text(title.as_str()).font(H2).color(ui.t.text).px(PAD))
-            .child(el().key(format!("row/{title}")).w_full().scroll_x().child(strip.px(PAD))));
+            .child(el().key(format!("row/{title}")).w_full().scroll_x().child(strip.px(PAD).py(6.0))));
     }
     c
 }
@@ -1268,7 +1266,6 @@ fn poster(s: &State, ui: &Ui, scope: &str, it: &Item, w: f32, page: Option<&str>
     let (card, hover, target) = (it.clone(), it.clone(), crate::card_menu::Target::item(it));
     let place = crate::card_menu::Place::Card(scope == crate::card_menu::CONTINUE_WATCHING);
     let selected = s.selection.in_scope(sel_scope, &it.id);
-    let show_badge = s.selection.shows_affordance(sel_scope, &it.id);
     let who = s.session.as_ref().map(|x| x.user_id.as_str()).unwrap_or_default();
     // The id exists only while no detail page is open: then its poster is the one element with
     // it, so opening a page from search or a related card (the browse page is inert then) hands
@@ -1298,9 +1295,14 @@ fn poster(s: &State, ui: &Ui, scope: &str, it: &Item, w: f32, page: Option<&str>
         match plaque { Some(id) => pic.matched(id), None => pic }
     };
     let source = page.map(|page| crate::CardSource { page: page.to_string(), card: it.id.clone() });
-    let mut art = marks(ui, art, w, it.played, it.progress);
-    if selected { art = art.child(crate::selection::select_ring(ui, w, w * 1.5, 8.0)); }
-    if show_badge { art = art.child(crate::selection::card_badge(ui, selected)); }
+    let art = marks(ui, art, w, it.played, it.progress);
+    let ring = selected.then(|| crate::selection::outset_ring(ui, w, w * 1.5, 8.0));
+    let title_w = (rune::text::measure(&it.title, &[], BODY, None).0 + 12.0).min(w + 12.0);
+    let title_el = row().key("poster/title").w_full().items_center()
+        .child(el().key(format!("poster-title/{selected}")).ml(-6.0).w(title_w).px(6.0).py(1.0).radius(5.0)
+            .fill(if selected { ui.accent() } else { Color::TRANSPARENT })
+            .transition(crate::selection::fade(ui))
+            .child(text(it.title.as_str()).font(BODY).color(ui.t.text).truncate()));
     let (scope_plain, id_plain) = (sel_scope.to_string(), it.id.clone());
     let (scope_toggle, id_toggle) = (sel_scope.to_string(), it.id.clone());
     let (scope_range, id_range) = (sel_scope.to_string(), it.id.clone());
@@ -1312,7 +1314,8 @@ fn poster(s: &State, ui: &Ui, scope: &str, it: &Item, w: f32, page: Option<&str>
         .role("button").label(it.title.trim()).focusable(true)
         .w(w).gap(6.0)
         .child(art)
-        .child(text(it.title.as_str()).font(BODY).color(ui.t.text).truncate())
+        .children(ring)
+        .child(title_el)
         .child(text(it.sub.as_str()).font(SMALL).color(ui.t.text_secondary).truncate())
         .cursor(rune::Cursor::Pointer)
         // The detail page's backdrop starts loading while the pointer rests on the card.
@@ -1430,7 +1433,7 @@ fn detail(s: &State, ui: &Ui, d: &Detail) -> El {
 fn shelf(ui: &Ui, key: &str, label: &str, height: f32, body: El) -> El {
     col().w_full().pt(28.0).gap(12.0)
         .child(text(label).font(H2).color(ui.t.text).px(32.0))
-        .child(el().key(format!("detail/{key}/row")).w_full().h(height).scroll_x().child(body.px(32.0)))
+        .child(el().key(format!("detail/{key}/row")).w_full().h(height + 12.0).scroll_x().child(body.px(32.0).py(6.0)))
 }
 
 /// The bottom "More Like This" row: the same poster cards as Home, with their hover prefetch
@@ -1902,11 +1905,8 @@ fn episode(s: &State, ui: &Ui, e: &Episode, info: &Info, season_id: Option<Strin
     let (w, h) = (STILL_W, STILL_H);
     let sel_scope = crate::selection::episodes_scope(&info.id, season_id.as_deref().unwrap_or(""));
     let selected = s.selection.in_scope(&sel_scope, &e.id);
-    let show_badge = s.selection.shows_affordance(&sel_scope, &e.id);
-    let mut still = marks(ui, picture(s, ui, format!("episode/{}", e.id), s.still_url_w(e.still.as_ref(), STILL_W), e.still_hash.as_ref(), &e.title)
+    let still = marks(ui, picture(s, ui, format!("episode/{}", e.id), s.still_url_w(e.still.as_ref(), STILL_W), e.still_hash.as_ref(), &e.title)
         .size(w, h).radius(6.0).clip_rounded(6.0), w, e.played, e.progress);
-    if selected { still = still.child(crate::selection::select_ring(ui, w, h, 6.0)); }
-    if show_badge { still = still.child(crate::selection::card_badge(ui, selected)); }
     let title = match e.number {
         Some(n) => format!("{n}. {}", e.title),
         None => e.title.clone(),
@@ -1923,7 +1923,8 @@ fn episode(s: &State, ui: &Ui, e: &Episode, info: &Info, season_id: Option<Strin
     let (scope_sec, target_sec) = (sel_scope.clone(), target.clone());
     row().key(format!("episode/{}", e.id)).role("button").label(title.as_str()).focusable(true).w_full().h(EP_ROW_H).gap(16.0)
         .padding(6.0).radius(10.0)
-        .fill(if selected { t.control_track } else { Color::TRANSPARENT })
+        .fill(if selected { crate::selection::row_tint(ui) } else { Color::TRANSPARENT })
+        .transition(crate::selection::fade(ui))
         .hover_fill(t.hover).focus_inset(ui)
         .cursor(rune::Cursor::Pointer)
         .on_press(move |s: &mut State, tx: &mut Tx| {
