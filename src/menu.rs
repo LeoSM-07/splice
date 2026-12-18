@@ -44,6 +44,8 @@ pub enum Action {
     Server { url: String },
     /// A select control on the Settings screen (quality, skip lengths, subtitle style).
     SettingsPick,
+    /// A genre/studio page's sort or watched menu.
+    Hub,
 }
 
 /// The open menu: its model and what its rows act on.
@@ -223,6 +225,7 @@ fn choose(s: &mut State, id: &str, tx: &mut Tx) {
         Action::Smart { series } => crate::smart_downloads::pick_menu(s, series.as_deref(), id),
         Action::Server { url } => crate::servers::pick_menu(s, &url, id, tx),
         Action::SettingsPick => crate::settings::pick_menu(s, id, tx),
+        Action::Hub => crate::hubs::pick_menu(s, id, tx),
     }
 }
 

@@ -137,7 +137,7 @@ fn page_item(it: &Item) -> Item {
 
 /// Opens a card's detail page from the browse pages or search. Starts a fresh trail.
 pub fn open_detail(s: &mut State, it: &Item) {
-    if s.detail.is_some() { return open_related(s, it); }
+    if s.has_overlay() { return open_related(s, it); }
     s.ios.sheet = None;
     s.ios.details.clear();
     s.ios.details.push(page_item(it));
@@ -149,7 +149,7 @@ pub fn open_detail(s: &mut State, it: &Item) {
 /// page before it in the trail so Back returns there.
 pub fn open_related(s: &mut State, it: &Item) {
     s.ios.sheet = None;
-    if let Some(d) = s.detail.as_ref() && s.ios.details.last().is_none_or(|last| last.id != d.id)
+    if let Some(d) = s.top_item() && s.ios.details.last().is_none_or(|last| last.id != d.id)
         && let Load::Ready(info) = &d.info
     {
         s.ios.details.push(item_from_info(info));
@@ -166,18 +166,10 @@ pub fn back(s: &mut State, tx: &mut Tx) {
         tx.animated();
         return;
     }
-    if s.detail.is_some() {
+    if s.has_overlay() {
         s.ios.detail_dir = -1.0;
-        let current = s.detail.as_ref().map(|d| d.id.clone());
-        if s.ios.details.last().is_some_and(|it| Some(it.id.as_str()) == current.as_deref()) {
-            s.ios.details.pop();
-        }
-        if let Some(prev) = s.ios.details.last().cloned() {
-            crate::open_item(s, &prev, None);
-        } else {
-            s.ios.details.clear();
-            crate::close_detail(s);
-        }
+        s.ios.details.pop();
+        crate::close_detail(s);
         tx.animated();
         return;
     }
@@ -304,7 +296,7 @@ fn debug_start(s: &mut State) {
             });
             if let Some(it) = item {
                 open_detail(s, &it);
-                if let Some(d) = s.detail.as_ref() && let Load::Ready(info) = &d.info {
+                if let Some(d) = s.top_item() && let Load::Ready(info) = &d.info {
                     let target = d.season.as_ref().and_then(|season| d.episodes.get(season)).and_then(|l| match l {
                         Load::Ready(eps) => eps.first().map(|e| crate::card_menu::Target::episode(e, info, d.season.clone())),
                         _ => None,
@@ -363,7 +355,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let [top, right, bottom, left] = cx.safe_area();
     // The bar is chrome only on the signed-in browse pages. Detail pages take the whole screen
     // (Back is in their nav bar) and a sheet dims the app behind it, so both hide the bar.
-    let show_bar = s.screen == Screen::Main && s.detail.is_none() && s.ios.sheet.is_none();
+    let show_bar = s.screen == Screen::Main && !s.has_overlay() && s.ios.sheet.is_none();
     tab_bar::sync(s.ios.tab, show_bar);
     // UIKit's measured bar height includes the home indicator. Reserve it as the page's bottom
     // padding, but keep the scroll view itself full height so content paints behind the glass.
@@ -419,7 +411,7 @@ fn main(s: &State, u: &ui::Frame) -> El {
     // The detail page is a layer over the browse page (which stays mounted, so its scroll
     // position survives Back). It is only mounted while a page is open; an empty full-screen
     // layer would otherwise sit over the browse page and swallow touches.
-    if let Some(d) = &s.detail {
+    if let Some(d) = s.top_item() {
         let dir = s.ios.detail_dir;
         let layer = el().key("ios/detail-layer").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
             .transition(ui::fade())

@@ -32,6 +32,8 @@ pub enum Place {
     /// The item's own detail page: Play / Resume and Download already sit in its action row,
     /// and nothing there should navigate to the page the person is already looking at.
     Detail,
+    /// A person page's "…" menu: favourite and external links only (no watch state).
+    Person,
 }
 
 /// What a menu acts on: a card's item or an episode row.
@@ -51,6 +53,8 @@ pub struct Target {
     /// An episode row's series and season, which its download needs.
     #[cfg_attr(any(target_arch = "wasm32", target_os = "ios"), allow(dead_code))]
     series: Option<(Info, Option<String>, Episode)>,
+    /// External links shown on a person page's menu: (label, url).
+    links: Vec<(&'static str, String)>,
 }
 
 impl Target {
@@ -58,7 +62,7 @@ impl Target {
         Target {
             id: it.id.clone(), kind: it.kind.clone(), title: it.title.clone(), sub: it.sub.clone(),
             played: it.played, favorite: it.favorite, position: it.position, can_delete: it.can_delete,
-            item: Some(it.clone()), series: None,
+            item: Some(it.clone()), series: None, links: Vec::new(),
         }
     }
 
@@ -66,7 +70,7 @@ impl Target {
         Target {
             id: e.id.clone(), kind: "Episode".into(), title: info.title.clone(), sub: e.title.clone(),
             played: e.played, favorite: e.favorite, position: e.resume, can_delete: e.can_delete, item: None,
-            series: Some((info.clone(), season_id, e.clone())),
+            series: Some((info.clone(), season_id, e.clone())), links: Vec::new(),
         }
     }
 
@@ -76,7 +80,18 @@ impl Target {
         Target {
             id: info.id.clone(), kind: info.kind.clone(), title: info.title.clone(), sub: info.year.clone(),
             played: info.played, favorite: info.favorite, position: info.resume, can_delete: info.can_delete,
-            item: None, series: None,
+            item: None, series: None, links: Vec::new(),
+        }
+    }
+
+    /// A person's own actions: favourite (the page has the button too) and external links.
+    pub fn person(info: &api::PersonInfo) -> Target {
+        let mut links = Vec::new();
+        if let Some(imdb) = &info.imdb { links.push(("Open on IMDb", format!("https://www.imdb.com/name/{imdb}/"))); }
+        if let Some(tmdb) = &info.tmdb { links.push(("Open on TMDB", format!("https://www.themoviedb.org/person/{tmdb}"))); }
+        Target {
+            id: info.id.clone(), kind: "Person".into(), title: info.name.clone(), sub: String::new(),
+            played: false, favorite: info.favorite, position: 0.0, can_delete: false, item: None, series: None, links,
         }
     }
 
@@ -109,6 +124,15 @@ fn download_rows(_s: &State, _t: &Target) -> Vec<popover::Item> { Vec::new() }
 /// The menu's rows, in the same order (and groups) as the old native menu had. `group` separates
 /// a row from the one before with a hairline in the shared menu renderer.
 fn items(t: &Target, place: Place, downloading: Vec<popover::Item>) -> Vec<popover::Item> {
+    if place == Place::Person {
+        let fav = if t.favorite { popover::Item::new("unfavorite", "Remove from favorites").glyph(&icons::STAR) }
+        else { popover::Item::new("favorite", "Add to favorites").glyph(&icons::STAR_FILLED) };
+        let mut rows = vec![fav.group(0)];
+        for (i, (label, _)) in t.links.iter().enumerate() {
+            rows.push(popover::Item::new(format!("link:{i}"), *label).glyph(&icons::LINK).group(1));
+        }
+        return rows;
+    }
     // The detail page's own action row already carries Play / Resume and Download, and there is
     // nowhere for "Go to" to go: its menu is only the marks and what changes the item itself.
     let detail = place == Place::Detail;
@@ -183,6 +207,15 @@ pub fn open_button(s: &mut State, t: Target, anchor: &str, tx: &mut Tx) {
     crate::menu::open(s, menu, crate::menu::Action::Card(t), tx);
 }
 
+/// Opens a person page's "…" menu against its button.
+pub fn open_person_button(s: &mut State, t: Target, anchor: &str, tx: &mut Tx) {
+    let rows = items(&t, Place::Person, Vec::new());
+    if rows.is_empty() { return; }
+    let menu = popover::Menu::new("Actions", 240.0,
+        popover::Anchor::Element { key: anchor.to_owned(), side: Side::Bottom, align: Align::End }, rows);
+    crate::menu::open(s, menu, crate::menu::Action::Card(t), tx);
+}
+
 /// Runs the picked row's action. The menu dismisses itself in an instant commit (`menu::choose`),
 /// so an action that edits the cards on screen asks for an animated commit of its own *after*
 /// that: Rune matches keyed cards to their new rows and springs layouts only in an animated
@@ -192,7 +225,15 @@ pub fn open_button(s: &mut State, t: Target, anchor: &str, tx: &mut Tx) {
 /// open a detail page for that same reason: an instant commit would mount it without its
 /// entrance and without the card's poster flying into its poster.
 pub fn pick(s: &mut State, t: &Target, id: &str, tx: &mut Tx) {
+    if let Some(i) = id.strip_prefix("link:").and_then(|x| x.parse::<usize>().ok()) {
+        if let Some((_, url)) = t.links.get(i) { let _ = tx.open_url(url.as_str()); }
+        return;
+    }
     if matches!(id, "show" | "season" | "details" | "watched" | "unwatched" | "favorite" | "unfavorite" | "remove-resume") { tx.animated(); }
+    if t.kind == "Person" && matches!(id, "favorite" | "unfavorite") {
+        crate::hubs::set_person_favorite(s, &t.id, id == "favorite");
+        return;
+    }
     match id {
         "play" => crate::playback::play(s, t.id.clone(), t.title.clone(), t.sub.clone(), if t.played { 0.0 } else { t.position }),
         "restart" => crate::playback::play(s, t.id.clone(), t.title.clone(), t.sub.clone(), 0.0),
@@ -273,10 +314,12 @@ pub fn confirm_delete(s: &mut State) {
         }
     }
     for eps in s.episodes.values_mut() { eps.retain(|e| e.id != id); }
-    if let Some(d) = &mut s.detail {
-        for e in d.episodes.values_mut() { if let Load::Ready(eps) = e { eps.retain(|e| e.id != id); } }
+    for o in s.overlays.iter_mut() {
+        if let crate::Overlay::Item(d) = o {
+            for e in d.episodes.values_mut() { if let Load::Ready(eps) = e { eps.retain(|e| e.id != id); } }
+        }
     }
-    if s.detail.as_ref().is_some_and(|d| d.id == id) { crate::close_detail(s); }
+    if s.top_item().is_some_and(|d| d.id == id) { crate::close_detail(s); }
     write(s, "DELETE", format!("/Items/{id}"), None);
 }
 
@@ -305,8 +348,10 @@ fn patch(s: &mut State, id: &str, f: impl Fn(&mut Marks)) {
         (e.played, e.favorite, e.resume, e.progress) = (m.played, m.favorite, m.position, m.progress);
     };
     for eps in s.episodes.values_mut() { eps.iter_mut().for_each(&on_episode); }
-    if let Some(d) = &mut s.detail {
-        for e in d.episodes.values_mut() { if let Load::Ready(eps) = e { eps.iter_mut().for_each(&on_episode); } }
+    for o in s.overlays.iter_mut() {
+        if let crate::Overlay::Item(d) = o {
+            for e in d.episodes.values_mut() { if let Load::Ready(eps) = e { eps.iter_mut().for_each(&on_episode); } }
+        }
     }
     // A movie's page resumes from where its card now says, and its own menu toggles the marks.
     let resume = |info: &mut api::Info| if info.id == id {
@@ -315,7 +360,9 @@ fn patch(s: &mut State, id: &str, f: impl Fn(&mut Marks)) {
         (info.played, info.favorite, info.resume) = (m.played, m.favorite, m.position);
     };
     if let Some(i) = s.infos.get_mut(id) { resume(i); }
-    if let Some(d) = &mut s.detail && let Load::Ready(i) = &mut d.info { resume(i); }
+    for o in s.overlays.iter_mut() {
+        if let crate::Overlay::Item(d) = o && let Load::Ready(i) = &mut d.info { resume(i); }
+    }
 }
 
 fn drop_from_resume(s: &mut State, id: &str) {

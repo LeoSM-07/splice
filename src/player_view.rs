@@ -208,8 +208,8 @@ pub(crate) fn return_owns_player(tx: &Tx) -> bool {
 /// Where focus goes when the player closes: the episode row that played it, the detail page's
 /// Play button, the Downloads row's Play button, or the card on the current page.
 fn player_return_key(s: &State, p: &Playing) -> String {
-    if s.detail.is_some() {
-        let in_episodes = s.detail.as_ref().is_some_and(|d| d.episodes.values().any(|list| {
+    if s.has_overlay() {
+        let in_episodes = s.top_item().is_some_and(|d| d.episodes.values().any(|list| {
             matches!(list, crate::Load::Ready(eps) if eps.iter().any(|e| e.id == p.item_id))
         }));
         if in_episodes { format!("episode/{}", p.item_id) } else { "play".to_string() }
