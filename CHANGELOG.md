@@ -4,11 +4,20 @@ What changed in each Splice release, newest first. This file is the source of tr
 in-app "What's new" sheet and, at release time, the GitHub release notes: add a `## X.Y.Z`
 heading (optionally with a date) and a `- ` bullet for each user-facing change.
 
-## Unreleased
+## 0.8.0 — 2026-12-18
 
 ### New features
 
-- Watch Together: start or join a Jellyfin SyncPlay party from the player's bottom toolbar. The popover lists who is watching what and auto-refreshes; in a party the status pill stays still (Watching with Alex, Waiting for…, Catching up…, Reconnecting…), and a developer diagnostics overlay is available from ⌘K. Splice keeps clocks, scheduled commands and playback drift corrected, recovers from dropped or reordered commands and websocket disconnects, and uses a Splice-to-Splice session-message side channel to repair desync while still working with plain SyncPlay clients.
+- Watch Together: start or join a watch party from the player and watch in sync with others on your server.
+- Select multiple items with ⌘-click, Shift-click and ⌘A, then right-click to act on all of them at once.
+- Person pages: click anyone in Cast & Crew to see their biography and filmography.
+- Genre and studio pages: click a genre or studio on any title to browse everything in it.
+- Admins can refresh, identify and edit metadata from the right-click menu (Server administration lab).
+- The web app now updates itself after a release.
+
+### Improvements
+
+- Cast & Crew now sits above More Like This.
 
 ## 0.7.1 — 2026-12-17
 
