@@ -40,6 +40,7 @@ pub struct CastSource {
 }
 
 pub struct PersonPage {
+    pub seq: u64,
     pub id: String,
     pub name: String,
     pub info: Load<PersonInfo>,
@@ -104,7 +105,7 @@ pub fn person_flying_from(s: &State, detail_id: &str, card_key: &str) -> bool {
 fn push_person(s: &mut State, id: String, name: String, info: Load<PersonInfo>, partial: bool, from: Option<CastSource>) -> u64 {
     let seq = s.hubs.next_seq;
     s.hubs.next_seq += 1;
-    let page = PersonPage { id, name, info, partial, overview_open: false, movies_open: false, shows_open: false, episodes_open: false, from };
+    let page = PersonPage { seq, id, name, info, partial, overview_open: false, movies_open: false, shows_open: false, episodes_open: false, from };
     s.overlays.push(Overlay::Person(page));
     seq
 }
@@ -704,43 +705,9 @@ fn person_header(s: &State, ui: &Ui, p: &PersonPage, info: &PersonInfo, who: &st
         .child(col().w_full().pt(14.0).child(person_bio(s, ui, p, info)))
         .child(col().w_full().pt(10.0).child(person_facts(s, ui, p, info)))
         .child(col().w_full().pt(6.0).child(person_links(ui, p, info)));
-    row().key("person/header").w_full().px(32.0).pt(28.0).pb(8.0).gap(28.0).items_start()
+    row().key("person/header").w_full().px(32.0).pt(28.0).gap(28.0).items_start()
         .child(portrait).child(right)
 }
-fn film_card(s: &State, ui: &Ui, section: usize, it: &Item, w: f32, landscape: bool) -> El {
-    let t = &ui.t;
-    let (art_w, art_h) = if landscape { (w, FILM_STILL_H) } else { (w, w * 1.5) };
-    let url = if landscape {
-        s.still_url_w(it.still.as_ref().or(it.image.as_ref()), art_w)
-    } else {
-        s.poster_url_w(it.image.as_ref(), art_w)
-    };
-    let hash = if landscape { it.still_hash.as_ref().or(it.image_hash.as_ref()) } else { it.image_hash.as_ref() };
-    let fallback = if landscape { it.sub.as_str() } else { it.title.as_str() };
-    let art = view::picture(s, ui, format!("film/{section}/{}/{}", it.id, landscape), url, hash, fallback)
-        .size(art_w, art_h).radius(8.0).clip_rounded(8.0);
-    let art = view::marks(ui, art, art_w, it.played, it.progress);
-    let sub = if landscape { it.sub.clone() } else { it.year.clone() };
-    let card = it.clone();
-    let hover = it.clone();
-    let target = crate::card_menu::Target::item(it);
-    let card_label = format!("{} — {}", it.title, if it.played { "watched" } else { "unwatched" });
-    let mut c = col().key(format!("film/{section}/{}", it.id)).role("button").label(card_label).focusable(true)
-        .w(w).gap(6.0).cursor(Cursor::Pointer)
-        .on_hover(move |s: &mut State| crate::prefetch(s, &hover))
-        .on_press(move |s: &mut State, tx: &mut Tx| crate::open_from(s, &card, None, Some(tx)))
-        .on_secondary_press(move |s: &mut State, press: rune::PointerPress, tx: &mut Tx| {
-            crate::card_menu::open(s, target.clone(), crate::card_menu::Place::Card(false), press, tx)
-        })
-        .child(art)
-        .child(text(it.title.as_str()).font(BODY).color(t.text).truncate());
-    if !sub.is_empty() {
-        c = c.child(text(sub.as_str()).font(SMALL).color(t.text_secondary).truncate());
-    }
-    c.child(el().absolute(0.0, 0.0).size(art_w, art_h).radius(8.0)
-        .focus_ring(FOCUS_RING_W, -FOCUS_RING_W, ui.focus).inert().a11y_hidden())
-}
-
 fn film_section(s: &State, ui: &Ui, p: &PersonPage, section: usize, title: &'static str, items: &[Item], expanded: bool, limit: usize) -> El {
     let t = &ui.t;
     let id = p.id.clone();
@@ -760,13 +727,21 @@ fn film_section(s: &State, ui: &Ui, p: &PersonPage, section: usize, title: &'sta
             .children((!expanded).then(|| icon(&CHEVRON_RIGHT, 12.0).color(t.text_secondary).a11y_hidden()))
             .on_press(move |s: &mut State| toggle_person_section(s, &id, section)));
     }
+    // Every filmography card owns a shared-element plaque scoped to this person page and section,
+    // through the same poster/landscape card path as Home and hub pages.
+    let card_page = format!("person/{}/{section}", p.seq);
+    let make_card = |it: &Item| if landscape {
+        view::landscape_poster(s, ui, &card_page, it, w, Some(&card_page), "")
+    } else {
+        view::poster(s, ui, &card_page, it, w, Some(&card_page), "")
+    };
     let cards = if expanded {
         let mut grid = row().key(format!("person/{section}/grid")).w_full().px(32.0).gap(FILM_GAP).flex_wrap();
-        for it in &visible { grid = grid.child(film_card(s, ui, section, it, w, landscape)); }
+        for it in &visible { grid = grid.child(make_card(it)); }
         grid
     } else {
         let mut strip = row().key(format!("person/{section}/strip")).gap(FILM_GAP);
-        for it in &visible { strip = strip.child(film_card(s, ui, section, it, w, landscape)); }
+        for it in &visible { strip = strip.child(make_card(it)); }
         el().key(format!("person/{section}/row")).w_full().scroll_x().child(strip.px(32.0))
     };
     col().key(format!("person/section/{section}")).w_full().gap(12.0).child(head).child(cards)
@@ -795,7 +770,7 @@ fn person_filmography(s: &State, ui: &Ui, p: &PersonPage, info: &PersonInfo) -> 
             .child(film_skeleton_section(ui, 1))
             .child(film_skeleton_section(ui, 2));
     }
-    let mut c = col().key("person/filmography").w_full().gap(28.0).pt(12.0);
+    let mut c = col().key("person/filmography").w_full().gap(28.0).pt(28.0);
     if !info.movies.is_empty() {
         c = c.child(film_section(s, ui, p, 0, "Movies", &info.movies, p.movies_open, FILM_MOVIES_MORE));
     }
@@ -859,11 +834,13 @@ fn hub_section(s: &State, ui: &Ui, h: &HubPage, title: &'static str, items: &[It
     let avail = (ui.w - 2.0 * (view::PAD + view::INSET)).max(0.0);
     let cols = ((avail + HUB_GAP) / (HUB_CARD_W + HUB_GAP)).floor().max(2.0);
     let card_w = ((avail - (cols - 1.0) * HUB_GAP) / cols).floor().max(96.0);
-    let scope = format!("hub/{}/{}/{kind_scope}", h.kind.id(), h.name);
+    // Page-scoped so this hub's cards own unique shared-element plaques for the detail flight and
+    // its reverse on Back, at this page's scroll position.
+    let page_scope = format!("hub/{}/{kind_scope}", h.seq);
     let mut grid = row().key(format!("hub/{kind_scope}/grid")).w_full().gap(HUB_GAP).flex_wrap()
         .motion(if ui.reduced { Spring::NONE } else { Spring::new(0.22, 0.0) });
     for it in items {
-        grid = grid.child(view::poster(s, ui, &scope, it, card_w, None, ""));
+        grid = grid.child(view::poster(s, ui, &page_scope, it, card_w, Some(&page_scope), ""));
     }
     col().key(format!("hub/{kind_scope}/section")).w_full().gap(14.0).px(view::PAD)
         .child(row().gap(8.0).items_center()

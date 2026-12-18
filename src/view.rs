@@ -1366,6 +1366,21 @@ fn plaque_id(who: &str, page: &str, card: &str) -> String { format!("plaque/{who
 /// card that must not own one (the rows on a detail page share the tree with its own poster).
 pub(crate) fn poster(s: &State, ui: &Ui, scope: &str, it: &Item, w: f32, page: Option<&str>, sel_scope: &str) -> El {
     let url = s.poster_url_w(it.image.as_ref(), w);
+    card(s, ui, scope, it, w, w * 1.5, page, sel_scope, url, it.image_hash.as_ref(), &it.title, &it.title, &it.sub)
+}
+
+/// A landscape card (an episode's own still) sharing the same shared-element handover path as a
+/// poster card: the source rectangle, matched id and hover/menu behaviour live in [`card`] only.
+pub(crate) fn landscape_poster(s: &State, ui: &Ui, scope: &str, it: &Item, w: f32, page: Option<&str>, sel_scope: &str) -> El {
+    let h = (w * 9.0 / 16.0).round();
+    let url = s.still_url_w(it.still.as_ref().or(it.image.as_ref()), w);
+    let hash = it.still_hash.as_ref().or(it.image_hash.as_ref());
+    card(s, ui, scope, it, w, h, page, sel_scope, url, hash, &it.sub, &it.title, &it.sub)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn card(s: &State, ui: &Ui, scope: &str, it: &Item, w: f32, art_h: f32, page: Option<&str>, sel_scope: &str,
+        url: Option<String>, hash: Option<&String>, fallback: &str, title: &str, sub: &str) -> El {
     let (card, hover, target) = (it.clone(), it.clone(), crate::card_menu::Target::item(it));
     let place = match page.and_then(|p| p.strip_prefix("collection/")) {
         Some(cid) => crate::card_menu::Place::Collection(cid.to_string()),
@@ -1373,29 +1388,21 @@ pub(crate) fn poster(s: &State, ui: &Ui, scope: &str, it: &Item, w: f32, page: O
     };
     let selected = s.selection.in_scope(sel_scope, &it.id);
     let who = s.session.as_ref().map(|x| x.user_id.as_str()).unwrap_or_default();
-    // The id exists only while no detail page is open: then its poster is the one element with
-    // it, so opening a page from search or a related card (the browse page is inert then) hands
-    // nothing back to a card hidden behind the sheet.
-    let plaque = if !s.has_overlay() { page.map(|page| plaque_id(who, page, &it.id)) } else { None };
-    // The picture is what a detail page's poster is matched to. While that page is open, this
-    // card keeps its exact size but draws the grey fill its picture starts on: the picture then
-    // leaves the tree in the same commit the page's poster mounts (and mounts again in the
-    // commit the page closes), which is the handover `matched` needs. `plaque-pic` and
-    // `plaque-gap` are different keys, so Rune sees them as different nodes rather than one
-    // element that never left.
-    // Match the recorded source (page *and* card), not the page's id: an episode card opens its
-    // series' page, so comparing the detail's id to the card's would never let it fly — and of
-    // two episodes of one series in a row, only the card actually pressed may draw the gap.
+    // Every card with a page scope (Home rows, library grids, genre/studio and person pages)
+    // owns a plaque id scoped by that page and its own item id. The source card turns into a
+    // grey gap while its detail page is on top of the stack, leaving that matched id to the
+    // detail page's poster; Back mounts the picture again and the same handover reverses.
+    let plaque = page.map(|page| plaque_id(who, page, &it.id));
     let flying = page.is_some_and(|page| s.overlays.iter().any(|o| match o {
         crate::Overlay::Item(d) => d.from.as_ref().is_some_and(|f| f.page == page && f.card == it.id),
         _ => false,
     }));
     let art = if flying {
-        el().key(format!("plaque-gap/{}", it.id)).size(w, w * 1.5).radius(8.0).clip_rounded(8.0)
+        el().key(format!("plaque-gap/{}", it.id)).size(w, art_h).radius(8.0).clip_rounded(8.0)
             .fill(ui.t.control_track)
     } else {
-        let pic = picture(s, ui, format!("card/{}/{}", page.unwrap_or(scope), it.id), url, it.image_hash.as_ref(), &it.title)
-            .key(format!("plaque-pic/{}", it.id)).size(w, w * 1.5).radius(8.0).clip_rounded(8.0)
+        let pic = picture(s, ui, format!("card/{}/{}", page.unwrap_or(scope), it.id), url, hash, fallback)
+            .key(format!("plaque-pic/{}", it.id)).size(w, art_h).radius(8.0).clip_rounded(8.0)
             // Rune takes a flight's curve from the element that *arrives*: closing, that is this
             // picture, so it names the same spring the page's poster does. On the default reflow
             // spring the return is slower and stays lifted longer (`PLAQUE_SETTLE`).
@@ -1405,11 +1412,11 @@ pub(crate) fn poster(s: &State, ui: &Ui, scope: &str, it: &Item, w: f32, page: O
     let source = page.map(|page| crate::CardSource { page: page.to_string(), card: it.id.clone() });
     let art = marks(ui, art, w, it.played, it.progress);
     let targeted = !selected && crate::selection::menu_targets_card(s, sel_scope, &it.id);
-    let ring = crate::selection::outset_ring(ui, w, w * 1.5, 8.0, selected, targeted);
-    let title_w = (rune::text::measure(&it.title, &[], BODY, None).0 + 12.0).min(w + 12.0);
+    let ring = crate::selection::outset_ring(ui, w, art_h, 8.0, selected, targeted);
+    let title_w = (rune::text::measure(title, &[], BODY, None).0 + 12.0).min(w + 12.0);
     let title_el = row().key("poster/title").w_full().items_center()
         .child(el().key("poster-title").ml(-6.0).w(title_w).px(6.0).py(1.0)
-            .child(text(it.title.as_str()).font(BODY)
+            .child(text(title).font(BODY)
                 .color(if selected { ui.accent() } else { ui.t.text }).truncate()));
     let (scope_plain, id_plain) = (sel_scope.to_string(), it.id.clone());
     let (scope_toggle, id_toggle) = (sel_scope.to_string(), it.id.clone());
@@ -1419,12 +1426,12 @@ pub(crate) fn poster(s: &State, ui: &Ui, scope: &str, it: &Item, w: f32, page: O
     // Keyed by item id (never by row), so the same episode keeps one identity when it moves from
     // Next Up to Continue Watching. `home` adds the matching id that flies it between rows.
     col().key(format!("poster/{}", it.id)).motion(move_spring(ui))
-        .role("button").label(it.title.trim()).focusable(true)
+        .role("button").label(title.trim()).focusable(true)
         .w(w).gap(6.0)
         .child(art)
         .child(ring)
         .child(title_el)
-        .child(text(it.sub.as_str()).key("poster/sub").font(SMALL)
+        .child(text(sub).key("poster/sub").font(SMALL)
             .color(if selected { ui.accent_secondary() } else { ui.t.text_secondary }).truncate())
         .cursor(rune::Cursor::Pointer)
         // The detail page's backdrop starts loading while the pointer rests on the card.
@@ -1441,10 +1448,9 @@ pub(crate) fn poster(s: &State, ui: &Ui, scope: &str, it: &Item, w: f32, page: O
         // top and bottom (and at the edges while a shelf scrolls). Draw the ring inset on the
         // poster art instead: a visual child painted last, so the picture never covers it and
         // the card's text keeps its focus look untouched.
-        .child(el().absolute(0.0, 0.0).size(w, w * 1.5).radius(8.0)
+        .child(el().absolute(0.0, 0.0).size(w, art_h).radius(8.0)
             .focus_ring(FOCUS_RING_W, -FOCUS_RING_W, ui.focus).inert().a11y_hidden())
 }
-
 /// A picture's progress bar (partly watched) or watched check, in its corner and foot.
 pub(crate) fn marks(ui: &Ui, mut pic: El, w: f32, played: bool, progress: Option<f64>) -> El {
     if let Some(p) = progress.filter(|_| !played) {
@@ -1538,12 +1544,12 @@ fn detail(s: &State, ui: &Ui, d: &Detail) -> El {
 /// A labelled, horizontally scrolling shelf. The viewport spans the page edge to edge and the
 /// strip carries the 32 pt inset itself, so the first card starts exactly on the title's left
 /// edge at rest, the row scrolls out under both panel edges, and the scroll origin is never
-/// in doubt. `height` is reserved from the first frame, so whatever sits below it doesn't move
-/// while its cards arrive.
-fn shelf(ui: &Ui, key: &str, label: &str, height: f32, body: El) -> El {
+/// in doubt. It takes the cards' natural height, so every section keeps the same 28 pt spacing
+/// (no reserved scrollbar/hover room as layout).
+fn shelf(ui: &Ui, key: &str, label: &str, body: El) -> El {
     col().w_full().pt(28.0).gap(12.0)
         .child(text(label).font(H2).color(ui.t.text).px(32.0))
-        .child(el().key(format!("detail/{key}/row")).w_full().h(height + 12.0).scroll_x().child(body.px(32.0).py(6.0)))
+        .child(el().key(format!("detail/{key}/row")).w_full().scroll_x().child(body.px(32.0)))
 }
 
 /// The bottom "More Like This" row: the same poster cards as Home, with their hover prefetch
@@ -1560,7 +1566,7 @@ fn recommendations(s: &State, ui: &Ui, d: &Detail) -> El {
                 .child(bar(ui, REC_W * 0.85, 10.0))
                 .child(bar(ui, REC_W * 0.5, 9.0)))
         })),
-        Load::Failed(e) => ("failed".to_string(), row().w_full().h(REC_H).gap(10.0).items_center()
+        Load::Failed(e) => ("failed".to_string(), row().w_full().min_h(REC_H).gap(10.0).items_center()
             .child(text(format!("Couldn't load recommendations: {e}")).font(SMALL).color(ui.danger()))
             .child(button(ui, "similar-retry", "Retry", false).h(30.0).on_press(|s: &mut State| crate::retry_similar(s)))),
         Load::Ready(list) if list.is_empty() => return el(),
@@ -1572,7 +1578,7 @@ fn recommendations(s: &State, ui: &Ui, d: &Detail) -> El {
             }),
         ),
     };
-    shelf(ui, "similar", "More Like This", REC_H, swap(format!("similar/{key}"), strip))
+    shelf(ui, "similar", "More Like This", swap(format!("similar/{key}"), strip))
 }
 
 /// The bottom "Cast & Crew" row, from the item's `People`: actors first, then directors,
@@ -1584,12 +1590,7 @@ fn cast(s: &State, ui: &Ui, info: &Info) -> El {
     people.truncate(24);
     if people.is_empty() { return el(); }
     let strip = people.iter().fold(row().gap(14.0), |r, p| r.child(person_card(s, ui, p, &info.id)));
-    // The cards have their own fixed sizes; let the shelf take their natural height instead of
-    // reserving the two-line maximum, so a one-line credit doesn't leave a gap before the next
-    // section (the collection card below uses the same 28 pt section spacing as More Like This).
-    col().w_full().pt(28.0).gap(12.0)
-        .child(text("Cast & Crew").font(H2).color(ui.t.text).px(32.0))
-        .child(el().key("detail/cast/row").w_full().scroll_x().child(swap("cast/list".into(), strip).px(32.0).py(6.0)))
+    shelf(ui, "cast", "Cast & Crew", swap("cast/list".into(), strip))
 }
 
 /// A round avatar with the person's initial when Jellyfin has no picture, their name and role.
