@@ -53,6 +53,32 @@ IMAGE_DELAY_MS = 0
 IMAGE_RATE_BPS = 0
 IMAGE_REAL = False
 
+# Mockup-only real artwork (mockups/home/art): map fixture ids to poster/backdrop files.
+MOCK_ART_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "mockups", "home", "art")
+MOCK_ART_IDS = {
+    "m1": "arrival", "m2": "bladerunner", "m3": "dune", "m4": "pastlives",
+    "m5": "aftersun", "m6": "drivemycar", "m7": "paterson", "m8": "firstcow",
+    "m9": "perfectdays", "m10": "decisionleave", "m11": "eeaao", "m12": "zoneofinterest",
+    "s1": "severance", "s2": "bear", "s3": "andor", "s4": "dark",
+    "s5": "stationeleven", "s6": "twinpeaks", "s7": "nathanforyou",
+}
+
+def mock_art(image_id, kind):
+    """A real poster/backdrop JPEG for a fixture item, when the mockup art is present."""
+    base = image_id.split("-", 1)[0] if image_id.startswith(("s1-", "s2-", "s3-", "s4-", "s5-", "s6-", "s7-")) else image_id
+    slug = MOCK_ART_IDS.get(base)
+    if not slug:
+        return None
+    suffix = "backdrop" if kind == "Backdrop" else "poster"
+    path = os.path.join(MOCK_ART_DIR, f"{slug}-{suffix}.jpg")
+    if not os.path.exists(path):
+        return None
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    except OSError:
+        return None
+
 # ── Generated test images and BlurHashes ─────────────────────────────────────────────
 
 _B83 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz#$%*+,-.:;=?@[]^_{|}~"
@@ -2240,6 +2266,19 @@ class Handler(BaseHTTPRequestHandler):
                 time.sleep(IMAGE_DELAY_MS / 1000.0)
             image_id, kind = m.group(1), m.group(2)
             tag = (query.get("tag") or [image_id])[0]
+            art = mock_art(image_id, kind)
+            if art is not None:
+                self.send_response(200)
+                self.cors()
+                self.send_header("Content-Type", "image/jpeg")
+                self.send_header("Content-Length", str(len(art)))
+                self.send_header("Cache-Control", "public, max-age=3600")
+                self.end_headers()
+                try:
+                    self.wfile.write(art)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                return
             data = PNG
             if IMAGE_REAL:
                 def q_int(*names):

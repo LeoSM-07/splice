@@ -23,6 +23,8 @@ mod icons;
 mod images;
 mod labs;
 mod menu;
+#[cfg(not(target_os = "ios"))]
+mod mockups;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 mod mpv;
 mod notices;
@@ -426,6 +428,9 @@ pub struct State {
     /// and web never touch it.
     #[cfg(target_os = "ios")]
     pub ios: ios::Ui,
+    /// Throwaway design-mockup scene selector (not part of the app).
+    #[cfg(not(target_os = "ios"))]
+    pub mockup: Option<mockups::Scene>,
 }
 
 impl State {
@@ -514,6 +519,8 @@ impl State {
             who_manage: false,
             #[cfg(target_os = "ios")]
             ios: ios::Ui::default(),
+            #[cfg(not(target_os = "ios"))]
+            mockup: None,
         };
         if let Some(v) = s.profiles.current() {
             let (url, name, active, any) = (v.url.clone(), v.name.clone(), v.active_session(), !v.list.is_empty());
@@ -2922,7 +2929,15 @@ fn run_desktop() {
             ("settings-admin-plugin-catalog", |s| { scene_session(s); settings::open_at(s, settings::Section::Admin(admin::AdminPage::Plugins)); admin::scene_set_tab(s, admin::AdminPage::Plugins, 1); }),
             ("settings-admin-plugin-repos", |s| { scene_session(s); settings::open_at(s, settings::Section::Admin(admin::AdminPage::Plugins)); admin::scene_set_tab(s, admin::AdminPage::Plugins, 2); }),
             ("settings-admin-task-detail", |s| { scene_session(s); settings::open_at(s, settings::Section::Admin(admin::AdminPage::Tasks)); admin::scene_open_task(s, "t-guide"); }),
-            ("settings-admin-log-view", |s| { scene_session(s); settings::open_at(s, settings::Section::Admin(admin::AdminPage::Logs)); admin::scene_open_log(s, "log_20261215.log"); }),
+            ("mock-home-rich", |s| { scene_session(s); crate::mockups::setup(s, crate::mockups::Scene::HomeRich); }),
+            ("mock-home-scrolled", |s| { scene_session(s); crate::mockups::setup(s, crate::mockups::Scene::HomeScrolled); }),
+            ("mock-home-sparse", |s| { scene_session(s); crate::mockups::setup(s, crate::mockups::Scene::HomeSparse); }),
+            ("mock-row-menu", |s| { scene_session(s); crate::mockups::setup(s, crate::mockups::Scene::HomeRowMenu); }),
+            ("mock-home-pinned", |s| { scene_session(s); crate::mockups::setup(s, crate::mockups::Scene::HomePinned); }),
+            ("mock-settings-home", |s| { scene_session(s); crate::mockups::setup(s, crate::mockups::Scene::SettingsHome); }),
+            ("mock-settings-home-last", |s| { scene_session(s); crate::mockups::setup(s, crate::mockups::Scene::SettingsHomeLast); }),
+            ("mock-collection-pin", |s| { scene_session(s); crate::mockups::setup(s, crate::mockups::Scene::CollectionPin); }),
+            ("mock-collection-pin-cap", |s| { scene_session(s); crate::mockups::setup(s, crate::mockups::Scene::CollectionPinCap); }),
             ("settings-admin-activity", |s| { scene_session(s); settings::open_at(s, settings::Section::Admin(admin::AdminPage::Devices)); admin::scene_set_tab(s, admin::AdminPage::Devices, 1); }),
             ("settings-admin-playback-resume", |s| { scene_session(s); settings::open_at(s, settings::Section::Admin(admin::AdminPage::Playback)); admin::scene_set_tab(s, admin::AdminPage::Playback, 1); }),
             ("settings-admin-playback-streaming", |s| { scene_session(s); settings::open_at(s, settings::Section::Admin(admin::AdminPage::Playback)); admin::scene_set_tab(s, admin::AdminPage::Playback, 2); }),

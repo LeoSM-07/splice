@@ -1,0 +1,9 @@
+mock-home-rich 01-home-default-rich.png 1440x960 1 1
+mock-home-scrolled 02-home-default-scrolled.png 1440x1052 1 1
+mock-home-sparse 03-home-sparse-new-user.png 1440x960 1 1
+mock-row-menu 04-row-header-menu.png 1440x960 1 1
+mock-home-pinned 05-home-one-pinned-row.png 1440x960 1 1
+mock-settings-home 06-settings-home.png 1440x960 1 1
+mock-settings-home-last 07-settings-home-last-row.png 1440x960 1 1
+mock-collection-pin 08-collection-pin-to-home.png 1440x960 1 1
+mock-collection-pin-cap 09-collection-pin-cap.png 1440x960 1 1

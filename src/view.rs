@@ -277,6 +277,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     if crate::set_scale(cx.env().scale) { s.scale_changed(); }
     let t = theme(dark);
     let ui = Ui { k: kit(dark, &t), t, dark, w, h, reduced: cx.is_reduced_motion(), focus: cx.focus_color() };
+    #[cfg(not(target_os = "ios"))]
+    if let Some(scene) = s.mockup { return crate::mockups::view(s, &ui, scene); }
     let lead = cx.chrome_insets().leading;
     // How much room the titlebar's title has before the centred pages control. Measured from
     // last frame's layout (the control and the title both exist then), so it follows the window
@@ -1232,7 +1234,7 @@ fn plaque_id(who: &str, page: &str, card: &str) -> String { format!("plaque/{who
 /// A card. `page` is the page the card sits on (a Home row's title, or `grid/{library}`) and
 /// names the shared-element id its picture shares with the item's detail poster; `None` for a
 /// card that must not own one (the rows on a detail page share the tree with its own poster).
-fn poster(s: &State, ui: &Ui, scope: &str, it: &Item, w: f32, page: Option<&str>) -> El {
+pub(crate) fn poster(s: &State, ui: &Ui, scope: &str, it: &Item, w: f32, page: Option<&str>) -> El {
     let url = s.poster_url_w(it.image.as_ref(), w);
     let (card, hover, target) = (it.clone(), it.clone(), crate::card_menu::Target::item(it));
     let place = crate::card_menu::Place::Card(scope == crate::card_menu::CONTINUE_WATCHING);
