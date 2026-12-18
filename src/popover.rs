@@ -30,8 +30,11 @@ pub const ROW_PR: f32 = 6.0;
 /// A separator block's height: a 1 pt hairline with 4 pt above and below.
 pub const SEP_H: f32 = 9.0;
 /// The gap between a row's icon, label and trailing mark; and the icon sizes.
-const GAP: f32 = 8.0;
-const GLYPH: f32 = 16.0;
+pub const GAP: f32 = 8.0;
+pub const GLYPH: f32 = 16.0;
+/// The gap between an element anchor and its popover. The player toolbar popovers (subtitles,
+/// settings and Watch Together) all use this same gap above their toolbar buttons.
+pub const TOOLBAR_GAP: f32 = 6.0;
 const CHECK_W: f32 = 16.0;
 const CHEVRON_W: f32 = 16.0;
 /// The widest a menu grows to fit its longest row before labels truncate.

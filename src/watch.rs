@@ -628,7 +628,7 @@ pub fn toolbar_button(s: &State, _ui: &Ui) -> El {
     b
 }
 
-pub fn status_pill(s: &State, _ui: &Ui) -> Option<El> {
+pub fn status_pill(s: &State, ui: &Ui) -> Option<El> {
     let st = status_of(s)?;
     if !st.in_group { return None; }
     let label = if st.label.text.is_empty() { "Watching together".to_string() } else { st.label.text.clone() };
@@ -639,14 +639,17 @@ pub fn status_pill(s: &State, _ui: &Ui) -> Option<El> {
         UiLabelKind::None => crate::view::online_green(),
     };
     Some(row().key("player/watch-pill").role("button").label(label.clone()).help("Watch Together")
-        .focusable(true).h(40.0).w(196.0).px(14.0).gap(8.0).items_center().radius(20.0).cursor(Cursor::Pointer)
+        .focusable(true).h(40.0).px(14.0).gap(8.0).items_center().radius(20.0).cursor(Cursor::Pointer)
+        // Content-sized and right-anchored: the pill and its contents spring their layout as
+        // the width grows or shrinks leftward, alongside the label crossfade.
+        .motion(if ui.reduced { Spring::NONE } else { Spring::new(0.22, 0.0) })
         .fill(Color::srgb(0xffffff).alpha(0.1)).hover_fill(Color::srgb(0xffffff).alpha(0.14))
         .press_fill(Color::srgb(0xffffff).alpha(0.22))
         .has_popup(HasPopup::Menu).expanded(s.watch.open)
         .on_press(|s: &mut State, tx: &mut Tx| toggle_popover(s, tx))
         .child(el().size(8.0, 8.0).radius(4.0).fill(dot).a11y_hidden())
-        .child(text(label).key(format!("watch-pill-text/{kind:?}")).font(TextStyle::new(12.5, 400.0))
-            .color(Color::srgb(0xffffff)).truncate().grow(1.0).shrink().min_w(0.0).a11y_hidden()
+        .child(text(label.clone()).key(format!("watch-pill-text/{kind:?}/{label}")).font(TextStyle::new(12.5, 400.0))
+            .color(Color::srgb(0xffffff)).a11y_hidden()
             .transition(Transition::opacity().springs(rune::SpringPair::new(Spring::new(0.16, 0.0), Spring::new(0.16, 0.0)))))
     )
 }
@@ -683,16 +686,19 @@ fn people_of_status(st: &Status) -> Vec<PersonInfo> {
     }
 }
 
-/// At most two avatars, overlapping like a small stack.
+/// At most two avatars, overlapping like a small stack. Every row reserves the same slot,
+/// sized for two overlapping avatars, so single-avatar rows keep their text aligned.
 fn stacked_avatars(s: &State, ui: &Ui, people: &[PersonInfo], size: f32) -> El {
     let t = &ui.t;
-    let mut r = row().h(size).items_center();
+    let overlap = size * 0.35;
+    let slot = size * 2.0 - overlap;
+    let mut r = row().w(slot).h(size).items_center();
     if let Some(p) = people.first() {
         r = r.child(person_avatar(s, ui, p, size));
     }
     if let Some(p) = people.get(1) {
         let ring = popover::menu_bg(t);
-        r = r.child(el().size(size, size).radius(size / 2.0).center().fill(ring).ml(-size * 0.34)
+        r = r.child(el().size(size, size).radius(size / 2.0).center().fill(ring).ml(-overlap)
             .child(person_avatar(s, ui, p, size - 3.0)));
     }
     r
@@ -735,7 +741,8 @@ fn leave_row(ui: &Ui) -> El {
 fn empty_row(ui: &Ui) -> El {
     let t = &ui.t;
     row().key("watch/empty").role("note").h(popover::ROW_H).mx(popover::INSET).pl(popover::ROW_PX).pr(popover::ROW_PR)
-        .items_center()
+        .gap(popover::GAP).items_center()
+        .child(el().w(popover::GLYPH))
         .child(text("No one else is watching").font(popover::LABEL).color(t.text_secondary))
 }
 
@@ -812,9 +819,9 @@ pub fn popover_overlay(s: &State, ui: &Ui) -> Option<El> {
         .focusable(true).on_escape(close_popover)
         .child(body);
     let placed = if ui.reduced {
-        surface.anchored_fit("player/watch".to_owned(), Side::Top, Align::End, 6.0).anchored_round()
+        surface.anchored_fit("player/watch".to_owned(), Side::Top, Align::End, popover::TOOLBAR_GAP).anchored_round()
     } else {
-        popover::place(surface, "player/watch", Side::Top, Align::End, 6.0)
+        popover::place(surface, "player/watch", Side::Top, Align::End, popover::TOOLBAR_GAP)
     };
     Some(popover::scrim::<State>("watch/scrim", close_popover).child(placed))
 }
