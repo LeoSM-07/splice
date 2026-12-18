@@ -1366,7 +1366,8 @@ pub(crate) fn poster(s: &State, ui: &Ui, scope: &str, it: &Item, w: f32, page: O
     };
     let source = page.map(|page| crate::CardSource { page: page.to_string(), card: it.id.clone() });
     let art = marks(ui, art, w, it.played, it.progress);
-    let ring = crate::selection::outset_ring(ui, w, w * 1.5, 8.0, selected);
+    let targeted = !selected && crate::selection::menu_targets_card(s, sel_scope, &it.id);
+    let ring = crate::selection::outset_ring(ui, w, w * 1.5, 8.0, selected, targeted);
     let title_w = (rune::text::measure(&it.title, &[], BODY, None).0 + 12.0).min(w + 12.0);
     let title_el = row().key("poster/title").w_full().items_center()
         .child(el().key("poster-title").ml(-6.0).w(title_w).px(6.0).py(1.0)
