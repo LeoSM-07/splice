@@ -69,6 +69,19 @@ pub struct EngineConfig {
     pub ws_backoff_ms: Vec<f64>,
     /// How old a synchronised clock may be before health reports reconnecting.
     pub ws_silence_ms: f64,
+    /// Grace window after any engine-issued player command in which buffering is treated as our
+    /// own (seek/cache) churn and is never reported to the group.
+    pub self_cause_suppress_ms: f64,
+    /// Sliding window for the median-smoothed drift estimate.
+    pub drift_window_ms: f64,
+    /// Smoothed drift below this ends an active rate nudge (hysteresis).
+    pub drift_rate_exit_ms: f64,
+    /// Sustained drift above the hard-seek threshold needed before the UI says "Catching up…".
+    pub catching_up_ms: f64,
+    /// Minimum time a UI status label stays up before switching.
+    pub label_min_dwell_ms: f64,
+    /// Group list polling interval while the popover is open and we are not in a group.
+    pub groups_poll_ms: f64,
 }
 
 impl Default for EngineConfig {
@@ -82,24 +95,30 @@ impl Default for EngineConfig {
             request_timeout_ms: 3_500.0,
             http_deadline_ms: 6_500.0,
             max_retries: 3,
-            deadband_ms: 35.0,
-            rate_threshold_ms: 60.0,
-            seek_threshold_ms: 350.0,
+            deadband_ms: 25.0,
+            rate_threshold_ms: 80.0,
+            seek_threshold_ms: 450.0,
             hard_seek_ms: 1_200.0,
-            rate_horizon_ms: 2_500.0,
+            rate_horizon_ms: 2_000.0,
             max_rate_delta: 0.03,
-            seek_cooldown_ms: 900.0,
-            peer_authority_grace_ms: 1_200.0,
-            peer_confirm_ms: 700.0,
+            seek_cooldown_ms: 1_500.0,
+            peer_authority_grace_ms: 3_500.0,
+            peer_confirm_ms: 1_000.0,
             peer_repair_threshold_ms: 550.0,
             peer_stale_ms: 3_000.0,
             wait_watchdog_ms: 12_000.0,
             ready_retry_ms: 2_500.0,
-            buffering_debounce_ms: 350.0,
+            buffering_debounce_ms: 1_000.0,
             buffering_report_min_gap_ms: 1_500.0,
             buffering_ignore_wait_ms: 9_000.0,
             ws_backoff_ms: vec![400.0, 800.0, 1_500.0, 3_000.0, 6_000.0, 12_000.0],
             ws_silence_ms: 45_000.0,
+            self_cause_suppress_ms: 2_500.0,
+            drift_window_ms: 1_500.0,
+            drift_rate_exit_ms: 25.0,
+            catching_up_ms: 2_000.0,
+            label_min_dwell_ms: 800.0,
+            groups_poll_ms: 2_000.0,
         }
     }
 }
@@ -107,6 +126,7 @@ impl Default for EngineConfig {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Identity {
     pub device_id: String,
+    pub user_id: String,
     pub user_name: String,
     pub session_id: Option<String>,
 }
@@ -222,6 +242,62 @@ impl SyncHealth {
     }
 }
 
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum UiLabelKind {
+    #[default]
+    None,
+    WatchingTogether,
+    CatchingUp,
+    WaitingFor,
+    Reconnecting,
+}
+
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct UiLabel {
+    pub kind: UiLabelKind,
+    pub text: String,
+}
+
+impl UiLabel {
+    pub fn watching_with(participants: &[String], me: &str) -> Self {
+        let mut others: Vec<&String> = participants.iter()
+            .filter(|p| !p.eq_ignore_ascii_case(me))
+            .collect();
+        others.sort();
+        others.dedup();
+        let text = if others.len() == 1 {
+            format!("Watching with {}", others[0])
+        } else if participants.len() > 1 {
+            format!("{} watching", participants.len())
+        } else {
+            "Watching together".into()
+        };
+        UiLabel { kind: UiLabelKind::WatchingTogether, text }
+    }
+}
+
+/// One active watch party for the join list, enriched with what the participants are watching.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PersonInfo {
+    pub name: String,
+    pub user_id: Option<String>,
+    pub image_tag: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GroupRow {
+    pub group_id: String,
+    pub group_name: String,
+    pub state: GroupState,
+    pub participants: Vec<String>,
+    pub people: Vec<PersonInfo>,
+    pub title: String,
+    pub subtitle: String,
+    pub paused: bool,
+    pub watching: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct PeerStatus {
     pub user_name: String,
@@ -230,9 +306,10 @@ pub struct PeerStatus {
     pub paused: bool,
     pub buffering: bool,
     pub position: f64,
-    pub offset_ms: f64,
+    pub heartbeat_server_ms: f64,
     pub score: u32,
     pub fresh: bool,
+    pub drift_ms: f64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -243,6 +320,7 @@ pub struct Status {
     pub group_name: String,
     pub group_state: GroupState,
     pub participants: Vec<String>,
+    pub people: Vec<PersonInfo>,
     pub peers: Vec<PeerStatus>,
     pub health: SyncHealth,
     pub offset_ms: f64,
@@ -261,6 +339,22 @@ pub struct Status {
     pub malformed: u32,
     pub message: Option<String>,
     pub error: Option<String>,
+    /// Stable, human status label (with hysteresis/minimum dwell).
+    pub label: UiLabel,
+    /// Active watch parties for the popover join list (ghost groups filtered out).
+    pub groups: Vec<GroupRow>,
+    /// Diagnostics (never shown unless the developer overlay is enabled).
+    pub raw_drift_ms: f64,
+    pub smoothed_drift_ms: f64,
+    pub last_correction: Option<(String, f64, f64)>,
+    pub seeks: u32,
+    pub nudges: u32,
+    pub dropped_dupes_stale: u32,
+    pub retries: u32,
+    pub buffering_reports: u32,
+    pub buffering_suppressed: u32,
+    pub clock_jitter_ms: f64,
+    pub local_rate: f64,
 }
 
 fn eq_id(a: &str, b: &str) -> bool {
@@ -323,6 +417,7 @@ struct DriftState {
     playing_while_paused_since: Option<f64>,
     last_seek_at: f64,
     suppress_until: f64,
+    over_seek_since: Option<f64>,
 }
 
 impl DriftState {
@@ -373,9 +468,26 @@ struct Peer {
 struct DirSession {
     session_id: String,
     device_id: String,
-    #[allow(dead_code)]
+    user_id: String,
     user_name: String,
+    image_tag: Option<String>,
     seen_at: f64,
+    item_id: Option<String>,
+    item_title: Option<String>,
+    item_kind: Option<String>,
+    series_name: Option<String>,
+    season: Option<i64>,
+    episode: Option<i64>,
+    paused: bool,
+}
+
+#[derive(Clone, Debug)]
+struct Verify {
+    kind: HttpKind,
+    #[allow(dead_code)]
+    ack: Ack,
+    attempts: u32,
+    created_at: f64,
 }
 
 pub struct Engine {
@@ -426,8 +538,7 @@ pub struct Engine {
     ready_generation: u64,
     last_ready_at: f64,
     last_ready_generation: u64,
-    resync_ready_at: Option<f64>,
-    resync_ready_count: u32,
+
 
     buffering_since: Option<f64>,
     buffering_reported: bool,
@@ -435,7 +546,6 @@ pub struct Engine {
     ignore_wait: bool,
 
     wait_watchdog_actions: u32,
-    last_watchdog_at: f64,
     watchdog_attempts: u32,
 
     groups: Vec<ProtoGroupInfo>,
@@ -444,7 +554,9 @@ pub struct Engine {
 
     peers: HashMap<String, Peer>,
     dir: HashMap<String, DirSession>,
+    sessions_all: HashMap<String, DirSession>,
     own_session_id: Option<String>,
+    own_image_tag: Option<String>,
     sessions_in_flight: bool,
     next_sessions_poll: f64,
     next_heartbeat: f64,
@@ -456,6 +568,35 @@ pub struct Engine {
     malformed: u32,
     message: Option<String>,
     error: Option<String>,
+
+    // ── polish: self-cause suppression, drift filter, stable labels, group rows ──
+    self_caused_until: f64,
+    buffering_episode_counted: bool,
+    drift_samples: VecDeque<(f64, f64)>,
+    raw_drift_ms: f64,
+    smoothed_drift_ms: f64,
+    catching_drift_since: Option<f64>,
+    catching_clear_since: Option<f64>,
+    waiting_label_since: Option<f64>,
+    reconnect_since: Option<f64>,
+    ui_label: UiLabel,
+    ui_label_since: f64,
+    last_state_reason: Option<String>,
+    joining_group: Option<String>,
+    join_attempts: u32,
+    ui_open: bool,
+    next_groups_poll_at: f64,
+    one_shot_ready_at: Option<f64>,
+    last_oneshot_ready_at: f64,
+    last_correction: Option<(String, f64, f64)>,
+    seek_count: u32,
+    nudge_count: u32,
+    dropped_dupes_stale: u32,
+    retry_count: u32,
+    buffering_reports: u32,
+    buffering_suppressed: u32,
+    local_rate: f64,
+    verify_queue: Vec<Verify>,
 }
 
 impl Engine {
@@ -502,21 +643,21 @@ impl Engine {
             ready_generation: 0,
             last_ready_at: f64::NEG_INFINITY,
             last_ready_generation: 0,
-            resync_ready_at: None,
-            resync_ready_count: 0,
+
             buffering_since: None,
             buffering_reported: false,
             last_buffer_report_at: f64::NEG_INFINITY,
             ignore_wait: false,
             wait_watchdog_actions: 0,
-            last_watchdog_at: f64::NEG_INFINITY,
             watchdog_attempts: 0,
             groups: Vec::new(),
             groups_loading: false,
             group_refresh_at: None,
             peers: HashMap::new(),
             dir: HashMap::new(),
+            sessions_all: HashMap::new(),
             own_session_id: None,
+            own_image_tag: None,
             sessions_in_flight: false,
             next_sessions_poll: f64::INFINITY,
             next_heartbeat: f64::INFINITY,
@@ -527,6 +668,33 @@ impl Engine {
             malformed: 0,
             message: None,
             error: None,
+            self_caused_until: 0.0,
+            buffering_episode_counted: false,
+            drift_samples: VecDeque::new(),
+            raw_drift_ms: 0.0,
+            smoothed_drift_ms: 0.0,
+            catching_drift_since: None,
+            catching_clear_since: None,
+            waiting_label_since: None,
+            reconnect_since: None,
+            ui_label: UiLabel::default(),
+            ui_label_since: 0.0,
+            last_state_reason: None,
+            joining_group: None,
+            join_attempts: 0,
+            ui_open: false,
+            next_groups_poll_at: f64::INFINITY,
+            one_shot_ready_at: None,
+            last_oneshot_ready_at: f64::NEG_INFINITY,
+            last_correction: None,
+            seek_count: 0,
+            nudge_count: 0,
+            dropped_dupes_stale: 0,
+            retry_count: 0,
+            buffering_reports: 0,
+            buffering_suppressed: 0,
+            local_rate: 1.0,
+            verify_queue: Vec::new(),
         }
     }
 
@@ -580,8 +748,28 @@ impl Engine {
         self.clock_burst = self.cfg.clock_burst_samples;
         self.next_clock_at = now;
         self.next_sessions_poll = now + 50.0;
+        self.ui_label = UiLabel::default();
+        self.ui_label_since = now;
         let mut fx = Vec::new();
         self.connect_ws(now, &mut fx);
+        fx
+    }
+
+    pub fn set_ui_open(&mut self, open: bool) {
+        self.ui_open = open;
+        if open && !self.in_group {
+            self.next_groups_poll_at = self.next_groups_poll_at.min(self.now);
+        }
+        if !open {
+            self.next_groups_poll_at = f64::INFINITY;
+        }
+    }
+
+    /// Any player command we emit taints the next few seconds of buffering as self-caused.
+    fn finalize(&mut self, now: f64, fx: Vec<Effect>) -> Vec<Effect> {
+        if fx.iter().any(|e| matches!(e, Effect::Player(c) if !matches!(c, PlayerCommand::Stop))) {
+            self.self_caused_until = self.self_caused_until.max(now + self.cfg.self_cause_suppress_ms);
+        }
         fx
     }
 
@@ -606,6 +794,11 @@ impl Engine {
         self.inflight.clear();
         self.ack_waiters.clear();
         self.retries.clear();
+        self.verify_queue.clear();
+        self.one_shot_ready_at = None;
+        self.joining_group = None;
+        self.ui_label = UiLabel::default();
+        self.drift_samples.clear();
         fx.push(Effect::WsClose);
         fx
     }
@@ -640,14 +833,17 @@ impl Engine {
         self.next_sessions_poll = now;
         self.next_heartbeat = now;
         if self.in_group {
-            self.ready_generation = self.ready_generation.wrapping_add(1);
-            self.resync_ready_at = Some(now + 250.0);
+            // Re-sync via GET first; never blindly re-send Ready after a reconnect. Reset the
+            // Ready generation so only a genuinely Waiting group reports readiness again.
+            self.last_ready_generation = u64::MAX;
+            self.reconnect_since = None;
+            self.one_shot_ready_at = Some(now + 250.0);
             if let Some(gid) = self.group_id().map(str::to_string) {
                 self.dispatch(&mut fx, HttpKind::GetGroup { group_id: gid }, Ack::Immediate);
             }
         }
         self.error = None;
-        fx
+        self.finalize(now, fx)
     }
 
     pub fn on_ws_disconnected(&mut self, now: f64, reason: Option<String>) -> Vec<Effect> {
@@ -663,6 +859,9 @@ impl Engine {
         let fx = Vec::new();
         if self.started {
             self.schedule_reconnect(now);
+            if self.in_group && self.reconnect_since.is_none() {
+                self.reconnect_since = Some(now);
+            }
         }
         fx
     }
@@ -673,7 +872,7 @@ impl Engine {
         let inbound = protocol::parse_ws_message(text);
         let mut fx = Vec::new();
         self.handle_inbound(now, inbound, &mut fx);
-        fx
+        self.finalize(now, fx)
     }
 
     fn handle_inbound(&mut self, now: f64, inbound: Inbound, fx: &mut Vec<Effect>) {
@@ -703,7 +902,20 @@ impl Engine {
                 self.handle_http_ok(now, &kind, &inf, body, outcome, &mut fx);
             }
             Err(e) => {
-                if self.should_retry(&kind) && inf.attempts < self.cfg.max_retries {
+                if self.is_verify_kind(&kind) && inf.attempts < self.cfg.max_retries {
+                    // Never blindly re-send a state-changing request: ask the server for the
+                    // authoritative group state first and only retry if the state proves the
+                    // request was not applied.
+                    self.verify_queue.push(Verify { kind: kind.clone(), ack: self.ack_for(&kind), attempts: inf.attempts, created_at: now });
+                    if self.in_group {
+                        if let Some(gid) = self.group_id().map(str::to_string) {
+                            self.dispatch(&mut fx, HttpKind::GetGroup { group_id: gid }, Ack::Immediate);
+                        }
+                    } else if let Some(gid) = self.joining_group.clone().or_else(|| match &kind { HttpKind::JoinGroup { group_id } => Some(group_id.clone()), _ => None }) {
+                        self.dispatch(&mut fx, HttpKind::GetGroup { group_id: gid }, Ack::Immediate);
+                    }
+                } else if self.should_retry(&kind) && inf.attempts < self.cfg.max_retries {
+                    self.retry_count = self.retry_count.saturating_add(1);
                     let delay = 350.0 * (1u64 << (inf.attempts - 1).min(4)) as f64;
                     self.retries.push(Retry { at: now + delay, inflight: inf });
                 } else {
@@ -711,7 +923,31 @@ impl Engine {
                 }
             }
         }
-        fx
+        self.finalize(now, fx)
+    }
+
+    fn is_verify_kind(&self, kind: &HttpKind) -> bool {
+        matches!(
+            kind,
+            HttpKind::Pause | HttpKind::Unpause | HttpKind::Stop | HttpKind::Seek { .. }
+                | HttpKind::SetNewQueue { .. } | HttpKind::SetPlaylistItem { .. }
+                | HttpKind::NextItem { .. } | HttpKind::PreviousItem { .. }
+                | HttpKind::Buffering { .. } | HttpKind::Ready { .. } | HttpKind::JoinGroup { .. }
+        )
+    }
+
+    fn fail_join(&mut self, group_id: &str, note: &str) {
+        if !group_id.is_empty() {
+            self.groups.retain(|g| !eq_id(&g.group_id, group_id));
+        }
+        if self.joining_group.as_deref().is_some_and(|g| eq_id(g, group_id)) {
+            self.joining_group = None;
+        }
+        if !self.in_group {
+            self.detach_group();
+        }
+        self.message = Some(note.to_string());
+        self.next_groups_poll_at = self.now + 100.0;
     }
 
     fn handle_http_failure(&mut self, kind: &HttpKind, err: &str, status: Option<u16>, fx: &mut Vec<Effect>) {
@@ -719,7 +955,13 @@ impl Engine {
         match kind {
             HttpKind::GetGroup { .. } => {
                 if status == Some(404) {
-                    self.group_gone("That watch group has ended.");
+                    if let Some(gid) = self.joining_group.take() {
+                        self.fail_join(&gid, "That party has ended.");
+                    } else {
+                        self.group_gone("That watch group has ended.");
+                    }
+                } else if let Some(gid) = self.joining_group.clone() {
+                    self.fail_join(&gid, "That party has ended.");
                 } else {
                     self.error = Some(format!("Couldn't refresh the group: {err}"));
                 }
@@ -736,8 +978,10 @@ impl Engine {
                 self.groups_loading = false;
                 self.error = Some(format!("Couldn't list watch groups: {err}"));
             }
-            HttpKind::JoinGroup { .. } => {
-                self.error = Some(format!("Couldn't join the group: {err}"));
+            HttpKind::JoinGroup { group_id } => {
+                let _ = err;
+                let gid = group_id.clone();
+                self.fail_join(&gid, "That party has ended.");
             }
             HttpKind::CreateGroup { .. } => {
                 self.error = Some(format!("Couldn't create the group: {err}"));
@@ -785,8 +1029,21 @@ impl Engine {
             }
             HttpKind::GetGroup { .. } => {
                 if let Some(info) = protocol::parse_group_info(&body) {
+                    let gid = info.group_id.clone();
+                    if self.joining_group.as_deref().is_some_and(|g| eq_id(g, &gid)) && !self.in_group {
+                        // The party exists; the join response may just have been lost. Retrying
+                        // Join is idempotent on Jellyfin (restores the session).
+                        if let Some(v) = self.verify_queue.iter().find(|v| matches!(v.kind, HttpKind::JoinGroup { .. })).cloned() {
+                            if v.attempts < self.cfg.max_retries {
+                                self.retry_count = self.retry_count.saturating_add(1);
+                                self.dispatch_attempt(fx, v.kind.clone(), Ack::Join(gid.clone()), v.attempts + 1);
+                            }
+                            self.verify_queue.retain(|x| !matches!(x.kind, HttpKind::JoinGroup { .. }));
+                        }
+                    }
                     self.reconcile_group_info(now, info);
                 }
+                self.resolve_verify(now, fx);
             }
             HttpKind::CreateGroup { .. } => {
                 if let Some(info) = protocol::parse_group_info(&body) {
@@ -843,14 +1100,38 @@ impl Engine {
     }
 
     fn should_retry(&self, kind: &HttpKind) -> bool {
-        !matches!(
-            kind,
-            HttpKind::UtcTime
-                | HttpKind::GetSessions
-                | HttpKind::ListGroups
-                | HttpKind::SendMessage { .. }
-                | HttpKind::CreateGroup { .. }
-        )
+        // Only read-only requests are ever retried directly. State-changing requests go through
+        // GET /SyncPlay/{id} first (see verify_queue).
+        matches!(kind, HttpKind::GetGroup { .. })
+    }
+
+    fn resolve_verify(&mut self, now: f64, fx: &mut Vec<Effect>) {
+        if self.verify_queue.is_empty() {
+            return;
+        }
+        let queue = std::mem::take(&mut self.verify_queue);
+        for v in queue {
+            if now - v.created_at > 15_000.0 || v.attempts >= self.cfg.max_retries {
+                continue;
+            }
+            let retry = match &v.kind {
+                HttpKind::JoinGroup { group_id } => !self.in_group && self.joining_group.as_deref().is_some_and(|g| eq_id(g, group_id)),
+                HttpKind::Pause => self.group_state == GroupState::Playing,
+                HttpKind::Unpause => self.group_state != GroupState::Playing && self.group_state != GroupState::Idle,
+                HttpKind::Seek { .. } => self.group_state == GroupState::Playing,
+                HttpKind::Stop => self.group_state != GroupState::Idle,
+                HttpKind::Ready { .. } => self.group_state == GroupState::Waiting && self.player.loaded && !self.player.buffering,
+                HttpKind::Buffering { .. } => self.group_state == GroupState::Playing && self.player.buffering,
+                HttpKind::SetNewQueue { .. } => self.group_state == GroupState::Idle,
+                HttpKind::NextItem { .. } | HttpKind::PreviousItem { .. } | HttpKind::SetPlaylistItem { .. } => self.group_state == GroupState::Playing || self.group_state == GroupState::Paused,
+                _ => false,
+            };
+            if retry {
+                self.retry_count = self.retry_count.saturating_add(1);
+                let ack = self.ack_for(&v.kind);
+                self.dispatch_attempt(fx, v.kind.clone(), ack, v.attempts + 1);
+            }
+        }
     }
 
     fn dispatch(&mut self, fx: &mut Vec<Effect>, kind: HttpKind, ack: Ack) {
@@ -878,27 +1159,43 @@ impl Engine {
 
     fn apply_sessions(&mut self, now: f64, sessions: &[SessionInfo]) {
         self.dir.clear();
+        self.sessions_all.clear();
         for s in sessions {
             if !s.device_id.is_empty() && eq_id(&s.device_id, &self.identity.device_id) {
                 self.own_session_id = Some(s.id.clone());
                 self.identity.session_id.get_or_insert_with(|| s.id.clone());
+                self.own_image_tag = s.image_tag.clone();
                 continue;
             }
             if let Some(id) = &self.identity.session_id {
                 if eq_id(id, &s.id) {
                     self.own_session_id = Some(s.id.clone());
+                    self.own_image_tag = s.image_tag.clone();
                     continue;
                 }
             }
             let is_splice = s.client.to_ascii_lowercase().contains("splice");
-            if is_splice && Some(&s.id) != self.own_session_id.as_ref() {
+            if Some(&s.id) != self.own_session_id.as_ref() {
                 let key = if s.device_id.is_empty() { s.id.clone() } else { s.device_id.clone() };
-                self.dir.insert(key, DirSession {
+                let entry = DirSession {
                     session_id: s.id.clone(),
                     device_id: s.device_id.clone(),
+                    user_id: s.user_id.clone(),
                     user_name: s.user_name.clone(),
+                    image_tag: s.image_tag.clone(),
                     seen_at: now,
-                });
+                    item_id: s.item_id.clone(),
+                    item_title: s.item_title.clone(),
+                    item_kind: s.item_kind.clone(),
+                    series_name: s.series_name.clone(),
+                    season: s.season,
+                    episode: s.episode,
+                    paused: s.paused.unwrap_or(false),
+                };
+                self.sessions_all.insert(key.clone(), entry.clone());
+                if is_splice {
+                    self.dir.insert(key, entry);
+                }
             }
         }
     }
@@ -912,11 +1209,13 @@ impl Engine {
         }
         self.error = None;
         self.leaving = false;
+        self.message = None;
+        self.joining_group = None;
         let name = name.trim();
         let name = if name.is_empty() { format!("{}'s watch party", self.identity.user_name) } else { name.to_string() };
         let mut fx = Vec::new();
         self.dispatch(&mut fx, HttpKind::CreateGroup { name }, Ack::Immediate);
-        fx
+        self.finalize(now, fx)
     }
 
     pub fn user_join_group(&mut self, now: f64, group_id: &str) -> Vec<Effect> {
@@ -925,29 +1224,45 @@ impl Engine {
             return Vec::new();
         }
         self.error = None;
+        self.message = None;
         self.leaving = false;
+        self.joining_group = Some(group_id.to_string());
         self.desired_group = Some(group_id.to_string());
+        self.join_attempts = 0;
         let mut fx = Vec::new();
         self.dispatch(&mut fx, HttpKind::JoinGroup { group_id: group_id.to_string() }, Ack::Join(group_id.to_string()));
-        fx
+        self.finalize(now, fx)
     }
 
     pub fn user_leave_group(&mut self, now: f64) -> Vec<Effect> {
         self.now = now;
         let mut fx = Vec::new();
-        if !self.in_group && self.desired_group.is_none() {
+        let was_group = self.group_id().map(str::to_string);
+        let was_in_group = self.in_group;
+        if !self.in_group && self.desired_group.is_none() && self.joining_group.is_none() {
             return fx;
         }
         self.leaving = true;
         self.desired_group = None;
+        self.joining_group = None;
+        self.verify_queue.retain(|v| !matches!(v.kind, HttpKind::JoinGroup { .. } | HttpKind::Ready { .. }));
         self.inflight.retain(|_, inf| !matches!(inf.kind, HttpKind::JoinGroup { .. }));
         self.ack_waiters.retain(|w| !matches!(w.kind, HttpKind::JoinGroup { .. }));
         if self.started {
             self.dispatch(&mut fx, HttpKind::LeaveGroup, Ack::Immediate);
         }
+        if let Some(gid) = &was_group {
+            self.groups.retain(|g| !eq_id(&g.group_id, gid));
+        }
         self.detach_group();
-        self.message = Some("Left the watch group.".into());
-        fx
+        // Leaving keeps local playback going: only undo a drift rate nudge.
+        if was_in_group {
+            self.local_rate = 1.0;
+            fx.push(Effect::Player(PlayerCommand::SetRate(1.0)));
+        }
+        self.message = if was_in_group { Some("Left the watch party.".into()) } else { None };
+        self.next_groups_poll_at = self.now + 100.0;
+        self.finalize(now, fx)
     }
 
     pub fn user_pause(&mut self, now: f64) -> Vec<Effect> {
@@ -961,7 +1276,7 @@ impl Engine {
             fx.push(Effect::Player(PlayerCommand::Pause));
         }
         self.dispatch(&mut fx, HttpKind::Pause, Ack::Playback(PlaybackCommand::Pause));
-        fx
+        self.finalize(now, fx)
     }
 
     pub fn user_unpause(&mut self, now: f64) -> Vec<Effect> {
@@ -972,7 +1287,7 @@ impl Engine {
         }
         self.pause_requested_until = 0.0;
         self.dispatch(&mut fx, HttpKind::Unpause, Ack::Playback(PlaybackCommand::Unpause));
-        fx
+        self.finalize(now, fx)
     }
 
     pub fn user_seek(&mut self, now: f64, position_secs: f64) -> Vec<Effect> {
@@ -983,7 +1298,7 @@ impl Engine {
         }
         let ticks = secs_to_ticks(position_secs.max(0.0));
         self.dispatch(&mut fx, HttpKind::Seek { ticks }, Ack::Playback(PlaybackCommand::Seek));
-        fx
+        self.finalize(now, fx)
     }
 
     pub fn user_next(&mut self, now: f64) -> Vec<Effect> {
@@ -995,7 +1310,7 @@ impl Engine {
         if let Some(p) = self.current_playlist_id() {
             self.dispatch(&mut fx, HttpKind::NextItem { playlist_item_id: p }, Ack::Playback(PlaybackCommand::Seek));
         }
-        fx
+        self.finalize(now, fx)
     }
 
     pub fn user_previous(&mut self, now: f64) -> Vec<Effect> {
@@ -1007,7 +1322,7 @@ impl Engine {
         if let Some(p) = self.current_playlist_id() {
             self.dispatch(&mut fx, HttpKind::PreviousItem { playlist_item_id: p }, Ack::Playback(PlaybackCommand::Seek));
         }
-        fx
+        self.finalize(now, fx)
     }
 
     pub fn user_request_groups(&mut self, now: f64) -> Vec<Effect> {
@@ -1016,6 +1331,7 @@ impl Engine {
             return Vec::new();
         }
         self.groups_loading = true;
+        self.next_groups_poll_at = now + self.cfg.groups_poll_ms;
         let mut fx = Vec::new();
         self.dispatch(&mut fx, HttpKind::ListGroups, Ack::Immediate);
         fx
@@ -1030,14 +1346,19 @@ impl Engine {
             return fx;
         }
         self.drift.reset_rate();
+        self.drift.over_seek_since = None;
+        self.drift_samples.clear();
         self.last_drift_ms = 0.0;
+        self.raw_drift_ms = 0.0;
+        self.smoothed_drift_ms = 0.0;
         self.drift.suppress_until = now + 300.0;
-        self.resync_ready_at = Some(now + 100.0);
-        self.resync_ready_count = 0;
+        self.catching_drift_since = None;
+        self.catching_clear_since = None;
         self.clock_burst = self.cfg.clock_burst_samples;
         self.next_clock_at = now;
         self.next_sessions_poll = now;
         self.next_heartbeat = now;
+        self.next_groups_poll_at = now;
         if !self.ws_connected {
             self.ws_connecting = false;
             self.next_ws_at = now;
@@ -1054,14 +1375,16 @@ impl Engine {
                     }
                     fx.push(Effect::Player(PlayerCommand::Seek { position: target }));
                     self.drift.suppress_until = now + self.cfg.seek_cooldown_ms;
+                    self.seek_count = self.seek_count.saturating_add(1);
+                    self.last_correction = Some(("manual seek".into(), (target - self.player.position) * 1000.0, now));
                 }
             }
-            if self.group_state == GroupState::Playing {
-                self.emit_ready(now, &mut fx, !self.player.paused);
+            if self.group_state == GroupState::Waiting {
+                self.last_ready_generation = u64::MAX;
             }
         }
         self.message = Some("Re-syncing…".into());
-        fx
+        self.finalize(now, fx)
     }
 
     pub fn user_reported_ended(&mut self, now: f64) -> Vec<Effect> {
@@ -1091,16 +1414,34 @@ impl Engine {
             self.max_emitted = None;
             self.peers.clear();
             self.drift = DriftState { rate: 1.0, ..DriftState::default() };
+            self.drift_samples.clear();
             self.last_ready_generation = u64::MAX;
-            self.resync_ready_count = 0;
+            self.last_drift_ms = 0.0;
+            self.raw_drift_ms = 0.0;
+            self.smoothed_drift_ms = 0.0;
+            self.catching_drift_since = None;
+            self.catching_clear_since = None;
         }
+        if self.joining_group.as_deref().is_some_and(|g| eq_id(g, &info.group_id)) {
+            self.joining_group = None;
+        }
+        self.join_attempts = 0;
         self.group = Some(info);
         self.last_server_update = now;
+        self.last_state_reason = None;
         self.ready_generation = self.ready_generation.wrapping_add(1);
+        self.last_ready_generation = u64::MAX;
         self.watchdog_attempts = 0;
         self.next_heartbeat = now;
         self.next_sessions_poll = now;
-        self.resync_ready_at = Some(now + 200.0);
+        self.group_refresh_at = Some(now + 200.0);
+        self.ui_label = UiLabel::watching_with(&self.participants_vec(), &self.identity.user_name);
+        self.ui_label_since = now;
+        self.waiting_label_since = None;
+        self.catching_drift_since = None;
+        self.message = None;
+        self.error = None;
+        let _ = fx;
     }
 
     fn detach_group(&mut self) {
@@ -1111,16 +1452,34 @@ impl Engine {
         self.pending = None;
         self.buffering_reported = false;
         self.buffering_since = None;
+        self.buffering_episode_counted = false;
         self.ignore_wait = false;
         self.drift = DriftState { rate: 1.0, ..DriftState::default() };
+        self.drift_samples.clear();
         self.last_drift_ms = 0.0;
+        self.raw_drift_ms = 0.0;
+        self.smoothed_drift_ms = 0.0;
+        self.catching_drift_since = None;
+        self.catching_clear_since = None;
+        self.waiting_label_since = None;
+        self.reconnect_since = None;
         self.peers.clear();
         self.desired_group = None;
+        self.joining_group = None;
         self.last_cmd = None;
+        self.last_state_reason = None;
         self.seen_keys.clear();
         self.max_emitted = None;
         self.group_state = GroupState::Idle;
         self.watchdog_attempts = 0;
+        self.one_shot_ready_at = None;
+        self.ui_label = UiLabel::default();
+        self.ui_label_since = self.now;
+        self.verify_queue.clear();
+    }
+
+    fn participants_vec(&self) -> Vec<String> {
+        self.group.as_ref().map(|g| g.participants.clone()).unwrap_or_default()
     }
 
     fn group_gone(&mut self, why: &str) {
@@ -1139,10 +1498,15 @@ impl Engine {
             self.group_state = info.state;
             self.group_state_since = now;
             self.ready_generation = self.ready_generation.wrapping_add(1);
-        }
-        if matches!(info.state, GroupState::Playing | GroupState::Paused) {
-            self.resync_ready_at = Some(now + 100.0);
-            self.resync_ready_count = 0;
+            if info.state == GroupState::Waiting {
+                // A fresh Waiting episode needs exactly one readiness report once we are ready.
+                self.last_ready_generation = u64::MAX;
+            } else if matches!(info.state, GroupState::Playing | GroupState::Paused) {
+                self.last_state_reason = None;
+                if now - self.last_oneshot_ready_at >= 10_000.0 {
+                    self.one_shot_ready_at = Some(now + 200.0);
+                }
+            }
         }
     }
 
@@ -1152,28 +1516,54 @@ impl Engine {
                 if self.leaving {
                     return;
                 }
+                if let Some(gid) = self.joining_group.clone() {
+                    self.fail_join(&gid, "That party has ended.");
+                    return;
+                }
                 if let Some(gid) = self.desired_group.clone() {
-                    if self.in_group {
-                        self.message = Some("Rejoining the watch group…".into());
+                    if self.in_group && self.join_attempts < 2 {
+                        self.join_attempts += 1;
+                        self.message = Some("Rejoining the watch party…".into());
                         self.dispatch(fx, HttpKind::JoinGroup { group_id: gid.clone() }, Ack::Join(gid));
                     }
                 }
             }
             GroupUpdate::GroupDoesNotExist => {
-                self.detach_group();
-                self.message = Some("That watch group no longer exists.".into());
+                if let Some(gid) = self.joining_group.clone() {
+                    self.fail_join(&gid, "That party has ended.");
+                } else if let Some(gid) = self.group_id().map(str::to_string) {
+                    self.groups.retain(|g| !eq_id(&g.group_id, &gid));
+                    self.detach_group();
+                    self.message = Some("That party has ended.".into());
+                    self.next_groups_poll_at = now + 100.0;
+                } else {
+                    self.message = Some("That party has ended.".into());
+                    self.next_groups_poll_at = now + 100.0;
+                }
             }
-            GroupUpdate::LibraryAccessDenied => {
-                self.detach_group();
-                self.message = Some("Someone in this group can't access its media.".into());
+            GroupUpdate::LibraryAccessDenied | GroupUpdate::JoinGroupDenied => {
+                if let Some(gid) = self.joining_group.clone() {
+                    self.fail_join(&gid, "That party has ended.");
+                } else if let Some(gid) = self.group_id().map(str::to_string) {
+                    self.groups.retain(|g| !eq_id(&g.group_id, &gid));
+                    self.detach_group();
+                    self.message = Some("That party has ended.".into());
+                    self.next_groups_poll_at = now + 100.0;
+                } else {
+                    self.message = Some("That party has ended.".into());
+                }
             }
             GroupUpdate::GroupLeft { group_id } => {
                 if self.group.as_ref().is_some_and(|g| eq_id(&g.group_id, &group_id)) || self.in_group {
+                    if let Some(gid) = &self.group {
+                        self.groups.retain(|g| !eq_id(&g.group_id, &gid.group_id));
+                    }
                     self.detach_group();
                     if !self.leaving {
-                        self.message = Some("You left the watch group.".into());
+                        self.message = Some("That party has ended.".into());
                     }
                     self.leaving = false;
+                    self.next_groups_poll_at = now + 100.0;
                 }
             }
             GroupUpdate::GroupJoined { group_id: _, info } => {
@@ -1181,8 +1571,8 @@ impl Engine {
                     return;
                 }
                 self.mark_acked_join(&info.group_id);
+                self.verify_queue.retain(|v| !matches!(v.kind, HttpKind::JoinGroup { .. }));
                 self.entered_group(now, info, fx);
-                self.message = Some("Joined the watch group.".into());
                 self.error = None;
             }
             GroupUpdate::UserJoined { group_id, user } => {
@@ -1196,6 +1586,9 @@ impl Engine {
                     }
                 }
                 self.group_refresh_at = Some(now + 250.0);
+                if self.ui_open {
+                    self.next_groups_poll_at = self.next_groups_poll_at.min(now + 150.0);
+                }
             }
             GroupUpdate::UserLeft { group_id, user } => {
                 if !self.group_matches(&group_id) {
@@ -1208,6 +1601,9 @@ impl Engine {
                     }
                 }
                 self.group_refresh_at = Some(now + 250.0);
+                if self.ui_open {
+                    self.next_groups_poll_at = self.next_groups_poll_at.min(now + 150.0);
+                }
             }
             GroupUpdate::StateUpdate { group_id, state, reason } => {
                 if !self.group_matches(&group_id) {
@@ -1215,9 +1611,14 @@ impl Engine {
                 }
                 self.mark_acked_state(state, reason.as_deref());
                 self.last_server_update = now;
+                self.last_state_reason = reason.clone();
                 if state != self.group_state {
                     self.group_state_since = now;
                     self.ready_generation = self.ready_generation.wrapping_add(1);
+                }
+                if state == GroupState::Waiting {
+                    // A Waiting episode expects one readiness report from each client.
+                    self.last_ready_generation = u64::MAX;
                 }
                 self.group_state = state;
                 if let Some(g) = self.group.as_mut() {
@@ -1232,6 +1633,18 @@ impl Engine {
                 self.last_server_update = now;
                 self.mark_acked_queue();
                 self.ready_generation = self.ready_generation.wrapping_add(1);
+                // Joining or changing the queue puts Jellyfin into Waiting before any StateUpdate
+                // arrives; the queue update itself (IsPlaying=false, NewPlaylist/SetCurrentItem)
+                // is the signal that we now need to report Ready.
+                let queue_enters_wait = !queue.is_playing
+                    && self.group_state != GroupState::Waiting
+                    && matches!(queue.reason.as_str(), "NewPlaylist" | "SetCurrentItem" | "NextItem" | "PreviousItem");
+                if queue_enters_wait {
+                    self.group_state = GroupState::Waiting;
+                    self.group_state_since = now;
+                    self.last_state_reason = Some(queue.reason.clone());
+                    self.last_ready_generation = u64::MAX;
+                }
                 let playing_changed = !same_id(
                     self.queue.as_ref().and_then(|q| q.playing_item()).map(|i| i.playlist_item_id.as_str()),
                     queue.playing_item().map(|i| i.playlist_item_id.as_str()),
@@ -1243,7 +1656,13 @@ impl Engine {
                     self.last_cmd = None;
                     self.max_emitted = None;
                     self.seen_keys.clear();
+                    self.drift_samples.clear();
+                    self.catching_drift_since = None;
                     self.ready_generation = self.ready_generation.wrapping_add(1);
+                    self.last_ready_generation = u64::MAX;
+                }
+                if self.ui_open {
+                    self.next_groups_poll_at = self.next_groups_poll_at.min(now + 150.0);
                 }
                 if let Some(item) = queue.playing_item().cloned() {
                     let pos = ticks_to_secs(queue.start_position_ticks);
@@ -1306,7 +1725,8 @@ impl Engine {
         match state {
             GroupState::Idle => {}
             GroupState::Waiting => {
-                self.watchdog_attempts = 0;
+                // Pause at the group position; tick_waiting reports Ready exactly once per
+                // Waiting episode after the decoder has settled.
                 if !scheduled_future {
                     if let Some(target) = self.expected_position(now) {
                         if self.current_item_matches() && self.player.loaded && !self.player.buffering {
@@ -1331,10 +1751,12 @@ impl Engine {
                             fx.push(Effect::Player(PlayerCommand::Seek { position: target }));
                         }
                     }
-                    if self.last_cmd.as_ref().is_none_or(|(_, c)| c.command != PlaybackCommand::Pause) {
-                        if self.resync_ready_at.is_none() {
-                            self.resync_ready_at = Some(now + 250.0);
-                        }
+                    // One throttled GET+Ready resync (never a periodic loop) if we have no
+                    // authoritative anchor from a server command yet.
+                    if self.last_cmd.as_ref().is_none_or(|(_, c)| c.command != PlaybackCommand::Pause)
+                        && now - self.last_oneshot_ready_at >= 10_000.0
+                    {
+                        self.one_shot_ready_at.get_or_insert(now + 300.0);
                     }
                 }
             }
@@ -1346,11 +1768,10 @@ impl Engine {
                     if self.player.paused && self.player.loaded && !self.player.buffering && self.pause_requested_until < now {
                         self.drift.paused_since = Some(now);
                     }
-                    if !have_anchor || (self.player.paused && self.player.loaded && !self.player.buffering) {
-                        if self.resync_ready_at.is_none() {
-                            self.resync_ready_at = Some(now + 250.0);
-                            self.resync_ready_count = 0;
-                        }
+                    if !have_anchor && now - self.last_oneshot_ready_at >= 10_000.0 {
+                        // Ask once for the current server timeline (PlayingGroupState.Ready
+                        // re-sends the current Unpause to this session only, no group bounce).
+                        self.one_shot_ready_at.get_or_insert(now + 300.0);
                     }
                 }
             }
@@ -1375,11 +1796,13 @@ impl Engine {
                     return;
                 }
             }
+            self.dropped_dupes_stale = self.dropped_dupes_stale.saturating_add(1);
             self.reconcile_duplicate(now, &cmd, fx);
             return;
         }
         if let Some(max) = self.max_emitted {
             if (key.emitted_at_ms as f64) + 80.0 < max {
+                self.dropped_dupes_stale = self.dropped_dupes_stale.saturating_add(1);
                 return;
             }
         }
@@ -1547,7 +1970,13 @@ impl Engine {
                     fx.push(Effect::Player(PlayerCommand::SetRate(1.0)));
                 }
                 self.drift.reset_rate();
+                self.drift.over_seek_since = None;
+                self.drift_samples.clear();
+                self.raw_drift_ms = 0.0;
+                self.smoothed_drift_ms = 0.0;
+                self.catching_drift_since = None;
                 self.drift.paused_since = None;
+                self.local_rate = 1.0;
                 self.anchor = Some(Anchor {
                     item_id: item,
                     playlist_item_id: cmd.playlist_item_id.clone(),
@@ -1586,6 +2015,10 @@ impl Engine {
                     fx.push(Effect::Player(PlayerCommand::SetRate(1.0)));
                 }
                 self.drift.reset_rate();
+                self.drift_samples.clear();
+                self.raw_drift_ms = 0.0;
+                self.smoothed_drift_ms = 0.0;
+                self.local_rate = 1.0;
                 if let Some(item) = item {
                     self.anchor = Some(Anchor {
                         item_id: item,
@@ -1621,6 +2054,12 @@ impl Engine {
                     fx.push(Effect::Player(PlayerCommand::SetRate(1.0)));
                 }
                 self.drift.reset_rate();
+                self.drift.over_seek_since = None;
+                self.drift_samples.clear();
+                self.raw_drift_ms = 0.0;
+                self.smoothed_drift_ms = 0.0;
+                self.catching_drift_since = None;
+                self.local_rate = 1.0;
                 if let Some(item) = item {
                     self.anchor = Some(Anchor {
                         item_id: item,
@@ -1642,7 +2081,12 @@ impl Engine {
                 self.anchor = None;
                 self.pending = None;
                 self.drift = DriftState { rate: 1.0, ..DriftState::default() };
+                self.drift_samples.clear();
                 self.last_drift_ms = 0.0;
+                self.raw_drift_ms = 0.0;
+                self.smoothed_drift_ms = 0.0;
+                self.catching_drift_since = None;
+                self.local_rate = 1.0;
                 self.group_state = GroupState::Idle;
                 self.group_state_since = now;
                 if let Some(g) = self.group.as_mut() {
@@ -1709,7 +2153,10 @@ impl Engine {
         for id in expired {
             let Some(inf) = self.inflight.remove(&id) else { continue };
             let kind = inf.kind.clone();
-            if self.should_retry(&kind) && inf.attempts < self.cfg.max_retries {
+            if self.is_verify_kind(&kind) && inf.attempts < self.cfg.max_retries {
+                self.verify_after_failure(now, kind, inf.attempts, &mut fx);
+            } else if self.should_retry(&kind) && inf.attempts < self.cfg.max_retries {
+                self.retry_count = self.retry_count.saturating_add(1);
                 self.retries.push(Retry { at: now, inflight: inf });
             } else {
                 self.handle_http_failure(&kind, "timed out", None, &mut fx);
@@ -1719,43 +2166,24 @@ impl Engine {
         // Ack waiters: a request reached the server but no matching state update arrived.
         let waiters = std::mem::take(&mut self.ack_waiters);
         let mut remaining = Vec::new();
+        let mut need_group_get = false;
         for w in waiters {
             if w.deadline > now {
                 remaining.push(w);
                 continue;
             }
-            let exhausted = w.attempts >= self.cfg.max_retries;
-            match w.ack.clone() {
-                Ack::Join(gid) => {
-                    if exhausted {
-                        self.error = Some("Couldn't join the group yet; retrying…".into());
-                        self.dispatch(&mut fx, HttpKind::GetGroup { group_id: gid.clone() }, Ack::Immediate);
-                        let next = AckWaiter { deadline: now + self.cfg.request_timeout_ms, attempts: w.attempts, ..w };
-                        remaining.push(next);
-                    } else {
-                        let next = AckWaiter { deadline: now + self.cfg.request_timeout_ms, attempts: w.attempts + 1, kind: w.kind.clone(), ack: w.ack.clone() };
-                        self.dispatch_attempt(&mut fx, HttpKind::JoinGroup { group_id: gid.clone() }, Ack::Join(gid), next.attempts);
-                        remaining.push(next);
-                    }
-                }
-                Ack::Playback(cmd) => {
-                    if exhausted {
-                        self.error = Some("The server didn't confirm the last request; re-syncing…".into());
-                        if let Some(gid) = self.group_id().map(str::to_string) {
-                            self.dispatch(&mut fx, HttpKind::GetGroup { group_id: gid }, Ack::Immediate);
-                        }
-                        self.emit_ready(now, &mut fx, !self.player.paused);
-                    } else {
-                        let next = AckWaiter { deadline: now + self.cfg.request_timeout_ms, attempts: w.attempts + 1, kind: w.kind.clone(), ack: Ack::Playback(cmd) };
-                        self.dispatch_attempt(&mut fx, next.kind.clone(), Ack::Playback(cmd), next.attempts);
-                        remaining.push(next);
-                    }
-                }
-                Ack::Immediate => {}
-            }
+            // Never blindly re-send: verify with GET /SyncPlay/{id}; resolve_verify decides
+            // whether one idempotent retry is warranted.
+            self.verify_queue.push(Verify { kind: w.kind.clone(), ack: w.ack.clone(), attempts: w.attempts, created_at: now });
+            need_group_get = true;
         }
         remaining.extend(std::mem::take(&mut self.ack_waiters));
         self.ack_waiters = remaining;
+        if need_group_get {
+            if let Some(gid) = self.group_id().map(str::to_string).or_else(|| self.joining_group.clone()).or_else(|| match self.verify_queue.last().map(|v| &v.kind) { Some(HttpKind::JoinGroup { group_id }) => Some(group_id.clone()), _ => None }) {
+                self.dispatch(&mut fx, HttpKind::GetGroup { group_id: gid }, Ack::Immediate);
+            }
+        }
 
         self.apply_due(now, &mut fx);
 
@@ -1771,23 +2199,24 @@ impl Engine {
         self.tick_buffering(now, &mut fx);
 
         if !self.in_group {
-            return fx;
+            if self.ui_open && now >= self.next_groups_poll_at && !self.groups_loading {
+                self.groups_loading = true;
+                self.next_groups_poll_at = now + self.cfg.groups_poll_ms;
+                self.dispatch(&mut fx, HttpKind::ListGroups, Ack::Immediate);
+            }
+            self.update_label(now);
+            return self.finalize(now, fx);
         }
 
-        if let Some(at) = self.resync_ready_at {
+        if let Some(at) = self.one_shot_ready_at {
             if now >= at {
-                self.resync_ready_at = None;
-                if self.resync_ready_count < 4 {
-                    self.resync_ready_count += 1;
-                    match self.group_state {
-                        GroupState::Playing | GroupState::Paused => {
-                            self.emit_ready(now, &mut fx, !self.player.paused);
-                        }
-                        GroupState::Waiting | GroupState::Idle => {}
-                    }
-                    if self.resync_ready_count < 4 && self.pending.is_none() {
-                        self.resync_ready_at = Some(now + 1_200.0);
-                    }
+                self.one_shot_ready_at = None;
+                if matches!(self.group_state, GroupState::Playing | GroupState::Paused)
+                    && self.pending.as_ref().is_none_or(|p| p.execute_at_local <= now)
+                    && now - self.last_oneshot_ready_at >= 8_000.0
+                {
+                    self.last_oneshot_ready_at = now;
+                    self.emit_ready(now, &mut fx, !self.player.paused);
                 }
             }
         }
@@ -1815,7 +2244,15 @@ impl Engine {
             }
         }
 
-        fx
+        self.update_label(now);
+        self.finalize(now, fx)
+    }
+
+    fn verify_after_failure(&mut self, now: f64, kind: HttpKind, attempts: u32, fx: &mut Vec<Effect>) {
+        self.verify_queue.push(Verify { kind: kind.clone(), ack: self.ack_for(&kind), attempts, created_at: now });
+        if let Some(gid) = self.group_id().map(str::to_string).or_else(|| self.joining_group.clone()).or_else(|| match &kind { HttpKind::JoinGroup { group_id } => Some(group_id.clone()), _ => None }) {
+            self.dispatch(fx, HttpKind::GetGroup { group_id: gid }, Ack::Immediate);
+        }
     }
 
     fn tick_waiting(&mut self, now: f64, fx: &mut Vec<Effect>) {
@@ -1829,34 +2266,44 @@ impl Engine {
             let target = self.expected_position(now).unwrap_or(self.player.position);
             if !self.player.paused {
                 fx.push(Effect::Player(PlayerCommand::Pause));
-                self.drift.suppress_until = now + 150.0;
+                self.drift.suppress_until = now + 200.0;
+                return;
             }
             let position_ok = (self.player.position - target).abs() <= 0.75
                 || now - self.last_cmd_apply_at > 900.0
                 || now - self.drift.last_seek_at > 900.0;
-            if position_ok
-                && (self.last_ready_generation != self.ready_generation
-                    || now - self.last_ready_at >= self.cfg.ready_retry_ms)
-            {
+            // Report Ready exactly once per Waiting episode (or after a PlayQueue/Seek changed the
+            // generation); never on a periodic timer. Failed Ready requests are verified with
+            // GET /SyncPlay/{id} and retried only if the server still shows Waiting.
+            if position_ok && self.last_ready_generation != self.ready_generation {
                 self.last_ready_generation = self.ready_generation;
                 self.emit_ready(now, fx, false);
             }
         }
-        if now - self.group_state_since >= self.cfg.wait_watchdog_ms
-            && now - self.last_watchdog_at >= self.cfg.wait_watchdog_ms * 0.7
-        {
-            if !self.ignore_wait && ready_player {
-                self.last_watchdog_at = now;
-                self.wait_watchdog_actions += 1;
-                self.watchdog_attempts = self.watchdog_attempts.saturating_add(1);
-                self.error = Some("The group is taking too long to get ready; forcing playback.".into());
-                self.ready_generation = self.ready_generation.wrapping_add(1);
-                self.dispatch(fx, HttpKind::Unpause, Ack::Playback(PlaybackCommand::Unpause));
-            } else if !self.ignore_wait && !ready_player {
-                self.ignore_wait = true;
-                self.dispatch(fx, HttpKind::SetIgnoreWait { ignore: true }, Ack::Immediate);
-            }
+        // Stuck in Waiting: no autonomous Unpause (that can bounce the group). SetIgnoreWait is
+        // only ever sent for our own genuinely long buffering (see tick_buffering).
+        if now - self.group_state_since >= self.cfg.wait_watchdog_ms && self.watchdog_attempts == 0 {
+            self.watchdog_attempts = 1;
         }
+    }
+
+    fn smoothed_drift(&mut self, now: f64, raw_ms: f64) -> f64 {
+        self.drift_samples.push_back((now, raw_ms));
+        let cutoff = now - self.cfg.drift_window_ms;
+        while self.drift_samples.front().is_some_and(|(t, _)| *t < cutoff) {
+            self.drift_samples.pop_front();
+        }
+        while self.drift_samples.len() > 400 {
+            self.drift_samples.pop_front();
+        }
+        let span = self.drift_samples.front().map(|(t, _)| now - *t).unwrap_or(0.0);
+        if self.drift_samples.len() < 3 || span < 300.0 {
+            return raw_ms;
+        }
+        let mut vals: Vec<f64> = self.drift_samples.iter().map(|(_, e)| *e).collect();
+        vals.sort_by(|a, b| a.total_cmp(b));
+        let mid = vals.len() / 2;
+        if vals.len() % 2 == 0 { (vals[mid - 1] + vals[mid]) / 2.0 } else { vals[mid] }
     }
 
     fn tick_playing(&mut self, now: f64, fx: &mut Vec<Effect>) {
@@ -1878,53 +2325,92 @@ impl Engine {
             let since = self.drift.paused_since.unwrap_or(now);
             self.drift.paused_since = Some(since);
             if now - since >= 700.0 && now - self.last_cmd_apply_at >= 700.0 {
+                // Local-only recovery from a missed Unpause: never send Ready here.
                 fx.push(Effect::Player(PlayerCommand::Play));
                 if (self.player.position - expected).abs() > 0.3 {
                     fx.push(Effect::Player(PlayerCommand::Seek { position: expected }));
+                    self.seek_count = self.seek_count.saturating_add(1);
+                    self.last_correction = Some(("seek".into(), (expected - self.player.position) * 1000.0, now));
                 }
-                self.drift.suppress_until = now + 700.0;
+                self.drift.suppress_until = now + 900.0;
                 self.drift.paused_since = None;
                 self.drift.reset_rate();
-                self.emit_ready(now, fx, true);
-                self.message = Some("Recovered playback after a missed resume.".into());
+                self.local_rate = 1.0;
+                self.drift_samples.clear();
+                self.raw_drift_ms = 0.0;
+                self.smoothed_drift_ms = 0.0;
             }
             return;
         }
         self.drift.paused_since = None;
         if self.player.buffering || now < self.drift.suppress_until || now < self.last_cmd_apply_at + 250.0 {
+            if self.player.buffering {
+                self.drift_samples.clear();
+            }
             return;
         }
-        let error_ms = (self.player.position - expected) * 1000.0;
+        let raw_error_ms = (self.player.position - expected) * 1000.0;
+        let error_ms = self.smoothed_drift(now, raw_error_ms);
+        self.raw_drift_ms = raw_error_ms;
+        self.smoothed_drift_ms = error_ms;
         self.last_drift_ms = error_ms;
         let abs = error_ms.abs();
+        let abs_raw = raw_error_ms.abs();
 
+        // Sustained-drift timer for the human "Catching up…" label (stricter than corrections).
+        if abs >= self.cfg.seek_threshold_ms {
+            self.catching_drift_since.get_or_insert(now);
+            self.catching_clear_since = None;
+        } else {
+            self.catching_drift_since = None;
+            self.catching_clear_since = Some(now);
+        }
+
+        // Active rate nudge: exit with hysteresis at the lower threshold or on sign flip.
         if self.drift.rate != 1.0 {
             let dir = self.drift.direction;
-            if abs <= self.cfg.deadband_ms * 0.5 || (dir > 0 && error_ms < 0.0) || (dir < 0 && error_ms > 0.0) {
+            if abs <= self.cfg.drift_rate_exit_ms || (dir > 0 && error_ms < 0.0) || (dir < 0 && error_ms > 0.0) {
                 fx.push(Effect::Player(PlayerCommand::SetRate(1.0)));
                 self.drift.reset_rate();
-                return;
+                self.local_rate = 1.0;
+                self.last_correction = Some(("rate reset".into(), 0.0, now));
             }
         }
 
+        // Hard seek only on the smoothed estimate, sustained for a short confirmation, or when a
+        // raw jump is enormous (e.g. decoder jump/seek glitch).
         if abs >= self.cfg.seek_threshold_ms {
-            self.drift.seek_votes = self.drift.seek_votes.saturating_add(1);
-            let confirmed = abs >= self.cfg.hard_seek_ms || self.drift.seek_votes >= 2;
+            let over_since = self.drift.over_seek_since.get_or_insert(now);
+            let sustained = now - *over_since >= 300.0;
             let cooled = now - self.drift.last_seek_at >= self.cfg.seek_cooldown_ms * 0.5;
-            if confirmed && cooled {
+            if (sustained || abs_raw >= self.cfg.hard_seek_ms) && cooled {
+                let size_ms = (expected - self.player.position) * 1000.0;
                 fx.push(Effect::Player(PlayerCommand::Seek { position: expected }));
-                fx.push(Effect::Player(PlayerCommand::SetRate(1.0)));
+                if self.drift.rate != 1.0 || self.player.rate != 1.0 {
+                    fx.push(Effect::Player(PlayerCommand::SetRate(1.0)));
+                }
                 self.drift.reset_rate();
+                self.local_rate = 1.0;
+                self.drift.over_seek_since = None;
                 self.drift.last_seek_at = now;
                 self.drift.suppress_until = now + self.cfg.seek_cooldown_ms;
                 self.drift.seek_votes = 0;
+                self.seek_count = self.seek_count.saturating_add(1);
+                self.last_correction = Some(("seek".into(), size_ms, now));
+                self.drift_samples.clear();
+                self.raw_drift_ms = 0.0;
+                self.smoothed_drift_ms = 0.0;
                 self.last_drift_ms = 0.0;
+                self.catching_drift_since = None;
             }
             return;
         }
+        self.drift.over_seek_since = None;
         self.drift.seek_votes = 0;
 
-        if abs >= self.cfg.rate_threshold_ms && abs < self.cfg.seek_threshold_ms {
+        // Gentle rate nudge with enter/exit hysteresis.
+        let active = self.drift.rate != 1.0;
+        if (active && abs >= self.cfg.rate_threshold_ms) || (!active && abs >= self.cfg.rate_threshold_ms) {
             let delta = (error_ms / self.cfg.rate_horizon_ms).clamp(-self.cfg.max_rate_delta, self.cfg.max_rate_delta);
             let rate = 1.0 - delta;
             let dir = if delta > 0.0 { 1 } else { -1 };
@@ -1932,10 +2418,10 @@ impl Engine {
                 fx.push(Effect::Player(PlayerCommand::SetRate(rate)));
                 self.drift.rate = rate;
                 self.drift.direction = dir;
+                self.local_rate = rate;
+                self.nudge_count = self.nudge_count.saturating_add(1);
+                self.last_correction = Some(("rate".into(), rate, now));
             }
-        } else if self.drift.rate != 1.0 && abs <= self.cfg.deadband_ms {
-            fx.push(Effect::Player(PlayerCommand::SetRate(1.0)));
-            self.drift.reset_rate();
         }
     }
 
@@ -1980,6 +2466,16 @@ impl Engine {
         if buffering {
             let since = self.buffering_since.unwrap_or(now);
             self.buffering_since = Some(since);
+            // Anything the engine itself caused (correction seek, rate nudge, applying a server
+            // command, item load) gets a grace window; mpv's brief seek/cache churn must never
+            // reach the group as a Buffering request.
+            if now < self.self_caused_until {
+                if !self.buffering_episode_counted {
+                    self.buffering_episode_counted = true;
+                    self.buffering_suppressed = self.buffering_suppressed.saturating_add(1);
+                }
+                return;
+            }
             if !self.buffering_reported
                 && now - since >= self.cfg.buffering_debounce_ms
                 && now - self.last_buffer_report_at >= self.cfg.buffering_report_min_gap_ms
@@ -1989,6 +2485,7 @@ impl Engine {
                     let ticks = secs_to_ticks(self.player.position);
                     self.last_buffer_report_at = now;
                     self.buffering_reported = true;
+                    self.buffering_reports = self.buffering_reports.saturating_add(1);
                     self.dispatch(fx, HttpKind::Buffering {
                         when_ms: self.clock.to_server_ms(now),
                         position_ticks: ticks,
@@ -1996,6 +2493,8 @@ impl Engine {
                         playlist_item_id: pid,
                     }, Ack::Immediate);
                     self.drift.reset_rate();
+                    self.local_rate = 1.0;
+                    self.drift_samples.clear();
                 }
             }
             if !self.ignore_wait && now - since >= self.cfg.buffering_ignore_wait_ms {
@@ -2005,6 +2504,7 @@ impl Engine {
             return;
         }
         self.buffering_since = None;
+        self.buffering_episode_counted = false;
         if self.buffering_reported {
             self.buffering_reported = false;
             if self.player.loaded && item_ok {
@@ -2021,8 +2521,10 @@ impl Engine {
                     fx.push(Effect::Player(PlayerCommand::Play));
                 }
                 self.emit_ready(now, fx, !self.player.paused);
-                self.drift.suppress_until = now + 500.0;
+                self.drift.suppress_until = now + self.cfg.self_cause_suppress_ms;
                 self.drift.reset_rate();
+                self.local_rate = 1.0;
+                self.drift_samples.clear();
             }
         }
     }
@@ -2038,6 +2540,84 @@ impl Engine {
             is_playing,
             playlist_item_id: pid,
         }, Ack::Immediate);
+    }
+
+    fn other_participants(&self) -> Vec<String> {
+        let mut others: Vec<String> = self.participants_vec()
+            .into_iter()
+            .filter(|p| !p.eq_ignore_ascii_case(&self.identity.user_name))
+            .collect();
+        others.sort();
+        others.dedup();
+        others
+    }
+
+    fn desired_label(&self, now: f64) -> UiLabel {
+        if !self.started || !self.in_group {
+            return UiLabel::default();
+        }
+        if !self.ws_connected {
+            return UiLabel { kind: UiLabelKind::Reconnecting, text: "Reconnecting…".into() };
+        }
+        let buffering_wait = self.group_state == GroupState::Waiting
+            && (self.last_state_reason.as_deref().is_some_and(|r| r.eq_ignore_ascii_case("Buffer"))
+                || self.peers.values().any(|p| p.heartbeat.buffering && now - p.received_at <= self.cfg.peer_stale_ms));
+        let self_buffering = self.buffering_reported || (self.player.buffering && now >= self.self_caused_until);
+        if buffering_wait && !self_buffering {
+            let others = self.other_participants();
+            if let Some(since) = self.waiting_label_since {
+                if now - since >= 300.0 && !others.is_empty() {
+                    let name = if let Some(p) = self.peers.values().find(|p| p.heartbeat.buffering && now - p.received_at <= self.cfg.peer_stale_ms) {
+                        if p.heartbeat.user_name.is_empty() { "others".into() } else { p.heartbeat.user_name.clone() }
+                    } else if others.len() == 1 {
+                        others[0].clone()
+                    } else {
+                        "others".into()
+                    };
+                    return UiLabel { kind: UiLabelKind::WaitingFor, text: format!("Waiting for {name}…") };
+                }
+            }
+        }
+        if let Some(since) = self.catching_drift_since {
+            if now - since >= self.cfg.catching_up_ms {
+                return UiLabel { kind: UiLabelKind::CatchingUp, text: "Catching up…".into() };
+            }
+        }
+        UiLabel::watching_with(&self.participants_vec(), &self.identity.user_name)
+    }
+
+    fn update_label(&mut self, now: f64) {
+        if !self.in_group || !self.started {
+            if self.ui_label.kind != UiLabelKind::None {
+                self.ui_label = UiLabel::default();
+                self.ui_label_since = now;
+            }
+            self.waiting_label_since = None;
+            return;
+        }
+        let waiting = self.group_state == GroupState::Waiting
+            && !self.other_participants().is_empty()
+            && (self.last_state_reason.as_deref().is_some_and(|r| r.eq_ignore_ascii_case("Buffer"))
+                || self.peers.values().any(|p| p.heartbeat.buffering && now - p.received_at <= self.cfg.peer_stale_ms));
+        if waiting {
+            self.waiting_label_since.get_or_insert(now);
+        } else {
+            self.waiting_label_since = None;
+        }
+        let desired = self.desired_label(now);
+        if desired.kind != self.ui_label.kind {
+            let dwell = now - self.ui_label_since;
+            let urgent = matches!(desired.kind, UiLabelKind::Reconnecting);
+            if urgent || dwell >= self.cfg.label_min_dwell_ms || self.ui_label.kind == UiLabelKind::None {
+                // Keep the old text briefly? The frame rebuild naturally replaces it; width is fixed.
+                self.ui_label = desired;
+                self.ui_label_since = now;
+            }
+        } else if desired.text != self.ui_label.text {
+            // Same state, participant name/count changed: update copy in place without changing
+            // state (the pill has a fixed width so this is not a layout shift).
+            self.ui_label = desired;
+        }
     }
 
     // ── Side channel ─────────────────────────────────────────────────────────────────────
@@ -2068,6 +2648,7 @@ impl Engine {
             item_id: self.current_item_id(),
             position_ticks: secs_to_ticks(self.player.position),
             paused: self.player.paused,
+            buffering: self.player.buffering && (self.buffering_reported || now >= self.self_caused_until),
             rate: self.player.rate.max(0.1),
             duration_secs: self.player.duration.max(0.0),
             server_time_ms: self.clock.to_server_ms(now),
@@ -2155,10 +2736,17 @@ impl Engine {
         let state_mismatch = self.player.paused != all_paused;
         let pos_error_ms = (my_pos - median).abs() * 1000.0;
         let error_ms = (my_pos - median) * 1000.0;
-        let server_quiet = !self.ws_connected || now - self.last_server_update >= self.cfg.peer_authority_grace_ms;
+        // Peers are a fallback only: the server channel must be genuinely silent, we must not
+        // be inside a self-caused correction grace window, and no server command is pending.
+        // Only take peer consensus when the server channel cannot keep us anchored (WS down or
+        // no server anchor yet); otherwise the authoritative server timeline and our own drift
+        // corrector already handle it and peers would just fight them.
+        let server_quiet = (!self.ws_connected || self.anchor.is_none())
+            && now - self.last_server_update >= self.cfg.peer_authority_grace_ms
+            && now >= self.self_caused_until;
         let mismatch = server_quiet
             && (state_mismatch || pos_error_ms >= self.cfg.peer_repair_threshold_ms)
-            && now - self.last_peer_repair_at >= 1_500.0
+            && now - self.last_peer_repair_at >= 2_500.0
             && self.pending.as_ref().is_none_or(|p| p.execute_at_local <= now);
         if !mismatch {
             self.peer_mismatch_since = None;
@@ -2170,15 +2758,22 @@ impl Engine {
             return;
         }
         self.drift.reset_rate();
-        self.drift.suppress_until = now + 900.0;
+        self.drift.suppress_until = now + self.cfg.self_cause_suppress_ms;
         self.drift.last_seek_at = now;
+        self.drift_samples.clear();
         self.last_drift_ms = 0.0;
+        self.raw_drift_ms = 0.0;
+        self.smoothed_drift_ms = 0.0;
+        self.catching_drift_since = None;
+        self.local_rate = 1.0;
         if all_paused {
             if !self.player.paused {
                 fx.push(Effect::Player(PlayerCommand::Pause));
             }
             if pos_error_ms > 250.0 {
                 fx.push(Effect::Player(PlayerCommand::Seek { position: median }));
+                self.seek_count = self.seek_count.saturating_add(1);
+                self.last_correction = Some(("peer seek".into(), error_ms, now));
             }
         } else {
             if self.player.paused {
@@ -2186,6 +2781,8 @@ impl Engine {
             }
             if pos_error_ms > 250.0 {
                 fx.push(Effect::Player(PlayerCommand::Seek { position: median }));
+                self.seek_count = self.seek_count.saturating_add(1);
+                self.last_correction = Some(("peer seek".into(), error_ms, now));
             }
         }
         fx.push(Effect::Player(PlayerCommand::SetRate(1.0)));
@@ -2253,6 +2850,91 @@ impl Engine {
 
     // ── Status ───────────────────────────────────────────────────────────────────────────
 
+    fn people_for(&self, names: &[String]) -> Vec<PersonInfo> {
+        names.iter().map(|name| {
+            if name.eq_ignore_ascii_case(&self.identity.user_name) {
+                return PersonInfo {
+                    name: name.clone(),
+                    user_id: (!self.identity.user_id.is_empty()).then(|| self.identity.user_id.clone()),
+                    image_tag: self.own_image_tag.clone(),
+                };
+            }
+            let mut user_id = None;
+            let mut image_tag = None;
+            for d in self.sessions_all.values() {
+                if d.user_name.eq_ignore_ascii_case(name) {
+                    if user_id.is_none() && !d.user_id.is_empty() { user_id = Some(d.user_id.clone()); }
+                    if image_tag.is_none() && d.image_tag.is_some() { image_tag = d.image_tag.clone(); }
+                }
+            }
+            PersonInfo { name: name.clone(), user_id, image_tag }
+        }).collect()
+    }
+
+    fn group_rows(&self) -> Vec<GroupRow> {
+        let mut rows = Vec::new();
+        for g in &self.groups {
+            if g.participants.is_empty() {
+                continue;
+            }
+            if self.in_group && self.group_id().is_some_and(|id| eq_id(id, &g.group_id)) {
+                continue;
+            }
+            // Ghost groups: hide parties with zero participants or whose only participant is us.
+            if g.participants.iter().all(|p| p.eq_ignore_ascii_case(&self.identity.user_name)) {
+                continue;
+            }
+            let mut title = String::new();
+            let mut subtitle = String::new();
+            let mut paused = g.state == GroupState::Paused;
+            let mut watching = false;
+            'participants: for p in &g.participants {
+                for d in self.sessions_all.values() {
+                    if !d.user_name.eq_ignore_ascii_case(p) {
+                        continue;
+                    }
+                    if let Some(item_id) = &d.item_id {
+                        watching = true;
+                        paused = d.paused;
+                        let is_episode = d.item_kind.as_deref().is_some_and(|k| k.eq_ignore_ascii_case("Episode"))
+                            || d.series_name.is_some();
+                        if is_episode {
+                            title = d.series_name.clone().or_else(|| d.item_title.clone()).unwrap_or_else(|| "Episode".into());
+                            let ep = format!(
+                                "S{}E{}",
+                                d.season.unwrap_or(0).max(1),
+                                d.episode.unwrap_or(0).max(1),
+                            );
+                            subtitle = ep;
+                        } else {
+                            title = d.item_title.clone().unwrap_or_else(|| "Something".into());
+                            subtitle = String::new();
+                        }
+                        let _ = item_id;
+                        break 'participants;
+                    }
+                }
+            }
+            if !watching {
+                title = g.group_name.clone();
+                subtitle = "Starting soon".into();
+            }
+            rows.push(GroupRow {
+                group_id: g.group_id.clone(),
+                group_name: g.group_name.clone(),
+                state: g.state,
+                participants: g.participants.clone(),
+                people: self.people_for(&g.participants),
+                title,
+                subtitle,
+                paused,
+                watching,
+            });
+        }
+        rows.sort_by(|a, b| a.group_name.to_lowercase().cmp(&b.group_name.to_lowercase()));
+        rows
+    }
+
     pub fn status(&self, now: f64) -> Status {
         let ws_connected = self.ws_connected;
         let clock_synced = self.clock.synced(now);
@@ -2266,17 +2948,18 @@ impl Engine {
             if self.ws_attempt == 0 { SyncHealth::Connecting } else { SyncHealth::Degraded }
         } else if !clock_synced {
             SyncHealth::Connecting
-        } else if error.is_some() || (self.watchdog_attempts > 0 && self.group_state == GroupState::Waiting) {
+        } else if error.is_some() {
             SyncHealth::Degraded
         } else if self.pending.is_some() || self.group_state == GroupState::Waiting || now < self.drift.suppress_until {
             SyncHealth::Adjusting
         } else if err_abs >= self.cfg.seek_threshold_ms {
             SyncHealth::Degraded
-        } else if err_abs > 80.0 || (self.drift.rate - 1.0).abs() > 0.001 || self.buffering_reported {
+        } else if err_abs > self.cfg.rate_threshold_ms || (self.drift.rate - 1.0).abs() > 0.001 || self.buffering_reported {
             SyncHealth::Adjusting
         } else {
             SyncHealth::Synced
         };
+        let expected = self.expected_position(now);
         let mut peers: Vec<PeerStatus> = Vec::new();
         for (device, p) in &self.peers {
             let hb = &p.heartbeat;
@@ -2287,22 +2970,29 @@ impl Engine {
                 (Some(a), Some(b)) => eq_id(a, b),
                 _ => false,
             };
+            let drift_ms = expected.map(|e| (pos - e) * 1000.0).unwrap_or(0.0);
             peers.push(PeerStatus {
                 user_name: if hb.user_name.is_empty() { "Splice viewer".into() } else { hb.user_name.clone() },
                 device_id: device.clone(),
                 in_group,
                 paused: hb.paused,
-                buffering: !hb.paused && now - p.received_at > 2_000.0,
+                buffering: hb.buffering,
                 position: pos.max(0.0),
-                offset_ms: hb.server_time_ms,
+                heartbeat_server_ms: hb.server_time_ms,
                 score: p.score,
                 fresh,
+                drift_ms,
             });
         }
         peers.sort_by(|a, b| a.user_name.cmp(&b.user_name).then(a.device_id.cmp(&b.device_id)));
         let mut participants: Vec<String> = self.group.as_ref().map(|g| g.participants.clone()).unwrap_or_default();
         participants.sort();
         participants.dedup();
+        if let Some(pos) = participants.iter().position(|p| p.eq_ignore_ascii_case(&self.identity.user_name)) {
+            let me = participants.remove(pos);
+            participants.insert(0, me);
+        }
+        let people = self.people_for(&participants);
         Status {
             started: self.started,
             in_group: self.in_group,
@@ -2310,6 +3000,7 @@ impl Engine {
             group_name: self.group.as_ref().map(|g| g.group_name.clone()).unwrap_or_default(),
             group_state: self.group_state,
             participants,
+            people,
             peers,
             health,
             offset_ms: self.clock.offset_ms(),
@@ -2318,8 +3009,8 @@ impl Engine {
             clock_synced,
             ws_connected,
             ws_attempts: self.ws_attempt,
-            drift_ms: self.last_drift_ms,
-            rate: self.drift.rate,
+            drift_ms: self.smoothed_drift_ms,
+            rate: self.local_rate,
             paused: self.player.paused,
             buffering: self.player.buffering,
             pending_requests: self.ack_waiters.len() + self.inflight.len(),
@@ -2328,6 +3019,19 @@ impl Engine {
             malformed: self.malformed,
             message: self.message.clone(),
             error,
+            label: self.ui_label.clone(),
+            groups: self.group_rows(),
+            raw_drift_ms: self.raw_drift_ms,
+            smoothed_drift_ms: self.smoothed_drift_ms,
+            last_correction: self.last_correction.as_ref().map(|(k, size, at)| (k.clone(), *size, (now - *at).max(0.0))),
+            seeks: self.seek_count,
+            nudges: self.nudge_count,
+            dropped_dupes_stale: self.dropped_dupes_stale,
+            retries: self.retry_count,
+            buffering_reports: self.buffering_reports,
+            buffering_suppressed: self.buffering_suppressed,
+            clock_jitter_ms: self.clock.jitter_ms(),
+            local_rate: self.local_rate,
         }
     }
 
@@ -2358,9 +3062,6 @@ impl Engine {
         }
         for r in &self.retries {
             next = next.min(r.at);
-        }
-        if let Some(at) = self.resync_ready_at {
-            next = next.min(at);
         }
         if let Some(at) = self.group_refresh_at {
             next = next.min(at);
@@ -2540,11 +3241,11 @@ mod tests {
                 let mut at = now_local + base_down + jitter;
                 // Every fifth frame is duplicated; every seventh is reordered by a small delay.
                 let text = json.to_string();
-                if self.seq % 5 == 0 {
+                if self.seq % 2 == 0 {
                     self.duplicated += 1;
                     self.frames.push_back(Frame { at: at + 130.0, text: text.clone() });
                 }
-                if self.seq % 7 == 0 {
+                if self.seq % 3 == 0 {
                     self.reordered += 1;
                     at += 90.0;
                 }
@@ -2596,7 +3297,7 @@ mod tests {
             }
         }
 
-        let identity = Identity { device_id: "dev-self".into(), user_name: "leo".into(), session_id: None };
+        let identity = Identity { device_id: "dev-self".into(), user_id: "u1".into(), user_name: "leo".into(), session_id: None };
         let mut engine = Engine::new(identity, EngineConfig::default());
         let mut player = Player { position: 5.0, paused: false, loaded: true, buffering: false, rate: 1.0, duration: 200.0 };
         let mut server = Server {
