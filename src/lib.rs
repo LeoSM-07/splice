@@ -1545,7 +1545,7 @@ pub fn palette_back(s: &mut State, tx: &mut rune::Tx) {
 fn poll(s: &mut State, _: f64, tx: &mut rune::Tx) -> bool {
     // The toast's own deadlines and the player's speed pill both expire on the app clock.
     let mut changed = toast::tick(s, tx);
-    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+    #[cfg(not(target_os = "ios"))]
     { changed |= update::tick(s, tx); }
     changed |= playback::tick(s, tx);
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
