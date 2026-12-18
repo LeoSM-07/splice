@@ -146,7 +146,7 @@ pub fn order(s: &State, scope: &str) -> Vec<String> {
             for id in episode_ids(s, series, season) { push(&id); }
         }
     } else if let Some(id) = scope.strip_prefix("similar::") {
-        if let Some(d) = s.detail.as_ref().filter(|d| d.id == id)
+        if let Some(d) = s.item_page(id)
             && let Load::Ready(list) = &d.similar
         {
             for it in list { push(&it.id); }
@@ -156,7 +156,7 @@ pub fn order(s: &State, scope: &str) -> Vec<String> {
 }
 
 fn episode_list(s: &State, series: &str, season: &str) -> Option<Vec<Episode>> {
-    if let Some(d) = s.detail.as_ref().filter(|d| d.id == series)
+    if let Some(d) = s.item_page(series)
         && let Some(Load::Ready(eps)) = d.episodes.get(season)
     {
         return Some(eps.clone());
@@ -194,7 +194,7 @@ fn find_item(s: &State, scope: &str, id: &str) -> Option<Item> {
     } else if let Some(lib) = scope.strip_prefix("grid::") {
         if let Some(Load::Ready(g)) = s.grids.get(lib) && let Some(it) = g.items.iter().find(|i| i.id == id) { return Some(it.clone()); }
     } else if let Some(sim) = scope.strip_prefix("similar::") {
-        if let Some(d) = s.detail.as_ref().filter(|d| d.id == sim)
+        if let Some(d) = s.item_page(sim)
             && let Load::Ready(list) = &d.similar && let Some(it) = list.iter().find(|i| i.id == id) { return Some(it.clone()); }
     }
     None
@@ -204,7 +204,7 @@ pub fn target_for(s: &State, scope: &str, id: &str) -> Option<Target> {
     if let Some(rest) = scope.strip_prefix("episodes::")
         && let Some((series, season)) = rest.split_once("::")
     {
-        let info = match s.detail.as_ref().filter(|d| d.id == series).map(|d| &d.info) {
+        let info = match s.item_page(series).map(|d| &d.info) {
             Some(Load::Ready(i)) => Some(i.clone()),
             _ => s.infos.get(series).cloned(),
         }?;
@@ -345,9 +345,11 @@ pub fn toggle_select_mode(s: &mut State, scope: &str, tx: &mut Tx) {
 
 fn default_scope(s: &State) -> Option<String> {
     if s.palette.is_some() || s.nav_search.open { return Some(SEARCH_SCOPE.to_string()); }
-    if let Some(d) = &s.detail {
-        if let Load::Ready(info) = &d.info && info.kind == "Series" {
-            return d.season.as_ref().map(|season| episodes_scope(&d.id, season));
+    if s.has_overlay() {
+        if let Some(d) = s.top_item() {
+            if let Load::Ready(info) = &d.info && info.kind == "Series" {
+                return d.season.as_ref().map(|season| episodes_scope(&d.id, season));
+            }
         }
         return None;
     }
@@ -955,7 +957,7 @@ fn seed_edit(s: &State, t: &Target) -> EditMeta {
     // Cached detail item (memory, the open page, or disk).
     if !year_known || !overview_known {
         let cached = s.infos.get(&id).cloned()
-            .or_else(|| s.detail.as_ref().filter(|d| d.id == id && !d.partial).and_then(|d| match &d.info { Load::Ready(i) => Some(i.clone()), _ => None }))
+            .or_else(|| s.item_page(&id).filter(|d| !d.partial).and_then(|d| match &d.info { Load::Ready(i) => Some(i.clone()), _ => None }))
             .or_else(|| s.cached::<Info>(&format!("info-{id}")));
         if let Some(info) = cached {
             if name.is_empty() && !info.title.is_empty() { name = info.title.clone(); }
@@ -1108,12 +1110,14 @@ fn patch_metadata(s: &mut State, id: &str, name: &str, overview: &str, year: &st
         for e in eps.iter_mut() { if e.id == id { e.title = name.to_string(); } }
     }
     if let Some(i) = s.infos.get_mut(id) { i.title = name.to_string(); i.overview = overview.to_string(); if !year.is_empty() { i.year = year.to_string(); } }
-    if let Some(d) = &mut s.detail {
-        for eps in d.episodes.values_mut() {
-            if let Load::Ready(eps) = eps { for e in eps.iter_mut() { if e.id == id { e.title = name.to_string(); } } }
-        }
-        if d.id == id && let Load::Ready(i) = &mut d.info {
-            i.title = name.to_string(); i.overview = overview.to_string(); if !year.is_empty() { i.year = year.to_string(); }
+    for o in s.overlays.iter_mut() {
+        if let crate::Overlay::Item(d) = o {
+            for eps in d.episodes.values_mut() {
+                if let Load::Ready(eps) = eps { for e in eps.iter_mut() { if e.id == id { e.title = name.to_string(); } } }
+            }
+            if d.id == id && let Load::Ready(i) = &mut d.info {
+                i.title = name.to_string(); i.overview = overview.to_string(); if !year.is_empty() { i.year = year.to_string(); }
+            }
         }
     }
 }
@@ -1207,10 +1211,12 @@ fn remove_from_lists(s: &mut State, ids: &[String]) {
     }
     for eps in s.episodes.values_mut() { eps.retain(|e| !has(&e.id)); }
     let mut closed = false;
-    if let Some(d) = &mut s.detail {
-        for e in d.episodes.values_mut() { if let Load::Ready(eps) = e { eps.retain(|e| !has(&e.id)); } }
-        if let Load::Ready(list) = &mut d.similar { list.retain(|i| !has(&i.id)); }
-        if has(&d.id) { closed = true; }
+    for o in s.overlays.iter_mut() {
+        if let crate::Overlay::Item(d) = o {
+            for e in d.episodes.values_mut() { if let Load::Ready(eps) = e { eps.retain(|e| !has(&e.id)); } }
+            if let Load::Ready(list) = &mut d.similar { list.retain(|i| !has(&i.id)); }
+            if has(&d.id) { closed = true; }
+        }
     }
     s.index.retain(|i| !has(&i.id));
     if closed { crate::close_detail(s); }

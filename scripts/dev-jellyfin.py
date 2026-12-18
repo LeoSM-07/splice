@@ -410,7 +410,7 @@ def generated_png(key, width, height):
     r, g, b = color_for(key)
     seed = int.from_bytes(hashlib.sha256(key.encode()).digest()[:8], "big")
     rnd = random.Random(seed)
-    noise_frac = 0.04 + (seed % 15) * 0.012  # 4%..21% noisy rows: varied PNG sizes
+    noise_frac = 0.0 if os.environ.get("SPLICE_DEV_FLAT_IMAGES") else 0.04 + (seed % 15) * 0.012  # 4%..21% noisy rows: varied PNG sizes
     raw = bytearray(width * height * 3)
     pos = 0
     for y in range(height):
@@ -536,7 +536,8 @@ def episodes(series):
     for season_index, (season_id, season_name) in enumerate(SEASONS[series], start=1):
         for number, title in enumerate(EPISODE_TITLES[series], start=1):
             ep = item(f"{series}-{season_index}-{number}", "Episode", title, 2022,
-                      SeriesId=series, SeasonId=season_id, SeasonName=season_name,
+                      SeriesId=series, SeriesName=next(x["Name"] for x in SERIES if x["Id"] == series),
+                      SeasonId=season_id, SeasonName=season_name,
                       ParentIndexNumber=season_index, IndexNumber=number,
                       Overview=f"{title} — a sample episode used by the web MVP fixture.",
                       RunTimeTicks=3000000000, CanDelete=True)
@@ -761,6 +762,8 @@ for _i, _m in enumerate(MOVIES):
     _m.setdefault("OfficialRating", content_rating)
     _m.setdefault("CommunityRating", score)
     _m["Studios"] = [studio(studio_name)]
+    if _m["Id"] in ("m1", "m2"):
+        _m["Studios"].append(studio("Netflix"))
     _m["MediaStreams"] = video_streams(height, hdr)
     _m["DateCreated"] = f"2024-{(1 + _i % 12):02d}-{(1 + _i % 27):02d}T00:00:00Z"
     _m["PremiereDate"] = f"{_m.get('ProductionYear') or 2000:04d}-{(1 + _i % 12):02d}-{(1 + _i % 27):02d}T00:00:00Z"
@@ -837,6 +840,7 @@ for _s in SERIES:
     _s["Studios"] = [studio(_network)]
     _s["DateCreated"] = "2023-06-15T00:00:00Z"
     _s["PremiereDate"] = f"{_s.get('ProductionYear') or 2000:04d}-01-10T00:00:00Z"
+next(x for x in SERIES if x["Id"] == "s5")["Studios"].append(studio("A24"))
 FAVORITES.add("s1")
 USERDATA["s3"] = (0, True)
 
@@ -865,6 +869,59 @@ for _i in range(142):
     if _i % 5 == 0:
         USERDATA[_gen_series[-1]["Id"]] = (0, True)
 SERIES.extend(_gen_series)
+
+# ── People and their filmography (person pages, clickable cast rows) ────────────────────────
+PEOPLE = {
+    "p1": {"Name": "Amy Adams", "Overview": "Amy Lou Adams is an American actress known for both comedic and dramatic roles, including Arrival, American Hustle and Sharp Objects.", "PremiereDate": "1974-08-20T00:00:00.0000000Z", "ProductionLocations": ["Vicenza, Italy"], "ProviderIds": {"IMDb": "nm0000261", "Tmdb": "9273"}},
+    "p2": {"Name": "Denis Villeneuve", "Overview": "Denis Villeneuve is a Canadian filmmaker behind Arrival, Blade Runner 2049 and Dune.", "PremiereDate": "1967-10-03T00:00:00.0000000Z", "ProductionLocations": ["Trois-Rivières, Quebec, Canada"], "ProviderIds": {"IMDb": "nm0898288", "Tmdb": "137427"}},
+    "p3": {"Name": "Sofia Vergara", "Overview": "Sofia Margarita Vergara Vergara (born July 10, 1972) is a Colombian and American actress and model. She was the highest-paid actress in American television from 2013 to 2020.\n\nVergara rose to prominence while co-hosting two television shows for Spanish-language television network Univision in the late 1990s. Her first notable acting job in English was in the film Chasing Papi (2003). She subsequently appeared in Four Brothers (2005) and Tyler Perry's comedies Meet the Browns (2008) and Madea Goes to Jail (2009), receiving an ALMA Award nomination for the latter. In 2009, she began playing Gloria Delgado-Pritchett in the ABC comedy series Modern Family, for which she was nominated for four Golden Globe Awards, four Primetime Emmy Awards and eleven Screen Actors Guild Awards.", "PremiereDate": "1972-07-10T00:00:00.0000000Z", "ProductionLocations": ["Barranquilla, Colombia"], "ProviderIds": {"IMDb": "nm0005525", "Tmdb": "1923"}},
+    "p4": {"Name": "Chadwick Boseman", "Overview": "Chadwick Boseman was an American actor known for portraying Jackie Robinson in 42, James Brown in Get on Up, and T'Challa / Black Panther in the Marvel Cinematic Universe. He died in 2020 after a private battle with colon cancer.", "PremiereDate": "1976-11-29T00:00:00.0000000Z", "EndDate": "2020-08-28T00:00:00.0000000Z", "ProductionLocations": ["Anderson, South Carolina, USA"], "ProviderIds": {"IMDb": "nm1569276", "Tmdb": "1190668"}},
+    "p5": {"Name": "Jeremy Renner", "Overview": "Jeremy Lee Renner is an American actor.", "PremiereDate": "1971-01-07T00:00:00.0000000Z", "ProductionLocations": ["Modesto, California, USA"], "ProviderIds": {"IMDb": "nm0719637", "Tmdb": "17604"}},
+    "p6": {"Name": "Forest Whitaker", "Overview": "Forest Steven Whitaker is an American actor, producer and director.", "PremiereDate": "1961-07-15T00:00:00.0000000Z", "ProductionLocations": ["Longview, Texas, USA"], "ProviderIds": {"IMDb": "nm0001845", "Tmdb": "2178"}},
+    "p7": {"Name": "Adam Scott", "Overview": "Adam Paul Scott is an American actor and comedian.", "PremiereDate": "1973-04-03T00:00:00.0000000Z", "ProductionLocations": ["Santa Cruz, California, USA"], "ProviderIds": {"IMDb": "nm0779465"}},
+    "p8": {"Name": "Britt Lower", "Overview": "Brittany Anne Lower is an American actress.", "PremiereDate": "1985-08-02T00:00:00.0000000Z", "ProductionLocations": ["Heyworth, Illinois, USA"], "ProviderIds": {"IMDb": "nm3254031"}},
+}
+
+def person_cast(pid, role=None, kind="Actor"):
+    p = PEOPLE[pid]
+    out = {"Id": pid, "Name": p["Name"], "Type": kind, "PrimaryImageTag": f"{pid}-tag"}
+    if role: out["Role"] = role
+    return out
+
+def attach_people(ids, people):
+    for item_id in ids:
+        x = next((i for i in MOVIES + SERIES if i["Id"] == item_id), None)
+        if x is None:
+            x = next((e for eps in ALL_EPISODES.values() for e in eps if e["Id"] == item_id), None)
+        if x is not None:
+            x.setdefault("People", []).extend(person_cast(*p) for p in people)
+
+attach_people(["m1"], [("p1", "Louise Banks"), ("p5", "Ian Donnelly"), ("p6", "Colonel Weber"), ("p2", "Director", "Director")])
+attach_people(["m2", "m3"], [("p2", "Director", "Director")])
+attach_people(["m4", "m5", "m7", "m8", "m9", "m10", "m11", "m15", "m16", "m17"], [("p3", "Actor")])
+attach_people(["m15", "m16", "m18"], [("p4", "Actor")])
+attach_people(["s1"], [("p7", "Mark Scout"), ("p8", "Helly R."), ("p3", "Actor")])
+attach_people(["s2", "s3", "s5"], [("p3", "Actor")])
+attach_people(["s6"], [("p4", "Actor")])
+attach_people(["s2-%d-%d" % (season, ep) for season in (1, 2, 3) for ep in (1, 2, 3)], [("p3", "Actor")])
+attach_people(["s3-1-1", "s3-1-2", "s3-1-3"], [("p4", "Actor")])
+FAVORITES.add("p3")
+
+def person_dto(pid):
+    p = PEOPLE[pid]
+    tag = f"{pid}-tag"
+    d = {
+        "Id": pid, "Type": "Person", "Name": p["Name"], "Overview": p.get("Overview", ""),
+        "PremiereDate": p.get("PremiereDate"), "EndDate": p.get("EndDate"),
+        "ProductionLocations": p.get("ProductionLocations", []),
+        "ProviderIds": p.get("ProviderIds", {}),
+        "ImageTags": {"Primary": tag},
+        "ImageBlurHashes": {"Primary": {tag: blurhash_for(tag)}},
+        "BackdropImageTags": [], "UserData": {"IsFavorite": pid in FAVORITES},
+    }
+    return d
+
+STUDIO_LOGO_NAMES = {"A24", "Warner Bros.", "HBO", "Netflix", "Paramount Pictures"}
 
 # Query helpers that mirror Jellyfin's `/Items` filters and sorts for the fixture.
 def qarg(query, name, default=None):
@@ -908,6 +965,7 @@ def query_items(pool, query):
     is_hd = qbool(query, "ishd")
     studios = [s.lower() for s in split_pipe(qarg(query, "studios"))]
     statuses = [s.lower() for s in split_comma(qarg(query, "seriesstatus"))]
+    person_ids = set(split_comma(qarg(query, "personids")))
 
     matched = []
     for x in pool:
@@ -916,6 +974,8 @@ def query_items(pool, query):
         fav = x["Id"] in FAVORITES
         xgenres = [g.lower() for g in x.get("Genres", [])]
         if genres and not any(g in xgenres for g in genres):
+            continue
+        if person_ids and not any(p.get("Id") in person_ids for p in x.get("People", [])):
             continue
         if years and x.get("ProductionYear") not in years:
             continue
@@ -2160,6 +2220,18 @@ class Handler(BaseHTTPRequestHandler):
                 page_items, total = query_items(SERIES, query)
                 return self.send_json({"Items": uds(page_items), "TotalRecordCount": total})
             term = (query.get("searchTerm") or [""])[0].lower()
+            types = (qarg(query, "includeitemtypes") or "").lower()
+            if not term and (qarg(query, "personids") or qarg(query, "genres") or qarg(query, "studios") or types in ("movie", "series", "episode")):
+                if types == "movie":
+                    pool = MOVIES
+                elif types == "series":
+                    pool = SERIES
+                elif types == "episode":
+                    pool = [e for eps in ALL_EPISODES.values() for e in eps]
+                else:
+                    pool = MOVIES + SERIES
+                page_items, total = query_items(pool, query)
+                return self.send_json({"Items": uds(page_items), "TotalRecordCount": total})
             hits = [x for x in MOVIES + SERIES if term in x["Name"].lower()]
             if not term:
                 hits = MOVIES + SERIES
@@ -2209,22 +2281,38 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json([])
             perfect = (query.get("isPerfectMatch") or [""])[0].lower() == "true"
             return self.send_json(remote_subtitle_results(lang, perfect))
+        m = re.match(r"^/(Studios|Genres)/([^/]+)$", path)
+        if m:
+            coll, name = m.group(1), unquote(m.group(2))
+            slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+            if coll == "Studios":
+                tags = {}
+                if name in STUDIO_LOGO_NAMES:
+                    tags["Logo"] = f"studio-{slug}-logo"
+                backs = [f"studio-{slug}-back"]
+                hashes = {"Logo": {tags["Logo"]: blurhash_for(tags["Logo"])}} if "Logo" in tags else {}
+                hashes["Backdrop"] = {backs[0]: blurhash_for(backs[0])}
+                return self.send_json({"Name": name, "Id": f"studio-{slug}", "Type": "Studio",
+                                       "ImageTags": tags, "BackdropImageTags": backs, "ImageBlurHashes": hashes})
+            return self.send_json({"Name": name, "Id": f"genre-{slug}", "Type": "Genre",
+                                   "ImageTags": {}, "BackdropImageTags": [], "ImageBlurHashes": {}})
         m = re.match(r"^(?:/Users/[^/]+)?/Items/([^/]+)$", path)
         if m:
             wanted = m.group(1)
+            if wanted in PEOPLE:
+                return self.send_json(person_dto(wanted))
             for pool in (MOVIES, SERIES):
                 for x in pool:
                     if x["Id"] == wanted:
                         out = ud(x)
-                        out.setdefault("People", [
-                            {"Id": "p1", "Name": "Amy Adams", "Type": "Actor", "Role": "Louise Banks"},
-                            {"Id": "p2", "Name": "Denis Villeneuve", "Type": "Director"},
-                        ])
+                        out.setdefault("People", [])
                         return self.send_json(add_fields(out, wanted, query))
             for series_id, eps in ALL_EPISODES.items():
                 for e in eps:
                     if e["Id"] == wanted:
-                        return self.send_json(add_fields(ud(e), wanted, query))
+                        out = ud(e)
+                        out.setdefault("People", [])
+                        return self.send_json(add_fields(out, wanted, query))
             return self.send_json({}, 404)
         m = re.match(r"^/Videos/([^/]+)/Trickplay/(\d+)/(\d+)\.jpg$", path, re.I)
         if m:
@@ -2234,7 +2322,7 @@ class Handler(BaseHTTPRequestHandler):
         if m:
             file = os.path.join(MEDIA or "", "chapters", f"{m.group(2)}.jpg")
             return self.send_file(file, "image/jpeg")
-        m = re.match(r"^/(?:Items|Users)/([^/]+)/Images/([^/]+)$", path)
+        m = re.match(r"^/(?:Items|Users|Studios|Genres)/([^/]+)/Images/([^/]+)$", path)
         if m:
             if IMAGE_DELAY_MS > 0:
                 time.sleep(IMAGE_DELAY_MS / 1000.0)
