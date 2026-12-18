@@ -56,8 +56,8 @@
     },
     {
       "formula": "ffmpeg",
-      "version": "9.1",
-      "revision": 0,
+      "version": "9.1_1",
+      "revision": 1,
       "license": "GPL-3.0-or-later",
       "copyright": [
         "Copyright (c) 2000-2026 the FFmpeg developers"
@@ -81,8 +81,8 @@
         "COPYING.LGPLv3",
         "LICENSE.md"
       ],
-      "formula_file": "ffmpeg-9.1.rb",
-      "formula_sha256": "055aea31f14cb42027de6d24ceb38ae4cfd9102892ab26bf8bfa23797f91bee5",
+      "formula_file": "ffmpeg-9.1_1.rb",
+      "formula_sha256": "a59287a84c87a22ab8ad16570705d82ecb181c7c6590b678e233ff2cb5ae3332",
       "formula_api_url": "https://formulae.brew.sh/api/formula/ffmpeg.json",
       "source_url": "https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz",
       "source_sha256": "1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433",
@@ -334,7 +334,7 @@
     },
     {
       "formula": "lame",
-      "version": "4.0",
+      "version": "4.1",
       "revision": 0,
       "license": "LGPL-2.0-or-later",
       "copyright": [
@@ -351,11 +351,11 @@
         "COPYING",
         "LICENSE"
       ],
-      "formula_file": "lame-4.0.rb",
-      "formula_sha256": "54e93fd2d82f830c4a53f56f61afb352c465ea96d37f7e34db48257c78bb5478",
+      "formula_file": "lame-4.1.rb",
+      "formula_sha256": "53b92bd85fcd75e05134087e2e4e2141a20a6574349a11ac6b68a49f6d7e9082",
       "formula_api_url": "https://formulae.brew.sh/api/formula/lame.json",
-      "source_url": "https://downloads.sourceforge.net/project/lame/lame/4.0/lame-4.0.tar.gz",
-      "source_sha256": "3df5124d5ad3a98312ffd7ba6a9b36230e4f8a3e66d3ce0f425e336c32d216eb",
+      "source_url": "https://downloads.sourceforge.net/project/lame/lame/4.1/lame-4.1.tar.gz",
+      "source_sha256": "9e429838b6f7d222c1c8b13aba22adf51a3dbb5e85ef835a1a9dc3d17967bb11",
       "source_revision": null,
       "patches": [],
       "install_receipt": []
@@ -760,7 +760,7 @@
     },
     {
       "formula": "mpg123",
-      "version": "1.33.7",
+      "version": "1.34.1",
       "revision": 0,
       "license": "LGPL-2.1-only",
       "copyright": [
@@ -775,11 +775,11 @@
       "license_files": [
         "COPYING"
       ],
-      "formula_file": "mpg123-1.33.7.rb",
-      "formula_sha256": "309cb93b622f9eaedb587e3e2f2263a21f59177c18c49349936f3bf4d1aa9e88",
+      "formula_file": "mpg123-1.34.1.rb",
+      "formula_sha256": "251d74b664e9ef7d1b758f1d6d5682faea0b896d1053f0703cdf7555d74bc8ca",
       "formula_api_url": "https://formulae.brew.sh/api/formula/mpg123.json",
-      "source_url": "https://www.mpg123.de/download/mpg123-1.33.7.tar.bz2",
-      "source_sha256": "31d0e35a4ca567ec9b5ebda6c3062bb4435d6d3eacd6ef0d95cadd7854dc03ee",
+      "source_url": "https://www.mpg123.de/download/mpg123-1.34.1.tar.bz2",
+      "source_sha256": "e96ff1978a60511fa2e23c06bcd056d81f57e2a11de7d3dcbbaca71975fcb0ad",
       "source_revision": null,
       "patches": [],
       "install_receipt": []
@@ -1134,7 +1134,7 @@
     },
     {
       "formula": "x265",
-      "version": "4.3",
+      "version": "4.4",
       "revision": 0,
       "license": "GPL-2.0-or-later",
       "copyright": [
@@ -1144,16 +1144,16 @@
       "description": "H.265/HEVC encoder",
       "homepage": "https://github.com/Multicorewareinc/x265",
       "dylibs": [
-        "libx265.217.dylib"
+        "libx265.224.dylib"
       ],
       "license_files": [
         "COPYING"
       ],
-      "formula_file": "x265-4.3.rb",
-      "formula_sha256": "e7bb844d3fb9a1ac402a41d21a507cdc0f532455479b3467a58335541c27ea98",
+      "formula_file": "x265-4.4.rb",
+      "formula_sha256": "a40a8072e578caf2cdd71f8989056227fc0187596a0becec88d17990eec41ce1",
       "formula_api_url": "https://formulae.brew.sh/api/formula/x265.json",
-      "source_url": "https://github.com/Multicorewareinc/x265/releases/download/4.3/x265_4.3.tar.gz",
-      "source_sha256": "83c53e4c8bbb8f1e33ed59e10a7d621d1d7801ca853910c3eb41f038b8ffb121",
+      "source_url": "https://github.com/Multicorewareinc/x265/releases/download/4.4/x265_4.4.tar.gz",
+      "source_sha256": "b33b181351b004994cc02a92b4d24f389c2d666caf5edb8a96a43422e0989aee",
       "source_revision": null,
       "patches": [],
       "install_receipt": []

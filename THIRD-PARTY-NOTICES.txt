@@ -38,9 +38,9 @@ corresponding source available for the versions they ship.
 
 Upstream source for each copyleft component in this build:
 
-  - ffmpeg 9.1 [GPL-3.0-or-later]
+  - ffmpeg 9.1_1 revision 1 [GPL-3.0-or-later]
       Upstream source: https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz (SHA-256 1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433)
-      Homebrew recipe: scripts/third-party-formulae/ffmpeg-9.1.rb (SHA-256 055aea31f14cb42027de6d24ceb38ae4cfd9102892ab26bf8bfa23797f91bee5); https://formulae.brew.sh/api/formula/ffmpeg.json
+      Homebrew recipe: scripts/third-party-formulae/ffmpeg-9.1_1.rb (SHA-256 a59287a84c87a22ab8ad16570705d82ecb181c7c6590b678e233ff2cb5ae3332); https://formulae.brew.sh/api/formula/ffmpeg.json
   - fribidi 1.0.18 [GPL-2.0-or-later AND LGPL-2.1-or-later]
       Upstream source: https://github.com/fribidi/fribidi/releases/download/v1.0.18/fribidi-1.0.18.tar.xz (SHA-256 1de5e8073d035388b71d0b2d452b1da1f8caeea8a7702997b401fe1b6250727f)
       Homebrew recipe: scripts/third-party-formulae/fribidi-1.0.18.rb (SHA-256 aebb8b26fdaacbc188660b4b765705c1f22b45fc30914ca3e027a7de545704c3); https://formulae.brew.sh/api/formula/fribidi.json
@@ -54,9 +54,9 @@ Upstream source for each copyleft component in this build:
   - graphite2 1.3.15 [GPL-2.0-or-later OR LGPL-2.1-or-later OR MPL-1.1+]
       Upstream source: https://github.com/silnrsi/graphite/releases/download/1.3.15/graphite2-1.3.15.tgz (SHA-256 c6bc8b4252724665297f7cad0c55897285c673f9b8e6db3522ace833593fe0b1)
       Homebrew recipe: scripts/third-party-formulae/graphite2-1.3.15.rb (SHA-256 dc60f1784330fbf36c320a92dbf31b0f4f5ed83bab6b252963cdade7b87f6d49); https://formulae.brew.sh/api/formula/graphite2.json
-  - lame 4.0 [LGPL-2.0-or-later]
-      Upstream source: https://downloads.sourceforge.net/project/lame/lame/4.0/lame-4.0.tar.gz (SHA-256 3df5124d5ad3a98312ffd7ba6a9b36230e4f8a3e66d3ce0f425e336c32d216eb)
-      Homebrew recipe: scripts/third-party-formulae/lame-4.0.rb (SHA-256 54e93fd2d82f830c4a53f56f61afb352c465ea96d37f7e34db48257c78bb5478); https://formulae.brew.sh/api/formula/lame.json
+  - lame 4.1 [LGPL-2.0-or-later]
+      Upstream source: https://downloads.sourceforge.net/project/lame/lame/4.1/lame-4.1.tar.gz (SHA-256 9e429838b6f7d222c1c8b13aba22adf51a3dbb5e85ef835a1a9dc3d17967bb11)
+      Homebrew recipe: scripts/third-party-formulae/lame-4.1.rb (SHA-256 53b92bd85fcd75e05134087e2e4e2141a20a6574349a11ac6b68a49f6d7e9082); https://formulae.brew.sh/api/formula/lame.json
   - libbluray 1.5.0 [LGPL-2.1-or-later]
       Upstream source: https://download.videolan.org/videolan/libbluray/1.5.0/libbluray-1.5.0.tar.xz (SHA-256 f676408e91a5d321abf8b8d4dfdae36205c297dab5c54c3ec519639025f474a2)
       Homebrew recipe: scripts/third-party-formulae/libbluray-1.5.0.rb (SHA-256 0880cfce7d8a2cd60511e1cc79c1a404c1b9167903bbef0cce17c7c7e65f328c); https://formulae.brew.sh/api/formula/libbluray.json
@@ -66,9 +66,9 @@ Upstream source for each copyleft component in this build:
   - libudfread 1.2.0 [LGPL-2.1-or-later]
       Upstream source: https://download.videolan.org/videolan/libudfread/libudfread-1.2.0.tar.xz (SHA-256 bb477cbd4cfbfc7787d9d05b71ee5e70430f5cfebf1297497f7e83547958050f)
       Homebrew recipe: scripts/third-party-formulae/libudfread-1.2.0.rb (SHA-256 67c9b9ff8c63b686175909f5f343f67cc17c1ab1fecbb282e7ade854addf22f4); https://formulae.brew.sh/api/formula/libudfread.json
-  - mpg123 1.33.7 [LGPL-2.1-only]
-      Upstream source: https://www.mpg123.de/download/mpg123-1.33.7.tar.bz2 (SHA-256 31d0e35a4ca567ec9b5ebda6c3062bb4435d6d3eacd6ef0d95cadd7854dc03ee)
-      Homebrew recipe: scripts/third-party-formulae/mpg123-1.33.7.rb (SHA-256 309cb93b622f9eaedb587e3e2f2263a21f59177c18c49349936f3bf4d1aa9e88); https://formulae.brew.sh/api/formula/mpg123.json
+  - mpg123 1.34.1 [LGPL-2.1-only]
+      Upstream source: https://www.mpg123.de/download/mpg123-1.34.1.tar.bz2 (SHA-256 e96ff1978a60511fa2e23c06bcd056d81f57e2a11de7d3dcbbaca71975fcb0ad)
+      Homebrew recipe: scripts/third-party-formulae/mpg123-1.34.1.rb (SHA-256 251d74b664e9ef7d1b758f1d6d5682faea0b896d1053f0703cdf7555d74bc8ca); https://formulae.brew.sh/api/formula/mpg123.json
   - mpv 0.42.0_1 revision 1 [GPL-2.0-or-later AND LGPL-2.1-or-later]
       Upstream source: https://github.com/mpv-player/mpv/archive/refs/tags/v0.42.0.tar.gz (SHA-256 bcfebbfa2b65a6d88dc97ea18117831072373e38b5785a2afb874ed4df5070dd)
       Homebrew recipe: scripts/third-party-formulae/mpv-0.42.0_1.rb (SHA-256 a53bdf2e892fec86e3d6ec55d95d9fbe56c11581df5a8168293f230e488ca105); https://formulae.brew.sh/api/formula/mpv.json
@@ -81,9 +81,9 @@ Upstream source for each copyleft component in this build:
   - x264 r3222 [GPL-2.0-or-later]
       Upstream source: https://code.videolan.org/videolan/x264.git (commit b35605ace3ddf7c1a5d67a2eb553f034aef41d55)
       Homebrew recipe: scripts/third-party-formulae/x264-r3222.rb (SHA-256 da5838ec43196835d231541ccb6d2c8573e7068884fa8db930bbbd6b6e46f71c); https://formulae.brew.sh/api/formula/x264.json
-  - x265 4.3 [GPL-2.0-or-later]
-      Upstream source: https://github.com/Multicorewareinc/x265/releases/download/4.3/x265_4.3.tar.gz (SHA-256 83c53e4c8bbb8f1e33ed59e10a7d621d1d7801ca853910c3eb41f038b8ffb121)
-      Homebrew recipe: scripts/third-party-formulae/x265-4.3.rb (SHA-256 e7bb844d3fb9a1ac402a41d21a507cdc0f532455479b3467a58335541c27ea98); https://formulae.brew.sh/api/formula/x265.json
+  - x265 4.4 [GPL-2.0-or-later]
+      Upstream source: https://github.com/Multicorewareinc/x265/releases/download/4.4/x265_4.4.tar.gz (SHA-256 b33b181351b004994cc02a92b4d24f389c2d666caf5edb8a96a43422e0989aee)
+      Homebrew recipe: scripts/third-party-formulae/x265-4.4.rb (SHA-256 a40a8072e578caf2cdd71f8989056227fc0187596a0becec88d17990eec41ce1); https://formulae.brew.sh/api/formula/x265.json
   - xz 5.8.5 [0BSD AND GPL-2.0-or-later]
       Upstream source: https://github.com/tukaani-project/xz/releases/download/v5.8.5/xz-5.8.5.tar.gz (SHA-256 7393bd41ebac79c9817547f27b599a55db5574978f5902453f5a9e6665fec789)
       Homebrew recipe: scripts/third-party-formulae/xz-5.8.5.rb (SHA-256 75a97fed10491f97f2934ed98fbd9d3c002c71972bb34f96e29f47798f63222c); https://formulae.brew.sh/api/formula/xz.json
@@ -116,12 +116,12 @@ mpv 0.42.0_1 — GPL-2.0-or-later AND LGPL-2.1-or-later
   Homebrew: mpv 0.42.0_1, revision 1; recipe mpv-0.42.0_1.rb (SHA-256 a53bdf2e892fec86e3d6ec55d95d9fbe56c11581df5a8168293f230e488ca105); https://formulae.brew.sh/api/formula/mpv.json
   Note: mpv as a whole is GPL-2.0-or-later by default; libmpv can be built as LGPL-2.1-or-later when built without GPL-only files. Homebrew builds it with GPL FFmpeg, rubberband, x264 and x265, so the shipped libmpv.2.dylib is distributed under GPL-2.0-or-later AND LGPL-2.1-or-later. Homebrew meson options: -Dlibmpv=true -Dlua=luajit -Dlibarchive=enabled -Duchardet=enabled -Dvulkan=enabled -Djavascript=enabled.
 
-ffmpeg 9.1 — GPL-3.0-or-later
+ffmpeg 9.1_1 — GPL-3.0-or-later
   Description: Play, record, convert, and stream select audio and video codecs
   Copyright: Copyright (c) 2000-2026 the FFmpeg developers
   Bundled files: libavcodec.63.24.100.dylib, libavdevice.63.5.100.dylib, libavfilter.12.8.100.dylib, libavformat.63.16.100.dylib, libavutil.61.19.100.dylib, libswresample.7.6.100.dylib, libswscale.10.5.100.dylib
   Source: https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz (SHA-256 1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433)
-  Homebrew: ffmpeg 9.1; recipe ffmpeg-9.1.rb (SHA-256 055aea31f14cb42027de6d24ceb38ae4cfd9102892ab26bf8bfa23797f91bee5); https://formulae.brew.sh/api/formula/ffmpeg.json
+  Homebrew: ffmpeg 9.1_1, revision 1; recipe ffmpeg-9.1_1.rb (SHA-256 a59287a84c87a22ab8ad16570705d82ecb181c7c6590b678e233ff2cb5ae3332); https://formulae.brew.sh/api/formula/ffmpeg.json
   Note: Homebrew builds FFmpeg with --enable-gpl --enable-version3 (plus libx264, libx265, libsvtav1, libvpx, libopus, libmp3lame, libdav1d, libvmaf, openssl and AVFoundation/VideoToolbox), making the shipped libav* libraries GPL-3.0-or-later.
 
 libplacebo 7.387.0 — LGPL-2.1-or-later
@@ -317,13 +317,13 @@ jpeg-turbo 3.2.1 — IJG AND Zlib AND BSD-3-Clause
   Homebrew: jpeg-turbo 3.2.1; recipe jpeg-turbo-3.2.1.rb (SHA-256 a9839e669928c7ee0666c10f85e11d2c55f60986c58ff0c835845863f71af11b); https://formulae.brew.sh/api/formula/jpeg-turbo.json
   Note: This software is based in part on the work of the Independent JPEG Group. libjpeg-turbo is IJG AND Zlib AND BSD-3-Clause.
 
-lame 4.0 — LGPL-2.0-or-later
+lame 4.1 — LGPL-2.0-or-later
   Description: High quality MPEG Audio Layer III (MP3) encoder
   Copyright: Copyrights (c) 1999-2011 by The LAME Project
   Copyright: Copyrights (c) 1999,2000,2001 by Mark Taylor
   Bundled files: libmp3lame.0.dylib
-  Source: https://downloads.sourceforge.net/project/lame/lame/4.0/lame-4.0.tar.gz (SHA-256 3df5124d5ad3a98312ffd7ba6a9b36230e4f8a3e66d3ce0f425e336c32d216eb)
-  Homebrew: lame 4.0; recipe lame-4.0.rb (SHA-256 54e93fd2d82f830c4a53f56f61afb352c465ea96d37f7e34db48257c78bb5478); https://formulae.brew.sh/api/formula/lame.json
+  Source: https://downloads.sourceforge.net/project/lame/lame/4.1/lame-4.1.tar.gz (SHA-256 9e429838b6f7d222c1c8b13aba22adf51a3dbb5e85ef835a1a9dc3d17967bb11)
+  Homebrew: lame 4.1; recipe lame-4.1.rb (SHA-256 53b92bd85fcd75e05134087e2e4e2141a20a6574349a11ac6b68a49f6d7e9082); https://formulae.brew.sh/api/formula/lame.json
 
 libarchive 3.8.11 — BSD-2-Clause
   Description: Multi-format archive and compression library
@@ -400,12 +400,12 @@ lz4 1.11.1 — BSD-2-Clause
   Source: https://github.com/lz4/lz4/archive/refs/tags/v1.11.1.tar.gz (SHA-256 683fed08a844ad012196381e40badf80c0bbe4962959761416d41c9e67d77ec7)
   Homebrew: lz4 1.11.1; recipe lz4-1.11.1.rb (SHA-256 7f2c22723df560284fc7e643892b61fc4e8f15859fada61c4e20ca4aac9f0ef4); https://formulae.brew.sh/api/formula/lz4.json
 
-mpg123 1.33.7 — LGPL-2.1-only
+mpg123 1.34.1 — LGPL-2.1-only
   Description: MP3 player for Linux and UNIX
   Copyright: Copyright (c) 1995-2020 by Michael Hipp and others; project maintainer since 2006 Thomas Orgis
   Bundled files: libmpg123.0.dylib
-  Source: https://www.mpg123.de/download/mpg123-1.33.7.tar.bz2 (SHA-256 31d0e35a4ca567ec9b5ebda6c3062bb4435d6d3eacd6ef0d95cadd7854dc03ee)
-  Homebrew: mpg123 1.33.7; recipe mpg123-1.33.7.rb (SHA-256 309cb93b622f9eaedb587e3e2f2263a21f59177c18c49349936f3bf4d1aa9e88); https://formulae.brew.sh/api/formula/mpg123.json
+  Source: https://www.mpg123.de/download/mpg123-1.34.1.tar.bz2 (SHA-256 e96ff1978a60511fa2e23c06bcd056d81f57e2a11de7d3dcbbaca71975fcb0ad)
+  Homebrew: mpg123 1.34.1; recipe mpg123-1.34.1.rb (SHA-256 251d74b664e9ef7d1b758f1d6d5682faea0b896d1053f0703cdf7555d74bc8ca); https://formulae.brew.sh/api/formula/mpg123.json
 
 mujs 1.3.11 — ISC
   Description: Embeddable Javascript interpreter
@@ -463,12 +463,12 @@ x264 r3222 — GPL-2.0-or-later
   Source: https://code.videolan.org/videolan/x264.git (commit b35605ace3ddf7c1a5d67a2eb553f034aef41d55)
   Homebrew: x264 r3222; recipe x264-r3222.rb (SHA-256 da5838ec43196835d231541ccb6d2c8573e7068884fa8db930bbbd6b6e46f71c); https://formulae.brew.sh/api/formula/x264.json
 
-x265 4.3 — GPL-2.0-or-later
+x265 4.4 — GPL-2.0-or-later
   Description: H.265/HEVC encoder
   Copyright: Copyright (C) 2013-2020 MulticoreWare, Inc
-  Bundled files: libx265.217.dylib
-  Source: https://github.com/Multicorewareinc/x265/releases/download/4.3/x265_4.3.tar.gz (SHA-256 83c53e4c8bbb8f1e33ed59e10a7d621d1d7801ca853910c3eb41f038b8ffb121)
-  Homebrew: x265 4.3; recipe x265-4.3.rb (SHA-256 e7bb844d3fb9a1ac402a41d21a507cdc0f532455479b3467a58335541c27ea98); https://formulae.brew.sh/api/formula/x265.json
+  Bundled files: libx265.224.dylib
+  Source: https://github.com/Multicorewareinc/x265/releases/download/4.4/x265_4.4.tar.gz (SHA-256 b33b181351b004994cc02a92b4d24f389c2d666caf5edb8a96a43422e0989aee)
+  Homebrew: x265 4.4; recipe x265-4.4.rb (SHA-256 a40a8072e578caf2cdd71f8989056227fc0187596a0becec88d17990eec41ce1); https://formulae.brew.sh/api/formula/x265.json
 
 xz 5.8.5 — 0BSD AND GPL-2.0-or-later
   Description: General-purpose data compression with high compression ratio
