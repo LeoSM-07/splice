@@ -17,27 +17,11 @@ use crate::icons;
 use crate::popover;
 use crate::view::Ui;
 use crate::{Load, State, Tab};
-use rune::{Color, El, Spring, SpringPair, Transition, Tx, Vec2, col, el, row, text};
+use rune::{Anim, Color, El, Spring, SpringPair, Transition, Tx, Vec2, col, el, row, text};
 use rune_kit_core::glyphs::{CIRCLE_CHECK, CLOCK, EYE_OFF, INFO, MINUS};
 use rune_kit_core::{Button, ButtonVariant};
 use serde_json::{Value, json};
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
-
-/// Set from the view each frame so selection colour crossfades respect Reduce Motion.
-static REDUCED_MOTION: AtomicBool = AtomicBool::new(false);
-
-pub fn note_reduced_motion(reduced: bool) { REDUCED_MOTION.store(reduced, Ordering::Relaxed); }
-
-fn color_spring() -> Spring {
-    if REDUCED_MOTION.load(Ordering::Relaxed) { Spring::NONE } else { Spring::new(0.16, 0.0) }
-}
-
-/// An animated selection commit: a short, no-bounce colour crossfade (instant with Reduce Motion).
-pub fn animate_selection(tx: &mut Tx) {
-    tx.animated();
-    tx.color_motion(color_spring());
-}
 
 pub const HOME_SCOPE: &str = "home";
 pub const SEARCH_SCOPE: &str = "search";
@@ -135,7 +119,7 @@ pub fn order(s: &State, scope: &str) -> Vec<String> {
     let mut push = |id: &str| if !out.iter().any(|x: &String| x == id) { out.push(id.to_string()); };
     if scope == HOME_SCOPE {
         if let Some(Load::Ready(rows)) = &s.home {
-            for row in rows { for it in row.items() { push(&it.id); } }
+            for (_, items) in rows { for it in items { push(&it.id); } }
         }
     } else if scope == SEARCH_SCOPE {
         for it in search_items(s) { push(&it.id); }
@@ -189,7 +173,7 @@ fn search_items(s: &State) -> Vec<Item> {
 fn find_item(s: &State, scope: &str, id: &str) -> Option<Item> {
     if scope == HOME_SCOPE {
         if let Some(Load::Ready(rows)) = &s.home {
-            for row in rows { if let Some(it) = row.items().iter().find(|i| i.id == id) { return Some(it.clone()); } }
+            for (_, items) in rows { if let Some(it) = items.iter().find(|i| i.id == id) { return Some(it.clone()); } }
         }
     } else if let Some(lib) = scope.strip_prefix("grid::") {
         if let Some(Load::Ready(g)) = s.grids.get(lib) && let Some(it) = g.items.iter().find(|i| i.id == id) { return Some(it.clone()); }
@@ -241,7 +225,7 @@ fn place_for_selection(s: &State, fallback: Place) -> Place {
     if fallback == Place::Episode { return Place::Episode; }
     if scope == HOME_SCOPE {
         if let Some(Load::Ready(rows)) = &s.home {
-            let in_cw = |id: &str| rows.iter().any(|row| row.title() == card_menu::CONTINUE_WATCHING && row.items().iter().any(|i| i.id == id));
+            let in_cw = |id: &str| rows.iter().any(|(title, items)| title == card_menu::CONTINUE_WATCHING && items.iter().any(|i| i.id == id));
             if !s.selection.ids.is_empty() && s.selection.ids.iter().all(|id| in_cw(id)) { return Place::Card(true); }
         }
     }
@@ -305,7 +289,7 @@ fn range_select(s: &mut State, scope: &str, id: &str) {
 pub fn click_plain(s: &mut State, _scope: &str, _id: &str, tx: &mut Tx) -> bool {
     if s.selection.active() {
         reset_selection(s);
-        animate_selection(tx);
+        tx.animated();
     }
     false
 }
@@ -317,7 +301,7 @@ pub fn click_modified(s: &mut State, scope: &str, id: &str, modifier: Modifier, 
         Modifier::Toggle => toggle_id(s, id),
         Modifier::Range => range_select(s, scope, id),
     }
-    animate_selection(tx);
+    tx.animated();
 }
 
 /// A touch long-press: begins Select mode with this item selected (iOS shell).
@@ -327,7 +311,7 @@ pub fn long_press(s: &mut State, scope: &str, id: &str, tx: &mut Tx) {
     s.selection.mode = true;
     if !s.selection.has(id) { s.selection.ids.push(id.to_string()); }
     s.selection.anchor = Some(id.to_string());
-    animate_selection(tx);
+    tx.animated();
 }
 
 /// Toggles selection mode for the iOS Select/Done button.
@@ -340,7 +324,7 @@ pub fn toggle_select_mode(s: &mut State, scope: &str, tx: &mut Tx) {
         s.selection.scope = scope.to_string();
         s.selection.mode = true;
     }
-    animate_selection(tx);
+    tx.animated();
 }
 
 fn default_scope(s: &State) -> Option<String> {
@@ -372,7 +356,7 @@ pub fn select_all_current(s: &mut State, tx: &mut Tx) -> bool {
     if s.selection.scope != scope { reset_selection(s); s.selection.scope = scope.clone(); }
     s.selection.ids = ord.clone();
     s.selection.anchor = ord.first().cloned();
-    animate_selection(tx);
+    tx.animated();
     true
 }
 
@@ -1115,7 +1099,7 @@ fn patch_metadata(s: &mut State, id: &str, name: &str, overview: &str, year: &st
         if !year.is_empty() { i.year = year.to_string(); }
     };
     if let Some(Load::Ready(rows)) = &mut s.home {
-        for row in rows.iter_mut() { if let crate::HomeRow::Items { items, .. } = row { items.iter_mut().for_each(&mut on_item); } }
+        for (_, items) in rows.iter_mut() { items.iter_mut().for_each(&mut on_item); }
     }
     for g in s.grids.values_mut() { if let Load::Ready(g) = g { g.items.iter_mut().for_each(&mut on_item); } }
     s.filters.patch_cached(&mut on_item);
@@ -1214,7 +1198,7 @@ fn open_delete(s: &mut State, targets: &[Target]) {
 fn remove_from_lists(s: &mut State, ids: &[String]) {
     let has = |id: &str| ids.iter().any(|x| x == id);
     if let Some(Load::Ready(rows)) = &mut s.home {
-        for row in rows.iter_mut() { if let crate::HomeRow::Items { items, .. } = row { items.retain(|i| !has(&i.id)); } }
+        for (_, items) in rows.iter_mut() { items.retain(|i| !has(&i.id)); }
     }
     for g in s.grids.values_mut() {
         if let Load::Ready(g) = g {
@@ -1270,19 +1254,20 @@ pub fn fade(ui: &Ui) -> Transition {
 }
 
 /// The ring drawn outside a poster with a small transparent gap, following the poster's corner
-/// radius. Selection uses the accent colour; a right-click-targeted unselected card uses the
-/// neutral border/hover grey so its menu has an obvious anchor. It is always mounted and
-/// absolutely positioned: state changes only change its border colour, so it never inserts a
-/// node or changes the card's layout/size.
+/// radius. Selection fades the accent ring in and out by opacity; a right-click-targeted
+/// unselected card shows the neutral border/hover grey while its menu is open. It is always
+/// mounted and absolutely positioned, so state changes only its style -- never the tree or the
+/// card's layout/size.
 pub fn outset_ring(ui: &Ui, w: f32, h: f32, radius: f32, selected: bool, targeted: bool) -> El {
     const GAP: f32 = 2.0;
     const THICK: f32 = 3.0;
     let outset = GAP + THICK;
-    let ink = if selected { ui.accent() }
-        else if targeted { ui.t.control_off }
-        else { ui.accent().alpha(0.0) };
+    let ink = if targeted && !selected { ui.t.control_off } else { ui.accent() };
+    let fade: Anim = if ui.reduced { Anim::INSTANT } else { Spring::new(0.16, 0.0).into() };
     el().key("selection-ring").absolute(-outset, -outset).w(w + 2.0 * outset).h(h + 2.0 * outset)
-        .radius(radius + outset).border(THICK, ink).inert().a11y_hidden()
+        .radius(radius + outset).border(THICK, ink)
+        .opacity(if selected || targeted { 1.0 } else { 0.0 }).opacity_motion(fade)
+        .inert().a11y_hidden()
 }
 
 /// The selected-row blue tint (episode rows, search results).

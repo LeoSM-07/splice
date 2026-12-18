@@ -757,14 +757,9 @@ fn queue_row(s: &State, p: &Playing, e: &crate::player_api::QueueEp, accent: Col
         (None, Some(b)) => format!("E{b}"),
         _ => String::new(),
     };
-    let mut parts: Vec<String> = Vec::new();
-    if !se.is_empty() { parts.push(se); }
-    if current { parts.push("Now Playing".into()); }
-    else if e.runtime > 0.0 {
-        let min = (e.runtime / 60.0).round() as u64;
-        parts.push(if min >= 60 { format!("{}h {:02}m", min / 60, min % 60) } else { format!("{min}m") });
-    }
-    let meta = parts.join(" · ");
+    let mut meta = se;
+    if current { meta = if meta.is_empty() { "Now Playing".into() } else { format!("{meta} · Now Playing") }; }
+    else if e.runtime > 0.0 { meta = format!("{meta} · {}m", (e.runtime / 60.0).round() as u64); }
     let id = e.id.clone();
     let label = format!("{} {}", meta, e.title);
     let r = row().key(format!("player/queue/{}", e.id)).w_full().padding(8.0).gap(12.0).items_center().radius(8.0)

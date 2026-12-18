@@ -23,14 +23,12 @@ use serde_json::json;
 pub const CONTINUE_WATCHING: &str = "Continue Watching";
 
 /// Where the menu opens, which decides a few of its items.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Place {
     /// A card in a Home row or a grid; `true` in Continue Watching.
     Card(bool),
     /// An episode row on its series' page (already there, so no "Go to").
     Episode,
-    /// A card on a collection's page: offers "Remove from collection".
-    Collection(String),
     /// The item's own detail page: Play / Resume and Download already sit in its action row,
     /// and nothing there should navigate to the page the person is already looking at.
     Detail,
@@ -55,8 +53,6 @@ pub struct Target {
     /// An episode row's series and season, which its download needs.
     #[cfg_attr(any(target_arch = "wasm32", target_os = "ios"), allow(dead_code))]
     pub(crate) series: Option<(Info, Option<String>, Episode)>,
-    /// The full info of a detail page's item, for the Add to collection/playlist pickers.
-    info: Option<Info>,
     /// External links shown on a person page's menu: (label, url).
     links: Vec<(&'static str, String)>,
 }
@@ -66,7 +62,7 @@ impl Target {
         Target {
             id: it.id.clone(), kind: it.kind.clone(), title: it.title.clone(), sub: it.sub.clone(),
             played: it.played, favorite: it.favorite, position: it.position, can_delete: it.can_delete,
-            item: Some(it.clone()), series: None, info: None, links: Vec::new(),
+            item: Some(it.clone()), series: None, links: Vec::new(),
         }
     }
 
@@ -74,7 +70,7 @@ impl Target {
         Target {
             id: e.id.clone(), kind: "Episode".into(), title: info.title.clone(), sub: e.title.clone(),
             played: e.played, favorite: e.favorite, position: e.resume, can_delete: e.can_delete, item: None,
-            series: Some((info.clone(), season_id, e.clone())), info: Some(info.clone()), links: Vec::new(),
+            series: Some((info.clone(), season_id, e.clone())), links: Vec::new(),
         }
     }
 
@@ -84,7 +80,7 @@ impl Target {
         Target {
             id: info.id.clone(), kind: info.kind.clone(), title: info.title.clone(), sub: info.year.clone(),
             played: info.played, favorite: info.favorite, position: info.resume, can_delete: info.can_delete,
-            item: None, series: None, info: Some(info.clone()), links: Vec::new(),
+            item: None, series: None, links: Vec::new(),
         }
     }
 
@@ -95,36 +91,13 @@ impl Target {
         if let Some(tmdb) = &info.tmdb { links.push(("Open on TMDB", format!("https://www.themoviedb.org/person/{tmdb}"))); }
         Target {
             id: info.id.clone(), kind: "Person".into(), title: info.name.clone(), sub: String::new(),
-            played: false, favorite: info.favorite, position: 0.0, can_delete: false, item: None, series: None, info: None, links,
+            played: false, favorite: info.favorite, position: 0.0, can_delete: false, item: None, series: None, links,
         }
     }
 
     /// The display name, for the delete dialog.
     pub fn name(&self) -> String {
         if self.kind == "Episode" && !self.sub.is_empty() { self.sub.clone() } else { self.title.clone() }
-    }
-
-    /// The item(s) the Add to collection/playlist provider acts on. Card menus carry the
-    /// card; an episode row or detail page fills the same fields from what it knows.
-    pub fn picker_items(&self) -> Vec<Item> {
-        if let Some(it) = &self.item { return vec![it.clone()]; }
-        if let Some((info, _, e)) = &self.series {
-            return vec![Item {
-                id: e.id.clone(), kind: "Episode".into(), title: info.title.clone(), sub: e.title.clone(),
-                image: e.still.clone().or_else(|| info.poster.clone()), image_hash: e.still_hash.clone(),
-                backdrop: info.backdrop.clone(), backdrop_hash: info.backdrop_hash.clone(),
-                year: info.year.clone(), runtime_secs: 0.0, ..Default::default()
-            }];
-        }
-        if let Some(info) = &self.info {
-            return vec![Item {
-                id: info.id.clone(), kind: info.kind.clone(), title: info.title.clone(), year: info.year.clone(),
-                image: info.poster.clone(), image_hash: info.poster_hash.clone(),
-                backdrop: info.backdrop.clone(), backdrop_hash: info.backdrop_hash.clone(),
-                ..Default::default()
-            }];
-        }
-        vec![Item { id: self.id.clone(), kind: self.kind.clone(), title: self.title.clone(), sub: self.sub.clone(), ..Default::default() }]
     }
 
     /// The item a card or detail target carries, for "Go to" and link/copy actions.
@@ -251,10 +224,7 @@ fn items(s: &State, t: &Target, place: Place, downloading: Vec<popover::Item>) -
     }
     // Provider rows (collections/playlists) sit above Download; each change of their relative
     // group starts a new hairline group.
-    let mut extra = crate::item_actions::rows(s, std::slice::from_ref(t));
-    if matches!(place, Place::Collection(_)) {
-        extra.push(popover::Item::new("remove-from-collection", "Remove from collection").glyph(&MINUS).group(1));
-    }
+    let extra = crate::item_actions::rows(s, std::slice::from_ref(t));
     if !extra.is_empty() {
         let mut prev = extra.first().map(|r| r.group);
         for (i, r) in extra.into_iter().enumerate() {
@@ -274,12 +244,11 @@ fn items(s: &State, t: &Target, place: Place, downloading: Vec<popover::Item>) -
 
 /// Opens the menu at the pointer (an `on_secondary_press` handler calls this).
 pub fn open(s: &mut State, t: Target, place: Place, press: PointerPress, tx: &mut Tx) {
-    let rows = menu_rows(s, &t, place.clone());
+    let rows = menu_rows(s, &t, place);
     if rows.is_empty() { return; }
     crate::selection::prefetch_item(s, &t.id);
     let menu = popover::Menu::new("Menu", 160.0, popover::Anchor::Point(Vec2::new(press.x, press.y)), rows).instant();
-    let action = if matches!(place, Place::Collection(_)) { crate::menu::Action::CardIn(t, place) } else { crate::menu::Action::Card(t) };
-    crate::menu::open(s, menu, action, tx);
+    crate::menu::open(s, menu, crate::menu::Action::Card(t), tx);
 }
 
 /// Opens the item's own actions against the detail page's "…" button, as a dropdown from it.
@@ -310,14 +279,12 @@ pub fn open_person_button(s: &mut State, t: Target, anchor: &str, tx: &mut Tx) {
 /// surface carries no exit transition, so it still disappears in this frame. The "Go to" rows
 /// open a detail page for that same reason: an instant commit would mount it without its
 /// entrance and without the card's poster flying into its poster.
-pub fn pick(s: &mut State, t: &Target, id: &str, tx: &mut Tx) { pick_in(s, t, id, tx, None); }
-
-pub fn pick_in(s: &mut State, t: &Target, id: &str, tx: &mut Tx, place: Option<&Place>) {
+pub fn pick(s: &mut State, t: &Target, id: &str, tx: &mut Tx) {
     if let Some(i) = id.strip_prefix("link:").and_then(|x| x.parse::<usize>().ok()) {
         if let Some((_, url)) = t.links.get(i) { let _ = tx.open_url(url.as_str()); }
         return;
     }
-    if matches!(id, "show" | "season" | "details" | "watched" | "unwatched" | "favorite" | "unfavorite" | "remove-resume" | "remove-from-collection") { tx.animated(); }
+    if matches!(id, "show" | "season" | "details" | "watched" | "unwatched" | "favorite" | "unfavorite" | "remove-resume") { tx.animated(); }
     if t.kind == "Person" && matches!(id, "favorite" | "unfavorite") {
         crate::hubs::set_person_favorite(s, &t.id, id == "favorite");
         return;
@@ -361,9 +328,6 @@ pub fn pick_in(s: &mut State, t: &Target, id: &str, tx: &mut Tx, place: Option<&
         #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
         "delete-download" => dl::ask_delete(s, vec![t.id.clone()], t.name()),
         "delete" => if crate::admin::is_admin(s) { s.confirm_delete = Some(t.clone()); },
-        "remove-from-collection" => if let Some(Place::Collection(cid)) = place {
-            crate::media_lists::remove_from_collection_id(s, cid, &t.id);
-        },
         // Copy, metadata, identify and the collection/playlist hooks share one implementation
         // with multi-selection.
         _ => { let _ = crate::selection::pick(s, std::slice::from_ref(t), id, tx); }
@@ -402,7 +366,7 @@ pub fn confirm_delete(s: &mut State) {
     let Some(t) = s.confirm_delete.take() else { return };
     let id = t.id.clone();
     if let Some(Load::Ready(rows)) = &mut s.home {
-        for row in rows.iter_mut() { if let crate::HomeRow::Items { items, .. } = row { items.retain(|i| i.id != id); } }
+        for (_, items) in rows.iter_mut() { items.retain(|i| i.id != id); }
     }
     for g in s.grids.values_mut() {
         if let Load::Ready(g) = g {
@@ -421,24 +385,6 @@ pub fn confirm_delete(s: &mut State) {
     write(s, "DELETE", format!("/Items/{id}"), None);
 }
 
-/// Headless scene helper: opens the card menu fully formed at a fixed point.
-pub fn open_headless(s: &mut State, t: Target, place: Place) {
-    let rows = menu_rows(s, &t, place.clone());
-    if rows.is_empty() { return; }
-    let menu = popover::Menu::new("Menu", 180.0, popover::Anchor::Point(Vec2::new(360.0, 240.0)), rows).instant();
-    let action = if matches!(place, Place::Collection(_)) { crate::menu::Action::CardIn(t, place) } else { crate::menu::Action::Card(t) };
-    s.menu = Some(crate::menu::Open { menu, action, target_card: None });
-}
-
-/// Headless scene helper: opens an item detail page's "…" menu against its button.
-pub fn open_detail_menu_headless(s: &mut State, t: Target) {
-    let rows = items(s, &t, Place::Detail, Vec::new());
-    if rows.is_empty() { return; }
-    let menu = popover::Menu::new("Actions", 256.0,
-        popover::Anchor::Element { key: "detail/more".into(), side: Side::Bottom, align: Align::End }, rows);
-    s.menu = Some(crate::menu::Open { menu, action: crate::menu::Action::Card(t), target_card: None });
-}
-
 /// The user data the menu changes, on a card or an episode row.
 #[derive(Clone, Copy)]
 pub(crate) struct Marks { pub played: bool, pub favorite: bool, pub position: f64, pub progress: Option<f64> }
@@ -447,7 +393,7 @@ pub(crate) struct Marks { pub played: bool, pub favorite: bool, pub position: f6
 pub(crate) fn marks_of(s: &State, id: &str) -> Option<Marks> {
     let from_item = |i: &Item| (i.id == id).then_some(Marks { played: i.played, favorite: i.favorite, position: i.position, progress: i.progress });
     if let Some(Load::Ready(rows)) = &s.home {
-        for row in rows { if let crate::HomeRow::Items { items, .. } = row { if let Some(m) = items.iter().find_map(from_item) { return Some(m); } } }
+        for (_, items) in rows { if let Some(m) = items.iter().find_map(from_item) { return Some(m); } }
     }
     for g in s.grids.values() {
         if let Load::Ready(g) = g && let Some(m) = g.items.iter().find_map(from_item) { return Some(m); }
@@ -489,7 +435,7 @@ pub(crate) fn patch(s: &mut State, id: &str, f: impl Fn(&mut Marks)) {
         (i.played, i.favorite, i.position, i.progress) = (m.played, m.favorite, m.position, m.progress);
     };
     if let Some(Load::Ready(rows)) = &mut s.home {
-        for row in rows.iter_mut() { if let crate::HomeRow::Items { items, .. } = row { items.iter_mut().for_each(&mut on_item); } }
+        for (_, items) in rows.iter_mut() { items.iter_mut().for_each(&mut on_item); }
     }
     for g in s.grids.values_mut() {
         if let Load::Ready(g) = g { g.items.iter_mut().for_each(&mut on_item); }
@@ -521,8 +467,8 @@ pub(crate) fn patch(s: &mut State, id: &str, f: impl Fn(&mut Marks)) {
 
 pub(crate) fn drop_from_resume(s: &mut State, id: &str) {
     if let Some(Load::Ready(rows)) = &mut s.home {
-        for row in rows.iter_mut() {
-            if let crate::HomeRow::Items { title, items } = row && title == CONTINUE_WATCHING { items.retain(|i| i.id != id); }
+        for (title, items) in rows.iter_mut() {
+            if title == CONTINUE_WATCHING { items.retain(|i| i.id != id); }
         }
     }
 }

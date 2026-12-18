@@ -9,7 +9,7 @@
 use crate::api::{Episode, Info, Item, Person};
 use crate::icons;
 use crate::popover;
-use crate::{Detail, Grid, HomeRow, Load, Screen, State, Tab};
+use crate::{Detail, Grid, Load, Screen, State, Tab};
 use rune::tok::{self, TextStyle, Theme};
 use rune::{Align, Anim, AnimExt, AutoComplete, Color, Cx, Curve, Easing, El, HasPopup, Icon, IntersectionSpec, PixelsWrap, ScrollSpec, Side, Span, Spring, SpringPair, SurfaceFit, Transition, Tx, col, el, icon, row, text, text_input};
 use rune_kit_core::{IconButton, Kit, Palette, ScrollBar, ScrollBarStyle, SegmentedControl};
@@ -24,7 +24,7 @@ pub(crate) const H1: TextStyle = TextStyle::new(26.0, 700.0);
 /// A page's title (Movies, Shows, Downloads, a Settings section): H1 scaled down a quarter.
 pub(crate) const PAGE_TITLE: TextStyle = TextStyle::new(19.5, 700.0);
 pub(crate) const H2: TextStyle = TextStyle::new(18.0, 600.0);
-pub(crate) const HERO: TextStyle = TextStyle::new(38.0, 700.0);
+const HERO: TextStyle = TextStyle::new(38.0, 700.0);
 
 pub const BAR_H: f32 = 52.0;
 /// The titlebar's Back control. The detail page and Settings share this key: only one of them is
@@ -239,20 +239,6 @@ pub(crate) struct Ui {
 impl Ui {
     pub fn danger(&self) -> Color { if self.dark { Color::srgb(0xff6b6b) } else { Color::srgb(0xd92d20) } }
     pub fn accent(&self) -> Color { tok::accent(0, self.dark) }
-    /// The dimmer secondary blue for selected cards' year/subtitle lines. It keeps the accent's
-    /// hue and keeps the same fraction of primary text's OKLab lightness range over the surface
-    /// that secondary grey (`t.text_secondary` vs `t.text`) does, so it dims by the same ratio in
-    /// either theme and for any accent colour.
-    pub fn accent_secondary(&self) -> Color {
-        let [l, a, b, alpha] = self.accent().to_oklab();
-        let surface = self.t.card.to_oklab()[0];
-        let primary = self.t.text.to_oklab()[0];
-        let secondary = self.t.text_secondary.to_oklab()[0];
-        let ratio = if (primary - surface).abs() > 1e-4 {
-            ((secondary - surface) / (primary - surface)).clamp(0.0, 1.0)
-        } else { 0.7 };
-        Color::from_oklab([surface + (l - surface) * ratio, a * ratio, b * ratio, alpha])
-    }
     /// A soft top-lit rim for the app's inset content panels: a faint highlight along the top
     /// edge that fades down the sides into the panel fill, so the bottom edge nearly vanishes.
     pub fn panel_rim(&self, e: El) -> El {
@@ -291,7 +277,6 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     crate::images::set_viewport(w, h);
     if crate::set_scale(cx.env().scale) { s.scale_changed(); }
     let reduced = cx.is_reduced_motion();
-    crate::selection::note_reduced_motion(reduced);
     let t = theme(dark);
     let ui = Ui { k: kit(dark, &t), t, dark, w, h, reduced, focus: cx.focus_color() };
     let lead = cx.chrome_insets().leading;
@@ -352,7 +337,6 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     crate::card_menu::confirm(s, &ui, &mut layer);
     // Selection-owned dialogs: bulk/admin delete confirmation, edit metadata, identify, add-to.
     crate::selection::dialogs(s, &ui, &mut layer);
-    crate::media_lists::overlay(s, &ui, &mut layer);
     // The About pane's third-party notices dialog sits over the page, below What's New.
     crate::settings::dialog(s, &ui, &mut layer);
     // The "What's new" sheet is the last layer: it opens by itself after an update, and nothing
@@ -615,8 +599,6 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
             Some(crate::Overlay::Item(d)) => match &d.info { Load::Ready(i) => i.title.clone(), _ => String::new() },
             Some(crate::Overlay::Person(p)) => p.name.clone(),
             Some(crate::Overlay::Hub(h)) => h.name.clone(),
-            Some(crate::Overlay::List(p)) => p.name.clone(),
-            Some(crate::Overlay::Browse(b)) => b.kind.plural().to_string(),
             None => String::new(),
         }
     };
@@ -717,7 +699,7 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
     let mut panel = ui.panel_rim(el().key("panel").grow(1.0).min_h(0.0).mx(INSET).mb(INSET).radius(PANEL_R).clip_rounded(PANEL_R)
         .fill(t.card)
         .on_background_press(|s: &mut State, tx: &mut Tx| {
-            if s.selection.active() { crate::selection::clear_selection(s); crate::selection::animate_selection(tx); }
+            if s.selection.active() { crate::selection::clear_selection(s); tx.animated(); }
         }))
         .child(page);
     let top = s.overlays.len().saturating_sub(1);
@@ -726,8 +708,6 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
             crate::Overlay::Item(d) => crate::images::with_boost(0, || crate::images::with_root("detail/scroll", || detail(s, ui, d))),
             crate::Overlay::Person(p) => crate::images::with_boost(0, || crate::images::with_root("person/scroll", || crate::hubs::person_view(s, ui, p))),
             crate::Overlay::Hub(h) => crate::images::with_boost(1, || crate::images::with_root("hub/scroll", || crate::hubs::hub_view(s, ui, h))),
-            crate::Overlay::List(p) => crate::images::with_boost(0, || crate::images::with_root("list-page/scroll", || crate::media_lists::page(s, ui, p))),
-            crate::Overlay::Browse(b) => crate::images::with_boost(1, || crate::images::with_root("list-browse/scroll", || crate::media_lists::browse_page(s, ui, *b))),
         };
         let active = i == top && !settings && !s.player_visible();
         // The page underneath fades out quickly on a push (the first ~40% of the handover) and
@@ -941,11 +921,6 @@ fn result_rows(
         if i == sel { hl_y = Some(y); }
         let thumb: El = match &r.pick {
             crate::Pick::Item(_) => picture(s, ui, format!("{prefix}/{}", r.key), s.poster_url_w(r.image.as_ref(), 26.0), r.hash.as_ref(), &r.label).size(26.0, 39.0).radius(4.0).clip_rounded(4.0),
-            crate::Pick::List { kind, .. } => {
-                let (w, h) = match kind { crate::media_lists::Kind::Collection => (26.0, 39.0), crate::media_lists::Kind::Playlist => (26.0, 26.0) };
-                el().size(26.0, 39.0).center().child(crate::media_lists::mosaic(s, ui, format!("{prefix}/{}", r.key),
-                    r.covers.as_deref().unwrap_or(&[]), w, h, 4.0, false, &r.label))
-            }
             crate::Pick::Tab(tab) => el().size(26.0, 26.0).center().child(icon(match tab { Tab::Home => &icons::HOME, Tab::Movies => &icons::FILM, Tab::Shows => &icons::TV, Tab::Downloads => &icons::DOWNLOAD }, 15.0).color(t.text_secondary)),
             // A profile shows the same avatar (or initials) as the account menu.
             crate::Pick::Profile(id) => s.profiles.get(id).map_or_else(|| el().size(26.0, 26.0),
@@ -966,10 +941,8 @@ fn result_rows(
             .fill(if sel_item { crate::selection::selection_tint(ui) } else { Color::TRANSPARENT })
             .child(thumb)
             .child(col().gap(2.0).grow(1.0).shrink().min_w(0.0)
-                .child(text(r.label.as_str()).font(BODY)
-                    .color(if sel_item { ui.accent() } else { t.text }).truncate())
-                .child(text(r.info.as_str()).font(SMALL)
-                    .color(if sel_item { ui.accent_secondary() } else { t.text_secondary }).truncate()));
+                .child(text(r.label.as_str()).font(BODY).color(t.text).truncate())
+                .child(text(r.info.as_str()).font(SMALL).color(t.text_secondary).truncate()));
         // Once selected, hover/press stay in the blue selection family instead of falling back to
         // the gray state colours; unselected rows keep their existing palette highlight.
         if sel_item {
@@ -1064,7 +1037,7 @@ fn palette(s: &State, ui: &Ui) -> El {
 
     // Local matches show at once; only a stale server answer with nothing local dims.
     // Profiles count as matches: a name that only hits a profile must not also read "No results".
-    let has_items = results.iter().any(|r| matches!(r.pick, crate::Pick::Item(_) | crate::Pick::Profile(_) | crate::Pick::List { .. }));
+    let has_items = results.iter().any(|r| matches!(r.pick, crate::Pick::Item(_) | crate::Pick::Profile(_)));
     let note = search_note(ui, &p.search, has_items, &term, "palette", s.offline);
     let dim = p.search.waiting && p.search.hits.is_some() && !has_items;
     let rows = result_rows(s, ui, &results, p.sel, "palette", crate::palette_hover, crate::palette_pick, dim, note, 6.0, 0.0);
@@ -1135,26 +1108,12 @@ fn home(s: &State, ui: &Ui) -> El {
     // The loading/empty note and the rows are separate keyed nodes: an unkeyed note in the same
     // slot as the rows would lend its centred rect to the first row, which would then slide in
     // from the middle of the page.
-    let base = match &s.home {
+    let rows = match &s.home {
         None | Some(Load::Loading) => return home_skeleton(ui),
         Some(Load::Failed(e)) => return failed(s, ui, e, crate::retry).key("home/status").transition(Transition::none()),
-        Some(Load::Ready(rows)) => rows.clone(),
+        Some(Load::Ready(rows)) => rows,
     };
-    // Collections and Playlists are ordinary Home rows, inserted together right after Continue
-    // Watching / Next Up (or at the top when those are absent) and hidden while empty.
-    let mut extra: Vec<HomeRow> = Vec::new();
-    if let Some(Load::Ready(list)) = &s.lists.playlists && !list.is_empty() {
-        extra.push(HomeRow::Lists { kind: crate::media_lists::Kind::Playlist, title: "Your Playlists".into(), entries: list.clone() });
-    }
-    if let Some(Load::Ready(list)) = &s.lists.collections && !list.is_empty() {
-        extra.push(HomeRow::Lists { kind: crate::media_lists::Kind::Collection, title: "Collections".into(), entries: list.clone() });
-    }
-    let insert_at = base.iter().position(|r| r.title() == "Next Up").map(|i| i + 1)
-        .or_else(|| base.iter().position(|r| r.title() == "Continue Watching").map(|i| i + 1))
-        .unwrap_or(0);
-    let mut rows = base;
-    for (offset, row) in extra.into_iter().enumerate() { rows.insert(insert_at + offset, row); }
-    if rows.iter().all(|r| r.is_empty()) {
+    if rows.iter().all(|r| r.1.is_empty()) {
         return status(ui, "Nothing here yet.", false, crate::retry).key("home/status").transition(Transition::none());
     }
     // Shared-element ids carry the signed-in user. Within one user's Home a revalidated row can
@@ -1167,31 +1126,20 @@ fn home(s: &State, ui: &Ui) -> El {
     let mut c = col().key("home/rows").gap(32.0).motion(motion);
     // Each row is its own page scope for the poster↔detail handover (`poster`), so an item in two
     // rows is two ids and the one pressed is the one that flies.
-    for hrow in rows.iter().filter(|r| !r.is_empty()) {
-        match hrow {
-            HomeRow::Items { title, items } => {
-                let page = format!("row/{title}");
-                let strip = items.iter().fold(row().gap(16.0), |r, it| r.child(
-                    poster(s, ui, title, it, POSTER_W, Some(&page), crate::selection::HOME_SCOPE).matched(format!("item/{who}/{}", it.id))));
-                // Full-bleed like the detail page's shelves: the viewport spans the panel edge to
-                // edge and the strip carries the page inset itself, so the first card lines up with
-                // the row title at rest and the row scrolls out under both edges.
-                c = c.child(col().key(format!("rowcol/{title}")).w_full().gap(12.0).motion(motion)
-                    .child(text(title.as_str()).font(H2).color(ui.t.text).px(PAD))
-                    .child(el().key(format!("row/{title}")).w_full().scroll_x().child(strip.px(PAD).py(6.0))));
-            }
-            HomeRow::Lists { kind, title, entries } => {
-                let width = if *kind == crate::media_lists::Kind::Collection { POSTER_W } else { 132.0 };
-                let strip = entries.iter().fold(row().gap(16.0), |r, m| r.child(
-                    crate::media_lists::list_card(s, ui, *kind, m, width, &format!("lists/home/{}", kind.lower()))));
-                c = c.child(col().key(format!("rowcol/{title}")).w_full().gap(12.0).motion(motion)
-                    .child(crate::media_lists::home_row_head(ui, title, *kind))
-                    .child(el().key(format!("row/{title}")).w_full().scroll_x().child(strip.px(PAD).py(6.0))));
-            }
-        }
+    for (title, items) in rows.iter().filter(|r| !r.1.is_empty()) {
+        let page = format!("row/{title}");
+        let strip = items.iter().fold(row().gap(16.0), |r, it| r.child(
+            poster(s, ui, title, it, POSTER_W, Some(&page), crate::selection::HOME_SCOPE).matched(format!("item/{who}/{}", it.id))));
+        // Full-bleed like the detail page's shelves: the viewport spans the panel edge to edge
+        // and the strip carries the page inset itself, so the first card lines up with the row
+        // title at rest and the row scrolls out under both edges instead of clipping inside it.
+        c = c.child(col().key(format!("rowcol/{title}")).w_full().gap(12.0).motion(motion)
+            .child(text(title.as_str()).font(H2).color(ui.t.text).px(PAD))
+            .child(el().key(format!("row/{title}")).w_full().scroll_x().child(strip.px(PAD).py(6.0))));
     }
     c
 }
+
 /// The page viewport, with the thin overlay scroll bar the pages share on its right edge, as
 /// `@opencode/ui`'s ScrollView draws one: a 4 pt pill inset from the panel's edge, up while the
 /// page scrolls or the pointer is over it, wider and brighter under the pointer, faded out when
@@ -1366,36 +1314,40 @@ fn plaque_id(who: &str, page: &str, card: &str) -> String { format!("plaque/{who
 /// card that must not own one (the rows on a detail page share the tree with its own poster).
 pub(crate) fn poster(s: &State, ui: &Ui, scope: &str, it: &Item, w: f32, page: Option<&str>, sel_scope: &str) -> El {
     let url = s.poster_url_w(it.image.as_ref(), w);
+    card(s, ui, scope, it, w, w * 1.5, page, sel_scope, url, it.image_hash.as_ref(), &it.title, &it.title, &it.sub)
+}
+
+/// A landscape card (an episode's own still) sharing the same shared-element handover path as a
+/// poster card: the source rectangle, matched id and hover/menu behaviour live in [`card`] only.
+pub(crate) fn landscape_poster(s: &State, ui: &Ui, scope: &str, it: &Item, w: f32, page: Option<&str>, sel_scope: &str) -> El {
+    let h = (w * 9.0 / 16.0).round();
+    let url = s.still_url_w(it.still.as_ref().or(it.image.as_ref()), w);
+    let hash = it.still_hash.as_ref().or(it.image_hash.as_ref());
+    card(s, ui, scope, it, w, h, page, sel_scope, url, hash, &it.sub, &it.title, &it.sub)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn card(s: &State, ui: &Ui, scope: &str, it: &Item, w: f32, art_h: f32, page: Option<&str>, sel_scope: &str,
+        url: Option<String>, hash: Option<&String>, fallback: &str, title: &str, sub: &str) -> El {
     let (card, hover, target) = (it.clone(), it.clone(), crate::card_menu::Target::item(it));
-    let place = match page.and_then(|p| p.strip_prefix("collection/")) {
-        Some(cid) => crate::card_menu::Place::Collection(cid.to_string()),
-        None => crate::card_menu::Place::Card(scope == crate::card_menu::CONTINUE_WATCHING),
-    };
+    let place = crate::card_menu::Place::Card(scope == crate::card_menu::CONTINUE_WATCHING);
     let selected = s.selection.in_scope(sel_scope, &it.id);
     let who = s.session.as_ref().map(|x| x.user_id.as_str()).unwrap_or_default();
-    // The id exists only while no detail page is open: then its poster is the one element with
-    // it, so opening a page from search or a related card (the browse page is inert then) hands
-    // nothing back to a card hidden behind the sheet.
-    let plaque = if !s.has_overlay() { page.map(|page| plaque_id(who, page, &it.id)) } else { None };
-    // The picture is what a detail page's poster is matched to. While that page is open, this
-    // card keeps its exact size but draws the grey fill its picture starts on: the picture then
-    // leaves the tree in the same commit the page's poster mounts (and mounts again in the
-    // commit the page closes), which is the handover `matched` needs. `plaque-pic` and
-    // `plaque-gap` are different keys, so Rune sees them as different nodes rather than one
-    // element that never left.
-    // Match the recorded source (page *and* card), not the page's id: an episode card opens its
-    // series' page, so comparing the detail's id to the card's would never let it fly — and of
-    // two episodes of one series in a row, only the card actually pressed may draw the gap.
+    // Every card with a page scope (Home rows, library grids, genre/studio and person pages)
+    // owns a plaque id scoped by that page and its own item id. The source card turns into a
+    // grey gap while its detail page is on top of the stack, leaving that matched id to the
+    // detail page's poster; Back mounts the picture again and the same handover reverses.
+    let plaque = page.map(|page| plaque_id(who, page, &it.id));
     let flying = page.is_some_and(|page| s.overlays.iter().any(|o| match o {
         crate::Overlay::Item(d) => d.from.as_ref().is_some_and(|f| f.page == page && f.card == it.id),
         _ => false,
     }));
     let art = if flying {
-        el().key(format!("plaque-gap/{}", it.id)).size(w, w * 1.5).radius(8.0).clip_rounded(8.0)
+        el().key(format!("plaque-gap/{}", it.id)).size(w, art_h).radius(8.0).clip_rounded(8.0)
             .fill(ui.t.control_track)
     } else {
-        let pic = picture(s, ui, format!("card/{}/{}", page.unwrap_or(scope), it.id), url, it.image_hash.as_ref(), &it.title)
-            .key(format!("plaque-pic/{}", it.id)).size(w, w * 1.5).radius(8.0).clip_rounded(8.0)
+        let pic = picture(s, ui, format!("card/{}/{}", page.unwrap_or(scope), it.id), url, hash, fallback)
+            .key(format!("plaque-pic/{}", it.id)).size(w, art_h).radius(8.0).clip_rounded(8.0)
             // Rune takes a flight's curve from the element that *arrives*: closing, that is this
             // picture, so it names the same spring the page's poster does. On the default reflow
             // spring the return is slower and stays lifted longer (`PLAQUE_SETTLE`).
@@ -1405,12 +1357,11 @@ pub(crate) fn poster(s: &State, ui: &Ui, scope: &str, it: &Item, w: f32, page: O
     let source = page.map(|page| crate::CardSource { page: page.to_string(), card: it.id.clone() });
     let art = marks(ui, art, w, it.played, it.progress);
     let targeted = !selected && crate::selection::menu_targets_card(s, sel_scope, &it.id);
-    let ring = crate::selection::outset_ring(ui, w, w * 1.5, 8.0, selected, targeted);
-    let title_w = (rune::text::measure(&it.title, &[], BODY, None).0 + 12.0).min(w + 12.0);
+    let ring = crate::selection::outset_ring(ui, w, art_h, 8.0, selected, targeted);
+    let title_w = (rune::text::measure(title, &[], BODY, None).0 + 12.0).min(w + 12.0);
     let title_el = row().key("poster/title").w_full().items_center()
         .child(el().key("poster-title").ml(-6.0).w(title_w).px(6.0).py(1.0)
-            .child(text(it.title.as_str()).font(BODY)
-                .color(if selected { ui.accent() } else { ui.t.text }).truncate()));
+            .child(text(title).font(BODY).color(ui.t.text).truncate()));
     let (scope_plain, id_plain) = (sel_scope.to_string(), it.id.clone());
     let (scope_toggle, id_toggle) = (sel_scope.to_string(), it.id.clone());
     let (scope_range, id_range) = (sel_scope.to_string(), it.id.clone());
@@ -1419,13 +1370,12 @@ pub(crate) fn poster(s: &State, ui: &Ui, scope: &str, it: &Item, w: f32, page: O
     // Keyed by item id (never by row), so the same episode keeps one identity when it moves from
     // Next Up to Continue Watching. `home` adds the matching id that flies it between rows.
     col().key(format!("poster/{}", it.id)).motion(move_spring(ui))
-        .role("button").label(it.title.trim()).focusable(true)
+        .role("button").label(title.trim()).focusable(true)
         .w(w).gap(6.0)
         .child(art)
         .child(ring)
         .child(title_el)
-        .child(text(it.sub.as_str()).key("poster/sub").font(SMALL)
-            .color(if selected { ui.accent_secondary() } else { ui.t.text_secondary }).truncate())
+        .child(text(sub).key("poster/sub").font(SMALL).color(ui.t.text_secondary).truncate())
         .cursor(rune::Cursor::Pointer)
         // The detail page's backdrop starts loading while the pointer rests on the card.
         .on_hover(move |s: &mut State| crate::prefetch(s, &hover))
@@ -1436,15 +1386,14 @@ pub(crate) fn poster(s: &State, ui: &Ui, scope: &str, it: &Item, w: f32, page: O
         .on_press_with(rune::Mods::CMD, move |s: &mut State, tx: &mut Tx| crate::selection::click_modified(s, &scope_toggle, &id_toggle, crate::selection::Modifier::Toggle, tx))
         .on_press_with(rune::Mods::SHIFT, move |s: &mut State, tx: &mut Tx| crate::selection::click_modified(s, &scope_range, &id_range, crate::selection::Modifier::Range, tx))
         .on_press_with(rune::Mods::CMD.union(rune::Mods::SHIFT), move |s: &mut State, tx: &mut Tx| crate::selection::click_modified(s, &scope_range_add, &id_range_add, crate::selection::Modifier::Range, tx))
-        .on_secondary_press(move |s: &mut State, press: rune::PointerPress, tx: &mut Tx| crate::selection::card_secondary(s, target_sec.clone(), place.clone(), &scope_sec, press, tx))
+        .on_secondary_press(move |s: &mut State, press: rune::PointerPress, tx: &mut Tx| crate::selection::card_secondary(s, target_sec.clone(), place, &scope_sec, press, tx))
         // A shelf viewport is exactly as tall as its cards, so the default outside ring is cut
         // top and bottom (and at the edges while a shelf scrolls). Draw the ring inset on the
         // poster art instead: a visual child painted last, so the picture never covers it and
         // the card's text keeps its focus look untouched.
-        .child(el().absolute(0.0, 0.0).size(w, w * 1.5).radius(8.0)
+        .child(el().absolute(0.0, 0.0).size(w, art_h).radius(8.0)
             .focus_ring(FOCUS_RING_W, -FOCUS_RING_W, ui.focus).inert().a11y_hidden())
 }
-
 /// A picture's progress bar (partly watched) or watched check, in its corner and foot.
 pub(crate) fn marks(ui: &Ui, mut pic: El, w: f32, played: bool, progress: Option<f64>) -> El {
     if let Some(p) = progress.filter(|_| !played) {
@@ -1506,9 +1455,7 @@ fn detail(s: &State, ui: &Ui, d: &Detail) -> El {
             if info.kind == "Series" {
                 c = c.child(seasons(s, ui, d, info));
             }
-            c.child(cast(s, ui, info))
-                .child(crate::media_lists::detail_collections(s, ui, info))
-                .child(recommendations(s, ui, d))
+            c.child(cast(s, ui, info)).child(recommendations(s, ui, d))
         }
     };
     let detail_label = match &d.info { Load::Ready(i) => i.title.clone(), _ => "Details".to_string() };
@@ -1538,12 +1485,12 @@ fn detail(s: &State, ui: &Ui, d: &Detail) -> El {
 /// A labelled, horizontally scrolling shelf. The viewport spans the page edge to edge and the
 /// strip carries the 32 pt inset itself, so the first card starts exactly on the title's left
 /// edge at rest, the row scrolls out under both panel edges, and the scroll origin is never
-/// in doubt. `height` is reserved from the first frame, so whatever sits below it doesn't move
-/// while its cards arrive.
-fn shelf(ui: &Ui, key: &str, label: &str, height: f32, body: El) -> El {
+/// in doubt. It takes the cards' natural height, so every section keeps the same 28 pt spacing
+/// (no reserved scrollbar/hover room as layout).
+fn shelf(ui: &Ui, key: &str, label: &str, body: El) -> El {
     col().w_full().pt(28.0).gap(12.0)
         .child(text(label).font(H2).color(ui.t.text).px(32.0))
-        .child(el().key(format!("detail/{key}/row")).w_full().h(height + 12.0).scroll_x().child(body.px(32.0).py(6.0)))
+        .child(el().key(format!("detail/{key}/row")).w_full().scroll_x().child(body.px(32.0)))
 }
 
 /// The bottom "More Like This" row: the same poster cards as Home, with their hover prefetch
@@ -1560,7 +1507,7 @@ fn recommendations(s: &State, ui: &Ui, d: &Detail) -> El {
                 .child(bar(ui, REC_W * 0.85, 10.0))
                 .child(bar(ui, REC_W * 0.5, 9.0)))
         })),
-        Load::Failed(e) => ("failed".to_string(), row().w_full().h(REC_H).gap(10.0).items_center()
+        Load::Failed(e) => ("failed".to_string(), row().w_full().min_h(REC_H).gap(10.0).items_center()
             .child(text(format!("Couldn't load recommendations: {e}")).font(SMALL).color(ui.danger()))
             .child(button(ui, "similar-retry", "Retry", false).h(30.0).on_press(|s: &mut State| crate::retry_similar(s)))),
         Load::Ready(list) if list.is_empty() => return el(),
@@ -1572,7 +1519,7 @@ fn recommendations(s: &State, ui: &Ui, d: &Detail) -> El {
             }),
         ),
     };
-    shelf(ui, "similar", "More Like This", REC_H, swap(format!("similar/{key}"), strip))
+    shelf(ui, "similar", "More Like This", swap(format!("similar/{key}"), strip))
 }
 
 /// The bottom "Cast & Crew" row, from the item's `People`: actors first, then directors,
@@ -1584,12 +1531,7 @@ fn cast(s: &State, ui: &Ui, info: &Info) -> El {
     people.truncate(24);
     if people.is_empty() { return el(); }
     let strip = people.iter().fold(row().gap(14.0), |r, p| r.child(person_card(s, ui, p, &info.id)));
-    // The cards have their own fixed sizes; let the shelf take their natural height instead of
-    // reserving the two-line maximum, so a one-line credit doesn't leave a gap before the next
-    // section (the collection card below uses the same 28 pt section spacing as More Like This).
-    col().w_full().pt(28.0).gap(12.0)
-        .child(text("Cast & Crew").font(H2).color(ui.t.text).px(32.0))
-        .child(el().key("detail/cast/row").w_full().scroll_x().child(swap("cast/list".into(), strip).px(32.0).py(6.0)))
+    shelf(ui, "cast", "Cast & Crew", swap("cast/list".into(), strip))
 }
 
 /// A round avatar with the person's initial when Jellyfin has no picture, their name and role.
@@ -2106,9 +2048,8 @@ fn episode(s: &State, ui: &Ui, e: &Episode, info: &Info, season_id: Option<Strin
         .on_secondary_press(move |s: &mut State, press: rune::PointerPress, tx: &mut Tx| crate::selection::card_secondary(s, target_sec.clone(), crate::card_menu::Place::Episode, &scope_sec, press, tx))
         .child(still)
         .child(col().gap(4.0).grow(1.0).shrink().min_w(0.0)
-            .child(text(title).font(BODY).color(if selected { ui.accent() } else { t.text }).truncate())
-            .child(text(meta).font(SMALL).color(if selected { ui.accent_secondary() } else { t.text_secondary }))
-            .child(text(e.overview.as_str()).font(SMALL.lh(18.0))
-                .color(if selected { ui.accent_secondary() } else { t.text_secondary }).wrap().max_lines(3)))
+            .child(text(title).font(BODY).color(t.text).truncate())
+            .child(text(meta).font(SMALL).color(t.text_secondary))
+            .child(text(e.overview.as_str()).font(SMALL.lh(18.0)).color(t.text_secondary).wrap().max_lines(3)))
         .children(episode_download(s, ui, info, season_id, e))
 }

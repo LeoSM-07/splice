@@ -28,11 +28,7 @@ pub struct Provider {
 /// The providers attached to every app state when it is created. Collections and playlists add
 /// their provider here.
 pub fn providers() -> Vec<Provider> {
-    vec![Provider {
-        name: "collections-playlists",
-        rows: crate::media_lists::provider_rows,
-        pick: crate::media_lists::provider_pick,
-    }]
+    Vec::new()
 }
 
 /// All provider rows for a menu acting on `targets`.
