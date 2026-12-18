@@ -475,7 +475,7 @@ pub(super) fn shelves(d: &Data) -> Vec<Shelf> {
 }
 
 fn poster_card(s: &State, ui: &Ui, scope: &str, it: &Item, w: f32) -> El {
-    view::poster(s, ui, scope, it, w, None)
+    view::poster(s, ui, scope, it, w, None, scope)
 }
 
 fn landscape_card(s: &State, ui: &Ui, it: &Item, w: f32) -> El {

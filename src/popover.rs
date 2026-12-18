@@ -29,6 +29,9 @@ pub const ROW_PX: f32 = 12.0;
 pub const ROW_PR: f32 = 6.0;
 /// A separator block's height: a 1 pt hairline with 4 pt above and below.
 pub const SEP_H: f32 = 9.0;
+/// The quiet count line at the top of a multi-selection menu ("4 items").
+pub const HEADER_H: f32 = 24.0;
+pub const HEADER: TextStyle = TextStyle::new(12.0, 500.0).tracking(-0.02);
 /// The gap between a row's icon, label and trailing mark; and the icon sizes.
 const GAP: f32 = 8.0;
 const GLYPH: f32 = 16.0;
@@ -108,7 +111,7 @@ pub fn fit_width(rows: &[Item], min: f32) -> f32 {
         if !item.submenu.is_empty() { row += GAP + CHEVRON_W; }
         row
     }).fold(min, f32::max);
-    w.ceil().min(MAX_W)
+    (w + 4.0).ceil().min(MAX_W)
 }
 
 /// The point of a popover on `side` of its trigger nearest the trigger, in unit coordinates:
@@ -274,6 +277,8 @@ pub struct Menu {
     pub width: f32,
     pub anchor: Anchor,
     pub rows: Vec<Item>,
+    /// A quiet, non-interactive count line above the root rows (multi-selection menus).
+    pub header: Option<String>,
     /// The row chosen at each level that opened the next panel.
     pub path: Vec<usize>,
     pub lit: Option<usize>,
@@ -284,10 +289,12 @@ pub struct Menu {
 
 impl Menu {
     pub fn new(label: impl Into<String>, width: f32, anchor: Anchor, rows: Vec<Item>) -> Self {
-        Menu { label: label.into(), width, anchor, rows, path: Vec::new(), lit: None, animate: true }
+        Menu { label: label.into(), width, anchor, rows, header: None, path: Vec::new(), lit: None, animate: true }
     }
     /// Open fully formed, with no entrance motion (context menus).
     pub fn instant(mut self) -> Self { self.animate = false; self }
+    /// Add the quiet count line above the root rows.
+    pub fn header(mut self, text: impl Into<String>) -> Self { self.header = Some(text.into()); self }
 }
 
 /// A full-width single-device-pixel hairline between groups, with 4 pt of room above and below.

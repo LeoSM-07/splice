@@ -6,7 +6,7 @@ use super::ui::{self, BODY, CAPTION, SMALL};
 use super::{Sheet, Tab};
 use crate::icons;
 use crate::{Screen, State};
-use rune::{col, el, icon, row, text, El, TextStyle, Transition};
+use rune::{col, el, icon, row, text, El, ScrollSpec, TextStyle, Transition};
 
 fn sheet_transition(u: &ui::Frame) -> Transition {
     if u.reduced {
@@ -59,7 +59,9 @@ fn cancel(u: &ui::Frame) -> El {
 fn sheet_card(s: &State, u: &ui::Frame, sheet: Sheet) -> El {
     let mut card = col().key("ios/sheet").w_full().gap(0.0).child(handle(u));
     card = match sheet {
-        Sheet::Actions(t) => actions(s, u, t, card),
+        Sheet::Actions(t) => single_actions(s, u, t, card),
+        Sheet::DetailActions(t) => detail_actions(s, u, t, card),
+        Sheet::Bulk(ts) => bulk_actions(s, u, &ts, card),
         Sheet::Account => account(s, u, card),
         Sheet::Servers => servers(s, u, card),
         Sheet::AddServer => add_server(s, u, card),
@@ -69,53 +71,58 @@ fn sheet_card(s: &State, u: &ui::Frame, sheet: Sheet) -> El {
     card.child(ui::separator(u)).child(cancel(u))
 }
 
-fn actions(s: &State, u: &ui::Frame, t: crate::card_menu::Target, mut card: El) -> El {
-    let _ = s;
+fn single_actions(s: &State, u: &ui::Frame, t: crate::card_menu::Target, mut card: El) -> El {
+    let place = if t.episode_ref().is_some() { crate::card_menu::Place::Episode } else { crate::card_menu::Place::Card(false) };
+    let rows = crate::card_menu::menu_rows(s, &t, place);
     card = card.child(title(u, &t.name(), Some(if t.kind.is_empty() { "Item" } else { t.kind.as_str() })));
-    let playable = matches!(t.kind.as_str(), "Movie" | "Episode" | "Video" | "MusicVideo");
-    if playable {
-        let pick = t.clone();
-        let label = if t.played || t.position <= 0.0 { "Play".to_string() }
-            else { format!("Resume from {}", crate::playback::clock(t.position)) };
-        card = card.child(ui::action_row(u, "ios/action/play", &label, Some(&icons::PLAY), false)
+    let mut list = col().w_full().max_h(u.h * 0.56).scroll(ScrollSpec::default()).scroll_margin(4.0);
+    for row in rows {
+        let id = row.id.clone();
+        let target = t.clone();
+        let r = ui::action_row(u, &format!("ios/action/{}", row.id), &row.label, row.glyph, row.danger)
             .on_press(move |s: &mut State, tx: &mut rune::Tx| {
                 s.ios.sheet = None;
-                crate::card_menu::pick(s, &pick, "play", tx);
-            }));
-        card = card.child(ui::separator(u));
-        if !t.played && t.position > 0.0 {
-            let restart = t.clone();
-            card = card.child(ui::action_row(u, "ios/action/restart", "Play from beginning", Some(&icons::REFRESH), false)
-                .on_press(move |s: &mut State, tx: &mut rune::Tx| {
-                    s.ios.sheet = None;
-                    crate::card_menu::pick(s, &restart, "restart", tx);
-                }));
-            card = card.child(ui::separator(u));
-        }
+                crate::card_menu::pick(s, &target, &id, tx);
+            });
+        list = list.child(r).child(ui::separator(u));
     }
-    let mark = t.clone();
-    let (label, id, glyph) = if t.played {
-        ("Mark as unwatched", "unwatched", &rune_kit_core::glyphs::EYE_OFF)
-    } else {
-        ("Mark as watched", "watched", &rune_kit_core::glyphs::CIRCLE_CHECK)
-    };
-    card = card.child(ui::action_row(u, "ios/action/watched", label, Some(glyph), false)
-        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
-            s.ios.sheet = None;
-            crate::card_menu::pick(s, &mark, id, tx);
-        }))
-        .child(ui::separator(u));
-    let fav = t.clone();
-    let (label, id, glyph) = if t.favorite {
-        ("Remove from Favorites", "unfavorite", &rune_kit_core::glyphs::STAR)
-    } else {
-        ("Add to Favorites", "favorite", &rune_kit_core::glyphs::STAR_FILLED)
-    };
-    card.child(ui::action_row(u, "ios/action/favorite", label, Some(glyph), false)
-        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
-            s.ios.sheet = None;
-            crate::card_menu::pick(s, &fav, id, tx);
-        }))
+    card.child(list)
+}
+
+fn detail_actions(s: &State, u: &ui::Frame, t: crate::card_menu::Target, mut card: El) -> El {
+    let rows = crate::card_menu::menu_rows(s, &t, crate::card_menu::Place::Detail);
+    card = card.child(title(u, &t.name(), Some(if t.kind.is_empty() { "Item" } else { t.kind.as_str() })));
+    let mut list = col().w_full().max_h(u.h * 0.56).scroll(ScrollSpec::default()).scroll_margin(4.0);
+    for row in rows {
+        let id = row.id.clone();
+        let target = t.clone();
+        let r = ui::action_row(u, &format!("ios/action/{}", row.id), &row.label, row.glyph, row.danger)
+            .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                s.ios.sheet = None;
+                crate::card_menu::pick(s, &target, &id, tx);
+            });
+        list = list.child(r).child(ui::separator(u));
+    }
+    card.child(list)
+}
+
+fn bulk_actions(s: &State, u: &ui::Frame, targets: &[crate::card_menu::Target], mut card: El) -> El {
+    let rows = crate::selection::menu_rows_for_selection(s, targets);
+    let n = targets.len();
+    let subtitle = if n == 1 { "1 item".to_string() } else { format!("{n} items") };
+    card = card.child(title(u, &subtitle, None));
+    let mut list = col().w_full().max_h(u.h * 0.56).scroll(ScrollSpec::default()).scroll_margin(4.0);
+    for row in rows {
+        let id = row.id.clone();
+        let ts = targets.to_vec();
+        let r = ui::action_row(u, &format!("ios/action/{}", row.id), &row.label, row.glyph, row.danger)
+            .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                s.ios.sheet = None;
+                let _ = crate::selection::pick(s, &ts, &id, tx);
+            });
+        list = list.child(r).child(ui::separator(u));
+    }
+    card.child(list)
 }
 
 fn account(s: &State, u: &ui::Frame, mut card: El) -> El {

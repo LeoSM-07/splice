@@ -4099,6 +4099,7 @@ dependencies = [
  "rune-core",
  "serde",
  "serde_json",
+ "tungstenite",
  "ureq",
  "wasm-bindgen",
  "web-sys",
@@ -4514,9 +4515,12 @@ dependencies = [
  "httparse",
  "log",
  "rand",
+ "rustls",
+ "rustls-pki-types",
  "sha1",
  "thiserror 2.0.21",
  "utf-8",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]

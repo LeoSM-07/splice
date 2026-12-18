@@ -21,7 +21,7 @@ pub fn view(s: &State, u: &ui::Frame, d: &Detail) -> El {
         _ => None,
     };
     let more = target.map(|t| ui::glyph_button(u, "ios/detail/more", "•••", "More")
-        .on_press(move |s: &mut State| s.ios.sheet = Some(Sheet::Actions(t.clone()))));
+        .on_press(move |s: &mut State| s.ios.sheet = Some(Sheet::DetailActions(t.clone()))));
     let mut body = col().w_full().gap(0.0);
     match &d.info {
         Load::Loading => body = body.child(ui::status(u, "Loading…", false, None)),
@@ -133,7 +133,7 @@ fn actions(s: &State, u: &ui::Frame, d: &Detail, info: &Info) -> El {
                 .child(text(label.as_str()).font(BODY_STRONG).color(u.t.bg).max_lines(1).truncate())))
         .child(el().key("ios/detail/more2").size(50.0, 50.0).radius(12.0).center()
             .role("button").label("More").focusable(true).fill(u.t.control_track)
-            .on_press(move |s: &mut State| s.ios.sheet = Some(Sheet::Actions(target.clone())))
+            .on_press(move |s: &mut State| s.ios.sheet = Some(Sheet::DetailActions(target.clone())))
             .child(text("•••").font(TextStyle::new(17.0, 700.0)).color(u.t.text)))
 }
 
@@ -164,8 +164,11 @@ fn shown_episodes(d: &Detail) -> (Option<&Vec<Episode>>, bool) {
 }
 
 fn episodes(s: &State, u: &ui::Frame, d: &Detail, info: &Info) -> El {
+    let sel = d.season.as_ref().map(|season| {
+        super::selection::select_button(s, u, "ios/detail/select", &crate::selection::episodes_scope(&info.id, season))
+    });
     let mut c = col().w_full().gap(0.0)
-        .child(ui::section_header(u, "Episodes", None));
+        .child(ui::section_header(u, "Episodes", sel));
     if let Some(Load::Ready(list)) = &d.seasons && !list.is_empty() {
         let row = list.iter().fold(row().gap(8.0), |r, season| {
             let id = season.id.clone();
@@ -201,7 +204,10 @@ fn episodes(s: &State, u: &ui::Frame, d: &Detail, info: &Info) -> El {
 }
 
 fn episode(s: &State, u: &ui::Frame, e: &Episode, info: &Info, season_id: Option<String>) -> El {
-    let target = crate::card_menu::Target::episode(e, info, season_id);
+    let target = crate::card_menu::Target::episode(e, info, season_id.clone());
+    let sel_scope = crate::selection::episodes_scope(&info.id, season_id.as_deref().unwrap_or(""));
+    let selected = s.selection.in_scope(&sel_scope, &e.id);
+    let show_badge = s.selection.shows_affordance(&sel_scope, &e.id);
     let (id, title, name, resume) = (e.id.clone(), info.title.clone(), e.title.clone(), if e.played { 0.0 } else { e.resume });
     let mut still = ui::picture(s, u, format!("ios/episode/{}", e.id), s.still_url_w(e.still.as_ref(), STILL_W), e.still_hash.as_ref(), &e.title, STILL_W, STILL_H, 8.0);
     if let Some(p) = e.progress.filter(|_| !e.played) {
@@ -209,6 +215,8 @@ fn episode(s: &State, u: &ui::Frame, e: &Episode, info: &Info, season_id: Option
             .child(el().pin(Some(0.0), None, Some(0.0), Some(0.0)).h(3.0).fill(u.t.edge))
             .child(el().pin(Some(0.0), None, None, Some(0.0)).h(3.0).w(STILL_W * p as f32).fill(u.accent()));
     }
+    if selected { still = still.child(super::selection::ring(u, STILL_W, STILL_H, 8.0)); }
+    if show_badge { still = still.child(super::selection::card_badge(u, selected)); }
     let number = match e.number {
         Some(n) => format!("{n}. {}", e.title),
         None => e.title.clone(),
@@ -219,10 +227,23 @@ fn episode(s: &State, u: &ui::Frame, e: &Episode, info: &Info, season_id: Option
     } else if let Some(p) = e.progress {
         sub = if sub.is_empty() { format!("{}% watched", (p * 100.0).round()) } else { format!("{sub} · {}% watched", (p * 100.0).round()) };
     }
+    let (scope_plain, id_plain) = (sel_scope.clone(), e.id.clone());
+    let (scope_toggle, id_toggle) = (sel_scope.clone(), e.id.clone());
+    let (scope_range, id_range) = (sel_scope.clone(), e.id.clone());
+    let (scope_range_add, id_range_add) = (sel_scope.clone(), e.id.clone());
+    let (scope_long, id_long) = (sel_scope, e.id.clone());
     row().key(format!("ios/episode/{}", e.id)).w_full().min_h(STILL_H + 16.0).padding(8.0).gap(12.0)
-        .radius(10.0).hover_fill(u.t.hover)
+        .radius(10.0).fill(if selected { u.t.control_track } else { rune::Color::TRANSPARENT }).hover_fill(u.t.hover)
         .role("button").label(e.title.as_str()).focusable(true)
-        .on_press(move |s: &mut State| crate::playback::play(s, id.clone(), title.clone(), name.clone(), resume))
+        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+            if crate::selection::click_plain(s, &scope_plain, &id_plain, tx) { return; }
+            crate::playback::play(s, id.clone(), title.clone(), name.clone(), resume);
+        })
+        .on_press_with(rune::Mods::CMD, move |s: &mut State, tx: &mut rune::Tx| crate::selection::click_modified(s, &scope_toggle, &id_toggle, crate::selection::Modifier::Toggle, tx))
+        .on_press_with(rune::Mods::SHIFT, move |s: &mut State, tx: &mut rune::Tx| crate::selection::click_modified(s, &scope_range, &id_range, crate::selection::Modifier::Range, tx))
+        .on_press_with(rune::Mods::CMD.union(rune::Mods::SHIFT), move |s: &mut State, tx: &mut rune::Tx| crate::selection::click_modified(s, &scope_range_add, &id_range_add, crate::selection::Modifier::Range, tx))
+        .on_long_press(move |s: &mut State, _: rune::PointerEvent, tx: &mut rune::Tx| crate::selection::long_press(s, &scope_long, &id_long, tx))
+        .long_press_pointer_kinds([rune::PointerKind::Touch, rune::PointerKind::Pen])
         .on_secondary_press(move |s: &mut State, _: rune::PointerPress, _: &mut rune::Tx| {
             s.ios.sheet = Some(Sheet::Actions(target.clone()));
         })
@@ -259,15 +280,10 @@ fn similar(s: &State, u: &ui::Frame, d: &Detail) -> El {
         Load::Failed(_) => return el(),
     };
     let w = ((u.content_w() - 24.0) / 3.0).round().clamp(96.0, 132.0);
+    let sel_scope = crate::selection::similar_scope(&d.id);
     let mut strip = row().gap(12.0);
     for it in list {
-        let item = it.clone();
-        let target = crate::card_menu::Target::item(it);
-        strip = strip.child(ui::poster(s, u, &format!("similar/{}", d.id), it, w)
-            .on_secondary_press(move |s: &mut State, _: rune::PointerPress, _: &mut rune::Tx| {
-                s.ios.sheet = Some(Sheet::Actions(target.clone()));
-            })
-            .on_press(move |s: &mut State| crate::ios::open_related(s, &item)));
+        strip = strip.child(ui::poster(s, u, &format!("similar/{}", d.id), it, w, &sel_scope, true));
     }
     col().w_full().child(ui::section_header(u, "More Like This", None))
         .child(el().w_full().scroll_x().child(strip.pl(MARGIN).pr(MARGIN).pb(8.0)))

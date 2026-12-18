@@ -21,6 +21,7 @@ mod smart_downloads;
 mod local_trickplay;
 mod icons;
 mod images;
+mod item_actions;
 mod labs;
 mod menu;
 #[cfg(not(target_os = "ios"))]
@@ -51,6 +52,7 @@ mod player_icons;
 mod player_view;
 mod popover;
 mod profiles;
+mod selection;
 mod servers;
 mod segmented;
 mod settings;
@@ -63,6 +65,9 @@ mod trickplay;
 mod update;
 mod view;
 mod watch_stats;
+// Watch Together (SyncPlay) host wiring and dialog. Desktop and web players only.
+#[cfg(not(target_os = "ios"))]
+mod watch;
 // The iOS edition's native UI (bottom tabs, push navigation, sheets). Desktop and web keep
 // `view.rs`; this module only exists when building for iOS.
 #[cfg(target_os = "ios")]
@@ -356,6 +361,10 @@ pub struct State {
     search: rune::Latest<(String, Result<Vec<Item>, String>)>,
     /// The card menu's Delete from server, waiting for its confirmation.
     pub confirm_delete: Option<card_menu::Target>,
+    /// Multi-selection for the current page: selected ids, scope, Select mode and its dialogs.
+    pub selection: selection::Selection,
+    /// Extra item-action providers (collections, playlists) plugged into card/selection menus.
+    pub action_providers: Vec<item_actions::Provider>,
     /// The one open in-app overlay menu (cards, downloads, player), a themed popover.
     pub menu: Option<menu::Open>,
     /// The player's Labs subtitle-search sub-panel state.
@@ -412,6 +421,9 @@ pub struct State {
     pub admin: admin::Admin,
     /// Watch stats (Labs): selected range and loaded history for the current profile.
     pub watch_stats: watch_stats::WatchUi,
+    /// Watch Together (Jellyfin SyncPlay) engine, transport and dialog state.
+    #[cfg(not(target_os = "ios"))]
+    pub watch: watch::Watch,
     /// The About page's app icon, decoded once after the image cache exists.
     pub app_icon: Option<Image>,
     /// The account popover, when open.
@@ -477,6 +489,8 @@ impl State {
             index: Vec::new(),
             search: rune::Latest::default().debounce(Duration::from_millis(200)),
             confirm_delete: None,
+            selection: selection::Selection::default(),
+            action_providers: item_actions::providers(),
             menu: None,
             subsearch: subtitle_search::Panel::default(),
             #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
@@ -511,6 +525,8 @@ impl State {
             settings: settings::Settings::default(),
             admin: admin::Admin::default(),
             watch_stats: watch_stats::WatchUi::default(),
+            #[cfg(not(target_os = "ios"))]
+            watch: watch::Watch::default(),
             app_icon: None,
             account: None,
             adding: false,
@@ -540,10 +556,15 @@ impl State {
                 s.screen = Screen::Login;
             }
         }
+        if s.session.is_some() { crate::admin::on_profile_changed(&mut s); }
         s
     }
 
     fn set_session(&mut self, session: Session) {
+        #[cfg(not(target_os = "ios"))]
+        if self.watch.session_key != watch::key_for(&session) && self.watch.engine.is_some() {
+            watch::reset(self, false);
+        }
         self.store = Some(cache::Store::new(&session.server, &session.user_id));
         self.server = Some((session.server.clone(), session.server_name.clone()));
         self.server_in = TextEdit::new(&session.server);
@@ -886,6 +907,7 @@ pub(crate) fn clear(s: &mut State) {
     s.nav_search = NavSearch::default();
     s.search.cancel();
     s.confirm_delete = None;
+    s.selection = selection::Selection::default();
     s.menu = None;
     s.picked.clear();
     s.reset_images();
@@ -915,6 +937,7 @@ pub fn open_tab(s: &mut State, tab: Tab) {
     // Offline, Downloads is the whole app: a tab shortcut or a stray pick can't leave the shell.
     let tab = if crate::DOWNLOADS && s.offline { Tab::Downloads } else { tab };
     s.tab = tab;
+    selection::clear(s);
     s.filters.close_ui();
     plaque_close(s);
     s.palette = None;
@@ -1067,6 +1090,7 @@ pub fn current_library(s: &State) -> Option<Library> {
 }
 
 pub fn pick_library(s: &mut State, id: String) {
+    selection::clear(s);
     s.filters.close_ui();
     s.picked.insert(kind(s.tab), id);
     load_grid(s, false);
@@ -1156,6 +1180,7 @@ pub fn open_from(s: &mut State, it: &Item, from: Option<CardSource>, mut tx: Opt
         "Season" => (it.series_id.clone().unwrap_or_else(|| it.id.clone()), Some(it.id.clone())),
         _ => (it.id.clone(), None),
     };
+    selection::clear(s);
     s.palette = None;
     s.nav_search.open = false;
     s.nav_search.search.waiting = false;
@@ -1388,6 +1413,7 @@ pub fn toggle_overview(s: &mut State) {
 }
 
 pub fn close_detail(s: &mut State) {
+    selection::clear(s);
     plaque_close(s);
     refresh_home(s);
 }
@@ -1405,6 +1431,7 @@ pub fn toggle_palette(s: &mut State, tx: &mut rune::Tx) {
     // The player keeps the palette closed, except that the Picture in Picture command
     // is reachable over it (the palette then offers only that command).
     if s.screen != Screen::Main || (s.player_visible() && !crate::pip::supported()) { return; }
+    selection::clear(s);
     if s.palette.take().is_none() {
         // Only one search is open at a time; the titlebar field keeps its query for later.
         s.nav_search.open = false;
@@ -1422,6 +1449,7 @@ pub fn toggle_palette(s: &mut State, tx: &mut rune::Tx) {
 /// caret where clicked even when already focused.
 pub fn focus_nav_search(s: &mut State, tx: &mut rune::Tx, select: bool) {
     if s.screen != Screen::Main || s.playing.is_some() { return; }
+    if !s.nav_search.open { selection::clear(s); }
     // The palette and the titlebar search never share the keyboard: taking the titlebar's
     // closes the palette's (and drops its search, if any was on its way).
     if s.palette.take().is_some() { s.search.cancel(); }
@@ -2373,12 +2401,34 @@ fn on_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
         }
         _ => {}
     }
+    // ⌘A selects every item in the current list while selecting (or outside a text field). In
+    // Select mode it still wins over a focused search field so a touch/keyboard selection can
+    // grow to all results.
+    if matches!(ev.key, rune::Key::Command('a'))
+        && s.screen == Screen::Main && !s.player_visible()
+        && !s.selection.dialogs_open() && s.menu.is_none()
+        && (!tx.text_focused() || s.selection.mode)
+        && selection::select_all_current(s, tx)
+    {
+        return true;
+    }
     if tx.text_focused() { return false; }
     // Tab in the player wakes the auto-hidden controls before focus navigation runs, so the
     // keyboard can always reach them while playing.
     if s.player_visible() && matches!(ev.key, rune::Key::Tab) {
         playback::poke(s);
         tx.animated();
+    }
+    // Escape clears an active selection first; a detail page/menu/palette/search owns its own
+    // Escape, and a dialog's surface closes itself.
+    if matches!(ev.key, rune::Key::Escape)
+        && s.screen == Screen::Main && !s.player_visible()
+        && s.selection.active() && !s.selection.dialogs_open()
+        && s.menu.is_none() && s.palette.is_none() && !s.nav_search.open
+    {
+        selection::clear(s);
+        tx.animated();
+        return true;
     }
     match screen_back(s.player_visible(), s.screen, s.detail.is_some(), s.menu.is_some(),
         s.palette.is_some(), s.nav_search.open, &ev.key)
@@ -2524,6 +2574,60 @@ fn run_desktop() {
                 s.palette = Some(Palette { search: Search::new(), sel: 0, page: PalettePage::Developer });
             }),
             ("movies", |s| { scene_session(s); open_tab(s, Tab::Movies); }),
+            // Multi-selection screenshots: a grid in Select mode with a few items picked and the
+            // selection bar; a selection context menu; a single card's context menu; delete confirm.
+            ("selection-grid", |s| {
+                scene_session(s);
+                open_tab(s, Tab::Movies);
+                let _ = selection::seed_grid_selection(s, 4);
+            }),
+            ("selection-menu", |s| {
+                scene_session(s);
+                open_tab(s, Tab::Movies);
+                s.admin.is_admin = Some(true);
+                let _ = selection::seed_grid_selection(s, 4);
+                selection::open_headless(s, rune::Vec2::new(350.0, 220.0));
+            }),
+            ("selection-card-menu", |s| {
+                scene_session(s);
+                open_tab(s, Tab::Movies);
+                s.admin.is_admin = Some(true);
+                let _ = selection::seed_grid_selection(s, 1);
+                let _ = selection::open_card_headless(s, rune::Vec2::new(350.0, 220.0));
+            }),
+            ("selection-delete", |s| {
+                scene_session(s);
+                open_tab(s, Tab::Movies);
+                s.admin.is_admin = Some(true);
+                let _ = selection::seed_grid_selection(s, 3);
+                let targets = selection::targets(s);
+                if !targets.is_empty() { s.selection.dialogs.delete = Some(selection::DeleteConfirm { targets }); }
+            }),
+            ("selection-edit", |s| {
+                scene_session(s);
+                open_tab(s, Tab::Movies);
+                s.admin.is_admin = Some(true);
+                let _ = selection::seed_grid_selection(s, 1);
+                let _ = selection::open_edit_headless(s);
+            }),
+            ("selection-search", |s| {
+                scene_session(s);
+                let items = s.session.clone().and_then(|ss| api::search(&ss, "the").ok()).unwrap_or_default();
+                let mut search = Search::new();
+                search.query = TextEdit::new("the");
+                search.hits_term = "the".into();
+                search.hits = Some(Ok(items));
+                s.palette = Some(Palette { search, sel: 0, page: PalettePage::Root });
+                let ids: Vec<String> = palette_results(s).into_iter()
+                    .filter_map(|r| if let Pick::Item(it) = r.pick { Some(it.id) } else { None })
+                    .take(2).collect();
+                if !ids.is_empty() {
+                    s.selection.scope = selection::SEARCH_SCOPE.into();
+                    s.selection.mode = true;
+                    s.selection.anchor = ids.first().cloned();
+                    s.selection.ids = ids;
+                }
+            }),
             // The Movies grid loaded synchronously, then left on the normal async path so a
             // realtime script can exercise filter queries, debounce and the grid animation.
             ("movies-async", |s| { scene_session(s); open_tab(s, Tab::Movies); s.sync = false; }),
