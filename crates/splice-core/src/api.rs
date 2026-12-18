@@ -432,6 +432,11 @@ pub fn tag(v: &Value, id: &str, kind: &str) -> Option<(String, String)> {
 
 pub fn info(s: &Session, id: &str) -> Result<Info, String> {
     let v = get(s, &format!("/Items/{}?userId={}&Fields=Genres,Overview,ChildCount,People,Studios,CanDelete", enc(id), enc(&s.user_id)))?;
+    Ok(info_from_dto(id, &v))
+}
+
+/// The detail-page `Info` parsed from a full Jellyfin item DTO (`/Users/{userId}/Items/{id}`).
+pub fn info_from_dto(id: &str, v: &Value) -> Info {
     let str_ = |k: &str| v[k].as_str().unwrap_or_default().to_string();
     let kind = str_("Type");
     let year = match (v["ProductionYear"].as_u64(), v["EndDate"].as_str(), v["Status"].as_str()) {
@@ -442,7 +447,7 @@ pub fn info(s: &Session, id: &str) -> Result<Info, String> {
     };
     let backdrop = v["BackdropImageTags"][0].as_str().map(|t| (id.to_string(), t.to_string()))
         .or_else(|| Some((v["ParentBackdropItemId"].as_str()?.to_string(), v["ParentBackdropImageTags"][0].as_str()?.to_string())));
-    Ok(Info {
+    Info {
         id: id.into(),
         title: str_("Name"),
         year,
@@ -463,7 +468,7 @@ pub fn info(s: &Session, id: &str) -> Result<Info, String> {
         people: people(&v),
         studios: v["Studios"].as_array().map(|a| a.iter().filter_map(|x| x["Name"].as_str().filter(|n| !n.is_empty()).map(String::from)).collect()).unwrap_or_default(),
         kind,
-    })
+    }
 }
 
 /// One person's details and filmography (movies, shows, episodes) for the person page.
@@ -1669,6 +1674,16 @@ pub fn report(s: &Session, path: &str, body: Value) -> Result<(), String> {
         .set("Authorization", &auth(&s.device_id, s.token.as_deref()))
         .send_json(body).map_err(describe)?;
     Ok(())
+}
+
+/// A `POST` with a JSON body whose JSON answer is needed (remote-search lookups, creates).
+pub fn post(s: &Session, path: &str, body: Value) -> Result<Value, String> {
+    let resp = crate::http::post(&format!("{}{path}", s.server))
+        .set("Authorization", &auth(&s.device_id, s.token.as_deref()))
+        .send_json(body).map_err(describe)?;
+    let bytes = resp.into_bytes()?;
+    if bytes.is_empty() { return Ok(Value::Null); }
+    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
 }
 
 /// A write (`POST` or `DELETE`, with an optional JSON body) whose answer isn't needed.

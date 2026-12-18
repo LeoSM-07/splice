@@ -21,6 +21,7 @@ mod browse;
 mod detail;
 pub(crate) mod host;
 pub mod player;
+mod selection;
 mod sheet;
 mod setup;
 mod tab_bar;
@@ -80,6 +81,8 @@ impl Tab {
 #[derive(Clone)]
 pub enum Sheet {
     Actions(crate::card_menu::Target),
+    DetailActions(crate::card_menu::Target),
+    Bulk(Vec<crate::card_menu::Target>),
     Account,
     Servers,
     AddServer,
@@ -185,6 +188,7 @@ pub fn back(s: &mut State, tx: &mut Tx) {
 /// Selects a bottom tab. Home/Movies/Shows go through the shared tab loaders; Search starts the
 /// shared nav-search pipeline; Profile just switches the visible page.
 pub fn select_tab(s: &mut State, tab: Tab, tx: &mut Tx) {
+    crate::selection::clear(s);
     if s.ios.tab == tab {
         // Re-selecting a tab: Home refreshes, search focuses nothing new.
         if let Some(browse) = tab.browse() { crate::open_tab(s, browse); }
@@ -273,6 +277,18 @@ fn debug_start(s: &mut State) {
     s.sync = true;
     match scene.as_str() {
         "movies" => { s.ios.tab = Tab::Movies; crate::open_tab(s, BrowseTab::Movies); }
+        "selection" => {
+            s.ios.tab = Tab::Movies;
+            crate::open_tab(s, BrowseTab::Movies);
+            let _ = crate::selection::seed_grid_selection(s, 3);
+        }
+        "selection-menu" => {
+            s.ios.tab = Tab::Movies;
+            crate::open_tab(s, BrowseTab::Movies);
+            let _ = crate::selection::seed_grid_selection(s, 3);
+            let ts = crate::selection::targets(s);
+            if !ts.is_empty() { s.ios.sheet = Some(Sheet::Bulk(ts)); }
+        }
         "shows" => { s.ios.tab = Tab::Shows; crate::open_tab(s, BrowseTab::Shows); }
         "search" => {
             s.ios.tab = Tab::Search;
@@ -379,8 +395,20 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         el().w_full().h_full().pl(u.left).pr(u.right).child(page)
     };
     let mut root = el().key(format!("ios/screen/{:?}", s.screen)).w_full().h_full().fill(u.t.bg).child(page);
+    if let Some(bar) = selection::bar(s, &u) { root = root.child(bar); }
     root = root.child(sheet::layer(s, &u));
     if let Some(toast) = toast(s, &u) { root = root.child(toast); }
+    // Selection and admin dialogs reuse the shared desktop dialog chrome (their own modal
+    // layers), drawn over the sheet layer so a pick that confirms something stays visible.
+    if s.screen == Screen::Main && (s.selection.dialogs_open() || s.confirm_delete.is_some()) {
+        let t = crate::view::theme(dark);
+        let k = crate::view::kit(dark, &t);
+        let dui = crate::view::Ui { k, t, dark, w, h, reduced: u.reduced, focus: cx.focus_color() };
+        let mut layer = Vec::new();
+        crate::card_menu::confirm(s, &dui, &mut layer);
+        crate::selection::dialogs(s, &dui, &mut layer);
+        for e in layer { root = root.child(e); }
+    }
     // The iOS edge-swipe back: a touch starting in the left 24 pt strip that travels right pops
     // the open detail page (or dismisses the sheet). The host defers the system's own edge
     // gesture (see Rune's `on_edge_drag` docs), so this can own it.
@@ -428,8 +456,8 @@ fn main(s: &State, u: &ui::Frame) -> El {
 fn toast(s: &State, u: &ui::Frame) -> Option<El> {
     let t = s.toast.current.as_ref()?;
     let color = match t.kind {
-        crate::toast::Kind::Offline | crate::toast::Kind::PlayFailed => u.danger(),
-        crate::toast::Kind::Online => u.online(),
+        crate::toast::Kind::Offline | crate::toast::Kind::PlayFailed | crate::toast::Kind::ActionFailed => u.danger(),
+        crate::toast::Kind::Online | crate::toast::Kind::Action => u.online(),
         _ => u.t.text_secondary,
     };
     let message = t.message();

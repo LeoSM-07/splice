@@ -2296,7 +2296,7 @@ class Handler(BaseHTTPRequestHandler):
                                        "ImageTags": tags, "BackdropImageTags": backs, "ImageBlurHashes": hashes})
             return self.send_json({"Name": name, "Id": f"genre-{slug}", "Type": "Genre",
                                    "ImageTags": {}, "BackdropImageTags": [], "ImageBlurHashes": {}})
-        m = re.match(r"^/Items/([^/]+)$", path)
+        m = re.match(r"^(?:/Users/[^/]+)?/Items/([^/]+)$", path)
         if m:
             wanted = m.group(1)
             if wanted in PEOPLE:

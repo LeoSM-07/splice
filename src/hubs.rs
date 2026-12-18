@@ -863,7 +863,7 @@ fn hub_section(s: &State, ui: &Ui, h: &HubPage, title: &'static str, items: &[It
     let mut grid = row().key(format!("hub/{kind_scope}/grid")).w_full().gap(HUB_GAP).flex_wrap()
         .motion(if ui.reduced { Spring::NONE } else { Spring::new(0.22, 0.0) });
     for it in items {
-        grid = grid.child(view::poster(s, ui, &scope, it, card_w, None));
+        grid = grid.child(view::poster(s, ui, &scope, it, card_w, None, ""));
     }
     col().key(format!("hub/{kind_scope}/section")).w_full().gap(14.0).px(view::PAD)
         .child(row().gap(8.0).items_center()

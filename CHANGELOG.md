@@ -4,6 +4,12 @@ What changed in each Splice release, newest first. This file is the source of tr
 in-app "What's new" sheet and, at release time, the GitHub release notes: add a `## X.Y.Z`
 heading (optionally with a date) and a `- ` bullet for each user-facing change.
 
+## Unreleased
+
+### New features
+
+- Watch Together: create or join a Jellyfin SyncPlay group from the player, see who's watching and their sync status, check sync health, and press Resync now. Splice keeps clocks, scheduled commands and playback drift corrected, recovers from dropped or reordered commands and websocket disconnects, and uses a Splice-to-Splice session-message side channel to repair desync while still working with plain SyncPlay clients.
+
 ## 0.7.1 — 2026-12-17
 
 ### Improvements
