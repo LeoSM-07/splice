@@ -239,20 +239,6 @@ pub(crate) struct Ui {
 impl Ui {
     pub fn danger(&self) -> Color { if self.dark { Color::srgb(0xff6b6b) } else { Color::srgb(0xd92d20) } }
     pub fn accent(&self) -> Color { tok::accent(0, self.dark) }
-    /// The dimmer secondary blue for selected cards' year/subtitle lines. It keeps the accent's
-    /// hue and keeps the same fraction of primary text's OKLab lightness range over the surface
-    /// that secondary grey (`t.text_secondary` vs `t.text`) does, so it dims by the same ratio in
-    /// either theme and for any accent colour.
-    pub fn accent_secondary(&self) -> Color {
-        let [l, a, b, alpha] = self.accent().to_oklab();
-        let surface = self.t.card.to_oklab()[0];
-        let primary = self.t.text.to_oklab()[0];
-        let secondary = self.t.text_secondary.to_oklab()[0];
-        let ratio = if (primary - surface).abs() > 1e-4 {
-            ((secondary - surface) / (primary - surface)).clamp(0.0, 1.0)
-        } else { 0.7 };
-        Color::from_oklab([surface + (l - surface) * ratio, a * ratio, b * ratio, alpha])
-    }
     /// A soft top-lit rim for the app's inset content panels: a faint highlight along the top
     /// edge that fades down the sides into the panel fill, so the bottom edge nearly vanishes.
     pub fn panel_rim(&self, e: El) -> El {
@@ -291,7 +277,6 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     crate::images::set_viewport(w, h);
     if crate::set_scale(cx.env().scale) { s.scale_changed(); }
     let reduced = cx.is_reduced_motion();
-    crate::selection::note_reduced_motion(reduced);
     let t = theme(dark);
     let ui = Ui { k: kit(dark, &t), t, dark, w, h, reduced, focus: cx.focus_color() };
     let lead = cx.chrome_insets().leading;
@@ -714,7 +699,7 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
     let mut panel = ui.panel_rim(el().key("panel").grow(1.0).min_h(0.0).mx(INSET).mb(INSET).radius(PANEL_R).clip_rounded(PANEL_R)
         .fill(t.card)
         .on_background_press(|s: &mut State, tx: &mut Tx| {
-            if s.selection.active() { crate::selection::clear_selection(s); crate::selection::animate_selection(tx); }
+            if s.selection.active() { crate::selection::clear_selection(s); tx.animated(); }
         }))
         .child(page);
     let top = s.overlays.len().saturating_sub(1);
@@ -956,10 +941,8 @@ fn result_rows(
             .fill(if sel_item { crate::selection::selection_tint(ui) } else { Color::TRANSPARENT })
             .child(thumb)
             .child(col().gap(2.0).grow(1.0).shrink().min_w(0.0)
-                .child(text(r.label.as_str()).font(BODY)
-                    .color(if sel_item { ui.accent() } else { t.text }).truncate())
-                .child(text(r.info.as_str()).font(SMALL)
-                    .color(if sel_item { ui.accent_secondary() } else { t.text_secondary }).truncate()));
+                .child(text(r.label.as_str()).font(BODY).color(t.text).truncate())
+                .child(text(r.info.as_str()).font(SMALL).color(t.text_secondary).truncate()));
         // Once selected, hover/press stay in the blue selection family instead of falling back to
         // the gray state colours; unselected rows keep their existing palette highlight.
         if sel_item {
@@ -1378,8 +1361,7 @@ fn card(s: &State, ui: &Ui, scope: &str, it: &Item, w: f32, art_h: f32, page: Op
     let title_w = (rune::text::measure(title, &[], BODY, None).0 + 12.0).min(w + 12.0);
     let title_el = row().key("poster/title").w_full().items_center()
         .child(el().key("poster-title").ml(-6.0).w(title_w).px(6.0).py(1.0)
-            .child(text(title).font(BODY)
-                .color(if selected { ui.accent() } else { ui.t.text }).truncate()));
+            .child(text(title).font(BODY).color(ui.t.text).truncate()));
     let (scope_plain, id_plain) = (sel_scope.to_string(), it.id.clone());
     let (scope_toggle, id_toggle) = (sel_scope.to_string(), it.id.clone());
     let (scope_range, id_range) = (sel_scope.to_string(), it.id.clone());
@@ -1393,8 +1375,7 @@ fn card(s: &State, ui: &Ui, scope: &str, it: &Item, w: f32, art_h: f32, page: Op
         .child(art)
         .child(ring)
         .child(title_el)
-        .child(text(sub).key("poster/sub").font(SMALL)
-            .color(if selected { ui.accent_secondary() } else { ui.t.text_secondary }).truncate())
+        .child(text(sub).key("poster/sub").font(SMALL).color(ui.t.text_secondary).truncate())
         .cursor(rune::Cursor::Pointer)
         // The detail page's backdrop starts loading while the pointer rests on the card.
         .on_hover(move |s: &mut State| crate::prefetch(s, &hover))
@@ -2067,9 +2048,8 @@ fn episode(s: &State, ui: &Ui, e: &Episode, info: &Info, season_id: Option<Strin
         .on_secondary_press(move |s: &mut State, press: rune::PointerPress, tx: &mut Tx| crate::selection::card_secondary(s, target_sec.clone(), crate::card_menu::Place::Episode, &scope_sec, press, tx))
         .child(still)
         .child(col().gap(4.0).grow(1.0).shrink().min_w(0.0)
-            .child(text(title).font(BODY).color(if selected { ui.accent() } else { t.text }).truncate())
-            .child(text(meta).font(SMALL).color(if selected { ui.accent_secondary() } else { t.text_secondary }))
-            .child(text(e.overview.as_str()).font(SMALL.lh(18.0))
-                .color(if selected { ui.accent_secondary() } else { t.text_secondary }).wrap().max_lines(3)))
+            .child(text(title).font(BODY).color(t.text).truncate())
+            .child(text(meta).font(SMALL).color(t.text_secondary))
+            .child(text(e.overview.as_str()).font(SMALL.lh(18.0)).color(t.text_secondary).wrap().max_lines(3)))
         .children(episode_download(s, ui, info, season_id, e))
 }

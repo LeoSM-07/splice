@@ -2497,7 +2497,7 @@ fn on_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
         && s.menu.is_none() && s.palette.is_none() && !s.nav_search.open
     {
         selection::clear(s);
-        selection::animate_selection(tx);
+        tx.animated();
         return true;
     }
     match screen_back(s.player_visible(), s.screen, s.has_overlay(), s.menu.is_some(),
