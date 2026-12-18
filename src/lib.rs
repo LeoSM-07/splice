@@ -24,7 +24,6 @@ mod icons;
 mod images;
 mod item_actions;
 mod labs;
-mod media_lists;
 mod menu;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 mod mpv;
@@ -109,7 +108,6 @@ pub(crate) fn forced_dark() -> Option<bool> {
     }
 }
 
-#[derive(Clone)]
 pub enum Load<T> { Loading, Ready(T), Failed(String) }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -134,29 +132,7 @@ pub enum Screen {
     Servers,
 }
 
-/// One row on Home: either ordinary library items (Continue Watching, Next Up, Recently Added)
-/// or one of the Collections/Playlists shelves. Modelled as rows from the start so the coming
-/// Home customization (reorder / hide) can treat every row the same way.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq)]
-pub enum HomeRow {
-    Items { title: String, items: Vec<Item> },
-    Lists { kind: media_lists::Kind, title: String, entries: Vec<api::MediaSummary> },
-}
-
-impl HomeRow {
-    pub fn title(&self) -> &str {
-        match self { HomeRow::Items { title, .. } | HomeRow::Lists { title, .. } => title }
-    }
-    pub fn items(&self) -> &[Item] {
-        match self { HomeRow::Items { items, .. } => items, HomeRow::Lists { .. } => &[] }
-    }
-    pub fn len(&self) -> usize {
-        match self { HomeRow::Items { items, .. } => items.len(), HomeRow::Lists { entries, .. } => entries.len() }
-    }
-    pub fn is_empty(&self) -> bool { self.len() == 0 }
-}
-
-pub type Rows = Vec<HomeRow>;
+pub type Rows = Vec<(String, Vec<Item>)>;
 
 pub struct Grid { pub items: Vec<Item>, pub total: usize, pub more: Option<Load<()>>, pub query: String }
 
@@ -212,8 +188,6 @@ pub enum Overlay {
     Item(Box<Detail>),
     Person(hubs::PersonPage),
     Hub(hubs::HubPage),
-    List(Box<media_lists::ListPage>),
-    Browse(media_lists::BrowsePage),
 }
 
 /// How long a poster handover is still *in the air*. The picture looks landed after ~0.3 s, but
@@ -389,9 +363,6 @@ pub struct State {
     pub palette: Option<Palette>,
     /// The titlebar search: its query stays when the popover closes.
     pub nav_search: NavSearch,
-    /// Collections (BoxSets), playlists, their detail pages, pickers and dialogs. Kept in one
-    /// place so the provisional placement inside the library view is easy to move later.
-    pub lists: media_lists::Lists,
     /// The titlebar's measured nav/search/account layout; collapses the search pill when the
     /// centred pages control and expanded field would overlap.
     pub nav_layout: view::NavLayout,
@@ -508,30 +479,6 @@ impl State {
     pub fn item_page_mut(&mut self, id: &str) -> Option<&mut Detail> {
         self.overlays.iter_mut().rev().find_map(|o| match o { Overlay::Item(d) if d.id == id => Some(d.as_mut()), _ => None })
     }
-    pub fn top_list_page(&self) -> Option<&media_lists::ListPage> {
-        match self.overlays.last() { Some(Overlay::List(p)) => Some(p.as_ref()), _ => None }
-    }
-    pub fn top_list_page_mut(&mut self) -> Option<&mut media_lists::ListPage> {
-        match self.overlays.last_mut() { Some(Overlay::List(p)) => Some(p.as_mut()), _ => None }
-    }
-    /// Removes a list page from the overlay stack wherever it sits, returning its index and page
-    /// so a failed optimistic delete can put it back where it was.
-    pub fn take_list_page(&mut self, kind: media_lists::Kind, id: &str) -> Option<(usize, media_lists::ListPage)> {
-        let at = self.overlays.iter().position(|o| matches!(o, Overlay::List(p) if p.kind == kind && p.id == id))?;
-        match self.overlays.remove(at) { Overlay::List(p) => Some((at, *p)), _ => None }
-    }
-    pub fn list_page(&self, kind: media_lists::Kind, id: &str) -> Option<&media_lists::ListPage> {
-        self.overlays.iter().rev().find_map(|o| match o { Overlay::List(p) if p.kind == kind && p.id == id => Some(p.as_ref()), _ => None })
-    }
-    pub fn list_page_mut(&mut self, kind: media_lists::Kind, id: &str) -> Option<&mut media_lists::ListPage> {
-        self.overlays.iter_mut().rev().find_map(|o| match o { Overlay::List(p) if p.kind == kind && p.id == id => Some(p.as_mut()), _ => None })
-    }
-    pub fn browse_page(&self) -> Option<media_lists::BrowsePage> {
-        self.overlays.iter().rev().find_map(|o| match o { Overlay::Browse(b) => Some(*b), _ => None })
-    }
-    pub fn browse_page_mut(&mut self, kind: media_lists::Kind) -> Option<&mut media_lists::BrowsePage> {
-        self.overlays.iter_mut().rev().find_map(|o| match o { Overlay::Browse(b) if b.kind == kind => Some(b), _ => None })
-    }
 
     fn new(handle: Option<AppHandle<State>>) -> Self {
         let profiles = profiles::Profiles::load();
@@ -565,7 +512,6 @@ impl State {
             playback_info: false,
             palette: None,
             nav_search: NavSearch::default(),
-            lists: media_lists::Lists::default(),
             nav_layout: view::NavLayout::default(),
             index: Vec::new(),
             search: rune::Latest::default().debounce(Duration::from_millis(200)),
@@ -724,7 +670,7 @@ impl State {
         if !self.sync { return; }
         let Some(h) = &self.handle else { return };
         h.update(|s, _| {
-            let mut items: Vec<Item> = match &s.home { Some(Load::Ready(rows)) => rows.iter().flat_map(|r| r.items().iter().cloned()).collect(), _ => vec![] };
+            let mut items: Vec<Item> = match &s.home { Some(Load::Ready(rows)) => rows.iter().flat_map(|r| r.1.iter().cloned()).collect(), _ => vec![] };
             for g in s.grids.values() { if let Load::Ready(g) = g { items.extend(g.items.iter().cloned()); } }
             s.want_images(&items);
             let mut infos = Vec::new();
@@ -1000,7 +946,6 @@ pub(crate) fn clear(s: &mut State) {
     s.plaque = None;
     s.palette = None;
     s.nav_search = NavSearch::default();
-    s.lists.reset();
     s.search.cancel();
     s.confirm_delete = None;
     s.selection = selection::Selection::default();
@@ -1070,12 +1015,11 @@ pub fn refresh_home(s: &mut State) {
 
 fn load_home(s: &mut State, force: bool) {
     if s.offline { return; }
-    media_lists::ensure_home_lists(s);
     if !matches!(s.home, Some(Load::Ready(_))) {
         s.home = Some(match s.cached::<Rows>("home") { Some(rows) => Load::Ready(rows), None => Load::Loading });
     }
     if let Some(Load::Ready(rows)) = &s.home {
-        let all: Vec<Item> = rows.iter().flat_map(|r| r.items().iter().cloned()).collect();
+        let all: Vec<Item> = rows.iter().flat_map(|r| r.1.iter().cloned()).collect();
         s.want_images(&all);
     }
     // Cards move between rows by item id (see `poster` in the view); swapping the whole `Rows`
@@ -1090,9 +1034,8 @@ fn load_home(s: &mut State, force: bool) {
     let started = s.revalidate("home".into(), force, api::home, |s, r| {
         s.home_refreshing = false;
         match r {
-            Ok(raw) => {
-                let rows: Rows = raw.into_iter().map(|(title, items)| HomeRow::Items { title, items }).collect();
-                let all: Vec<Item> = rows.iter().flat_map(|r| r.items().iter().cloned()).collect();
+            Ok(rows) => {
+                let all: Vec<Item> = rows.iter().flat_map(|r| r.1.iter().cloned()).collect();
                 s.want_images(&all);
                 // Swap in only what changed, so an unchanged Home doesn't redraw.
                 if !matches!(&s.home, Some(Load::Ready(old)) if *old == rows) { s.home = Some(Load::Ready(rows)); }
@@ -1284,7 +1227,6 @@ pub fn open_from(s: &mut State, it: &Item, from: Option<CardSource>, mut tx: Opt
     s.palette = None;
     s.nav_search.open = false;
     s.nav_search.search.waiting = false;
-    media_lists::ensure_home_lists(s);
     prefetch(s, it);
     let key = format!("info-{id}");
     let known = s.infos.get(&id).cloned().or_else(|| s.cached::<Info>(&key));
@@ -1524,7 +1466,7 @@ pub fn close_detail(s: &mut State) {
     match s.overlays.last() {
         Some(Overlay::Item(_)) => plaque_close(s),
         Some(Overlay::Person(_)) => hubs::close_person(s),
-        Some(Overlay::Hub(_)) | Some(Overlay::List(_)) | Some(Overlay::Browse(_)) | None => {}
+        Some(Overlay::Hub(_)) | None => {}
     }
     s.overlays.pop();
     s.menu = None;
@@ -1545,7 +1487,6 @@ pub fn toggle_palette(s: &mut State, tx: &mut rune::Tx) {
     // The player keeps the palette closed, except that the Picture in Picture command
     // is reachable over it (the palette then offers only that command).
     if s.screen != Screen::Main || (s.player_visible() && !crate::pip::supported()) { return; }
-    media_lists::ensure_home_lists(s);
     selection::clear(s);
     if s.palette.take().is_none() {
         // Only one search is open at a time; the titlebar field keeps its query for later.
@@ -1723,10 +1664,10 @@ fn poll(s: &mut State, _: f64, tx: &mut rune::Tx) -> bool {
     true
 }
 
-pub enum Pick { Tab(Tab), Item(Item), List { kind: media_lists::Kind, id: String, name: String }, Refresh, ClearCache, PlaybackInfo, WatchDiag, Developer, SignOut, Profile(String), CheckUpdates, WhatsNew, Settings, WatchStats, PictureInPicture }
+pub enum Pick { Tab(Tab), Item(Item), Refresh, ClearCache, PlaybackInfo, WatchDiag, Developer, SignOut, Profile(String), CheckUpdates, WhatsNew, Settings, WatchStats, PictureInPicture }
 
 /// One row of the palette.
-pub struct Row { pub key: String, pub group: &'static str, pub label: String, pub info: String, pub image: Option<(String, String)>, pub hash: Option<String>, pub covers: Option<Vec<api::Cover>>, pub pick: Pick, pub enabled: bool, pub score: i32 }
+pub struct Row { pub key: String, pub group: &'static str, pub label: String, pub info: String, pub image: Option<(String, String)>, pub hash: Option<String>, pub pick: Pick, pub enabled: bool, pub score: i32 }
 
 /// Fold one character to its plain lowercase form, so matching ignores case and the accents
 /// (é, ü, ł…) titles carry. Only the Latin ranges titles actually use are folded; anything else
@@ -2106,7 +2047,7 @@ fn sort_matches(found: &mut [(i32, Item)]) {
 /// The local library items a search looks through: the library index, then anything loaded
 /// (Home rows, grids, opened items).
 fn local_item_refs(s: &State) -> Vec<&Item> {
-    let home: Vec<&Item> = match &s.home { Some(Load::Ready(rows)) => rows.iter().flat_map(|r| r.items().iter()).collect(), _ => Vec::new() };
+    let home: Vec<&Item> = match &s.home { Some(Load::Ready(rows)) => rows.iter().flat_map(|r| r.1.iter()).collect(), _ => Vec::new() };
     let grids = s.grids.values().filter_map(|g| match g { Load::Ready(g) => Some(g.items.iter()), _ => None }).flatten();
     s.index.iter().chain(grids).chain(home).collect()
 }
@@ -2196,7 +2137,7 @@ fn item_result_rows(ranked: Vec<(i32, Item)>) -> Vec<Row> {
         let info = if it.year.is_empty() { what.to_string() } else if what.is_empty() { it.year.clone() } else { format!("{} · {what}", it.year) };
         Row {
             key: format!("item/{}", it.id), group: ITEM_GROUP, label: it.title.clone(), info,
-            image: it.image.clone(), hash: it.image_hash.clone(), covers: None, pick: Pick::Item(it), enabled: true, score,
+            image: it.image.clone(), hash: it.image_hash.clone(), pick: Pick::Item(it), enabled: true, score,
         }
     }).collect()
 }
@@ -2244,14 +2185,14 @@ pub fn palette_results(s: &State) -> Vec<Row> {
         {
             rows.push(Row {
                 key: "cmd/Picture in Picture".into(), group: "Go to", label: "Picture in Picture".into(),
-                info: "Player".into(), image: None, hash: None, covers: None, pick: Pick::PictureInPicture, enabled: true, score: 0,
+                info: "Player".into(), image: None, hash: None, pick: Pick::PictureInPicture, enabled: true, score: 0,
             });
         }
         let diag_label = crate::watch::diag_label(s);
         if q.is_empty() || fuzzy_score(diag_label, &q).is_some() || fuzzy_score("Watch Together diagnostics", &q).is_some() {
             rows.push(Row {
                 key: "cmd/Watch Together diagnostics".into(), group: "Developer Tools", label: diag_label.into(),
-                info: "Player overlay".into(), image: None, hash: None, covers: None, pick: Pick::WatchDiag, enabled: true, score: 0,
+                info: "Player overlay".into(), image: None, hash: None, pick: Pick::WatchDiag, enabled: true, score: 0,
             });
         }
         return rows;
@@ -2326,7 +2267,7 @@ pub fn palette_results(s: &State) -> Vec<Row> {
         };
         // The update row still says what it would do, dimmed, when no feed is configured.
         let enabled = !matches!(pick, Pick::CheckUpdates) || updates;
-        out.push(Row { key: format!("cmd/{label}"), group: "Go to", label: label.into(), info, image: None, hash: None, covers: None, pick, enabled, score });
+        out.push(Row { key: format!("cmd/{label}"), group: "Go to", label: label.into(), info, image: None, hash: None, pick, enabled, score });
     }
     // The signed-in profiles: local, so they are listed at once (empty query too) and never wait
     // on the server. The one in use is marked; picking another is the account menu's switch.
@@ -2347,36 +2288,11 @@ pub fn palette_results(s: &State) -> Vec<Row> {
         out.push(Row {
             key: format!("profile/{}", p.user_id), group: "Profiles", label: p.name.clone(),
             info: if current { "Current profile" } else { "Profile" }.into(),
-            image: None, hash: None, covers: None, pick: Pick::Profile(p.user_id.clone()), enabled: true, score,
+            image: None, hash: None, pick: Pick::Profile(p.user_id.clone()), enabled: true, score,
         });
     }
     if q.chars().count() < MIN_QUERY { return out; }
-    // Best matches first, then Collections, then Playlists.
     out.extend(item_rows(s, &q, &p.search.hits));
-    // Collections and playlists join the search results alongside titles, with their mosaic
-    // thumbnails and a type label. They are loaded with Home; a missing list just contributes
-    // no rows.
-    for (kind, list, group) in [
-        (media_lists::Kind::Collection, &s.lists.collections, "Collections"),
-        (media_lists::Kind::Playlist, &s.lists.playlists, "Playlists"),
-    ] {
-        let Some(Load::Ready(list)) = list else { continue };
-        let mut found: Vec<(i32, &api::MediaSummary)> = list.iter()
-            .filter_map(|m| Some((title_score(&m.name, &q)?, m)))
-            .collect();
-        found.sort_by(|a, b| b.0.cmp(&a.0)
-            .then_with(|| a.1.name.to_lowercase().cmp(&b.1.name.to_lowercase()))
-            .then_with(|| a.1.id.cmp(&b.1.id)));
-        for (score, m) in found.into_iter().take(6) {
-            out.push(Row {
-                key: format!("list/{}/{}", kind.lower(), m.id), group, label: m.name.clone(),
-                info: media_lists::palette_info(kind, m),
-                image: m.poster.clone(), hash: m.poster_hash.clone(), covers: Some(m.covers.clone()),
-                pick: Pick::List { kind, id: m.id.clone(), name: m.name.clone() },
-                enabled: true, score,
-            });
-        }
-    }
     out
 }
 
@@ -2400,7 +2316,7 @@ fn developer_rows(q: &str, info_on: bool, watch_diag: bool) -> Vec<Row> {
             let score = if q.is_empty() { 0 } else { fuzzy_score(label, q)? };
             Some(Row {
                 key: key.into(), group: "Developer Tools", label: label.into(), info: info.into(),
-                image: None, hash: None, covers: None, pick, enabled: true, score,
+                image: None, hash: None, pick, enabled: true, score,
             })
         })
         .collect()
@@ -2459,10 +2375,6 @@ fn choose(s: &mut State, pick: Pick, tx: &mut rune::Tx) {
     match pick {
         Pick::Tab(t) => open_tab(s, t),
         Pick::Item(it) => open_item(s, &it, Some(tx)),
-        Pick::List { kind, id, name } => match kind {
-            media_lists::Kind::Collection => media_lists::open_collection(s, &id, &name, Some(tx)),
-            media_lists::Kind::Playlist => media_lists::open_playlist(s, &id, &name, Some(tx)),
-        },
         Pick::Refresh => refresh(s),
         Pick::ClearCache => clear_caches(s),
         Pick::PlaybackInfo => toggle_playback_info(s),
@@ -2583,7 +2495,6 @@ fn on_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
         && s.screen == Screen::Main && !s.player_visible()
         && s.selection.active() && !s.selection.dialogs_open()
         && s.menu.is_none() && s.palette.is_none() && !s.nav_search.open
-        && !s.has_overlay()
     {
         selection::clear(s);
         selection::animate_selection(tx);
@@ -2819,133 +2730,6 @@ fn run_desktop() {
                 let f9 = match s.grids.values().next() { Some(Load::Ready(g)) => g.items.iter().find(|i| i.title == "F9").cloned(), _ => None };
                 if let Some(it) = f9 { open_item(s, &it, None); }
             }),
-            // Collections & Playlists: browse grids, both detail pages, add-to pickers, the create
-            // dialog, the card context menu and the item detail "…" menu.
-            ("collections-browse", |s| {
-                scene_session(s);
-                open_tab(s, Tab::Movies);
-                media_lists::open_browse(s, media_lists::Kind::Collection, None);
-            }),
-            ("playlists-browse", |s| {
-                scene_session(s);
-                open_tab(s, Tab::Movies);
-                media_lists::open_browse(s, media_lists::Kind::Playlist, None);
-            }),
-            ("collection-detail", |s| {
-                scene_session(s);
-                open_tab(s, Tab::Movies);
-                media_lists::open_collection(s, "col1", "Sci-Fi Essentials", None);
-            }),
-            ("playlist-detail", |s| {
-                scene_session(s);
-                open_tab(s, Tab::Movies);
-                media_lists::open_playlist(s, "pl1", "Friday Night Queue", None);
-            }),
-            ("playlist-mixed", |s| {
-                scene_session(s);
-                open_tab(s, Tab::Movies);
-                media_lists::open_playlist(s, "pl2", "Mixed Bag", None);
-            }),
-            ("playlist-audio", |s| {
-                scene_session(s);
-                open_tab(s, Tab::Movies);
-                media_lists::open_playlist(s, "pl3", "Rainy Day Mix", None);
-            }),
-            ("collection-picker", |s| {
-                scene_session(s);
-                let item = Item {
-                    id: "m1".into(), kind: "Movie".into(), title: "Arrival".into(), year: "2016".into(),
-                    image: Some(("m1".into(), "m1-tag".into())), backdrop: Some(("m1".into(), "m1-back".into())),
-                    image_hash: None, backdrop_hash: None, ..Default::default()
-                };
-                open_item(s, &item, None);
-                media_lists::open_add_picker(s, media_lists::Kind::Collection, vec![item]);
-            }),
-            ("playlist-picker", |s| {
-                scene_session(s);
-                let item = Item {
-                    id: "m2".into(), kind: "Movie".into(), title: "Blade Runner 2049".into(), year: "2017".into(),
-                    image: Some(("m2".into(), "m2-tag".into())), backdrop: Some(("m2".into(), "m2-back".into())),
-                    image_hash: None, backdrop_hash: None, ..Default::default()
-                };
-                open_item(s, &item, None);
-                media_lists::open_add_picker(s, media_lists::Kind::Playlist, vec![item]);
-            }),
-            ("detail-dune-collections", |s| {
-                scene_session(s);
-                let item = Item {
-                    id: "m3".into(), kind: "Movie".into(), title: "Dune".into(), year: "2021".into(),
-                    image: Some(("m3".into(), "m3-tag".into())), backdrop: Some(("m3".into(), "m3-back".into())), ..Default::default()
-                };
-                open_item(s, &item, None);
-            }),
-            ("palette-lists", |s| {
-                scene_session(s);
-                media_lists::ensure_home_lists(s);
-                s.palette = Some(Palette { search: Search::new(), sel: 0, page: PalettePage::Root });
-                if let Some(p) = s.palette.as_mut() { p.search.query = TextEdit::new("dune"); }
-                let sel = default_selection(&palette_results(s));
-                if let Some(p) = s.palette.as_mut() { p.sel = sel; }
-            }),
-            ("collection-item-picker", |s| {
-                scene_session(s);
-                open_tab(s, Tab::Movies);
-                media_lists::open_collection(s, "col1", "Sci-Fi Essentials", None);
-                media_lists::open_item_picker(s, media_lists::Kind::Collection, "col1", "Sci-Fi Essentials");
-                if let Some(p) = s.lists.item_picker.as_mut() { p.selected.insert("m4".into()); }
-            }),
-            ("collection-delete", |s| {
-                scene_session(s);
-                open_tab(s, Tab::Movies);
-                media_lists::open_browse(s, media_lists::Kind::Collection, None);
-                media_lists::open_delete(s, media_lists::Kind::Collection, "col2", "A24 Gems");
-            }),
-            ("collection-rename", |s| {
-                scene_session(s);
-                open_tab(s, Tab::Movies);
-                media_lists::open_browse(s, media_lists::Kind::Collection, None);
-                media_lists::open_rename(s, media_lists::Kind::Collection, "col1", "Sci-Fi Essentials");
-            }),
-            ("collection-create", |s| {
-                scene_session(s);
-                open_tab(s, Tab::Movies);
-                media_lists::open_browse(s, media_lists::Kind::Collection, None);
-                media_lists::open_create(s, media_lists::Kind::Collection);
-                if let Some(d) = s.lists.create.as_mut() { d.name = TextEdit::new("Autumn Rewatches"); }
-            }),
-            ("playlist-create", |s| {
-                scene_session(s);
-                open_tab(s, Tab::Movies);
-                media_lists::open_browse(s, media_lists::Kind::Playlist, None);
-                media_lists::open_create(s, media_lists::Kind::Playlist);
-                if let Some(d) = s.lists.create.as_mut() { d.name = TextEdit::new("Sunday Slow Burners"); }
-            }),
-            ("collections-menu", |s| {
-                scene_session(s);
-                open_tab(s, Tab::Movies);
-                media_lists::open_browse(s, media_lists::Kind::Collection, None);
-                media_lists::open_card_menu_headless(s, media_lists::Kind::Collection, "col5", "Dune Collection");
-            }),
-            ("item-context-menu", |s| {
-                scene_session(s);
-                open_tab(s, Tab::Movies);
-                let item = Item {
-                    id: "m1".into(), kind: "Movie".into(), title: "Arrival".into(), year: "2016".into(),
-                    image: Some(("m1".into(), "m1-tag".into())), ..Default::default()
-                };
-                card_menu::open_headless(s, card_menu::Target::item(&item), card_menu::Place::Card(false));
-            }),
-            ("item-detail-menu", |s| {
-                scene_session(s);
-                let item = Item {
-                    id: "m1".into(), kind: "Movie".into(), title: "Arrival".into(), year: "2016".into(),
-                    image: Some(("m1".into(), "m1-tag".into())), backdrop: Some(("m1".into(), "m1-back".into())), ..Default::default()
-                };
-                open_item(s, &item, None);
-                if let Some(Load::Ready(info)) = s.top_item().map(|d| d.info.clone()) {
-                    card_menu::open_detail_menu_headless(s, card_menu::Target::detail(&info));
-                }
-            }),
             // A movie/show with cast, for the clickable Cast & Crew row.
             ("detail-cast", |s| {
                 scene_session(s);
@@ -3004,7 +2788,7 @@ fn run_desktop() {
             ("detail-async", |s| {
                 scene_session(s);
                 s.sync = false;
-                let ep = match &s.home { Some(Load::Ready(rows)) => rows.iter().flat_map(|r| r.items().iter()).find(|i| i.kind == "Episode").cloned(), _ => None };
+                let ep = match &s.home { Some(Load::Ready(rows)) => rows.iter().flat_map(|r| r.1.iter()).find(|i| i.kind == "Episode").cloned(), _ => None };
                 if let Some(it) = ep { open_item(s, &it, None); }
             }),
             // SPLICE_TEST_ITEM's series with its first season loaded (pick another from a script).
@@ -3050,7 +2834,7 @@ fn run_desktop() {
             }),
             ("detail-episode", |s| {
                 scene_session(s);
-                let ep = match &s.home { Some(Load::Ready(rows)) => rows.get(1).and_then(|r| r.items().first().cloned()), _ => None };
+                let ep = match &s.home { Some(Load::Ready(rows)) => rows[1].1.first().cloned(), _ => None };
                 if let Some(it) = ep { open_item(s, &it, None); }
             }),
             // Plays the first Continue Watching item: run with --realtime and SPLICE_TEST_SILENT=1.
@@ -3060,7 +2844,7 @@ fn run_desktop() {
                 // SPLICE_TEST_INFO turns on the Developer Tools playback info overlay.
                 if api::env_os("SPLICE_TEST_INFO").is_some() { s.playback_info = true; }
                 // SPLICE_TEST_ITEM / SPLICE_TEST_START pick the item and start point.
-                let first = match &s.home { Some(Load::Ready(rows)) => rows.iter().find_map(|r| r.items().first().cloned()), _ => None };
+                let first = match &s.home { Some(Load::Ready(rows)) => rows.iter().find_map(|r| r.1.first().cloned()), _ => None };
                 let id = api::env_var("SPLICE_TEST_ITEM").or(first.map(|i| i.id));
                 let start = api::env_var("SPLICE_TEST_START").and_then(|v| v.parse().ok()).unwrap_or(0.0);
                 #[cfg(not(target_arch = "wasm32"))]

@@ -135,7 +135,7 @@ pub fn order(s: &State, scope: &str) -> Vec<String> {
     let mut push = |id: &str| if !out.iter().any(|x: &String| x == id) { out.push(id.to_string()); };
     if scope == HOME_SCOPE {
         if let Some(Load::Ready(rows)) = &s.home {
-            for row in rows { for it in row.items() { push(&it.id); } }
+            for (_, items) in rows { for it in items { push(&it.id); } }
         }
     } else if scope == SEARCH_SCOPE {
         for it in search_items(s) { push(&it.id); }
@@ -189,7 +189,7 @@ fn search_items(s: &State) -> Vec<Item> {
 fn find_item(s: &State, scope: &str, id: &str) -> Option<Item> {
     if scope == HOME_SCOPE {
         if let Some(Load::Ready(rows)) = &s.home {
-            for row in rows { if let Some(it) = row.items().iter().find(|i| i.id == id) { return Some(it.clone()); } }
+            for (_, items) in rows { if let Some(it) = items.iter().find(|i| i.id == id) { return Some(it.clone()); } }
         }
     } else if let Some(lib) = scope.strip_prefix("grid::") {
         if let Some(Load::Ready(g)) = s.grids.get(lib) && let Some(it) = g.items.iter().find(|i| i.id == id) { return Some(it.clone()); }
@@ -241,7 +241,7 @@ fn place_for_selection(s: &State, fallback: Place) -> Place {
     if fallback == Place::Episode { return Place::Episode; }
     if scope == HOME_SCOPE {
         if let Some(Load::Ready(rows)) = &s.home {
-            let in_cw = |id: &str| rows.iter().any(|row| row.title() == card_menu::CONTINUE_WATCHING && row.items().iter().any(|i| i.id == id));
+            let in_cw = |id: &str| rows.iter().any(|(title, items)| title == card_menu::CONTINUE_WATCHING && items.iter().any(|i| i.id == id));
             if !s.selection.ids.is_empty() && s.selection.ids.iter().all(|id| in_cw(id)) { return Place::Card(true); }
         }
     }
@@ -1115,7 +1115,7 @@ fn patch_metadata(s: &mut State, id: &str, name: &str, overview: &str, year: &st
         if !year.is_empty() { i.year = year.to_string(); }
     };
     if let Some(Load::Ready(rows)) = &mut s.home {
-        for row in rows.iter_mut() { if let crate::HomeRow::Items { items, .. } = row { items.iter_mut().for_each(&mut on_item); } }
+        for (_, items) in rows.iter_mut() { items.iter_mut().for_each(&mut on_item); }
     }
     for g in s.grids.values_mut() { if let Load::Ready(g) = g { g.items.iter_mut().for_each(&mut on_item); } }
     s.filters.patch_cached(&mut on_item);
@@ -1214,7 +1214,7 @@ fn open_delete(s: &mut State, targets: &[Target]) {
 fn remove_from_lists(s: &mut State, ids: &[String]) {
     let has = |id: &str| ids.iter().any(|x| x == id);
     if let Some(Load::Ready(rows)) = &mut s.home {
-        for row in rows.iter_mut() { if let crate::HomeRow::Items { items, .. } = row { items.retain(|i| !has(&i.id)); } }
+        for (_, items) in rows.iter_mut() { items.retain(|i| !has(&i.id)); }
     }
     for g in s.grids.values_mut() {
         if let Load::Ready(g) = g {
