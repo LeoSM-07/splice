@@ -16,6 +16,10 @@
 set -eu
 cd "$(dirname "$0")/.."
 
+# Remember whether the checkout was clean before this build writes generated recipes/notices.
+SOURCE_DIRTY=0
+if [ -n "$(git status --porcelain)" ]; then SOURCE_DIRTY=1; fi
+
 EDITION=${SPLICE_EDITION:-release}
 case "$EDITION" in
   release)
@@ -37,6 +41,10 @@ export SPLICE_EDITION="$EDITION"
 
 PROFILE=${PROFILE:-release}
 if [ "$PROFILE" = release ]; then BIN="target/release/splice"; else BIN="target/$PROFILE/splice"; fi
+# Refresh the native-library details in the desktop notices from the Homebrew formulae installed
+# on this build host before compiling, so the notice document embedded in the binary describes
+# the exact dylibs this build links (Homebrew runner snapshots can differ in package versions).
+python3 scripts/notices.py --brew-notices
 if [ "${NO_BUILD:-0}" != 1 ]; then
   if [ "$PROFILE" = release ]; then cargo build --release; else cargo build --profile "$PROFILE"; fi
 fi
@@ -76,18 +84,12 @@ if [ ! -f "$ICON" ]; then
   exit 1
 fi
 cp "$ICON" "$APP/Contents/Resources/AppIcon.icns"
-# Compliance: ship the full third-party notices and Splice's own licence inside the bundle, and
-# verify that every bundled dylib is covered by the pinned inventory the notices were generated
-# from (fails loudly if Homebrew upgraded a dependency without regenerating scripts/notices.py).
-cp THIRD-PARTY-NOTICES.txt "$APP/Contents/Resources/THIRD-PARTY-NOTICES.txt"
-cp LICENSE "$APP/Contents/Resources/LICENSE"
-python3 scripts/notices.py --verify-bundle "$APP"
 PLIST="$APP/Contents/Info.plist"
 sed "s/@VERSION@/$VERSION/g" macos/Info.plist > "$PLIST"
 # CFBundleVersion names the exact build: BUILD (a release's numeric run) when given, else the
 # short commit, "-dirty" with uncommitted changes. The commit always lands in SpliceGitCommit.
 COMMIT=$(git rev-parse --short HEAD)
-if [ -n "$(git status --porcelain)" ]; then COMMIT="$COMMIT-dirty"; fi
+if [ "$SOURCE_DIRTY" = 1 ]; then COMMIT="$COMMIT-dirty"; fi
 BRANCH=$(git rev-parse --abbrev-ref HEAD)
 if [ "$BRANCH" = HEAD ]; then BRANCH="detached"; fi
 # The About panel shows the short version and, when it differs, the build. In dev the build is
@@ -128,6 +130,13 @@ else
   if [ -n "$CHANNEL" ]; then set_plist SpliceUpdateChannel "$CHANNEL"; fi
 fi
 plutil -lint "$PLIST"
+
+# Compliance: finalise the desktop notices against the exact bundled frameworks, verify every
+# bundled dylib matches an inventory stem (with a licence), then ship the notices and Splice's own
+# licence inside the bundle.
+python3 scripts/notices.py --bundle "$APP"
+cp THIRD-PARTY-NOTICES.txt "$APP/Contents/Resources/THIRD-PARTY-NOTICES.txt"
+cp LICENSE "$APP/Contents/Resources/LICENSE"
 
 # Sign with a Developer ID when one is named; ad-hoc otherwise, for local runs.
 #

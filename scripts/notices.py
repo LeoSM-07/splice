@@ -25,6 +25,7 @@ a bundled dylib is not covered by scripts/native-libraries.json.
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import json
 import os
@@ -432,7 +433,7 @@ def load_native() -> dict:
         fail(f"missing {NATIVE_JSON}")
     data = json.loads(NATIVE_JSON.read_text(encoding="utf-8"))
     formulae = data.get("formulae") or []
-    dylibs: list[str] = []
+    stems: list[str] = []
     for f in formulae:
         rf = FORMULAE_DIR / f["formula_file"]
         if not rf.is_file():
@@ -447,26 +448,197 @@ def load_native() -> dict:
             license_text(lic)
         if not f.get("copyright"):
             fail(f"native component {f['formula']} has no copyright notice")
-        for lib in f["dylibs"]:
-            if lib not in dylibs:
-                dylibs.append(lib)
+        for stem in f["dylibs"]:
+            if not stem or stem.endswith(".dylib") or "/" in stem:
+                fail(f"native component {f['formula']} has invalid dylib stem {stem!r}; use the stable library name without a version suffix or .dylib")
+            if stem not in stems:
+                stems.append(stem)
         for ec in f.get("embedded_components", []):
             for lic in license_ids(ec["license"]):
                 license_text(lic)
             if not ec.get("source_url") or not ec.get("copyright"):
                 fail(f"embedded component {ec.get('name')} missing source/copyright")
-    expected = sorted(dylibs)
+    expected = sorted(stems)
     if len(expected) != len(set(expected)):
-        fail("duplicate dylib in native-libraries.json")
+        fail("duplicate dylib stem in native-libraries.json")
     return data
 
 
-def native_entries(native: dict) -> list[dict]:
+DYLIB_SUFFIX_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)*$")
+
+
+def inventory_stems(native: dict) -> list[str]:
+    return sorted({stem for f in native["formulae"] for stem in f["dylibs"]})
+
+
+def stem_for_dylib(name: str, stems: list[str]) -> str | None:
+    """Match a bundled dylib filename to the inventory's stable name stem.
+
+    The version suffix after the stem is ignored, so libx265.217.dylib and
+    libx265.224.dylib both match the stem libx265, while a new library name still
+    has no match. Stems that contain dots (libglib-2.0, libluajit-5.1) are kept
+    intact as long as the suffix is numeric dot-separated version components.
+    """
+    base = Path(name).name
+    if not base.endswith(".dylib"):
+        return None
+    part = base[: -len(".dylib")]
+    matches = []
+    for stem in stems:
+        if part == stem:
+            matches.append(stem)
+        elif part.startswith(stem + ".") and DYLIB_SUFFIX_RE.fullmatch(part[len(stem) + 1 :]):
+            matches.append(stem)
+    if len(matches) > 1:
+        fail(f"bundled dylib {name} matches more than one inventory stem: {matches}")
+    return matches[0] if matches else None
+
+
+def revision_from_version(version: str) -> int:
+    m = re.search(r"_(\d+)$", version)
+    return int(m.group(1)) if m else 0
+
+
+def brew_installed_info(formulae: list[str]) -> dict:
+    env = os.environ.copy()
+    env.setdefault("HOMEBREW_NO_AUTO_UPDATE", "1")
+    env.setdefault("HOMEBREW_NO_INSTALL_CLEANUP", "1")
+    try:
+        out = subprocess.check_output(
+            ["brew", "info", "--json=v2", *formulae],
+            text=True, stderr=subprocess.PIPE, env=env,
+        )
+    except FileNotFoundError:
+        fail("Homebrew 'brew' not found (needed to resolve native library versions)")
+    except subprocess.CalledProcessError as e:
+        fail(f"brew info --json=v2 failed: {e.stderr.strip()}")
+    return json.loads(out)
+
+
+def brew_cellar() -> Path:
+    try:
+        out = subprocess.check_output(["brew", "--cellar"], text=True, stderr=subprocess.DEVNULL)
+    except (FileNotFoundError, subprocess.CalledProcessError) as e:
+        fail(f"could not locate the Homebrew Cellar: {e}")
+    return Path(out.strip())
+
+
+def installed_versions(entry: dict) -> list[str]:
+    out: list[str] = []
+    for ins in entry.get("installed") or []:
+        version = str(ins.get("version") or "").strip()
+        if version and version not in out:
+            out.append(version)
+    return out
+
+
+def keg_matching_dylibs(cellar: Path, formula: str, version: str, stems: list[str]) -> dict[str, str] | None:
+    libdir = cellar / formula / version / "lib"
+    if not libdir.is_dir():
+        return None
+    found: dict[str, list[str]] = {}
+    for p in sorted(libdir.iterdir()):
+        if not p.is_file() or p.is_symlink() or not p.name.endswith(".dylib"):
+            continue
+        stem = stem_for_dylib(p.name, stems)
+        if stem is None:
+            continue
+        found.setdefault(stem, []).append(p.name)
+    if not all(stem in found for stem in stems):
+        return None
+    out: dict[str, str] = {}
+    for stem in stems:
+        names = found[stem]
+        if len(names) != 1:
+            fail(f"multiple installed dylibs for {formula} stem {stem} in {libdir}: {names}")
+        out[stem] = names[0]
+    return out
+
+
+def choose_installed_version(name: str, entry: dict, stems: list[str], cellar: Path, actual_files: list[str] | None = None) -> str:
+    versions = installed_versions(entry)
+    if not versions:
+        fail(f"Homebrew formula {name} is not installed; cannot describe bundled libraries")
+    if actual_files:
+        for version in reversed(versions):
+            libdir = cellar / name / version / "lib"
+            if all((libdir / fname).exists() for fname in actual_files):
+                return version
+    for version in reversed(versions):
+        if keg_matching_dylibs(cellar, name, version, stems) is not None:
+            return version
+    return versions[-1]
+
+
+def apply_homebrew_native(native: dict, brew_json: dict, cellar: Path, actual_by_formula: dict[str, list[str]] | None = None) -> dict:
+    """Return a copy of native inventory with build-host versions, source metadata, recipes and actual dylib filenames."""
+    out = copy.deepcopy(native)
+    by_name: dict[str, dict] = {}
+    for entry in brew_json.get("formulae") or []:
+        for key in (entry.get("name"), entry.get("full_name")):
+            if key:
+                by_name.setdefault(str(key), entry)
+    display: dict[str, list[str]] = {}
+    for f in out["formulae"]:
+        name = f["formula"]
+        entry = by_name.get(name)
+        if entry is None:
+            fail(f"Homebrew metadata missing for {name}")
+        stems = list(f["dylibs"])
+        actual = actual_by_formula.get(name) if actual_by_formula is not None else None
+        if actual is not None:
+            if len(actual) != len(stems):
+                fail(f"bundled dylibs for {name} do not cover every inventory stem {stems}: {actual}")
+            shown = list(actual)
+        else:
+            version_for_scan = choose_installed_version(name, entry, stems, cellar)
+            keg = keg_matching_dylibs(cellar, name, version_for_scan, stems)
+            if keg is None:
+                fail(f"installed Homebrew keg for {name} {version_for_scan} has no dylibs matching inventory stems {stems}")
+            shown = [keg[stem] for stem in stems]
+        version = choose_installed_version(name, entry, stems, cellar, actual)
+        display[name] = shown
+        f["version"] = version
+        f["revision"] = revision_from_version(version)
+        urls = (entry.get("urls") or {}).get("stable") or {}
+        stable = str((entry.get("versions") or {}).get("stable") or "")
+        stable_rev = entry.get("revision", 0) or 0
+        stable_pkg = f"{stable}_{stable_rev}" if stable_rev else stable
+        if stable and version in (stable, stable_pkg):
+            url = urls.get("url")
+            if url:
+                f["source_url"] = str(url)
+                checksum = urls.get("checksum")
+                if checksum and re.fullmatch(r"[0-9a-fA-F]{64}", str(checksum)):
+                    f["source_sha256"] = str(checksum).lower()
+                    f["source_revision"] = None
+                else:
+                    revision = urls.get("revision")
+                    if revision:
+                        f["source_revision"] = str(revision)
+                        f["source_sha256"] = None
+        recipe_name = f"{name}-{version}.rb"
+        recipe_path = FORMULAE_DIR / recipe_name
+        if not recipe_path.is_file():
+            keg_recipe = cellar / name / version / ".brew" / f"{name}.rb"
+            if keg_recipe.is_file():
+                recipe_path.write_bytes(keg_recipe.read_bytes())
+            else:
+                fail(f"missing Homebrew recipe copy for {name} {version}; expected {recipe_path}")
+        f["formula_file"] = recipe_name
+        f["formula_sha256"] = sha256_file(recipe_path)
+    out["display_dylibs"] = display
+    return out
+
+
+def native_entries(native: dict, display_dylibs: dict[str, list[str]] | None = None) -> list[dict]:
     entries = []
     # Key playback libraries first so the page opens with what matters most; then alphabetical.
     priority = ["mpv", "ffmpeg", "libplacebo", "libass", "rubberband", "luajit", "libbluray", "libudfread", "uchardet", "shaderc"]
     formulae = sorted(native["formulae"], key=lambda f: (priority.index(f["formula"]) if f["formula"] in priority else len(priority), f["formula"].lower()))
+    shown_by_formula = display_dylibs or native.get("display_dylibs") or {}
     for f in formulae:
+        shown = shown_by_formula.get(f["formula"]) or [f"{stem}*.dylib" for stem in f["dylibs"]]
         source = f["source_url"]
         extra = []
         if f.get("source_sha256"):
@@ -479,7 +651,7 @@ def native_entries(native: dict) -> list[dict]:
             "kind": "native", "formula": f["formula"], "name": f["formula"], "version": f["version"],
             "license": f["license"], "ids": license_ids(f["license"]), "copyright": f["copyright"],
             "source": source, "description": f.get("description", ""), "homepage": f.get("homepage", ""),
-            "dylibs": f["dylibs"], "notes": f.get("notes", ""), "patches": f.get("patches", []),
+            "dylibs": shown, "notes": f.get("notes", ""), "patches": f.get("patches", []),
             "formula_file": f["formula_file"], "formula_sha256": f["formula_sha256"],
             "formula_api_url": f["formula_api_url"], "revision": f.get("revision", 0),
         })
@@ -491,7 +663,7 @@ def native_entries(native: dict) -> list[dict]:
                 "kind": "native_embedded", "name": ec["name"], "version": ec["version"],
                 "license": ec["license"], "ids": license_ids(ec["license"]),
                 "copyright": ec["copyright"], "source": src, "notes": ec.get("notes", ""),
-                "parent": f["formula"], "parent_dylibs": f["dylibs"],
+                "parent": f["formula"], "parent_dylibs": shown,
             })
     return entries
 
@@ -711,7 +883,7 @@ def source_offer_section(native: dict, version: str) -> str:
     return "\n".join(lines)
 
 
-def render_edition(edition: str, meta: dict, lock: dict, native: dict, version: str) -> tuple[str, dict]:
+def render_edition(edition: str, meta: dict, lock: dict, native: dict, version: str, display_dylibs: dict[str, list[str]] | None = None) -> tuple[str, dict]:
     cfg = EDITIONS[edition]
     pkgs = target_packages(cfg["triple"], meta)
     crate_entries_, rune_pkgs, rune_names = crate_entries(meta, pkgs, lock, edition)
@@ -733,7 +905,7 @@ def render_edition(edition: str, meta: dict, lock: dict, native: dict, version: 
     playback_entries: list[dict] = []
     web_entries: list[dict] = []
     if edition == "desktop":
-        playback_entries = native_entries(native)
+        playback_entries = native_entries(native, display_dylibs)
     if edition == "web":
         web_entries = [web_entry()]
 
@@ -854,33 +1026,109 @@ def render_edition(edition: str, meta: dict, lock: dict, native: dict, version: 
     return text, summary
 
 
-def verify_bundle(app: Path, native: dict) -> None:
+def update_desktop_notices_file(native: dict, version: str) -> None:
+    path = ROOT / "THIRD-PARTY-NOTICES.txt"
+    if not path.is_file():
+        fail(f"missing {path}")
+    text = path.read_text(encoding="utf-8")
+    lines = text.splitlines(True)
+    header = "# Third-Party Notices — Splice "
+    if lines and lines[0].startswith(header) and lines[0].rstrip("\n").endswith("(Desktop / macOS edition)"):
+        lines[0] = f"{header}{version} (Desktop / macOS edition)\n"
+        text = "".join(lines)
+    display = native.get("display_dylibs") or {}
+    entries = {e["name"]: e for e in native_entries(native, display) if e["kind"] == "native"}
+    start_marker = "# Source availability for GPL / LGPL components (Desktop edition)\n"
+    splice_marker = "\n# Splice\n"
+    if start_marker not in text or splice_marker not in text:
+        fail("THIRD-PARTY-NOTICES.txt is missing the source-availability section")
+    i = text.index(start_marker)
+    j = text.index(splice_marker, i)
+    text = text[:i] + source_offer_section(native, version).rstrip("\n") + "\n" + text[j:]
+    pb_start = "# Desktop playback (macOS bundled libraries)\n"
+    pb_end_marker = "\n# App framework\n"
+    if pb_start not in text or pb_end_marker not in text:
+        fail("THIRD-PARTY-NOTICES.txt is missing the desktop playback section")
+    area_start = text.index(pb_start)
+    area_end = text.index(pb_end_marker, area_start)
+    area = text[area_start:area_end]
+    trailing = "\n" if area.endswith("\n") else ""
+    body = area[:-1] if trailing else area
+    parts = body.split("\n\n")
+    replaced: set[str] = set()
+    for idx, block in enumerate(parts):
+        m = re.search(r"^  Homebrew: (\S+) ", block, re.M)
+        if not m:
+            continue
+        name = m.group(1)
+        if name not in entries:
+            fail(f"THIRD-PARTY-NOTICES.txt has an unexpected native entry for {name}")
+        parts[idx] = format_entry(entries[name])
+        replaced.add(name)
+    missing = sorted(set(entries) - replaced)
+    if missing:
+        fail(f"THIRD-PARTY-NOTICES.txt is missing native entries for {missing}")
+    text = text[:area_start] + "\n\n".join(parts) + trailing + text[area_end:]
+    path.write_text(text, encoding="utf-8")
+
+
+def verify_bundle(app: Path, native: dict) -> dict[str, list[str]]:
     fw = app / "Contents" / "Frameworks"
     if not fw.is_dir():
         fail(f"{fw} does not exist")
     actual = sorted(p.name for p in fw.glob("*.dylib"))
-    expected = sorted(native["all_dylibs"])
-    missing = sorted(set(expected) - set(actual))
-    extra = sorted(set(actual) - set(expected))
+    expected = inventory_stems(native)
+    actual_stems: dict[str, str] = {}
+    extra: list[str] = []
+    for name in actual:
+        stem = stem_for_dylib(name, expected)
+        if stem is None:
+            extra.append(name)
+            continue
+        if stem in actual_stems:
+            fail(f"bundle contains multiple dylibs for inventory stem {stem}: {actual_stems[stem]} and {name}")
+        actual_stems[stem] = name
+    missing = sorted(set(expected) - set(actual_stems))
     if missing or extra:
-        fail("bundle dylibs do not match scripts/native-libraries.json; "
-             f"missing={missing} extra={extra}. Update scripts/native-libraries.json and run scripts/notices.py.")
-    print(f"notices: bundle {app.name}: {len(actual)} dylibs match scripts/native-libraries.json")
+        fail("bundle dylibs do not match scripts/native-libraries.json inventory stems; "
+             f"missing={missing} extra={sorted(extra)}. Every bundled dylib must match one inventory stem and every stem must be bundled.")
+    per_formula: dict[str, list[str]] = {}
+    for f in native["formulae"]:
+        per_formula[f["formula"]] = [actual_stems[stem] for stem in f["dylibs"]]
+    print(f"notices: bundle {app.name}: {len(actual)} dylibs match {len(expected)} inventory stems in scripts/native-libraries.json")
+    return per_formula
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--edition", choices=sorted(EDITIONS), action="append", help="only generate this edition (repeatable)")
     ap.add_argument("--check", action="store_true", help="verify generated output matches the committed files")
-    ap.add_argument("--verify-bundle", metavar="APP", help="verify an .app's Frameworks dylibs against scripts/native-libraries.json (no cargo needed)")
+    ap.add_argument("--verify-bundle", metavar="APP", help="verify an .app's Frameworks dylibs against the stem inventory in scripts/native-libraries.json (no cargo needed)")
+    ap.add_argument("--bundle", metavar="APP", help="verify an .app bundle and refresh THIRD-PARTY-NOTICES.txt native entries from the bundle and installed Homebrew formulae (no cargo needed)")
+    ap.add_argument("--brew-notices", action="store_true", help="refresh THIRD-PARTY-NOTICES.txt native entries from installed Homebrew formulae before compiling (no cargo needed)")
     ap.add_argument("--json", action="store_true", help="print a JSON summary")
     args = ap.parse_args()
 
     native = load_native()
-    native["all_dylibs"] = sorted({lib for f in native["formulae"] for lib in f["dylibs"]})
+    native["all_dylibs"] = inventory_stems(native)
 
     if args.verify_bundle:
         verify_bundle(Path(args.verify_bundle), native)
+        return
+    if args.bundle or args.brew_notices:
+        version = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
+        if args.bundle:
+            app = Path(args.bundle)
+            per_formula = verify_bundle(app, native)
+            brew_json = brew_installed_info([f["formula"] for f in native["formulae"]])
+            native = apply_homebrew_native(native, brew_json, brew_cellar(), per_formula)
+            update_desktop_notices_file(native, version)
+            print(f"notices: refreshed THIRD-PARTY-NOTICES.txt native entries from {app.name} and installed Homebrew formulae")
+        else:
+            brew_json = brew_installed_info([f["formula"] for f in native["formulae"]])
+            native = apply_homebrew_native(native, brew_json, brew_cellar())
+            update_desktop_notices_file(native, version)
+            print("notices: refreshed THIRD-PARTY-NOTICES.txt native entries from installed Homebrew formulae")
         return
 
     lock = tomllib.loads((ROOT / "Cargo.lock").read_text(encoding="utf-8"))
