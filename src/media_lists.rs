@@ -936,7 +936,7 @@ fn cover_cell(s: &State, ui: &Ui, key: String, cover: &api::Cover, w: f32, h: f3
 /// play badge in the lower-left corner.
 pub fn mosaic(s: &State, ui: &Ui, key: String, covers: &[api::Cover], w: f32, h: f32, r: f32, playlist: bool, fallback_name: &str) -> El {
     let gap = 2.0;
-    let mut root = el().key(key).size(w, h).radius(r).clip_rounded(r).fill(Color::srgb(0x080808));
+    let mut root = el().key(key).size(w, h).radius(r).clip_rounded(r).fill(ui.t.bg);
     let n = covers.len();
     if n == 0 {
         let glyph = if playlist { &icons::LIST } else { &icons::COLLECTION };
