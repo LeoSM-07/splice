@@ -4057,7 +4057,7 @@ dependencies = [
 
 [[package]]
 name = "splice"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "base64",
  "blake3",
@@ -4089,7 +4089,7 @@ dependencies = [
 
 [[package]]
 name = "splice-core"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "base64",
  "blake3",
@@ -4099,6 +4099,7 @@ dependencies = [
  "rune-core",
  "serde",
  "serde_json",
+ "tungstenite",
  "ureq",
  "wasm-bindgen",
  "web-sys",
@@ -4106,7 +4107,7 @@ dependencies = [
 
 [[package]]
 name = "splice-ffi"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -4514,9 +4515,12 @@ dependencies = [
  "httparse",
  "log",
  "rand",
+ "rustls",
+ "rustls-pki-types",
  "sha1",
  "thiserror 2.0.21",
  "utf-8",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]

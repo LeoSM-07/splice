@@ -600,7 +600,7 @@ pub fn card_menu(s: &State, i: usize, url: &str, name: &str) -> popover::Menu {
 /// Opens the card menu in a headless scene (no pointer, no animation).
 pub fn open_card_menu_headless(s: &mut State, i: usize, url: &str, name: &str) {
     let menu = card_menu(s, i, url, name);
-    s.menu = Some(crate::menu::Open { menu, action: crate::menu::Action::Server { url: url.to_string() } });
+    s.menu = Some(crate::menu::Open { menu, action: crate::menu::Action::Server { url: url.to_string() }, target_card: None });
 }
 
 fn open_card_menu(s: &mut State, tx: &mut Tx, i: usize, url: &str, name: &str) {

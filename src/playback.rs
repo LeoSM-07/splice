@@ -42,6 +42,9 @@ pub struct Playing {
     pub favorite: bool,
     /// The series' episodes (empty for a movie, or until they arrive).
     pub queue: Vec<QueueEp>,
+    /// The queue was explicitly built (Play/Shuffle/Add to queue) rather than only the current
+    /// series' episodes, so a late series-episode fetch must not replace it.
+    pub queue_custom: bool,
     pub queue_open: bool,
     /// The chapters drawer is open.
     pub chapters_open: bool,
@@ -392,6 +395,62 @@ pub fn play(s: &mut State, item_id: String, title: String, subtitle: String, res
     start(s, item_id, title, subtitle, resume, None, None, None, None, crate::sleep_timer::Timer::default());
 }
 
+/// One item in a multi-item play/shuffle/queue action.
+#[derive(Clone)]
+pub struct PlayEntry {
+    pub id: String,
+    pub title: String,
+    pub subtitle: String,
+    pub resume: f64,
+    pub queue: QueueEp,
+}
+
+/// Plays several items in order (or shuffled): the first starts now and the rest wait in the
+/// player's queue, which keeps its own entries when the series-episode fetch arrives.
+pub fn play_many(s: &mut State, mut entries: Vec<PlayEntry>, shuffle: bool) {
+    if entries.is_empty() { return; }
+    if shuffle && entries.len() > 1 {
+        let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0x9e3779b97f4a7c15) ^ entries.len() as u64;
+        let mut x = seed | 1;
+        for i in (1..entries.len()).rev() {
+            x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+            let j = (x as usize) % (i + 1);
+            entries.swap(i, j);
+        }
+    }
+    let first = entries[0].clone();
+    let queue: Vec<QueueEp> = entries.iter().map(|e| e.queue.clone()).collect();
+    start(s, first.id.clone(), first.title.clone(), first.subtitle.clone(), first.resume, None, None, None, None, crate::sleep_timer::Timer::default());
+    if let Some(p) = s.playing.as_mut() {
+        p.queue = queue;
+        p.queue_custom = true;
+    }
+    crate::now_playing::sync(s);
+}
+
+/// Inserts entries after the current item (Play next) or appends them to the queue. Returns
+/// whether a player was open to queue into.
+pub fn queue_add(s: &mut State, entries: Vec<QueueEp>, play_next: bool) -> bool {
+    if entries.is_empty() { return false; }
+    let Some(p) = s.playing.as_mut() else { return false; };
+    let mut fresh: Vec<QueueEp> = entries.into_iter().filter(|e| p.queue.iter().all(|q| q.id != e.id)).collect();
+    if fresh.is_empty() { return true; }
+    if play_next {
+        let at = p.queue_index().map(|i| i + 1).unwrap_or(p.queue.len());
+        let mut tail = p.queue.split_off(at);
+        p.queue.append(&mut fresh);
+        p.queue.append(&mut tail);
+    } else {
+        p.queue.append(&mut fresh);
+    }
+    p.queue_custom = true;
+    crate::now_playing::sync(s);
+    true
+}
+
+/// Whether the player currently has a queue to add to.
+pub fn has_queue(s: &State) -> bool { s.playing.is_some() }
+
 /// [`play`], asking for a particular subtitle stream up front (headless tests).
 pub fn play_sub(s: &mut State, item_id: String, title: String, subtitle: String, resume: f64, sub: i64) {
     start(s, item_id, title, subtitle, resume, None, Some(sub), None, None, crate::sleep_timer::Timer::default());
@@ -436,7 +495,7 @@ fn start(
         instance, item_id: item_id.clone(), title, subtitle, resume, surface, player: None, pb: None,
         snap: Snapshot { paused: false, speed: 1.0, volume: gp.volume, muted: gp.muted, ..Default::default() },
         error: None, scrub: None, vol_scrub: None, active: Instant::now(), keyboard_focus: false, pending_click: None, full_screen: false, pip: false,
-        meta: None, favorite: false, queue: Vec::new(), queue_open: false, chapters_open: false, hover: None, drag: None,
+        meta: None, favorite: false, queue: Vec::new(), queue_custom: false, queue_open: false, chapters_open: false, hover: None, drag: None,
         speed_notice: None, sub_notice: None, mode_notice: None,
         transcode_state: TranscodeState::default(), info: PlaybackInfoState::default(), audio_af: String::new(),
         last_scrub_seek: Instant::now(), sheets: Vec::new(),        started: false, last_report: Instant::now(), last_paused: false, local: local.is_some(),
@@ -495,7 +554,7 @@ pub fn set_quality(s: &mut State, bits: u32) {
     if p.local || s.offline { return; }
     let (item_id, title, subtitle) = (p.item_id.clone(), p.title.clone(), p.subtitle.clone());
     let at = if p.snap.loaded { p.snap.time } else { p.resume };
-    let (queue, open, full) = (p.queue.clone(), p.queue_open, p.full_screen);
+    let (queue, custom, open, full) = (p.queue.clone(), p.queue_custom, p.queue_open, p.full_screen);
     let (audio, sub) = picks(p);
     let source = p.pb.as_ref().map(|pb| pb.media_source_id.clone());
     let choices = p.prefs.clone();
@@ -504,6 +563,7 @@ pub fn set_quality(s: &mut State, bits: u32) {
     start(s, item_id, title, subtitle, at, audio, sub, source, None, sleep);
     if let Some(n) = s.playing.as_mut() {
         n.queue = queue;
+        n.queue_custom = custom;
         n.queue_open = open;
         n.full_screen = full;
         n.prefs = choices;
@@ -895,7 +955,7 @@ fn load_meta(s: &mut State, instance: u64, item_id: String, lab: bool, local_pat
                     s.request_images(urls, crate::images::TIER_BACKGROUND);
                     {
                         let Some(p) = s.playing.as_mut().filter(|p| p.instance == instance) else { return };
-                        if p.queue != eps { p.queue = eps; }
+                        if !p.queue_custom && p.queue != eps { p.queue = eps; }
                     }
                     // The queue just arrived: the credits may now know there's a next episode.
                     if lab { skip_observe(s); }
@@ -914,13 +974,19 @@ pub fn jump(s: &mut State, id: &str) {
         if p.item_id == id { return; }
         let Some(ep) = p.queue.iter().find(|e| e.id == id).cloned() else { return };
         let seed = if lab { p.skip.take_prefetched(&ep.id) } else { None };
-        Some((ep, p.queue.clone(), p.queue_open, p.full_screen, p.title.clone(), seed, p.sleep))
+        Some((ep, p.queue.clone(), p.queue_custom, p.queue_open, p.full_screen, p.title.clone(), seed, p.sleep))
     };
-    let Some((ep, queue, open, full, title, seed, sleep)) = found else { return };
+    let Some((ep, queue, custom, open, full, title, seed, sleep)) = found else { return };
     let resume = if ep.played { 0.0 } else { ep.resume };
-    start(s, ep.id.clone(), title, ep.title.clone(), resume, None, None, None, seed, sleep);
+    let (new_title, new_sub) = if let Some(sub) = &ep.subtitle {
+        (ep.parent.clone().unwrap_or_else(|| ep.title.clone()), sub.clone())
+    } else {
+        (title, ep.title.clone())
+    };
+    start(s, ep.id.clone(), new_title, new_sub, resume, None, None, None, seed, sleep);
     if let Some(n) = s.playing.as_mut() {
         n.queue = queue;
+        n.queue_custom = custom;
         n.queue_open = open;
         n.full_screen = full;
     }
@@ -928,9 +994,11 @@ pub fn jump(s: &mut State, id: &str) {
 }
 
 pub fn play_prev(s: &mut State) {
+    if crate::watch::previous_item(s) { return; }
     if let Some(id) = s.playing.as_ref().and_then(|p| p.prev()).map(|e| e.id.clone()) { jump(s, &id); }
 }
 pub fn play_next(s: &mut State) {
+    if crate::watch::next_item(s) { return; }
     if let Some(id) = s.playing.as_ref().and_then(|p| p.next()).map(|e| e.id.clone()) { jump(s, &id); }
 }
 
@@ -993,6 +1061,8 @@ pub fn drag_seek(s: &mut State, x: f32, w: f32, up: bool, cancelled: bool) {
 
 fn on_event(s: &mut State, instance: u64, ev: Event, tx: &mut Tx) {
     let up_next_on = prefs().show_up_next_card();
+    let watch_group = crate::watch::in_group(s);
+    let mut ended_in_group = false;
     let Some(p) = s.playing.as_mut().filter(|p| p.instance == instance) else { return };
     match ev {
         Event::Changed(snap) => {
@@ -1048,17 +1118,23 @@ fn on_event(s: &mut State, instance: u64, ev: Event, tx: &mut Tx) {
             // the server has no credits markers (the segment countdown's fallback). Keep
             // watching on the Up Next card opts out of autoplay for this episode.
             let kept_watching = up_next_on && p.skip.kept_watching();
-            let next = !kept_watching && s.session.as_ref().is_none_or(|sess| sess.auto_play) && p.next().is_some();
-            if next {
-                play_next(s);
+            if watch_group {
+                p.snap.paused = true;
+                ended_in_group = true;
             } else {
-                stop(s, Some(tx));
+                let next = !kept_watching && s.session.as_ref().is_none_or(|sess| sess.auto_play) && p.next().is_some();
+                if next {
+                    play_next(s);
+                } else {
+                    stop(s, Some(tx));
+                }
             }
         }
         Event::Ended { eof: false, error } => {
             p.error = Some(error.unwrap_or_else(|| "Playback stopped.".into()));
         }
     }
+    if ended_in_group { crate::watch::on_ended(s); }
     crate::now_playing::sync(s);
     crate::pip::state_changed(s);
 }
@@ -1098,6 +1174,8 @@ fn report(s: &mut State, path: &'static str, event: Option<&str>) {
 
 /// Leaves the player: reports where it stopped and refreshes resume points.
 pub fn stop(s: &mut State, tx: Option<&mut Tx>) {
+    #[cfg(not(target_os = "ios"))]
+    crate::watch::on_player_closed(s);
     crate::pip::shutdown();
     let Some(mut p) = s.playing.take() else { return };
     crate::subtitle_search::close(s);
@@ -1150,6 +1228,36 @@ pub fn stop(s: &mut State, tx: Option<&mut Tx>) {
     });
 }
 
+// ── Watch Together direct controls (bypass group interception) ──────────────────────
+
+pub fn watch_set_paused(s: &mut State, paused: bool) {
+    with(s, |p| {
+        if p.snap.paused != paused {
+            p.snap.paused = paused;
+            p.cmd(&["set", "pause", if paused { "yes" } else { "no" }]);
+            if !paused { p.sleep.resume(Instant::now()); }
+        }
+    });
+    crate::now_playing::sync(s);
+}
+
+pub fn watch_seek(s: &mut State, secs: f64) {
+    with(s, |p| {
+        let t = secs.max(0.0);
+        p.snap.time = t;
+        p.cmd(&["seek", &format!("{t:.3}"), "absolute+exact"]);
+    });
+    crate::now_playing::sync(s);
+}
+
+pub fn watch_set_rate(s: &mut State, rate: f64) {
+    with(s, |p| {
+        let r = rate.clamp(0.25, 4.0);
+        p.snap.speed = r;
+        if let Some(m) = &p.player { m.set("speed", &format!("{r:.4}")); }
+    });
+}
+
 // ── Commands ─────────────────────────────────────────────────────────────────────────
 
 fn with(s: &mut State, f: impl FnOnce(&mut Playing)) {
@@ -1157,6 +1265,7 @@ fn with(s: &mut State, f: impl FnOnce(&mut Playing)) {
 }
 
 pub fn toggle_pause(s: &mut State) {
+    if crate::watch::toggle_pause(s) { return; }
     with(s, |p| {
         p.pending_click = None;
         p.snap.paused = !p.snap.paused;
@@ -1191,10 +1300,12 @@ pub fn take_pending_click(s: &mut State, tx: &mut Tx) -> bool {
     }
 }
 pub fn seek_by(s: &mut State, secs: f64) {
+    if crate::watch::seek_by(s, secs) { return; }
     with(s, |p| p.cmd(&["seek", &format!("{secs}"), "relative+exact"]));
     crate::now_playing::sync(s);
 }
 pub fn seek_to(s: &mut State, secs: f64) {
+    if crate::watch::seek(s, secs) { return; }
     with(s, |p| { p.snap.time = secs; p.cmd(&["seek", &format!("{secs:.3}"), "absolute+exact"]) });
     crate::now_playing::sync(s);
 }
@@ -1743,6 +1854,7 @@ pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
         play_next(s);
         changed = true;
     }
+    changed |= crate::watch::tick(s, tx);
     if changed { tx.animated(); }
     if poll_now {
         changed |= poll_transcode(s);

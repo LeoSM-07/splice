@@ -252,7 +252,7 @@ pub fn set_offline(s: &mut State, offline: bool) {
         s.tab = s.offline_return.take().unwrap_or(crate::Tab::Downloads);
         // A detail page opened while offline was built from the downloads; it goes back to the
         // server's seasons and episodes now that it can.
-        if s.detail.is_some() { crate::reopen_detail(s); }
+        if s.overlays.iter().any(|o| matches!(o, crate::Overlay::Item(_))) { crate::reopen_detail(s); }
         flush(s);
         pump(s);
         crate::refresh(s);

@@ -15,7 +15,7 @@ use crate::card_menu::Target;
 use crate::popover::{self, Anchor, Item, Menu};
 use crate::view::Ui;
 use crate::State;
-use rune::{Align, El, Key, KeyEvent, Side, Spring, Transition, Tx, Vec2, col};
+use rune::{Align, El, Key, KeyEvent, Side, Spring, Transition, Tx, Vec2, col, row};
 
 const ROOT: &str = "menu/0";
 const SCRIM: &str = "menu/scrim";
@@ -27,6 +27,8 @@ const HOVER: Spring = Spring::new(0.12, 0.0);
 pub enum Action {
     /// A card or episode row's context menu.
     Card(Target),
+    /// A context menu for the current multi-selection.
+    Selection(Vec<Target>),
     /// The player's subtitle track picker.
     Subs,
     /// The player's settings (speed, audio, skips, subtitle size and position).
@@ -44,19 +46,24 @@ pub enum Action {
     Server { url: String },
     /// A select control on the Settings screen (quality, skip lengths, subtitle style).
     SettingsPick,
+    /// A genre/studio page's sort or watched menu.
+    Hub,
 }
 
 /// The open menu: its model and what its rows act on.
 pub struct Open {
     pub menu: Menu,
     pub action: Action,
+    /// The card instance whose right-click menu opened it (selection scope + item id), so that
+    /// card can draw the neutral menu-target outline while its menu is open.
+    pub target_card: Option<(String, String)>,
 }
 
 /// Opens `menu`, whose picks go through `action`. Context menus mount fully formed in the press's
 /// frame: only the colour motion is set up for an animated popover.
 pub fn open(s: &mut State, menu: Menu, action: Action, tx: &mut Tx) {
     let animate = menu.animate;
-    s.menu = Some(Open { menu, action });
+    s.menu = Some(Open { menu, action, target_card: None });
     if animate { popover::opening(tx); } else { tx.instant(); }
     tx.focus_when_shown(ROOT, false);
 }
@@ -196,6 +203,7 @@ fn choose(s: &mut State, id: &str, tx: &mut Tx) {
     return_focus(tx, &open.menu.anchor);
     match open.action {
         Action::Card(t) => crate::card_menu::pick(s, &t, id, tx),
+        Action::Selection(targets) => { let _ = crate::selection::pick(s, &targets, id, tx); }
         Action::Subs => {
             #[cfg(not(target_os = "ios"))]
             {
@@ -223,6 +231,7 @@ fn choose(s: &mut State, id: &str, tx: &mut Tx) {
         Action::Smart { series } => crate::smart_downloads::pick_menu(s, series.as_deref(), id),
         Action::Server { url } => crate::servers::pick_menu(s, &url, id, tx),
         Action::SettingsPick => crate::settings::pick_menu(s, id, tx),
+        Action::Hub => crate::hubs::pick_menu(s, id, tx),
     }
 }
 
@@ -241,7 +250,7 @@ pub fn render(s: &State, ui: &Ui, layer: &mut Vec<El>) {
     let root_w = popover::fit_width(panels[0], menu.width);
     let point = match &menu.anchor {
         Anchor::Point(at) => {
-            let h = height(panels[0]);
+            let h = height(panels[0]) + if menu.header.is_some() { popover::HEADER_H } else { 0.0 };
             Some(Vec2::new(at.x.clamp(8.0, (ui.w - root_w - 8.0).max(8.0)), at.y.clamp(8.0, (ui.h - h - 8.0).max(8.0))))
         }
         Anchor::Element { .. } => None,
@@ -256,6 +265,11 @@ pub fn render(s: &State, ui: &Ui, layer: &mut Vec<El>) {
         // paint-only hover track, so the pointer crossing it never commits.
         let folds = p < depth;
         let mut body = col().w_full();
+        if p == 0 && let Some(header) = &menu.header {
+            body = body.child(row().key("menu/header").w_full().h(popover::HEADER_H)
+                .pl(popover::INSET + popover::ROW_PX).pr(popover::INSET + popover::ROW_PR).items_center()
+                .child(rune::text(header.clone()).font(crate::view::SMALL).color(t.text_secondary).truncate()));
+        }
         for (i, item) in rows.iter().enumerate() {
             if i > 0 && rows[i - 1].group != item.group { body = body.child(popover::divider(t)); }
             let ink = if item.danger { ui.danger() } else { popover::menu_text(t) };
@@ -341,7 +355,7 @@ pub fn render(s: &State, ui: &Ui, layer: &mut Vec<El>) {
         let surface = if p == 0 {
             let surface = surface.focusable(true).on_key(on_key).on_escape(close);
             match (&menu.anchor, point) {
-                (Anchor::Element { key, side, align }, _) => anchored(surface, key, *side, *align, 6.0),
+                (Anchor::Element { key, side, align }, _) => anchored(surface, key, *side, *align, popover::TOOLBAR_GAP),
                 (_, Some(at)) if !animate => surface.absolute(at.x, at.y),
                 (_, Some(at)) => surface.absolute(at.x, at.y).transition(crate::view::pop_transition(ui)),
                 _ => surface,

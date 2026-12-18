@@ -45,7 +45,7 @@ static SPIN_DOTS: &[DotCycleDot] = &[
 
 /// The buffering indicator: a ring of dots chasing each other. Mounted only while the player
 /// has nothing to show, so its opacity transition fades it in and out as loading starts/stops.
-fn spinner() -> El {
+pub(crate) fn spinner() -> El {
     el().key("player/spinner").size(28.0, 28.0)
         .dot_cycle(DotCycle { view: 28.0, color: white(0.9), fps: 30.0, dots: SPIN_DOTS, essential: true })
         .transition(Transition::opacity().springs(SpringPair::new(Spring::new(0.18, 0.0), Spring::new(0.18, 0.0))))
@@ -106,7 +106,7 @@ fn click_bar(s: &mut State, tx: &mut Tx) {
 
 pub fn player(s: &State, p: &Playing, lead: f32, ui: &Ui) -> El {
     // A menu holding the subtitle or settings buttons keeps the bar up: its anchor must stay.
-    let visible = p.controls_visible() || s.menu.is_some();
+    let visible = p.controls_visible() || s.menu.is_some() || s.watch.open || s.watch.scene_chrome;
     let upnext_on = crate::playback::prefs().show_up_next_card();
     let upnext = upnext_on && p.skip.up_next_active() && p.next().is_some();
     let video = el().key("player/video-box").w_full().h_full();
@@ -119,6 +119,11 @@ pub fn player(s: &State, p: &Playing, lead: f32, ui: &Ui) -> El {
     let mut stage = el().key("player/stage").h_full().grow(1.0).min_w(0.0)
         .on_pointer_move(|s: &mut State, _| pb::poke(s))
         .child(video.child(surface));
+    // Headless Watch Together mockups sit on a calm, dark frame instead of the test clip.
+    if s.watch.scene_chrome {
+        stage = stage.child(el().key("player/scene-backdrop").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .linear_gradient(std::f32::consts::PI, [(0.0, Color::srgb(0x10151b)), (0.55, Color::srgb(0x0a0d12)), (1.0, Color::srgb(0x050608))]));
+    }
     if !visible { stage = stage.cursor(Cursor::Hidden); }
 
     // Centre: errors, and loading/buffering.
@@ -130,7 +135,7 @@ pub fn player(s: &State, p: &Playing, lead: f32, ui: &Ui) -> El {
     } else if p.player.is_none() || !p.snap.loaded || p.snap.buffering {
         stage = stage.child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().child(spinner()));
     }
-    if visible { stage = stage.child(top_bar(p, lead)).child(bottom_bar(s, p)); }
+    if visible { stage = stage.child(top_bar(s, p, lead, ui)).child(bottom_bar(s, p, ui)); }
     // Labs: the Skip Intro / Recap / Credits button and the Next Episode countdown card. With the
     // Up Next lab on, the credits card replaces the old Next Episode card (the old behaviour
     // stays exactly as it was when the lab is off).
@@ -155,12 +160,19 @@ pub fn player(s: &State, p: &Playing, lead: f32, ui: &Ui) -> El {
         stage = stage.child(speed_pill(speed.value, pill_top));
         pill_top += 32.0;
     }
+    if let Some(toast) = crate::watch::toast_label(s) {
+        stage = stage.child(notice_pill("player/watch-toast", toast, toast, pill_top));
+        pill_top += 32.0;
+    }
     if let Some(notice) = &p.mode_notice {
         stage = stage.child(mode_pill(notice.value, pill_top));
     }
     // Developer Tools: the live playback info overlay (corner panel, pointer-transparent).
     if s.playback_info && (p.player.is_some() || p.snap.loaded) {
         stage = stage.child(playback_info_overlay(p));
+    }
+    if let Some(diag) = crate::watch::diagnostics_overlay(s, ui) {
+        stage = stage.child(diag);
     }
     // The transcode badge's info card: mounted while the badge is hovered, polled only then.
     if visible && p.transcode_state.open && let Some(details) = p.transcode_details() {
@@ -194,6 +206,7 @@ pub fn player(s: &State, p: &Playing, lead: f32, ui: &Ui) -> El {
         .focus_return(player_return_key(s, p));
     if !p.queue.is_empty() { root = root.child(queue_panel(p, ui)); }
     if crate::trickplay::has_chapters(s) { root = root.child(crate::trickplay::chapters_panel(s, p, ui)); }
+    if let Some(pop) = crate::watch::popover_overlay(s, ui) { root = root.child(pop); }
     root
 }
 
@@ -208,8 +221,8 @@ pub(crate) fn return_owns_player(tx: &Tx) -> bool {
 /// Where focus goes when the player closes: the episode row that played it, the detail page's
 /// Play button, the Downloads row's Play button, or the card on the current page.
 fn player_return_key(s: &State, p: &Playing) -> String {
-    if s.detail.is_some() {
-        let in_episodes = s.detail.as_ref().is_some_and(|d| d.episodes.values().any(|list| {
+    if s.has_overlay() {
+        let in_episodes = s.top_item().is_some_and(|d| d.episodes.values().any(|list| {
             matches!(list, crate::Load::Ready(eps) if eps.iter().any(|e| e.id == p.item_id))
         }));
         if in_episodes { format!("episode/{}", p.item_id) } else { "play".to_string() }
@@ -220,7 +233,7 @@ fn player_return_key(s: &State, p: &Playing) -> String {
     }
 }
 
-fn top_bar(p: &Playing, lead: f32) -> El {
+fn top_bar(s: &State, p: &Playing, lead: f32, ui: &Ui) -> El {
     row().key("player/top").pin(Some(0.0), Some(0.0), Some(0.0), None).h(72.0)
         .pl(16.0f32.max(lead + 8.0)).pr(16.0).gap(14.0).items_center().window_drag()
         .linear_gradient(std::f32::consts::PI, [(0.0, black(0.7)), (1.0, black(0.0))])
@@ -229,6 +242,8 @@ fn top_bar(p: &Playing, lead: f32) -> El {
         .child(col().gap(2.0).shrink().min_w(0.0)
             .child(text(p.title.as_str()).font(TITLE).color(white(1.0)).truncate())
             .child(text(p.subtitle.as_str()).font(SMALL).color(white(0.7)).truncate()))
+        .child(el().grow(1.0))
+        .children(crate::watch::status_pill(s, ui))
 }
 
 /// A minimal translucent pill in the video's top-left corner (the speed and subtitles keys'
@@ -241,7 +256,11 @@ fn notice_pill(key: &str, label: &str, status: &str, top: f32) -> El {
         .pin(Some(16.0), Some(top), None, None).h(26.0).min_w(60.0).px(10.0).center().radius(13.0)
         .fill(black(0.55)).inert()
         .transition(Transition::opacity().springs(fade))
-        .child(text(label.to_owned()).font(TINY).font_features([(*b"tnum", 1)]).color(white(0.92)).a11y_hidden())
+        // Keyed by the copy so a rapid change (two speeds, two party events) crossfades in place
+        // within the same pill instead of stacking or snapping.
+        .child(text(label.to_owned()).key(format!("{key}/text/{label}")).font(TINY).font_features([(*b"tnum", 1)])
+            .color(white(0.92)).a11y_hidden()
+            .transition(Transition::opacity().springs(fade)))
 }
 
 /// The speed key's pill ("1.25×") in the video's top-left corner.
@@ -465,7 +484,7 @@ fn transcode_popover(d: &crate::player_api::TranscodeDetails, ui: &Ui) -> El {
     }
 }
 
-fn bottom_bar(s: &State, p: &Playing) -> El {
+fn bottom_bar(s: &State, p: &Playing, ui: &Ui) -> El {
     let (pos, dur) = (p.position(), p.snap.duration);
     let prefs = pb::prefs();
 
@@ -563,6 +582,7 @@ fn bottom_bar(s: &State, p: &Playing) -> El {
             .on_press(|s: &mut State, tx: &mut Tx| crate::pip::toggle(s, tx)));
     }
     right = right
+        .child(crate::watch::toolbar_button(s, ui))
         .child(round("player/settings", &ic::SETTINGS, "Settings", 22.0).has_popup(HasPopup::Menu).expanded(settings_open).on_press(settings_menu))
         .child(if p.full_screen { round("player/full", &ic::MINIMIZE, "Exit Full Screen", 22.0) } else { round("player/full", &ic::MAXIMIZE, "Full Screen", 22.0) }
             .on_press(|s: &mut State, tx: &mut Tx| pb::toggle_full_screen(s, tx)));
@@ -874,7 +894,7 @@ fn settings_menu_model(s: &State) -> Option<popover::Menu> {
 pub(crate) fn open_subtitle_search_scene(s: &mut State) {
     let Some(mut menu) = settings_menu_model(s) else { return };
     if let Some(idx) = menu.rows.iter().position(|r| r.id == "sub:subs") { menu.path.push(idx); }
-    s.menu = Some(crate::menu::Open { menu, action: crate::menu::Action::Settings });
+    s.menu = Some(crate::menu::Open { menu, action: crate::menu::Action::Settings, target_card: None });
     crate::subtitle_search::seed_scene(s);
 }
 
