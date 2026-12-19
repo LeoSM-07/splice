@@ -25,6 +25,19 @@ diff -ru a/third_party/rune/crates/rune-media-surface/src/native_surface/hdr.rs 
              target_format,
              rune_gpu::TextureFormat::Rgba16Float | rune_gpu::TextureFormat::Rgba32Float
          )
+diff -ru a/third_party/rune/crates/rune-media-surface/src/native_surface/pipeline/build.rs b/third_party/rune/crates/rune-media-surface/src/native_surface/pipeline/build.rs
+--- a/third_party/rune/crates/rune-media-surface/src/native_surface/pipeline/build.rs	2026-12-19 16:23:51
++++ b/third_party/rune/crates/rune-media-surface/src/native_surface/pipeline/build.rs	2026-12-19 18:18:54
+@@ -302,6 +302,9 @@
+ 
+     fn wgsl_pipeline(device: &rune_gpu::Device, layout: &rune_gpu::BindGroupLayout, format: rune_gpu::TextureFormat, blend: rune_gpu::BlendState) -> rune_gpu::RenderPipeline {
+         crate::native_surface::register_builtin_libraries();
++        // Splice patches `video.wgsl`, so its hash no longer matches Rune's precompiled builtin
++        // shader archive; install the runtime WGSL compiler so native backends can compile it.
++        crate::register_wgsl_compiler();
+         let shader = device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
+             label: Some("video"),
+             source: rune_gpu::ShaderSource::Wgsl(WGSL.into()),
 diff -ru a/third_party/rune/crates/rune-media-surface/src/native_surface/pipeline.rs b/third_party/rune/crates/rune-media-surface/src/native_surface/pipeline.rs
 --- a/third_party/rune/crates/rune-media-surface/src/native_surface/pipeline.rs	2026-12-19 16:23:51
 +++ b/third_party/rune/crates/rune-media-surface/src/native_surface/pipeline.rs	2026-12-19 17:29:52

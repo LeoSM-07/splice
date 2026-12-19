@@ -78,7 +78,9 @@ sRGB encode to `[0, 1]` whenever `srgb_blend` was true. The patch:
 2. **`rune-media-surface/src/native_surface/video.wgsl`**: adds the sign-preserving extended sRGB
    encode (`rune_core::color::extended_srgb_encode`) and uses it for the transfer modes that write
    sRGB-encoded output, preserving EDR values above 1.0 and wide-gamut negative channels on the
-   `ExtendedSrgb` layer.
+   `ExtendedSrgb` layer. Because the patched WGSL no longer matches Rune's precompiled native
+   shader archive, `pipeline/build.rs` also calls `rune_media_surface::register_wgsl_compiler()`
+   before compiling the video pipeline (a no-op when `wgsl-compiler` is disabled).
 
 ## Refreshing when bumping Rune
 

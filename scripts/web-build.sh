@@ -468,8 +468,8 @@ function hasGraphics() {
 
 // Check capabilities before downloading or instantiating the wasm module. JSPI is used by
 // Rune's task fibers and the `start` export; without it app.js throws a raw TypeError on the
-// WebAssembly.Suspending constructor. The GPU probe accepts WebGPU or the compiled-in WebGL2
-// fallback.
+// WebAssembly.Suspending constructor. The probe accepts WebGPU or WebGL2; browsers without
+// WebGPU stay on Rune's CPU canvas fallback (Rune retired the WebGL2 GPU renderer).
 if (!hasJspi()) {
     showUnsupported();
 } else {
@@ -631,7 +631,7 @@ HEADERS
 
 echo
 echo "Built $out/"
-echo "Serve it (WebGPU needs localhost or HTTPS; the WebGL2 fallback is compiled in):"
+echo "Serve it (WebGPU needs localhost or HTTPS; browsers without WebGPU use the CPU canvas fallback):"
 echo "  python3 -m http.server $port --bind 127.0.0.1 --directory $out"
 echo "  open http://localhost:$port/"
 echo

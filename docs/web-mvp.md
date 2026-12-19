@@ -65,10 +65,10 @@ hosting/CORS story) are now answered for a lean client; it is still an MVP, not 
   screen. API calls have a 10-second `AbortController` deadline: a LAN address Chrome's Local
   Network Access holds (or a black-holed route) resolves to “Couldn't reach … your browser may be
   blocking it” instead of an endless “Connecting…”. Media itself is not subject to that deadline.
-- **GPU.** The build enables Rune's `webgl` feature: WebGPU where available, WebGL2 otherwise.
-  The CPU 2D fallback composites surfaces on a second canvas under the UI, so the chrome cannot
-  draw over the picture there; the WebGL2 backend keeps browsers without WebGPU (for example
-  headless Firefox) on the one-canvas path.
+- **GPU.** The build enables Rune's `cpu-boot` and `web-browser` features: WebGPU where
+  available, falling back to Rune's CPU canvas renderer in browsers without WebGPU (for example
+  headless Firefox). Rune retired its WebGL2 GPU renderer (`rune/webgl` is now a no-op alias);
+  the CPU fallback keeps the browse UI, text and images working without WebGPU.
 
 ## What is stubbed or limited
 
@@ -222,7 +222,7 @@ info; the script also drops the wasm name section). That is larger than the 6–
 Rune app reaches: the next size step is turning off Rune's default features this app doesn't use
 (`pdf-preview`, `hunspell`, `metal-backend`, native media, unused codecs) and building with
 `[lib]` features `accessibility`, `embedded-fonts`, `media`, `web-video`, `png`, `jpeg`, `webp`,
-`svg`, `icc`, `webgl`. `media`/`web-video` are required by the player (`NativeSurface` and
+`svg`, `icc`, `cpu-boot`, `web-browser`. `media`/`web-video` are required by the player (`NativeSurface` and
 `rune::web::register_surface`), so they can't be trimmed away. It was left otherwise on for the
 MVP so the compile surface matched the native app. The vendored `hls.light.min.js` adds ~346 KB
 raw / ~106 KB gzip, and is fetched only when a stream actually needs HLS.

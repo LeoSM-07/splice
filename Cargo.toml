@@ -69,13 +69,13 @@ rune-core = { git = "https://github.com/anomalyco/rune", rev = "2d290c880c392249
 # codecs, the PDF preview, Hunspell's browser loader, Metal/Wayland/X11 backends and the
 # `image`/`resvg` stack; on wasm the browser decodes images (createImageBitmap) and none of
 # those bytes are reached. `full-runtime` is required now that Rune splits its runtime crates
-# (with `default-features = false` none of the other features pull it in). `jspi` is required for `rune::task` to await `fetch`; `embedded-fonts`
-# ships the cut Inter faces; `accessibility` keeps the DOM mirror/automation working; `media` +
-# `web-video` are the player's NativeSurface path; `webgl` keeps the player usable in browsers
-# without WebGPU (Firefox today, older Chrome): a single WebGL2 canvas can draw the video surface
-# underneath the player chrome, while the CPU 2D fallback puts surfaces on an overlay canvas the
-# chrome cannot paint over.
-rune = { git = "https://github.com/anomalyco/rune", rev = "2d290c880c392249b4452c8865fdda2c8ea63514", default-features = false, features = ["full-runtime", "accessibility", "embedded-fonts", "jspi", "media", "web-video", "webgl"] }
+# (with `default-features = false` none of the other features pull it in); `cpu-boot` keeps the
+# app usable on browsers without WebGPU through Rune's CPU canvas (Rune retired the WebGL2 GPU
+# renderer and `webgl` is now a no-op alias); `web-browser` compiles the browser JS bindings for
+# image decoding, platform text/segmentation and icons; `jspi` is required for `rune::task` to
+# await `fetch`; `embedded-fonts` ships the cut Inter faces; `accessibility` keeps the DOM
+# mirror/automation working; `media` + `web-video` are the player's NativeSurface path.
+rune = { git = "https://github.com/anomalyco/rune", rev = "2d290c880c392249b4452c8865fdda2c8ea63514", default-features = false, features = ["full-runtime", "cpu-boot", "web-browser", "accessibility", "embedded-fonts", "jspi", "media", "web-video"] }
 wasm-bindgen = "0.2.130"
 wasm-bindgen-futures = "0.4.80"
 js-sys = "0.3.107"

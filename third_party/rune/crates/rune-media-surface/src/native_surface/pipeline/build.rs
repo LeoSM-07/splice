@@ -302,6 +302,9 @@ impl SurfaceRenderer {
 
     fn wgsl_pipeline(device: &rune_gpu::Device, layout: &rune_gpu::BindGroupLayout, format: rune_gpu::TextureFormat, blend: rune_gpu::BlendState) -> rune_gpu::RenderPipeline {
         crate::native_surface::register_builtin_libraries();
+        // Splice patches `video.wgsl`, so its hash no longer matches Rune's precompiled builtin
+        // shader archive; install the runtime WGSL compiler so native backends can compile it.
+        crate::register_wgsl_compiler();
         let shader = device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
             label: Some("video"),
             source: rune_gpu::ShaderSource::Wgsl(WGSL.into()),
