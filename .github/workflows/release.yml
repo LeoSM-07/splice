@@ -15,6 +15,14 @@
 #   UPDATE_PUBKEY   base64 of the 32-byte Ed25519 public key (Info.plist *UpdatePublicKey)
 # Required secret:
 #   UPDATE_SIGNING_KEY (PKCS#8 Ed25519 private key; signs latest.json and the appcast)
+# Additional repository secrets (already set for the Web workflow; used on stable releases
+# to purge the web app's cached /download redirect):
+#   CLOUDFLARE_API_TOKEN    API token scoped to the leomindlin.com zone with Zone:Read and
+#                           Zone → Cache Purge so the Worker's cached DMG redirect is busted
+#                           after latest moves. A missing permission fails the publish job
+#                           loudly (HTTP 401/403; Cloudflare errors 10000/9109) instead of
+#                           leaving /download pointing at the previous version.
+#   CLOUDFLARE_ACCOUNT_ID   the account that owns the zone and the splice-web Worker
 # Optional `release` environment secrets (Developer ID signing + notarization):
 #   MACOS_CERT_P12_BASE64, MACOS_CERT_PASSWORD, APPLE_TEAM_ID
 #     Developer ID Application certificate (.p12, base64) and its password; the identity is
@@ -673,3 +681,32 @@ jobs:
           PY
           gh release view "$TAG" --json assets --jq '.assets[].name'
           echo "feed: $FEED"
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: ${{ !contains(needs.build.outputs.tag, '-') }}
+        with:
+          node-version: 24
+
+      - name: Install the Cloudflare CLI
+        if: ${{ !contains(needs.build.outputs.tag, '-') }}
+        run: npm ci
+
+      - name: Purge the download redirect cache
+        # A pre-release tag is published with --prerelease and never moves releases/latest, so
+        # /download is unchanged and needs no purge.
+        if: ${{ !contains(needs.build.outputs.tag, '-') }}
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CF_SEND_TELEMETRY: "false"
+        run: |
+          set -eu
+          : "${CLOUDFLARE_API_TOKEN:?set the CLOUDFLARE_API_TOKEN secret}"
+          : "${CLOUDFLARE_ACCOUNT_ID:?set the CLOUDFLARE_ACCOUNT_ID secret}"
+          # Keep the URL in sync with CACHE_KEY_URL in src/download-worker.ts.
+          if ! npx --no-install cf cache purge --zone leomindlin.com --force \
+            --body '{"files":["https://splice.leomindlin.com/__splice_download_cache"]}'; then
+            echo "::error::Cloudflare denied the cache purge for /download. Ensure the CLOUDFLARE_API_TOKEN repository secret is valid and has the Zone -> Cache Purge permission for leomindlin.com; /download may be stale until the cache is purged." >&2
+            exit 1
+          fi
+          echo "Purged the cached /download redirect"
