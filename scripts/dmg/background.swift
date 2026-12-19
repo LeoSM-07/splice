@@ -73,7 +73,7 @@ func findFontDir() -> URL? {
     let checkouts = home.appendingPathComponent(".cargo/git/checkouts")
     if let dirs = try? fm.contentsOfDirectory(at: checkouts, includingPropertiesForKeys: nil) {
         for dir in dirs where dir.lastPathComponent.hasPrefix("rune-") {
-            candidates.append(dir.appendingPathComponent("d81a070/crates/rune/assets"))
+            candidates.append(dir.appendingPathComponent("2d290c8/crates/rune/assets"))
         }
     }
     for dir in candidates {

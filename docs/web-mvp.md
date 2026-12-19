@@ -112,7 +112,7 @@ in from the `site_url` and `og_image` variables at the top of the script), copie
 share artwork from [`web/og/`](../web/og/README.md), and prints the serve command. Any static server
 works as long as `.wasm` is served as `application/wasm` (Python's `http.server` does).
 
-The app pins Rune `d81a070`, whose dependency set needs Rust **1.96+**. The script prefers the
+The app pins Rune `2d290c88`, whose dependency set needs Rust **1.96+**. The script prefers the
 `1.99.1` toolchain Rune uses (`SPLICE_WEB_TOOLCHAIN` overrides it); a plain `cargo build
 --target wasm32-unknown-unknown` works when the active toolchain is new enough.
 
