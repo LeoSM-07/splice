@@ -68,10 +68,15 @@ fn meta(info: &Info, d: &Detail) -> String {
 
 fn hero(s: &State, u: &ui::Frame, d: &Detail, info: &Info) -> El {
     let backdrop = ui::backdrop(s, u, format!("ios/detail/{}/backdrop", info.id), s.backdrop_url_w(info.backdrop.as_ref(), u.w), info.backdrop_hash.as_ref(), &info.title, u.w, HERO_H);
-    let scrim = el().key("ios/detail/scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+    // Carry the opaque end of the scrim past the band's bottom edge so a fractional scroll or
+    // pixel offset cannot show the backdrop through an anti-aliased boundary row.
+    let bleed = crate::view::HERO_SCRIM_BLEED;
+    let scrim_stop = HERO_H / (HERO_H + bleed);
+    let scrim = el().key("ios/detail/scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(-bleed))
         .linear_gradient(std::f32::consts::PI, [
             (0.0, u.t.bg.alpha(0.0)),
-            (0.5, u.t.bg.alpha(0.35)),
+            (0.5 * scrim_stop, u.t.bg.alpha(0.35)),
+            (scrim_stop, u.t.bg),
             (1.0, u.t.bg),
         ]);
     let mut poster = ui::picture(s, u, format!("ios/detail/{}/poster", info.id), s.poster_url_w(info.poster.as_ref(), POSTER_W), info.poster_hash.as_ref(), &info.title, POSTER_W, POSTER_W * 1.5, 10.0);
