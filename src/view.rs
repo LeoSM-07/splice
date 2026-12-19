@@ -456,6 +456,13 @@ pub(crate) fn backdrop_layer(img: &rune::Image, w: f32, h: f32) -> El {
     el().pixels_wrap(img.pixels(), backdrop_rect(w, h, img.pixels().size()), PixelsWrap::Extend)
 }
 
+/// How far the detail hero's scrim runs past the bottom of the image band. The image and scrim
+/// share the band's bound, so at a fractional scroll or pixel offset their bottom edge only
+/// partly covers the boundary pixel row: the scrim's anti-aliased half-coverage lets the bright
+/// backdrop underneath show as a 1 px seam. Running the opaque end of the scrim a point past the
+/// band covers that row at any offset or pixel ratio; over the page's card fill it is invisible.
+pub(crate) const HERO_SCRIM_BLEED: f32 = 1.0;
+
 /// A backdrop's BlurHash, decoded at the backdrop's own aspect (so the focal crop below matches
 /// the picture that fades in over it).
 pub(crate) fn backdrop_blur(s: &State, hash: Option<&String>) -> Option<rune::Image> {
@@ -1623,9 +1630,17 @@ fn hero(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
     // scrim would be handed an image layer's `image_fade()` transition (and an image layer the
     // scrim's gradient) each time one arrives — the dark gradient then appears to fade and
     // flicker a few times as the page opens. Keys keep every painting layer on its own node.
-    let scrim = el().key("hero/scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+    // The gradient's stops stay mapped to the image band's own height; only the final stop is
+    // carried through the extra bleed below it, so the opaque end is unchanged.
+    let scrim_stop = hero_h / (hero_h + HERO_SCRIM_BLEED);
+    let scrim = el().key("hero/scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(-HERO_SCRIM_BLEED))
         .transition(Transition::none())
-        .linear_gradient(std::f32::consts::PI, [(0.0, t.card.alpha(0.0)), (0.55, t.card.alpha(0.55)), (1.0, t.card)]);
+        .linear_gradient(std::f32::consts::PI, [
+            (0.0, t.card.alpha(0.0)),
+            (0.55 * scrim_stop, t.card.alpha(0.55)),
+            (scrim_stop, t.card),
+            (1.0, t.card),
+        ]);
 
     // Title box: the logo once decoded, else the name, in a box of one height.
     let title = match ready(logo) {
