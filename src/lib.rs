@@ -3269,6 +3269,7 @@ fn run_desktop() {
     // `On` on macOS, whose outline dilation made Splice's text read bold and soft.
     let app = App::new(spec).color_scheme(APPEARANCE).titlebar(rune::Titlebar::new(view::BAR_H))
         .wide_color(true).wide_color_blend(rune::WideColorBlend::Srgb)
+        .retain_large_damage(true)
         .font_smoothing(if cfg!(target_os = "macos") { rune::FontSmoothing::Off } else { rune::FontSmoothing::default() })
         .tab_visits_controls(true);
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
@@ -3319,7 +3320,18 @@ fn run_desktop() {
 
 /// Native entry: `main.rs` calls this.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn start() { run_app(); }
+pub fn start() {
+    // Rune's spatial-damage hint path requires a frame with no layer effects (opacity fades,
+    // blurred/scaled layers); Splice animates page/overlay opacity and dims rows routinely, so
+    // the hints stay unusable and building the spatial tree only adds ~4 ms to every commit on
+    // a large library layout. Rune's documented opt-out keeps the retained-paint partial-damage
+    // path fast. Set once before Rune starts; an explicit environment override wins.
+    if std::env::var_os("RUNE_SPATIAL_NODES").is_none() {
+        // SAFETY: called at process entry before Rune or Splice starts any threads.
+        unsafe { std::env::set_var("RUNE_SPATIAL_NODES", "0"); }
+    }
+    run_app();
+}
 
 /// Browser entry. Exported with JSPI so `rune::task` work can suspend on `fetch` promises while
 /// frames keep drawing; `scripts/web-build.sh` awaits it from `index.html`.

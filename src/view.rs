@@ -11,7 +11,7 @@ use crate::icons;
 use crate::popover;
 use crate::{Detail, Grid, Load, Screen, State, Tab};
 use rune::tok::{self, TextStyle, Theme};
-use rune::{Align, Anim, AnimExt, AutoComplete, Color, Cx, Curve, Easing, El, HasPopup, Icon, IntersectionSpec, PixelsWrap, ScrollSpec, Side, Span, Spring, SpringPair, SurfaceFit, Transition, Tx, col, el, icon, row, text, text_input};
+use rune::{Align, Anim, AnimExt, AutoComplete, Color, Cx, Curve, Easing, El, HasPopup, Icon, IntersectionSpec, PixelsWrap, ScrollSpec, Side, Span, Spring, SpringPair, SurfaceFit, Transition, Tx, col, el, icon, memo, row, text, text_input};
 use rune_kit_core::{IconButton, Kit, Palette, ScrollBar, ScrollBarStyle, SegmentedControl};
 use std::collections::HashMap;
 
@@ -225,6 +225,7 @@ pub(crate) fn inset_focus_ring(el: El, focus: Color) -> El {
 }
 
 /// The theme plus what the view needs from the window.
+#[derive(Clone)]
 pub(crate) struct Ui {
     pub t: Theme,
     pub k: Kit,
@@ -1256,6 +1257,69 @@ fn library(s: &State, ui: &Ui) -> El {
         .on_scroll_tail_gap(ui.h * 1.5, move |s: &mut State, far| crate::near_end(s, id.clone(), !far)))
 }
 
+/// Everything a grid card reads from State, hashed into its memo version so the card rebuilds
+/// exactly when what it shows (or what its handlers act on) changes.
+fn card_version(s: &State, ui: &Ui, scope: &str, it: &Item, card_w: f32, page: &str, sel_scope: &str) -> u64 {
+    fn bytes(h: &mut u64, bytes: &[u8]) {
+        for &b in bytes { *h ^= u64::from(b); *h = h.wrapping_mul(0x100000001b3); }
+    }
+    fn mix(h: &mut u64, v: u64) { *h ^= v; *h = h.wrapping_mul(0x100000001b3); }
+    fn str_opt(h: &mut u64, v: Option<&String>) {
+        mix(h, v.is_some() as u64);
+        if let Some(s) = v { bytes(h, s.as_bytes()); }
+    }
+    fn pair_opt(h: &mut u64, v: Option<&(String, String)>) {
+        mix(h, v.is_some() as u64);
+        if let Some((a, b)) = v { bytes(h, a.as_bytes()); mix(h, 1); bytes(h, b.as_bytes()); }
+    }
+    let mut h = 0xcbf29ce484222325u64;
+    bytes(&mut h, scope.as_bytes());
+    bytes(&mut h, page.as_bytes());
+    bytes(&mut h, sel_scope.as_bytes());
+    bytes(&mut h, &card_w.to_bits().to_le_bytes());
+    mix(&mut h, (ui.dark as u64) | ((ui.reduced as u64) << 1));
+    bytes(&mut h, &ui.w.to_bits().to_le_bytes());
+    bytes(&mut h, &ui.h.to_bits().to_le_bytes());
+    for c in ui.focus.to_oklab() { bytes(&mut h, &c.to_bits().to_le_bytes()); }
+    bytes(&mut h, s.session.as_ref().map(|x| x.user_id.as_str()).unwrap_or("").as_bytes());
+    bytes(&mut h, s.session.as_ref().map(|x| x.server.as_str()).unwrap_or("").as_bytes());
+    bytes(&mut h, &crate::scale().to_bits().to_le_bytes());
+    mix(&mut h, s.offline as u64);
+    bytes(&mut h, it.id.as_bytes());
+    bytes(&mut h, it.kind.as_bytes());
+    bytes(&mut h, it.title.as_bytes());
+    bytes(&mut h, it.sub.as_bytes());
+    pair_opt(&mut h, it.image.as_ref());
+    pair_opt(&mut h, it.backdrop.as_ref());
+    pair_opt(&mut h, it.logo.as_ref());
+    bytes(&mut h, it.year.as_bytes());
+    mix(&mut h, (it.played as u64) | ((it.favorite as u64) << 1)
+        | ((it.can_delete as u64) << 2) | ((it.progress.is_some() as u64) << 3));
+    bytes(&mut h, &it.position.to_bits().to_le_bytes());
+    if let Some(p) = it.progress { bytes(&mut h, &p.to_bits().to_le_bytes()); }
+    str_opt(&mut h, it.season_name.as_ref());
+    str_opt(&mut h, it.image_hash.as_ref());
+    str_opt(&mut h, it.backdrop_hash.as_ref());
+    bytes(&mut h, it.original.as_bytes());
+    str_opt(&mut h, it.series_id.as_ref());
+    str_opt(&mut h, it.season_id.as_ref());
+    pair_opt(&mut h, it.still.as_ref());
+    str_opt(&mut h, it.still_hash.as_ref());
+    let url = s.poster_url_w(it.image.as_ref(), card_w);
+    let ready = url.as_ref().is_some_and(|u| s.images.get(u).is_some_and(|i| i.is_ready()));
+    mix(&mut h, ready as u64);
+    if let Some(u) = url { bytes(&mut h, u.as_bytes()); }
+    let selected = s.selection.in_scope(sel_scope, &it.id);
+    let targeted = !selected && crate::selection::menu_targets_card(s, sel_scope, &it.id);
+    mix(&mut h, ((selected as u64) << 30) | ((targeted as u64) << 31));
+    let flying = s.overlays.iter().any(|o| match o {
+        crate::Overlay::Item(d) => d.from.as_ref().is_some_and(|f| f.page == page && f.card == it.id),
+        _ => false,
+    });
+    mix(&mut h, (flying as u64) << 32);
+    h
+}
+
 fn grid(s: &State, ui: &Ui, lib: &crate::api::Library, g: &Grid) -> El {
     // Auto-fill columns: as many ≥150 pt columns as fit, cards stretched to fill the row.
     let avail = ui.w - 2.0 * (PAD + INSET);
@@ -1264,22 +1328,48 @@ fn grid(s: &State, ui: &Ui, lib: &crate::api::Library, g: &Grid) -> El {
     // The page is this grid's page scope for the poster↔detail handover (`poster`); a library
     // switch changes it, so the new grid's cards never match the old page's poster.
     let page = format!("grid/{}", lib.id);
-    // FLIP-style reflow: every card is keyed by its item id, so Rune matches the same item in
-    // the new grid and glides only it to its own new position; remaining cards fade/scale in,
-    // removed ones fade/scale out from where they stood, and nothing morphs between items.
-    let motion = crate::filters::grid_move_motion(ui);
-    let presence = crate::filters::poster_motion(ui);
     let sel_scope = crate::selection::grid_scope(&lib.id);
-    let posters = g.items.iter().fold(
-        row().key(format!("grid/posters/{}", lib.id)).w_full().gap(GAP).flex_wrap()
-            .child_exit(presence),
-        |r, it| {
-            let card = poster(s, ui, &lib.id, it, card_w, Some(&page), &sel_scope)
-                .motion(motion)
-                .transition(presence);
-            r.child(card)
-        },
-    );
+    // The grid is virtualized: a 500-title page mounts only the rows in view plus overscan
+    // instead of ~2,000 nodes, so image arrivals, detail pages and fades commit in well under a
+    // 120 Hz frame instead of re-building and re-laying out every card. Rows keep the same
+    // keyed cards and motion as before; scrolling remounts cells through Rune's fast path.
+    // A card's natural height: poster art, two 6 pt gaps, the title's 1 pt top/bottom padding
+    // and one line each of BODY and SMALL (both truncate to a single line). Keep this exact so
+    // it matches the live card height and the row gap stays GAP.
+    let title_h = rune::text::measure("Ag", &[], BODY, None).1;
+    let sub_h = rune::text::measure("Ag", &[], SMALL, None).1;
+    let card_h = card_w * 1.5 + 6.0 + (title_h + 2.0) + 6.0 + sub_h;
+    let ui_owned = ui.clone();
+    let lib_key = lib.id.clone();
+    let lib_key2 = lib.id.clone();
+    let page_key = page.clone();
+    let sel_key = sel_scope.clone();
+    let count = g.items.len();
+    let grid_el = col().key(format!("grid/posters/{}", lib.id)).w_full().gap(GAP)
+        .virtual_grid_cols(cols as usize)
+        .virtual_grid(count, (card_w, card_h),
+            move |s: &State, i| {
+                match s.grids.get(&lib_key) {
+                    Some(Load::Ready(gg)) => gg.items.get(i)
+                        .map(|it| format!("poster/{}", it.id))
+                        .unwrap_or_else(|| format!("poster/i{i}")).into(),
+                    _ => format!("poster/i{i}").into(),
+                }
+            },
+            move |s: &State, i| {
+                let Some(it) = s.grids.get(&lib_key2).and_then(|gl| match gl {
+                    Load::Ready(gg) => gg.items.get(i),
+                    _ => None,
+                }) else { return el() };
+                let version = card_version(s, &ui_owned, &lib_key2, it, card_w, &page_key, &sel_key);
+                // The memo id is the card's own key: focus_return on Back and the card's
+                // shared-element handoff address it as "poster/{id}", as before virtualization.
+                memo(format!("poster/{}", it.id), version, || {
+                    poster(s, &ui_owned, &lib_key2, it, card_w, Some(&page_key), &sel_key)
+                        .motion(crate::filters::grid_move_motion(&ui_owned))
+                        .transition(crate::filters::poster_motion(&ui_owned))
+                })
+            });
     let active = s.filters.for_lib(&lib.id).is_active();
     let mut c = col().key(format!("grid/results/{}", lib.id)).w_full().gap(20.0);
     // Keep the grid row mounted when a filter leaves nothing, so departing cards play their
@@ -1288,7 +1378,7 @@ fn grid(s: &State, ui: &Ui, lib: &crate::api::Library, g: &Grid) -> El {
     let dim = s.filters.is_dim_loading(&lib.id);
     let body = el().key(format!("grid/body/{}", lib.id)).w_full().opacity(if dim { 0.55 } else { 1.0 })
         .transition(Transition::opacity().springs(springs()))
-        .child(posters);
+        .child(grid_el);
     if g.items.is_empty() {
         c = c.child(body);
         return c.child(if active { crate::filters::empty(s, ui, lib).key(format!("grid/empty/{}", lib.id)) } else {
@@ -1502,30 +1592,60 @@ fn shelf(ui: &Ui, key: &str, label: &str, body: El) -> El {
 }
 
 /// The bottom "More Like This" row: the same poster cards as Home, with their hover prefetch
-/// and right-click menu. Grey stand-ins hold the row's height until the server answers.
+/// and right-click menu. Grey stand-ins hold the row's height only while the server answers.
 fn recommendations(s: &State, ui: &Ui, d: &Detail) -> El {
     let t = &ui.t;
     // It's a server-side shelf of other titles, and offline there are no other titles: leave it
     // out rather than put a note or an error on the page.
     if s.offline { return el(); }
+    // One poster card's natural height, the same formula as the library grid: art, two 6 pt
+    // gaps, the title's 1 pt padding and a single line each of BODY and SMALL (both truncate).
+    let title_h = rune::text::measure("Ag", &[], BODY, None).1;
+    let sub_h = rune::text::measure("Ag", &[], SMALL, None).1;
+    let rec_h = REC_W * 1.5 + 6.0 + (title_h + 2.0) + 6.0 + sub_h;
+    let placeholders = || (0..6).fold(row().gap(16.0), |r, i| {
+        r.child(col().key(format!("similar/wait/{i}")).w(REC_W).h(rec_h).gap(6.0)
+            .child(el().size(REC_W, REC_W * 1.5).radius(8.0).fill(t.control_track))
+            .child(bar(ui, REC_W * 0.85, 10.0))
+            .child(bar(ui, REC_W * 0.5, 9.0)))
+    });
     let (key, strip) = match &d.similar {
-        Load::Loading => ("wait".to_string(), (0..6).fold(row().gap(16.0), |r, i| {
-            r.child(col().key(format!("similar/wait/{i}")).w(REC_W).gap(6.0)
-                .child(el().size(REC_W, REC_W * 1.5).radius(8.0).fill(t.control_track))
-                .child(bar(ui, REC_W * 0.85, 10.0))
-                .child(bar(ui, REC_W * 0.5, 9.0)))
-        })),
         Load::Failed(e) => ("failed".to_string(), row().w_full().min_h(REC_H).gap(10.0).items_center()
             .child(text(format!("Couldn't load recommendations: {e}")).font(SMALL).color(ui.danger()))
             .child(button(ui, "similar-retry", "Retry", false).h(30.0).on_press(|s: &mut State| crate::retry_similar(s)))),
+        Load::Loading => ("wait".to_string(), placeholders()),
         Load::Ready(list) if list.is_empty() => return el(),
-        Load::Ready(list) => (
-            format!("list-{}-{}", list.len(), list.first().map(|i| i.id.as_str()).unwrap_or_default()),
-            list.iter().fold(row().gap(16.0), |r, it| {
-                let sel_scope = crate::selection::similar_scope(&d.id);
-                r.child(poster(s, ui, "similar", it, REC_W, None, &sel_scope))
-            }),
-        ),
+        Load::Ready(list) => {
+            // The shelf is horizontally virtualized: only the cards in the horizontal viewport
+            // plus overscan mount, so opening a detail page (or jumping to the bottom) mounts
+            // real cards immediately without building all 24 cards at once. Scrolling the strip
+            // remounts its cards through Rune's fast path.
+            let count = list.len();
+            let detail_id = d.id.clone();
+            let detail_key = detail_id.clone();
+            let ui_owned = ui.clone();
+            let sel_scope = crate::selection::similar_scope(&d.id);
+            let sel_key = sel_scope.clone();
+            let strip = row().key("similar/cols").h(rec_h).gap(16.0).px(32.0)
+                .virtual_overscan(0.5, 0.25)
+                .virtual_cols(count, REC_W,
+                    move |s: &State, i| {
+                        match s.item_page(&detail_key).map(|d| &d.similar) {
+                            Some(Load::Ready(list)) => list.get(i)
+                                .map(|it| format!("poster/{}", it.id))
+                                .unwrap_or_else(|| format!("poster/i{i}")).into(),
+                            _ => format!("poster/i{i}").into(),
+                        }
+                    },
+                    move |s: &State, i| {
+                        let Some(it) = s.item_page(&detail_id).and_then(|d| match &d.similar {
+                            Load::Ready(list) => list.get(i),
+                            _ => None,
+                        }) else { return el() };
+                        poster(s, &ui_owned, "similar", it, REC_W, None, &sel_key)
+                    });
+            (format!("list-{}-{}", list.len(), list.first().map(|i| i.id.as_str()).unwrap_or_default()), strip)
+        }
     };
     shelf(ui, "similar", "More Like This", swap(format!("similar/{key}"), strip))
 }
