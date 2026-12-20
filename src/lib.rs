@@ -39,6 +39,7 @@ mod pip;
 #[cfg(target_os = "macos")]
 mod pip_macos;
 mod paths;
+mod perf_hud;
 // macOS plays through libmpv (`playback.rs`), iOS through AVKit (`playback_ios.rs`), the web
 // through the browser's `<video>` (`playback_web.rs`). The player screen is shared by macOS and
 // web; iOS has its own native chrome.
@@ -360,6 +361,10 @@ pub struct State {
     pub playing: Option<playback::Playing>,
     /// Developer Tools: show the live playback info overlay over the player (this session).
     pub playback_info: bool,
+    /// Developer Tools: show the performance HUD (this session, off by default).
+    pub perf_hud_enabled: bool,
+    /// The live handles and frame tracker behind the performance HUD.
+    pub(crate) perf_hud: crate::perf_hud::PerfHud,
     pub palette: Option<Palette>,
     /// The titlebar search: its query stays when the popover closes.
     pub nav_search: NavSearch,
@@ -481,6 +486,10 @@ impl State {
     }
 
     fn new(handle: Option<AppHandle<State>>) -> Self {
+        Self::new_with_hud(handle, crate::perf_hud::PerfHud::new())
+    }
+
+    fn new_with_hud(handle: Option<AppHandle<State>>, perf_hud: crate::perf_hud::PerfHud) -> Self {
         let profiles = profiles::Profiles::load();
         let mut s = State {
             screen: Screen::Server,
@@ -510,6 +519,8 @@ impl State {
             plaque_onscreen: false,
             playing: None,
             playback_info: false,
+            perf_hud_enabled: false,
+            perf_hud,
             palette: None,
             nav_search: NavSearch::default(),
             nav_layout: view::NavLayout::default(),
@@ -1622,6 +1633,8 @@ pub fn palette_back(s: &mut State, tx: &mut rune::Tx) {
 
 /// `poll`: a search answer landed, or a notice's timer came due.
 fn poll(s: &mut State, _: f64, tx: &mut rune::Tx) -> bool {
+    // Publish the performance HUD's live text/graph on this frame (off: one bool check).
+    crate::perf_hud::tick(s, tx);
     // The toast's own deadlines and the player's speed pill both expire on the app clock.
     let mut changed = toast::tick(s, tx);
     #[cfg(not(target_os = "ios"))]
@@ -1664,7 +1677,7 @@ fn poll(s: &mut State, _: f64, tx: &mut rune::Tx) -> bool {
     true
 }
 
-pub enum Pick { Tab(Tab), Item(Item), Refresh, ClearCache, PlaybackInfo, WatchDiag, Developer, SignOut, Profile(String), CheckUpdates, WhatsNew, Settings, WatchStats, PictureInPicture }
+pub enum Pick { Tab(Tab), Item(Item), Refresh, ClearCache, PlaybackInfo, PerfHud, WatchDiag, Developer, SignOut, Profile(String), CheckUpdates, WhatsNew, Settings, WatchStats, PictureInPicture }
 
 /// One row of the palette.
 pub struct Row { pub key: String, pub group: &'static str, pub label: String, pub info: String, pub image: Option<(String, String)>, pub hash: Option<String>, pub pick: Pick, pub enabled: bool, pub score: i32 }
@@ -2176,7 +2189,7 @@ pub(crate) fn default_selection(rows: &[Row]) -> usize {
 pub fn palette_results(s: &State) -> Vec<Row> {
     let Some(p) = &s.palette else { return vec![] };
     let q = p.search.term().to_lowercase();
-    if p.page == PalettePage::Developer { return developer_rows(&q, s.playback_info, crate::watch::diag_enabled(s)); }
+    if p.page == PalettePage::Developer { return developer_rows(&q, s.playback_info, s.perf_hud_enabled, crate::watch::diag_enabled(s)); }
     // Over the player the only command is Picture in Picture.
     if s.player_visible() {
         let mut rows = Vec::new();
@@ -2244,8 +2257,9 @@ pub fn palette_results(s: &State) -> Vec<Row> {
     // naming where they live. They are not part of the empty root list.
     if !q.is_empty() {
         let info_label = playback_info_label(s.playback_info);
+        let hud_label = perf_hud_label(s.perf_hud_enabled);
         let wd_label = crate::watch::diag_label(s);
-        for (label, pick) in [("Refresh", Pick::Refresh), ("Clear Cache", Pick::ClearCache), (info_label, Pick::PlaybackInfo), (wd_label, Pick::WatchDiag)] {
+        for (label, pick) in [("Refresh", Pick::Refresh), ("Clear Cache", Pick::ClearCache), (info_label, Pick::PlaybackInfo), (hud_label, Pick::PerfHud), (wd_label, Pick::WatchDiag)] {
             if let Some(score) = fuzzy_score(label, &q) { ranked.push((score, label, pick)); }
         }
     }
@@ -2260,8 +2274,8 @@ pub fn palette_results(s: &State) -> Vec<Row> {
             Pick::WhatsNew => "Release notes".to_owned(),
             Pick::Settings => "Accounts".to_owned(),
             Pick::WatchStats => "Watch history".to_owned(),
-            Pick::Developer => "Refresh, clear cache, playback info".to_owned(),
-            Pick::Refresh | Pick::ClearCache | Pick::PlaybackInfo | Pick::WatchDiag => "Developer Tools".to_owned(),
+            Pick::Developer => "Refresh, clear cache, overlays".to_owned(),
+            Pick::Refresh | Pick::ClearCache | Pick::PlaybackInfo | Pick::PerfHud | Pick::WatchDiag => "Developer Tools".to_owned(),
             Pick::PictureInPicture => "Player".to_owned(),
             _ => "Command".to_owned(),
         };
@@ -2301,14 +2315,20 @@ fn playback_info_label(on: bool) -> &'static str {
     if on { "Hide playback info" } else { "Show playback info" }
 }
 
-/// The Developer Tools page's rows: Refresh, Clear Cache and the playback info toggle, filtered
+/// The performance HUD toggle's row label, reflecting the current state.
+fn perf_hud_label(on: bool) -> &'static str {
+    if on { "Hide performance HUD" } else { "Show performance HUD" }
+}
+
+/// The Developer Tools page's rows: Refresh, Clear Cache and the overlay toggles, filtered
 /// by the query while the palette sits on that page.
-fn developer_rows(q: &str, info_on: bool, watch_diag: bool) -> Vec<Row> {
+fn developer_rows(q: &str, info_on: bool, perf_hud_on: bool, watch_diag: bool) -> Vec<Row> {
     let watch_label = if watch_diag { "Hide Watch Together diagnostics" } else { "Show Watch Together diagnostics" };
     let rows = [
         ("Refresh", "Refetch this page", "dev/refresh", Pick::Refresh),
         ("Clear Cache", "Image and API caches", "dev/clear-cache", Pick::ClearCache),
         (playback_info_label(info_on), "Player stats overlay", "dev/playback-info", Pick::PlaybackInfo),
+        (perf_hud_label(perf_hud_on), "FPS, frame graph, drops", "dev/perf-hud", Pick::PerfHud),
         (watch_label, "Watch Together overlay", "dev/watch-diag", Pick::WatchDiag),
     ];
     rows.into_iter()
@@ -2378,6 +2398,7 @@ fn choose(s: &mut State, pick: Pick, tx: &mut rune::Tx) {
         Pick::Refresh => refresh(s),
         Pick::ClearCache => clear_caches(s),
         Pick::PlaybackInfo => toggle_playback_info(s),
+        Pick::PerfHud => toggle_perf_hud(s, tx),
         Pick::WatchDiag => crate::watch::toggle_diag(s),
         Pick::SignOut => sign_out(s),
         // The same path the account menu takes, so the palette closes over a normal switch.
@@ -2387,6 +2408,17 @@ fn choose(s: &mut State, pick: Pick, tx: &mut rune::Tx) {
         Pick::WatchStats => settings::open_on(s, settings::Section::WatchStats, Some(tx)),
         Pick::PictureInPicture => crate::pip::toggle(s, tx),
         Pick::Developer | Pick::CheckUpdates => {}
+    }
+}
+
+/// Flips the performance HUD for this session; on resets its run/counter and enables Rune's
+/// gated frame observation, off disables the gate and cancels any idle wake.
+fn toggle_perf_hud(s: &mut State, tx: &mut rune::Tx) {
+    s.perf_hud_enabled = !s.perf_hud_enabled;
+    if s.perf_hud_enabled {
+        s.perf_hud.enable();
+    } else {
+        s.perf_hud.disable(tx);
     }
 }
 
@@ -2557,6 +2589,23 @@ fn scene_session(s: &mut State) {
     sign_in(s);
 }
 
+/// Headless HUD scenes: a seeded 120 Hz run with a couple of 25 ms frames and one 16.7 ms frame
+/// (three dropped frames in the graph) on Home.
+fn perf_hud_scene(s: &mut State, idle: bool) {
+    scene_session(s);
+    s.perf_hud_enabled = true;
+    let period = 1000.0 / 120.0;
+    let mut intervals = Vec::with_capacity(336);
+    for i in 0..336 {
+        intervals.push(match i {
+            71 | 196 => 25.0,
+            268 => 16.7,
+            _ => period,
+        });
+    }
+    s.perf_hud.seed_scene(120.0, &intervals, idle);
+}
+
 fn run_app() {
     crate::paths::init();
     // A verified update staged in an earlier session is applied before any window is created.
@@ -2649,6 +2698,12 @@ fn run_desktop() {
             }),
             ("palette-dev", |s| {
                 scene_session(s);
+                s.palette = Some(Palette { search: Search::new(), sel: 0, page: PalettePage::Developer });
+            }),
+            ("perf-hud", |s| perf_hud_scene(s, false)),
+            ("perf-hud-idle", |s| perf_hud_scene(s, true)),
+            ("perf-hud-palette", |s| {
+                perf_hud_scene(s, false);
                 s.palette = Some(Palette { search: Search::new(), sel: 0, page: PalettePage::Developer });
             }),
             ("movies", |s| { scene_session(s); open_tab(s, Tab::Movies); }),
@@ -3281,11 +3336,15 @@ fn run_desktop() {
         crate::mpv::set_display_headroom(headroom);
         false
     });
+    let perf_hud = crate::perf_hud::PerfHud::new();
+    let hud_obs = perf_hud.clone();
+    let app = app.on_frame_observation_when(perf_hud.gate(), move |obs| hud_obs.observe(&obs));
     let handle = app.handle();
     now_playing::init(handle.clone());
     pip::init(handle.clone());
     let ready = handle.clone();
-    app.init(move || State::new(Some(handle)))
+    let hud_state = perf_hud.clone();
+    app.init(move || State::new_with_hud(Some(handle), hud_state))
         // After the first frame: load (or revalidate) the current page, leaving open overlays be.
         .on_ready(move |_| {
             // The web page keeps its inline loading placeholder over the canvas until the app
