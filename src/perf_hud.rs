@@ -29,18 +29,18 @@ const HUD_PX: f32 = 10.0;
 const HUD_PY: f32 = 8.0;
 const HUD_GAP: f32 = 6.0;
 const GRAPH_W: f32 = HUD_W - 2.0 * HUD_PX;
-const GRAPH_H: f32 = 30.0;
+const GRAPH_H: f32 = 42.0;
 /// Top-right, just below the titlebar (and clear of the traffic lights on the left).
 const HUD_TOP: f32 = crate::view::BAR_H + 10.0;
 const HUD_RIGHT: f32 = 16.0;
 
 /// The graph shows the last three seconds, binned into fixed columns (max frame time per bin so
-/// short drops stay visible), at most one small bar per column.
+/// short drops stay visible), at most one wider bar per column so they read as bars, not hatching.
 const WINDOW_MS: f64 = 3000.0;
-const GRAPH_COLS: usize = 84;
-/// The graph's vertical scale is this many display refresh periods: the budget line sits a third
-/// of the way up and tall drops clamp at the top.
-const GRAPH_SCALE_PERIODS: f64 = 3.0;
+const GRAPH_COLS: usize = 48;
+/// The graph's vertical scale tops out at this many display refresh periods (about 33 ms at
+/// 120 Hz). Bars past it clamp short of the top with a tick at the top edge showing the clip.
+const GRAPH_SCALE_PERIODS: f64 = 4.0;
 /// A dropped frame is an interval over this many refresh periods inside a continuous run.
 const DROP_FACTOR: f64 = 1.5;
 /// An interval longer than this is an idle gap between runs, never a dropped frame; after the
@@ -461,15 +461,23 @@ fn graph_shape(snap: &Snapshot) -> Shape {
         }
     }
     let bin_w = GRAPH_W / GRAPH_COLS as f32;
+    const CLIP_TICK_H: f32 = 1.5;
+    const CLIP_GAP: f32 = 2.0;
     for (i, ms) in bins.iter().enumerate() {
         if *ms <= 0.0 { continue; }
+        let clipped = f64::from(*ms) > max_ms;
         let frac = ((*ms as f64) / max_ms).clamp(0.0, 1.0) as f32;
-        let h = (frac * (GRAPH_H - 1.0)).max(1.0);
-        let x = i as f32 * bin_w + 0.25;
-        let w = (bin_w - 0.5).max(0.5);
+        let avail = if clipped { GRAPH_H - CLIP_TICK_H - CLIP_GAP } else { GRAPH_H - 1.0 };
+        let h = (frac * avail).max(1.0);
+        let x = i as f32 * bin_w + 0.6;
+        let w = (bin_w - 1.2).max(1.0);
         let over = f64::from(*ms) > budget * 1.05;
         let color = if over { colors.over } else { colors.bar };
         shape = shape.rect([x, GRAPH_H - h, w, h], color);
+        if clipped {
+            // A small bar-width tick at the top edge marks a frame past the 4× budget cap.
+            shape = shape.rect([x - 0.4, 0.0, w + 0.8, CLIP_TICK_H], colors.over);
+        }
     }
     if snap.hz.is_some() {
         let frac = ((budget / max_ms) as f32).clamp(0.0, 1.0);

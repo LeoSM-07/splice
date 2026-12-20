@@ -2589,8 +2589,8 @@ fn scene_session(s: &mut State) {
     sign_in(s);
 }
 
-/// Headless HUD scenes: a seeded 120 Hz run with a couple of 25 ms frames and one 16.7 ms frame
-/// (three dropped frames in the graph) on Home.
+/// Headless HUD scenes: a seeded 120 Hz run with one 16.7 ms frame, one 25 ms frame and one
+/// 50 ms frame (three dropped frames, the last clipped at the 4x budget cap with a top tick) on Home.
 fn perf_hud_scene(s: &mut State, idle: bool) {
     scene_session(s);
     s.perf_hud_enabled = true;
@@ -2598,8 +2598,9 @@ fn perf_hud_scene(s: &mut State, idle: bool) {
     let mut intervals = Vec::with_capacity(336);
     for i in 0..336 {
         intervals.push(match i {
-            71 | 196 => 25.0,
-            268 => 16.7,
+            71 => 16.7,
+            160 => 25.0,
+            230 => 50.0,
             _ => period,
         });
     }
