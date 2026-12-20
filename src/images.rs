@@ -112,6 +112,12 @@ fn scroll_dir() -> i32 { SCROLL_DIR.load(AtomicOrdering::Relaxed) }
 
 pub(crate) fn active_ids() -> HashSet<String> { ACTIVE.with(|a| a.borrow().clone()) }
 
+/// Keeps a watcher active for this view build without rebuilding its element. Memoized cards
+/// skip their builder on cache hits, so their embedded `attach_watch` does not run on every
+/// view; callers that skip a memoized subtree re-mark its watcher ids here so the scheduler
+/// does not prune them (and drop their in-flight image results).
+pub(crate) fn mark_active(id: &str) { ACTIVE.with(|a| { a.borrow_mut().insert(id.to_string()); }); }
+
 // ── Per-watcher / scheduler records ─────────────────────────────────────────────────────
 
 #[derive(Clone, Debug)]

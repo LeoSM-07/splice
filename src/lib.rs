@@ -2723,6 +2723,10 @@ fn run_desktop() {
             // The Movies grid loaded synchronously, then left on the normal async path so a
             // realtime script can exercise filter queries, debounce and the grid animation.
             ("movies-async", |s| { scene_session(s); open_tab(s, Tab::Movies); s.sync = false; }),
+            // Movies loaded on the normal async path from the start: the library, paging and every
+            // poster request come from background tasks and visibility watchers, not the inline
+            // headless preloader. Used to catch memoized cards whose image watchers were pruned.
+            ("movies-live", |s| { scene_session(s); s.sync = false; open_tab(s, Tab::Movies); }),
             ("shows", |s| { scene_session(s); open_tab(s, Tab::Shows); }),
             ("detail-movie", |s| {
                 scene_session(s);
