@@ -1282,6 +1282,8 @@ fn card_version(s: &State, ui: &Ui, scope: &str, it: &Item, card_w: f32, page: &
     bytes(&mut h, &ui.h.to_bits().to_le_bytes());
     for c in ui.focus.to_oklab() { bytes(&mut h, &c.to_bits().to_le_bytes()); }
     bytes(&mut h, s.session.as_ref().map(|x| x.user_id.as_str()).unwrap_or("").as_bytes());
+    bytes(&mut h, s.session.as_ref().map(|x| x.server.as_str()).unwrap_or("").as_bytes());
+    bytes(&mut h, &crate::scale().to_bits().to_le_bytes());
     mix(&mut h, s.offline as u64);
     bytes(&mut h, it.id.as_bytes());
     bytes(&mut h, it.kind.as_bytes());
@@ -1331,9 +1333,12 @@ fn grid(s: &State, ui: &Ui, lib: &crate::api::Library, g: &Grid) -> El {
     // instead of ~2,000 nodes, so image arrivals, detail pages and fades commit in well under a
     // 120 Hz frame instead of re-building and re-laying out every card. Rows keep the same
     // keyed cards and motion as before; scrolling remounts cells through Rune's fast path.
+    // A card's natural height: poster art, two 6 pt gaps, the title's 1 pt top/bottom padding
+    // and one line each of BODY and SMALL (both truncate to a single line). Keep this exact so
+    // it matches the live card height and the row gap stays GAP.
     let title_h = rune::text::measure("Ag", &[], BODY, None).1;
     let sub_h = rune::text::measure("Ag", &[], SMALL, None).1;
-    let card_h = (card_w * 1.5 + 6.0 + title_h + 2.0 + 6.0 + sub_h).ceil();
+    let card_h = card_w * 1.5 + 6.0 + (title_h + 2.0) + 6.0 + sub_h;
     let ui_owned = ui.clone();
     let lib_key = lib.id.clone();
     let lib_key2 = lib.id.clone();
@@ -1341,6 +1346,7 @@ fn grid(s: &State, ui: &Ui, lib: &crate::api::Library, g: &Grid) -> El {
     let sel_key = sel_scope.clone();
     let count = g.items.len();
     let grid_el = col().key(format!("grid/posters/{}", lib.id)).w_full().gap(GAP)
+        .virtual_grid_cols(cols as usize)
         .virtual_grid(count, (card_w, card_h),
             move |s: &State, i| {
                 match s.grids.get(&lib_key) {
@@ -1356,7 +1362,9 @@ fn grid(s: &State, ui: &Ui, lib: &crate::api::Library, g: &Grid) -> El {
                     _ => None,
                 }) else { return el() };
                 let version = card_version(s, &ui_owned, &lib_key2, it, card_w, &page_key, &sel_key);
-                memo(format!("grid-card/{}/{}", lib_key2, it.id), version, || {
+                // The memo id is the card's own key: focus_return on Back and the card's
+                // shared-element handoff address it as "poster/{id}", as before virtualization.
+                memo(format!("poster/{}", it.id), version, || {
                     poster(s, &ui_owned, &lib_key2, it, card_w, Some(&page_key), &sel_key)
                         .motion(crate::filters::grid_move_motion(&ui_owned))
                         .transition(crate::filters::poster_motion(&ui_owned))
@@ -1545,7 +1553,7 @@ fn detail(s: &State, ui: &Ui, d: &Detail) -> El {
             if info.kind == "Series" {
                 c = c.child(seasons(s, ui, d, info));
             }
-            c.child(cast(s, ui, info, d.extras_near)).child(recommendations(s, ui, d, d.extras_near))
+            c.child(cast(s, ui, info)).child(recommendations(s, ui, d))
         }
     };
     let detail_label = match &d.info { Load::Ready(i) => i.title.clone(), _ => "Details".to_string() };
@@ -1583,71 +1591,73 @@ fn shelf(ui: &Ui, key: &str, label: &str, body: El) -> El {
         .child(el().key(format!("detail/{key}/row")).w_full().scroll_x().child(body.px(32.0)))
 }
 
-/// A zero-height probe at the top of a placeholder shelf strip: once the strip scrolls into the
-/// detail viewport, the real cards mount. Keeps below-fold shelves out of the opening frames.
-fn extras_probe(key: &str) -> El {
-    el().key(key).w_full().h(1.0)
-        .on_intersection(IntersectionSpec::new().root("detail/scroll"), |s: &mut State, e, tx| {
-            if !e.is_intersecting { return; }
-            if let Some(d) = s.top_item_mut() {
-                if !d.extras_near {
-                    d.extras_near = true;
-                    tx.animated();
-                }
-            }
-        })
-}
-
 /// The bottom "More Like This" row: the same poster cards as Home, with their hover prefetch
-/// and right-click menu. Grey stand-ins hold the row's height until the shelf scrolls near or
-/// the server answers.
-fn recommendations(s: &State, ui: &Ui, d: &Detail, near: bool) -> El {
+/// and right-click menu. Grey stand-ins hold the row's height only while the server answers.
+fn recommendations(s: &State, ui: &Ui, d: &Detail) -> El {
     let t = &ui.t;
     // It's a server-side shelf of other titles, and offline there are no other titles: leave it
     // out rather than put a note or an error on the page.
     if s.offline { return el(); }
+    // One poster card's natural height, the same formula as the library grid: art, two 6 pt
+    // gaps, the title's 1 pt padding and a single line each of BODY and SMALL (both truncate).
+    let title_h = rune::text::measure("Ag", &[], BODY, None).1;
+    let sub_h = rune::text::measure("Ag", &[], SMALL, None).1;
+    let rec_h = REC_W * 1.5 + 6.0 + (title_h + 2.0) + 6.0 + sub_h;
     let placeholders = || (0..6).fold(row().gap(16.0), |r, i| {
-        r.child(col().key(format!("similar/wait/{i}")).w(REC_W).gap(6.0)
+        r.child(col().key(format!("similar/wait/{i}")).w(REC_W).h(rec_h).gap(6.0)
             .child(el().size(REC_W, REC_W * 1.5).radius(8.0).fill(t.control_track))
             .child(bar(ui, REC_W * 0.85, 10.0))
             .child(bar(ui, REC_W * 0.5, 9.0)))
     });
-    let (key, strip) = match (&d.similar, near) {
-        (Load::Failed(e), true) => ("failed".to_string(), row().w_full().min_h(REC_H).gap(10.0).items_center()
+    let (key, strip) = match &d.similar {
+        Load::Failed(e) => ("failed".to_string(), row().w_full().min_h(REC_H).gap(10.0).items_center()
             .child(text(format!("Couldn't load recommendations: {e}")).font(SMALL).color(ui.danger()))
             .child(button(ui, "similar-retry", "Retry", false).h(30.0).on_press(|s: &mut State| crate::retry_similar(s)))),
-        (_, false) | (Load::Loading, _) => ("wait".to_string(), placeholders()),
-        (Load::Ready(list), true) if list.is_empty() => return el(),
-        (Load::Ready(list), true) => (
-            format!("list-{}-{}", list.len(), list.first().map(|i| i.id.as_str()).unwrap_or_default()),
-            list.iter().fold(row().gap(16.0), |r, it| {
-                let sel_scope = crate::selection::similar_scope(&d.id);
-                r.child(poster(s, ui, "similar", it, REC_W, None, &sel_scope))
-            }),
-        ),
+        Load::Loading => ("wait".to_string(), placeholders()),
+        Load::Ready(list) if list.is_empty() => return el(),
+        Load::Ready(list) => {
+            // The shelf is horizontally virtualized: only the cards in the horizontal viewport
+            // plus overscan mount, so opening a detail page (or jumping to the bottom) mounts
+            // real cards immediately without building all 24 cards at once. Scrolling the strip
+            // remounts its cards through Rune's fast path.
+            let count = list.len();
+            let detail_id = d.id.clone();
+            let detail_key = detail_id.clone();
+            let ui_owned = ui.clone();
+            let sel_scope = crate::selection::similar_scope(&d.id);
+            let sel_key = sel_scope.clone();
+            let strip = row().key("similar/cols").h(rec_h).gap(16.0).px(32.0)
+                .virtual_overscan(0.5, 0.25)
+                .virtual_cols(count, REC_W,
+                    move |s: &State, i| {
+                        match s.item_page(&detail_key).map(|d| &d.similar) {
+                            Some(Load::Ready(list)) => list.get(i)
+                                .map(|it| format!("poster/{}", it.id))
+                                .unwrap_or_else(|| format!("poster/i{i}")).into(),
+                            _ => format!("poster/i{i}").into(),
+                        }
+                    },
+                    move |s: &State, i| {
+                        let Some(it) = s.item_page(&detail_id).and_then(|d| match &d.similar {
+                            Load::Ready(list) => list.get(i),
+                            _ => None,
+                        }) else { return el() };
+                        poster(s, &ui_owned, "similar", it, REC_W, None, &sel_key)
+                    });
+            (format!("list-{}-{}", list.len(), list.first().map(|i| i.id.as_str()).unwrap_or_default()), strip)
+        }
     };
-    let body = if near { strip } else { col().w_full().child(extras_probe("detail/similar-probe")).child(strip) };
-    shelf(ui, "similar", "More Like This", swap(format!("similar/{key}"), body))
+    shelf(ui, "similar", "More Like This", swap(format!("similar/{key}"), strip))
 }
 
 /// The bottom "Cast & Crew" row, from the item's `People`: actors first, then directors,
 /// writers and the rest, in Jellyfin's order.
-fn cast(s: &State, ui: &Ui, info: &Info, near: bool) -> El {
-    let t = &ui.t;
+fn cast(s: &State, ui: &Ui, info: &Info) -> El {
     let rank = |p: &Person| match p.kind.as_str() { "Actor" => 0, "Director" => 1, "Writer" => 2, _ => 3 };
     let mut people: Vec<&Person> = info.people.iter().collect();
     people.sort_by_key(|p| rank(p));
     people.truncate(24);
     if people.is_empty() { return el(); }
-    if !near {
-        let ph = (0..4).fold(row().gap(14.0), |r, i| {
-            r.child(col().key(format!("cast/wait/{i}")).w(CAST_W).gap(6.0).items_center()
-                .child(el().size(CAST_D, CAST_D).radius(CAST_D / 2.0).fill(t.control_track))
-                .child(bar(ui, 72.0, 10.0))
-                .child(bar(ui, 52.0, 9.0)))
-        });
-        return shelf(ui, "cast", "Cast & Crew", swap("cast/wait".into(), col().w_full().child(extras_probe("detail/cast-probe")).child(ph)));
-    }
     let strip = people.iter().fold(row().gap(14.0), |r, p| r.child(person_card(s, ui, p, &info.id)));
     shelf(ui, "cast", "Cast & Crew", swap("cast/list".into(), strip))
 }
