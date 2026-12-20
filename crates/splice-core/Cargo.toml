@@ -25,7 +25,7 @@ libc = "0.2"
 # Rune's headless subset (no UI/GPU/windowing) and is the only Rune dependency the core has,
 # and only on wasm32.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-rune-core = { git = "https://github.com/anomalyco/rune", rev = "d81a070ccbb97d4352779c2a7dce3fdb587ee5d2", default-features = false }
+rune-core = { git = "https://github.com/anomalyco/rune", rev = "2d290c880c392249b4452c8865fdda2c8ea63514", default-features = false }
 wasm-bindgen = "0.2.130"
 js-sys = "0.3.107"
 web-sys = { version = "0.3.107", features = ["Window", "Storage"] }

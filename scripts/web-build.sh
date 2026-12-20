@@ -66,7 +66,7 @@ if [[ -z $out || $out == / || $out == . || $out == .. || $out_abs == / ||
     exit 2
 fi
 
-# This app pins Rune d81a070, whose dependency set needs Rust 1.96+. Prefer the toolchain Rune
+# This app pins Rune 2d290c88, whose dependency set needs Rust 1.96+. Prefer the toolchain Rune
 # uses when it is installed; RUSTC is set alongside Cargo so a Homebrew `cargo` still finds the
 # matching compiler.
 toolchain=${SPLICE_WEB_TOOLCHAIN:-1.99.1}
@@ -115,11 +115,8 @@ wasm-bindgen --target web --out-dir "$out" --out-name app --no-typescript \
 
 # Rune's embedded fonts are a Latin/Greek/Cyrillic subset; the full faces beside app.js are
 # fetched after the first frame for anything else. Without them the app still draws. Prefer the
-# vendored Rune crate (third_party/rune) and fall back to Cargo's pinned git checkout.
-rune_assets_dir="$root/third_party/rune/crates/rune/assets/web"
-if [[ ! -d $rune_assets_dir ]]; then
-    rune_assets_dir=$(find "${CARGO_HOME:-$HOME/.cargo}/git/checkouts" -path '*/d81a070/crates/rune/assets/web' -type d 2>/dev/null | head -1)
-fi
+# Rune git checkout for the pinned rev.
+rune_assets_dir=$(find "${CARGO_HOME:-$HOME/.cargo}/git/checkouts" -path '*/2d290c8/crates/rune/assets/web' -type d 2>/dev/null | head -1)
 if [[ -n $rune_assets_dir && -d $rune_assets_dir ]]; then
     cp "$rune_assets_dir"/Inter-*.ttf "$out"/
 fi
@@ -471,8 +468,8 @@ function hasGraphics() {
 
 // Check capabilities before downloading or instantiating the wasm module. JSPI is used by
 // Rune's task fibers and the `start` export; without it app.js throws a raw TypeError on the
-// WebAssembly.Suspending constructor. The GPU probe accepts WebGPU or the compiled-in WebGL2
-// fallback.
+// WebAssembly.Suspending constructor. The probe accepts WebGPU or WebGL2; browsers without
+// WebGPU stay on Rune's CPU canvas fallback (Rune retired the WebGL2 GPU renderer).
 if (!hasJspi()) {
     showUnsupported();
 } else {
@@ -634,7 +631,7 @@ HEADERS
 
 echo
 echo "Built $out/"
-echo "Serve it (WebGPU needs localhost or HTTPS; the WebGL2 fallback is compiled in):"
+echo "Serve it (WebGPU needs localhost or HTTPS; browsers without WebGPU use the CPU canvas fallback):"
 echo "  python3 -m http.server $port --bind 127.0.0.1 --directory $out"
 echo "  open http://localhost:$port/"
 echo

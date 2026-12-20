@@ -41,7 +41,7 @@ NATIVE_JSON = ROOT / "scripts" / "native-libraries.json"
 FORMULAE_DIR = ROOT / "scripts" / "third-party-formulae"
 REPO_URL = "https://github.com/LeoSM-07/splice"
 RUNE_URL = "https://github.com/anomalyco/rune"
-RUNE_REV = "d81a070ccbb97d4352779c2a7dce3fdb587ee5d2"
+RUNE_REV = "2d290c880c392249b4452c8865fdda2c8ea63514"
 
 EDITIONS = {
     "desktop": {"title": "Desktop / macOS", "triple": "aarch64-apple-darwin", "out": "THIRD-PARTY-NOTICES.txt"},
@@ -293,8 +293,8 @@ def target_packages(triple: str, meta: dict) -> list[dict]:
         cargo = str(rustup) if rustup.is_file() else "cargo"
     try:
         out = subprocess.check_output(
-            [cargo, "tree", "--locked", "--offline", "--target", triple, "--edges", "normal,build",
-             "--prefix", "none", "--format", "{p}"],
+            [cargo, "tree", "--locked", "--offline", "--package", "splice", "--target", triple,
+             "--edges", "normal,build", "--prefix", "none", "--format", "{p}"],
             cwd=ROOT, text=True, stderr=subprocess.PIPE,
         )
     except subprocess.CalledProcessError as e:
@@ -363,8 +363,10 @@ def crate_entries(meta: dict, pkgs: list[dict], lock: dict, edition: str) -> tup
     lock_keys = {(p["name"], p["version"]) for p in lock["package"]}
     rune_pkgs: list[dict] = []
     third_party: list[dict] = []
+    workspace_members = set(meta.get("workspace_members", []))
     for pkg in pkgs:
-        if pkg["name"] == "splice":
+        # Skip Splice's own workspace crates (the app, splice-core and splice-ffi).
+        if pkg["name"] == "splice" or pkg.get("id") in workspace_members:
             continue
         key = (pkg["name"], pkg["version"])
         if key not in lock_keys:
@@ -687,8 +689,10 @@ def common_entries(edition: str, rune_names: list[str], rune_copyright: str, car
                 "No spell-check wasm module or Hunspell dictionaries are bundled by Splice "
                 "(macOS uses the system NSSpellChecker; the web build does not copy Rune's spell.wasm or spell/*.aff/.dic). "
                 "Rune's math typesetting assets (KaTeX fonts and RaTeX) are not enabled in Splice's feature set. "
-                "Splice builds the rune and rune-render crates from a local copy in third_party/rune/ "
-                "carrying Splice's macOS EDR headroom patch (third_party/rune/PATCHES.md); it is not upstreamed."
+                "Splice builds the rune-host, rune-devtools, rune-media-surface and rune-render-core crates "
+                "from a local copy in third_party/rune/ carrying Splice's macOS EDR headroom patches "
+                "(third_party/rune/PATCHES.md); parts of the window headroom plumbing came upstream in "
+                "Rune's HDR headroom commit, the rest is not upstreamed."
             ),
         },
         {

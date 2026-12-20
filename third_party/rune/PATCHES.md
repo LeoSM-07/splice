@@ -1,88 +1,98 @@
 # Local Rune patches for Splice
 
-Splice pins Rune at **`d81a070ccbb97d4352779c2a7dce3fdb587ee5d2`** (`anomalyco/rune`). This directory
-holds local, **not-upstreamed** patches to three Rune crates: HDR (EDR) video output on macOS uses
-the display's real EDR headroom instead of tone-mapping everything to 1.0, and keeps that EDR
-output when the wide-color window blends in gamma-encoded sRGB (`WideColorBlend::Srgb`) instead
-of linear light.
+Splice pins Rune at **`2d290c880c392249b4452c8865fdda2c8ea63514`** (`anomalyco/rune`). This directory
+holds local, **not-upstreamed** patches to four Rune crates (split out of the older `rune`,
+`rune-render` and `rune-media` crates upstream): HDR (EDR) video output on macOS keeps the
+display's real EDR headroom instead of tone-mapping everything to 1.0, and keeps that EDR output
+when the wide-color window blends in gamma-encoded sRGB (`WideColorBlend::Srgb`) instead of linear
+light.
+
+Upstream now provides `Renderer::set_edr_headroom` and forwards the window's headroom in its main
+window render path (`rune-host/src/window/host/render/prepare.rs`, added in Rune's commit
+`c8e713a3f`), so the renderer-side headroom plumbing from the old `0001` patch is upstream and was
+dropped. The remaining `0001` patch forwards that headroom on the other renderer paths Splice uses
+(offscreen snapshots, overlays/web GPU preparation, hot reload and headless tooling).
 
 ## What is vendored
 
 Only the crates Splice modifies are copied from the pinned checkout:
 
-- `crates/rune/` — forwards the window's current EDR headroom (`Cx::edr_headroom()`) to the
-  renderer before native surfaces are prepared.
-- `crates/rune-render/` — stores that headroom on `Renderer`/`RendererCore` and applies it to the
-  `SurfaceRenderer` (`SurfaceRenderer::set_edr_headroom`) on creation and on every prepare.
-- `crates/rune-media/` — keeps the display's EDR headroom for floating-point targets in
-  sRGB-encoded blend mode and encodes PQ/HLG video through the unclamped extended sRGB transfer
-  curve, so HDR stays EDR on Rune's `ExtendedSrgb` wide-color surface.
+- `crates/rune-host/` — forwards the runtime's current EDR headroom (`Cx::edr_headroom()` /
+  `RuntimeCore::edr_headroom()`) to the renderer on the shared offscreen/overlay/web GPU surface
+  preparation hook (`render/runtime_hooks.rs`). The main window path already does this upstream in
+  `window/host/render/prepare.rs`.
+- `crates/rune-devtools/` — forwards the headroom before `prepare_surfaces` in hot reload and
+  headless snapshot rendering.
+- `crates/rune-render-core/` — keeps the display's EDR headroom for floating-point targets in
+  sRGB-encoded blend mode (`upload/surfaces.rs`, where upstream currently clamps `srgb_blend`
+  targets to `1.0`).
+- `crates/rune-media-surface/` — keeps the headroom for floating-point targets in sRGB blend mode
+  (`native_surface/hdr.rs`, `pipeline.rs` docs) and encodes PQ/HLG video through the unclamped
+extended sRGB transfer curve in `native_surface/video.wgsl`, so HDR stays EDR on Rune's
+  `ExtendedSrgb` wide-color surface.
 
 Because Rune's manifests refer to workspace path dependencies, this tree also contains:
 
-- `vendor/accesskit_macos/`, `vendor/accesskit_unix/`, `vendor/accesskit_windows/`, and
-  `vendor/accesskit_atspi_common/` — copied verbatim from the same rev (Rune's `crates/rune/Cargo.toml`
-  points at them by relative path).
 - `Cargo.toml` — a minimal workspace manifest (edition/license/lints and the pinned
-  `workspace.dependencies`), with every unmodified Rune crate still pointing at the pinned git rev
-  and only `rune`/`rune-render`/`rune-media` pointing at the local `crates/` copies.
+  `workspace.dependencies`, mirrored from Rune's `2d290c88` root manifest), with every unmodified
+  Rune crate still pointing at the pinned git rev and only the four vendored crates pointing at the
+  local `crates/` copies.
 - `LICENSE` — Rune's MIT licence, copied from the checkout root.
 
 `Cargo.toml` at the Splice repository root applies Cargo's `[patch."https://github.com/anomalyco/rune"]`
-for just `rune`, `rune-render` and `rune-media`; Cargo.lock records those three (and the vendored
-accesskit path packages) as path sources, while every other Rune crate still resolves from the git
-REV `d81a070`.
+for just `rune-host`, `rune-devtools`, `rune-render-core` and `rune-media-surface`; Cargo.lock
+records those four as path sources, while every other Rune crate still resolves from the git REV
+`2d290c88`. Rune no longer ships vendored `wgpu-hal`, `naga`, `winit`, `sctk-adwaita` or
+`parley_engine` patches, so the root manifest no longer has `[patch.crates-io]` entries.
 
 ## 0001-edr-headroom.patch
 
-Generated from a pristine `d81a070` checkout with `diff -ru`:
+Generated from a pristine `2d290c88` checkout with `diff -ru`:
 
 ```
-a/third_party/rune/crates/...  (d81a070)
+a/third_party/rune/crates/...  (2d290c88)
 b/third_party/rune/crates/...  (this tree)
 ```
 
-It does two things:
-
-1. **`rune-render`**: adds `surface_edr_headroom: f32` to `Renderer` (default `1.0`), a
-   `Renderer::set_surface_edr_headroom(headroom)` setter, and applies it with
-   `SurfaceRenderer::set_edr_headroom` when the renderer is built and before every
-   `prepare_surfaces` call in `upload/surfaces.rs`. `SurfaceRenderer` already had
-   `set_edr_headroom` and the `video.wgsl` BT.2390 tone mapper (`hdr_uniform`); it was just never
-   given the display's headroom.
-2. **`rune`**: forwards the current headroom from the window runtime (`RuntimeCore::edr_headroom()`,
-   populated on macOS from `NSScreen.maximumExtendedDynamicRangeColorComponentValue` and updated by
-   Rune's existing screen-change/EDR observer) into the renderer before surfaces are prepared, in
-   the window host path, overlays, compositor frame paths, offscreen rendering, web GPU, hot
-   reload and Windows handover. Adds the facade method `Renderer::set_surface_edr_headroom`.
-
-Nothing in Rune's shader or format pipeline changes: `Rgba16Float` + PQ/BT.2020 frames already
-decode to linear EDR (`1.0 = 203 nits`) and tone-map to `target_edr = edr_headroom`, then convert
-BT.2020 to extended linear sRGB for the `App::wide_color(true)` EDR layer.
+It calls `Renderer::set_edr_headroom(rt.edr_headroom().current)` before `prepare_surfaces` on the
+remaining paths: the host's `prepare_gpu_surfaces` hook (offscreen, overlays, compositor, web GPU),
+and `rune-devtools`' hot-reload and headless snapshot renderers. This preserves the coverage of the
+original `0001` patch after upstream added the main window forwarding and
+`Renderer::set_edr_headroom`.
 
 ## 0002-video-edr-srgb-blend.patch
 
-Generated from a pristine `d81a070` checkout with `diff -ru` (`a/third_party/rune/crates/rune-media`
-is `d81a070`, `b/...` is this tree). Splice asks Rune for `App::wide_color(true)` with
-`wide_color_blend(WideColorBlend::Srgb)` so SDR UI text, rings and shadows composite in
-gamma-encoded sRGB as OpenCode does while the window stays `Rgba16Float` with EDR enabled for HDR
-video. Rune's video path previously forced `edr_headroom = 1.0` and clamped its sRGB encode to
-`[0, 1]` whenever `srgb_blend` was true. The patch:
+Generated from a pristine `2d290c88` checkout with `diff -ru` (`a/.../crates/rune-media-surface` and
+`rune-render-core` are `2d290c88`, `b/...` is this tree). Splice asks Rune for
+`App::wide_color(true)` with `wide_color_blend(WideColorBlend::Srgb)` so SDR UI text, rings and
+shadows composite in gamma-encoded sRGB as OpenCode does while the window stays `Rgba16Float` with
+EDR enabled for HDR video. Rune's video path previously forced `edr_headroom = 1.0` and clamped its
+sRGB encode to `[0, 1]` whenever `srgb_blend` was true. The patch:
 
-1. **`rune-media/src/native_surface/pipeline/frame.rs`**: passes the display's `edr_headroom` to
-   `hdr::hdr_uniform` for every floating-point target, not only `!srgb_blend` targets.
-2. **`rune-media/src/native_surface/video.wgsl`**: adds the sign-preserving extended sRGB encode
-   (`rune_core::color::extended_srgb_encode`) and uses it for the transfer modes that write
+1. **`rune-media-surface/src/native_surface/hdr.rs`** and
+   **`rune-render-core/src/upload/surfaces.rs`**: keep the display's `edr_headroom` in
+   `effective_headroom` / `edr_headroom_for_target` for floating-point targets in both blend modes,
+   not only `!srgb_blend` targets (upstream's `c8e713a3f` reworked this and explicitly clamps
+   sRGB-blended float targets; this patch keeps the old Splice behavior). Updates the related
+   `pipeline.rs` doc comments.
+2. **`rune-media-surface/src/native_surface/video.wgsl`**: adds the sign-preserving extended sRGB
+   encode (`rune_core::color::extended_srgb_encode`) and uses it for the transfer modes that write
    sRGB-encoded output, preserving EDR values above 1.0 and wide-gamut negative channels on the
-   `ExtendedSrgb` layer.
+   `ExtendedSrgb` layer. Because the patched WGSL no longer matches Rune's precompiled native
+   shader archive, `pipeline/build.rs` also calls `rune_media_surface::register_wgsl_compiler()`
+   before compiling the video pipeline (a no-op when `wgsl-compiler` is disabled).
 
 ## Refreshing when bumping Rune
 
-1. Update the git rev in `Cargo.toml` (and the `[patch]` URLs stay the same).
-2. Re-copy the pristine crates from the Cargo checkout into `crates/` (and `vendor/accesskit_*`),
+1. Update the git rev in `Cargo.toml` (root, `crates/splice-core/Cargo.toml`), the
+   `[patch]` URLs stay the same.
+2. Re-copy the pristine crates from the Cargo checkout into `crates/` (the four crates above),
    then re-apply the patches from the repository root:
    `patch -p1 < third_party/rune/patches/0001-edr-headroom.patch` and
    `patch -p1 < third_party/rune/patches/0002-video-edr-srgb-blend.patch`
-3. If Rune's workspace manifest changed, update `third_party/rune/Cargo.toml` accordingly.
-4. Regenerate the patches with `diff -ru` against the pristine checkout and
-   run `python3 scripts/notices.py` / `cargo check --lib`.
+3. Regenerate `third_party/rune/Cargo.toml` (and the mirrored `[workspace.dependencies]` in the
+   root `Cargo.toml`) from Rune's root `[workspace.dependencies]` and lints, replacing unmodified
+   `path = "crates/..."` entries with the pinned git rev.
+4. Update `RUNE_REV` and the vendored-crates note in `scripts/notices.py`, and the checkout rev
+   path in `scripts/web-build.sh`; regenerate patches with `diff -ru` against the pristine checkout
+   and run `python3 scripts/notices.py` / `cargo check --lib`.

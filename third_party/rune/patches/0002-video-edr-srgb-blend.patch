@@ -1,21 +1,73 @@
-diff -ru a/third_party/rune/crates/rune-media/src/native_surface/pipeline/frame.rs b/third_party/rune/crates/rune-media/src/native_surface/pipeline/frame.rs
---- a/third_party/rune/crates/rune-media/src/native_surface/pipeline/frame.rs	2026-12-15 10:57:42
-+++ b/third_party/rune/crates/rune-media/src/native_surface/pipeline/frame.rs	2026-12-15 10:57:42
-@@ -272,7 +272,10 @@
-                 hdr: hdr::hdr_uniform(
-                     f.color.transfer,
-                     f.hdr_peak_nits,
--                    if !self.srgb_blend && is_float_target(self.format) {
-+                    // Floating-point targets keep the display's EDR headroom in both blend
-+                    // modes: `video.wgsl` writes gamma-encoded HDR through the extended sRGB
-+                    // transfer curve on `WideColorBlend::Srgb` surfaces, so > 1.0 stays EDR.
-+                    if is_float_target(self.format) {
-                         self.edr_headroom
-                     } else {
-                         1.0
-diff -ru a/third_party/rune/crates/rune-media/src/native_surface/video.wgsl b/third_party/rune/crates/rune-media/src/native_surface/video.wgsl
---- a/third_party/rune/crates/rune-media/src/native_surface/video.wgsl	2026-12-15 10:57:42
-+++ b/third_party/rune/crates/rune-media/src/native_surface/video.wgsl	2026-12-15 10:57:42
+diff -ru a/third_party/rune/crates/rune-media-surface/src/native_surface/hdr.rs b/third_party/rune/crates/rune-media-surface/src/native_surface/hdr.rs
+--- a/third_party/rune/crates/rune-media-surface/src/native_surface/hdr.rs	2026-12-19 16:23:51
++++ b/third_party/rune/crates/rune-media-surface/src/native_surface/hdr.rs	2026-12-19 17:29:52
+@@ -84,18 +84,17 @@
+ 
+ /// Effective EDR headroom applied when tone-mapping PQ/HLG frames into `target_format`.
+ ///
+-/// Returns sanitized `headroom` (`>= 1.0`) only when rendering linear light (`!srgb_blend`) into
+-/// a floating-point target (`Rgba16Float` or `Rgba32Float`); integer and `srgb_blend` targets
+-/// clamp to `1.0`.
++/// Returns sanitized `headroom` (`>= 1.0`) for a floating-point target (`Rgba16Float` or
++/// `Rgba32Float`) in either blend mode: `video.wgsl` encodes EDR through the extended sRGB
++/// curve when `srgb_blend` is set. Integer targets clamp to `1.0`.
+ #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-surface"))]
+ #[inline]
+ pub(crate) fn effective_headroom(
+     target_format: rune_gpu::TextureFormat,
+-    srgb_blend: bool,
++    _srgb_blend: bool,
+     headroom: f32,
+ ) -> f32 {
+-    if !srgb_blend
+-        && matches!(
++    if matches!(
+             target_format,
+             rune_gpu::TextureFormat::Rgba16Float | rune_gpu::TextureFormat::Rgba32Float
+         )
+diff -ru a/third_party/rune/crates/rune-media-surface/src/native_surface/pipeline/build.rs b/third_party/rune/crates/rune-media-surface/src/native_surface/pipeline/build.rs
+--- a/third_party/rune/crates/rune-media-surface/src/native_surface/pipeline/build.rs	2026-12-19 16:23:51
++++ b/third_party/rune/crates/rune-media-surface/src/native_surface/pipeline/build.rs	2026-12-19 18:18:54
+@@ -302,6 +302,9 @@
+ 
+     fn wgsl_pipeline(device: &rune_gpu::Device, layout: &rune_gpu::BindGroupLayout, format: rune_gpu::TextureFormat, blend: rune_gpu::BlendState) -> rune_gpu::RenderPipeline {
+         crate::native_surface::register_builtin_libraries();
++        // Splice patches `video.wgsl`, so its hash no longer matches Rune's precompiled builtin
++        // shader archive; install the runtime WGSL compiler so native backends can compile it.
++        crate::register_wgsl_compiler();
+         let shader = device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
+             label: Some("video"),
+             source: rune_gpu::ShaderSource::Wgsl(WGSL.into()),
+diff -ru a/third_party/rune/crates/rune-media-surface/src/native_surface/pipeline.rs b/third_party/rune/crates/rune-media-surface/src/native_surface/pipeline.rs
+--- a/third_party/rune/crates/rune-media-surface/src/native_surface/pipeline.rs	2026-12-19 16:23:51
++++ b/third_party/rune/crates/rune-media-surface/src/native_surface/pipeline.rs	2026-12-19 17:29:52
+@@ -432,8 +432,9 @@
+     punch_building: Option<(rune_gpu::TextureFormat, std::sync::mpsc::Receiver<rune_gpu::RenderPipeline>)>,
+     srgb_blend: bool,
+     /// Current Extended Dynamic Range headroom multiplier (`>= 1.0`, default `1.0`).
+-    /// Applied on floating-point linear targets when tone-mapping `Transfer::Pq` and
+-    /// `Transfer::Hlg`; non-float and `srgb_blend` targets always tone-map to `1.0`.
++    /// Applied on floating-point targets when tone-mapping `Transfer::Pq` and `Transfer::Hlg`
++    /// (including `srgb_blend`, which encodes through the extended sRGB curve); non-float
++    /// targets always tone-map to `1.0`.
+     edr_headroom: f32,
+     /// Lazily boxed staging handle, 2-slot `ByteFrame` texture ring, and per-surface damage state.
+     /// Stored behind `Option<Box<_>>` so `SurfaceRenderer::with_pipeline` initializes `staging: None`.
+@@ -479,9 +480,8 @@
+     /// Sets the target display's current Extended Dynamic Range (EDR) headroom multiplier
+     /// (`1.0` = SDR reference white at `203 cd/m²`; e.g. `16.0` on an Apple XDR display).
+     ///
+-    /// Non-finite or `< 1.0` values clamp to `1.0`. Effective only on floating-point linear
+-    /// targets (`Rgba16Float`, `Rgba32Float` with `srgb_blend() == false`); SDR targets
+-    /// always tone-map PQ and HLG frames to `1.0`.
++    /// Non-finite or `< 1.0` values clamp to `1.0`. Effective only on floating-point targets
++    /// (`Rgba16Float`, `Rgba32Float`); SDR targets always tone-map PQ and HLG frames to `1.0`.
+     pub fn set_edr_headroom(&mut self, headroom: f32) {
+         self.edr_headroom = hdr::sanitize_headroom(headroom);
+     }
+diff -ru a/third_party/rune/crates/rune-media-surface/src/native_surface/video.wgsl b/third_party/rune/crates/rune-media-surface/src/native_surface/video.wgsl
+--- a/third_party/rune/crates/rune-media-surface/src/native_surface/video.wgsl	2026-12-19 16:23:51
++++ b/third_party/rune/crates/rune-media-surface/src/native_surface/video.wgsl	2026-12-19 17:29:52
 @@ -31,6 +31,14 @@
      let v = clamp(x, vec3<f32>(0.0), vec3<f32>(1.0));
      return select(1.055 * pow(max(v, vec3<f32>(0.0031308)), vec3<f32>(1.0 / 2.4)) - 0.055, v * 12.92, v <= vec3<f32>(0.0031308));
@@ -40,3 +92,23 @@ diff -ru a/third_party/rune/crates/rune-media/src/native_surface/video.wgsl b/th
      }
      return lin;
  }
+diff -ru a/third_party/rune/crates/rune-render-core/src/upload/surfaces.rs b/third_party/rune/crates/rune-render-core/src/upload/surfaces.rs
+--- a/third_party/rune/crates/rune-render-core/src/upload/surfaces.rs	2026-12-19 16:23:51
++++ b/third_party/rune/crates/rune-render-core/src/upload/surfaces.rs	2026-12-19 17:29:52
+@@ -168,11 +168,13 @@
+     if h.is_finite() && h >= 1.0 { h } else { 1.0 }
+ }
+ 
+-/// Effective EDR headroom for `format`: sanitized `h` on linear float targets, else `1.0` (SDR).
++/// Effective EDR headroom for `format`: sanitized `h` on floating-point targets in both
++/// blend modes (`video.wgsl` writes EDR through the extended sRGB curve when `srgb_blend` is
++/// set), else `1.0` (SDR).
+ #[cfg(feature = "media")]
+ #[inline]
+-pub(crate) fn edr_headroom_for_target(format: rune_gpu::TextureFormat, srgb_blend: bool, h: f32) -> f32 {
+-    if !srgb_blend && matches!(format, rune_gpu::TextureFormat::Rgba16Float | rune_gpu::TextureFormat::Rgba32Float) { sanitize_edr_headroom(h) } else { 1.0 }
++pub(crate) fn edr_headroom_for_target(format: rune_gpu::TextureFormat, _srgb_blend: bool, h: f32) -> f32 {
++    if matches!(format, rune_gpu::TextureFormat::Rgba16Float | rune_gpu::TextureFormat::Rgba32Float) { sanitize_edr_headroom(h) } else { 1.0 }
+ }
+ 
+ impl Renderer {

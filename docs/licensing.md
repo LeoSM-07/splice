@@ -35,7 +35,7 @@ GPL/LGPL source-availability position for the macOS bundle, and the decisions st
   libudfread, libunibreak, libvmaf, libvpx, libvulkan, libx264, libx265, libzimg, libzstd.
   MoltenVK and VapourSynth are **not** copied into the bundle (libmpv's optional VapourSynth filter
   dlopens it if present; the Vulkan loader is shipped without MoltenVK).
-- **Rune's embedded assets:** Rune `d81a070` embeds Inter + IBM Plex Mono (SIL OFL 1.1) and
+- **Rune's embedded assets:** Rune `2d290c88` embeds Inter + IBM Plex Mono (SIL OFL 1.1) and
   Chromium Windows cursor bitmaps (BSD-3-Clause, listed in the notices). Rune's math/KaTeX/RaTeX
   assets are not enabled. No Hunspell dictionaries or `spell.wasm` are shipped: desktop uses macOS
   `NSSpellChecker`, and `scripts/web-build.sh` does not copy Rune's `spell.wasm` or `spell/*.aff/.dic`.

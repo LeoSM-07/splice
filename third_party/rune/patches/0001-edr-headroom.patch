@@ -1,209 +1,41 @@
-diff -ru a/third_party/rune/crates/rune/src/compose/effect.rs b/third_party/rune/crates/rune/src/compose/effect.rs
---- a/third_party/rune/crates/rune/src/compose/effect.rs	2026-12-14 23:22:23
-+++ b/third_party/rune/crates/rune/src/compose/effect.rs	2026-12-14 23:22:26
-@@ -316,6 +316,11 @@
-         hook: &mut EffectBackdropHook<'_>,
-     ) {
-         self.core.frame.clear_default_ui_prepared();
-+        #[cfg(feature = "media")]
-+        {
-+            let headroom = self.core.edr_headroom().current;
-+            self.ui.set_surface_edr_headroom(headroom);
-+        }
-         let paint = self.core.paint_buffers_mut();
-         #[cfg(feature = "media")]
-         let had_live_surfaces = !paint.surfaces.is_empty();
-diff -ru a/third_party/rune/crates/rune/src/compose.rs b/third_party/rune/crates/rune/src/compose.rs
---- a/third_party/rune/crates/rune/src/compose.rs	2026-12-14 23:22:23
-+++ b/third_party/rune/crates/rune/src/compose.rs	2026-12-14 23:22:26
-@@ -683,6 +683,11 @@
-         hook: &mut EffectBackdropHook<'_>,
-     ) {
-         self.rt.core_mut().frame.clear_default_ui_prepared();
-+        #[cfg(feature = "media")]
-+        {
-+            let headroom = self.rt.core_mut().edr_headroom().current;
-+            self.ui.set_surface_edr_headroom(headroom);
-+        }
-         let paint = self.rt.paint_buffers_mut();
-         #[cfg(feature = "media")]
-         let had_live_surfaces = !paint.surfaces.is_empty();
-diff -ru a/third_party/rune/crates/rune/src/frame/host_step.rs b/third_party/rune/crates/rune/src/frame/host_step.rs
---- a/third_party/rune/crates/rune/src/frame/host_step.rs	2026-12-14 23:22:24
-+++ b/third_party/rune/crates/rune/src/frame/host_step.rs	2026-12-14 23:22:27
-@@ -292,6 +292,8 @@
- ) {
-     renderer.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
-     #[cfg(feature = "media")]
-+    renderer.set_surface_edr_headroom(rt.edr_headroom().current);
-+    #[cfg(feature = "media")]
-     if async_surfaces {
-         renderer.build_surfaces(&gpu.device, &rt.surfaces, rt.live_notifier());
-     }
-diff -ru a/third_party/rune/crates/rune/src/hot.rs b/third_party/rune/crates/rune/src/hot.rs
---- a/third_party/rune/crates/rune/src/hot.rs	2026-12-14 23:22:24
-+++ b/third_party/rune/crates/rune/src/hot.rs	2026-12-14 23:22:27
-@@ -413,7 +413,10 @@
+diff -ru a/third_party/rune/crates/rune-devtools/src/hot.rs b/third_party/rune/crates/rune-devtools/src/hot.rs
+--- a/third_party/rune/crates/rune-devtools/src/hot.rs	2026-12-19 16:23:51
++++ b/third_party/rune/crates/rune-devtools/src/hot.rs	2026-12-19 17:29:52
+@@ -391,7 +391,10 @@
              }
              renderer.upload_images(&gpu.device, &gpu.queue, &mut core.images);
-             #[cfg(feature = "media")]
+             #[cfg(feature = "native-surface")]
 -            renderer.prepare_surfaces(&gpu.device, &gpu.queue, &core.surfaces, (w, h));
 +            {
-+                renderer.set_surface_edr_headroom(core.edr_headroom().current);
++                renderer.set_edr_headroom(core.edr_headroom().current);
 +                renderer.prepare_surfaces(&gpu.device, &gpu.queue, &core.surfaces, (w, h));
 +            }
              renderer.set_fade_stops(core.fade_stops());
              renderer.set_element_shaders(core.element_shaders());
              renderer.set_layer_masks(core.layer_masks());
-diff -ru a/third_party/rune/crates/rune/src/overlay/frame.rs b/third_party/rune/crates/rune/src/overlay/frame.rs
---- a/third_party/rune/crates/rune/src/overlay/frame.rs	2026-12-14 23:22:25
-+++ b/third_party/rune/crates/rune/src/overlay/frame.rs	2026-12-14 23:22:27
-@@ -173,6 +173,7 @@
-         f.ui.upload_images(f.device, f.queue, &mut rt.images);
-         #[cfg(feature = "media")]
-         {
-+            f.ui.set_surface_edr_headroom(rt.edr_headroom().current);
-             f.ui.build_surfaces(f.device, &rt.surfaces, rt.live_notifier());
-             f.ui.prepare_surfaces(f.device, f.queue, &rt.surfaces, f.size);
-         }
-diff -ru a/third_party/rune/crates/rune/src/platform/web/gpu.rs b/third_party/rune/crates/rune/src/platform/web/gpu.rs
---- a/third_party/rune/crates/rune/src/platform/web/gpu.rs	2026-12-14 23:22:22
-+++ b/third_party/rune/crates/rune/src/platform/web/gpu.rs	2026-12-14 23:22:25
-@@ -379,7 +379,10 @@
-     let images_changed = rt.images.pages.iter().any(|p| p.dirty.is_some());
-     side.renderer.upload_images(&side.gpu.device, &side.gpu.queue, &mut rt.images);
-     #[cfg(feature = "web-video")]
--    side.renderer.prepare_surfaces(&side.gpu.device, &side.gpu.queue, &rt.surfaces, size);
-+    {
-+        side.renderer.set_surface_edr_headroom(rt.edr_headroom().current);
-+        side.renderer.prepare_surfaces(&side.gpu.device, &side.gpu.queue, &rt.surfaces, size);
-+    }
-     side.renderer.set_frame_wake(rt.live_wake());
-     crate::frame::host_step::watch_element_shaders(&mut side.renderer, &side.gpu, rt);
-     // Register the pending instance slice and upload prefix proof BEFORE `arm_loop` so
-diff -ru a/third_party/rune/crates/rune/src/render/facade/mod.rs b/third_party/rune/crates/rune/src/render/facade/mod.rs
---- a/third_party/rune/crates/rune/src/render/facade/mod.rs	2026-12-14 23:22:24
-+++ b/third_party/rune/crates/rune/src/render/facade/mod.rs	2026-12-14 23:22:27
-@@ -188,6 +188,14 @@
-         self.core.set_srgb_blend(enabled);
-     }
+diff -ru a/third_party/rune/crates/rune-devtools/src/tooling/headless/windows/spec.rs b/third_party/rune/crates/rune-devtools/src/tooling/headless/windows/spec.rs
+--- a/third_party/rune/crates/rune-devtools/src/tooling/headless/windows/spec.rs	2026-12-19 16:23:51
++++ b/third_party/rune/crates/rune-devtools/src/tooling/headless/windows/spec.rs	2026-12-19 17:29:52
+@@ -553,7 +553,10 @@
+                     }
+                     renderer.upload_images(&gpu.device, &gpu.queue, &mut core.images);
+                     #[cfg(feature = "native-surface")]
+-                    renderer.prepare_surfaces(&gpu.device, &gpu.queue, &core.surfaces, (w, h));
++                    {
++                        renderer.set_edr_headroom(core.edr_headroom().current);
++                        renderer.prepare_surfaces(&gpu.device, &gpu.queue, &core.surfaces, (w, h));
++                    }
+                     renderer.set_fade_stops(core.fade_stops());
+                     renderer.set_element_shaders(core.element_shaders());
+                     renderer.set_layer_masks(core.layer_masks());
+diff -ru a/third_party/rune/crates/rune-host/src/render/runtime_hooks.rs b/third_party/rune/crates/rune-host/src/render/runtime_hooks.rs
+--- a/third_party/rune/crates/rune-host/src/render/runtime_hooks.rs	2026-12-19 16:23:51
++++ b/third_party/rune/crates/rune-host/src/render/runtime_hooks.rs	2026-12-19 17:29:52
+@@ -216,6 +216,7 @@
+     rt: &RuntimeCore,
+     size: (u32, u32),
+ ) {
++    renderer.set_edr_headroom(rt.edr_headroom().current);
+     renderer.prepare_surfaces(device, queue, &rt.surfaces, size);
+ }
  
-+    /// Sets the display's current EDR headroom (linear multiplier, `1.0` = SDR) for PQ/HLG
-+    /// video drawn into floating-point HDR targets.
-+    #[cfg(feature = "media")]
-+    #[inline]
-+    pub fn set_surface_edr_headroom(&mut self, headroom: f32) {
-+        self.core.set_surface_edr_headroom(headroom);
-+    }
-+
-     #[inline]
-     pub fn layer_format(&self) -> wgpu::TextureFormat {
-         self.core.layer_format()
-diff -ru a/third_party/rune/crates/rune/src/render/offscreen.rs b/third_party/rune/crates/rune/src/render/offscreen.rs
---- a/third_party/rune/crates/rune/src/render/offscreen.rs	2026-12-14 23:22:24
-+++ b/third_party/rune/crates/rune/src/render/offscreen.rs	2026-12-14 23:22:27
-@@ -28,7 +28,10 @@
-         let core = rt.core_mut();
-         self.upload_images(device, queue, &mut core.images);
-         #[cfg(feature = "media")]
--        self.prepare_surfaces(device, queue, &core.surfaces, size);
-+        {
-+            self.set_surface_edr_headroom(core.edr_headroom().current);
-+            self.prepare_surfaces(device, queue, &core.surfaces, size);
-+        }
-         let (atlas_epoch, binding_epoch) = self.pose_epochs();
-         let (plan, base_stream_rev) = {
-             let bridge = core
-@@ -136,7 +139,10 @@
-         let size = (target.width, target.height);
-         self.upload_images(device, queue, &mut rt.images);
-         #[cfg(feature = "media")]
--        self.prepare_surfaces(device, queue, &rt.surfaces, size);
-+        {
-+            self.set_surface_edr_headroom(rt.edr_headroom().current);
-+            self.prepare_surfaces(device, queue, &rt.surfaces, size);
-+        }
-         self.set_fade_stops(rt.fade_stops());
-         self.set_element_shaders(rt.element_shaders());
-         self.set_layer_masks(rt.layer_masks());
-diff -ru a/third_party/rune/crates/rune/src/window/win32/handover/host.rs b/third_party/rune/crates/rune/src/window/win32/handover/host.rs
---- a/third_party/rune/crates/rune/src/window/win32/handover/host.rs	2026-12-14 23:22:24
-+++ b/third_party/rune/crates/rune/src/window/win32/handover/host.rs	2026-12-14 23:22:27
-@@ -370,6 +370,7 @@
-                 renderer.upload_images_retaining_cpu(&gpu.device, &gpu.queue, &mut rt.images);
-                 #[cfg(feature = "media")]
-                 {
-+                    renderer.set_surface_edr_headroom(rt.edr_headroom().current);
-                     renderer.build_surfaces(&gpu.device, &rt.surfaces, rt.live_notifier());
-                     renderer.prepare_surfaces(&gpu.device, &gpu.queue, &rt.surfaces, size);
-                 }
-diff -ru a/third_party/rune/crates/rune-render/src/lib.rs b/third_party/rune/crates/rune-render/src/lib.rs
---- a/third_party/rune/crates/rune-render/src/lib.rs	2026-12-14 23:22:28
-+++ b/third_party/rune/crates/rune-render/src/lib.rs	2026-12-14 23:22:28
-@@ -326,6 +326,9 @@
-             $vis surfaces_building: Option<rune_media::native_surface::Building>,
-             #[cfg(feature = "media")]
-             $vis surface_content_gen: u64,
-+            /// Target display's current EDR headroom, applied to `surfaces` on every prepare.
-+            #[cfg(feature = "media")]
-+            $vis surface_edr_headroom: f32,
-             $vis pipeline: wgpu::RenderPipeline,
-             $vis format: wgpu::TextureFormat,
-             $vis shader: Option<dxbc::Shaders>,
-@@ -477,6 +480,16 @@
-         format: wgpu::TextureFormat,
-     ) -> Result<Renderer, ShaderError> {
-         Self::try_create(device, format, cfg!(target_os = "macos"))
-+    }
-+
-+    /// Sets the display's current EDR headroom (linear multiplier, `1.0` = SDR) used by the
-+    /// native-surface renderer for PQ/HLG video drawn into floating-point HDR targets.
-+    #[cfg(feature = "media")]
-+    pub fn set_surface_edr_headroom(&mut self, headroom: f32) {
-+        self.surface_edr_headroom = headroom;
-+        if let Some(s) = &mut self.surfaces {
-+            s.set_edr_headroom(headroom);
-+        }
-     }
- 
-     pub fn set_srgb_blend(&mut self, enabled: bool) {
-diff -ru a/third_party/rune/crates/rune-render/src/upload/surfaces.rs b/third_party/rune/crates/rune-render/src/upload/surfaces.rs
---- a/third_party/rune/crates/rune-render/src/upload/surfaces.rs	2026-12-14 23:22:28
-+++ b/third_party/rune/crates/rune-render/src/upload/surfaces.rs	2026-12-14 23:22:28
-@@ -322,6 +322,7 @@
-                 surfaces.adopt_importer(importer);
-             }
-             surfaces.set_srgb_blend(self.srgb_blend);
-+            surfaces.set_edr_headroom(self.surface_edr_headroom);
-             surfaces.set_staging(self.uploads.staging(device, queue));
-             #[cfg(any(test, feature = "test-hooks"))]
-             {
-@@ -343,6 +344,7 @@
-         let layer_fmt = self.layer_format();
-         if let Some(s) = &mut self.surfaces {
-             s.set_srgb_blend(self.srgb_blend);
-+            s.set_edr_headroom(self.surface_edr_headroom);
-             if self.layers.additive.is_some() {
-                 s.add_plus_lighter(device, layer_fmt);
-             }
-diff -ru a/third_party/rune/crates/rune-render/src/warm.rs b/third_party/rune/crates/rune-render/src/warm.rs
---- a/third_party/rune/crates/rune-render/src/warm.rs	2026-12-14 23:22:28
-+++ b/third_party/rune/crates/rune-render/src/warm.rs	2026-12-14 23:22:28
-@@ -161,6 +161,8 @@
-             surfaces_building,
-             #[cfg(feature = "media")]
-             surface_content_gen: 0,
-+            #[cfg(feature = "media")]
-+            surface_edr_headroom: 1.0,
-             pipeline,
-             format,
-             shader,
-@@ -279,6 +281,8 @@
-             surfaces_building,
-             #[cfg(feature = "media")]
-             surface_content_gen: _,
-+            #[cfg(feature = "media")]
-+            surface_edr_headroom: _,
-             pipeline,
-             format,
-             shader,
