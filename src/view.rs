@@ -1362,6 +1362,10 @@ fn grid(s: &State, ui: &Ui, lib: &crate::api::Library, g: &Grid) -> El {
                     _ => None,
                 }) else { return el() };
                 let version = card_version(s, &ui_owned, &lib_key2, it, card_w, &page_key, &sel_key);
+                // A memo hit skips the card builder (and its image watcher), so keep the card's
+                // watcher active explicitly: otherwise the image scheduler prunes it on the next
+                // frame and drops the poster while it is still decoding.
+                crate::images::mark_active(&format!("card/{}/{}", page_key, it.id));
                 // The memo id is the card's own key: focus_return on Back and the card's
                 // shared-element handoff address it as "poster/{id}", as before virtualization.
                 memo(format!("poster/{}", it.id), version, || {
@@ -2189,4 +2193,53 @@ fn episode(s: &State, ui: &Ui, e: &Episode, info: &Info, season_id: Option<Strin
             .child(text(meta).font(SMALL).color(t.text_secondary))
             .child(text(e.overview.as_str()).font(SMALL.lh(18.0)).color(t.text_secondary).wrap().max_lines(3)))
         .children(episode_download(s, ui, info, season_id, e))
+}
+
+#[cfg(test)]
+mod watcher_tests {
+    use super::*;
+    use rune::{Env, Runtime};
+
+    /// A memoized grid card skips the card builder on cache hits. Its image watcher must still
+    /// be reported as active for that view build, or the scheduler prunes it and drops the
+    /// poster while it is still decoding (leaving the BlurHash placeholder up forever).
+    #[test]
+    fn memoized_grid_card_watcher_stays_active_across_view_rebuilds() {
+        let mut s = State::new(None);
+        s.sync = false;
+        s.tab = Tab::Movies;
+        s.session = Some(crate::api::Session {
+            server: "http://127.0.0.1:1".into(), server_name: "Test".into(), device_id: "test".into(),
+            token: Some("test".into()), user_id: "user".into(), user_name: "User".into(), auto_play: false,
+        });
+        let lib = crate::api::Library { id: "lib".into(), name: "Movies".into(), kind: "movies".into() };
+        s.libs = Some(Load::Ready(vec![lib.clone()]));
+        s.grids.insert(lib.id.clone(), Load::Ready(Grid {
+            items: vec![crate::api::Item {
+                id: "item".into(), kind: "Movie".into(), title: "Movie".into(),
+                sub: "2026".into(), image: Some(("item".into(), "tag".into())), ..Default::default()
+            }],
+            total: 1, more: None, query: String::new(),
+        }));
+        let view = move |s: &State, _: &mut rune::Cx<State>| -> El {
+            crate::images::begin_view();
+            let lib = crate::current_library(s).expect("library");
+            let Some(Load::Ready(g)) = s.grids.get(&lib.id) else { return el() };
+            let t = theme(true);
+            let ui = Ui { k: kit(true, &t), t, dark: true, w: 1100.0, h: 760.0, reduced: false, focus: Color::srgb(0x3080ff) };
+            col().w_full().h_full().scroll(rune::ScrollSpec::default()).child(grid(s, &ui, &lib, g))
+        };
+        let mut rt = Runtime::new(s, view, (1100.0, 760.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        for _ in 0..4 { rt.frame(1.0 / 60.0); }
+        let watch = "card/grid/lib/item";
+        assert!(crate::images::active_ids().contains(watch), "first build should attach the card's image watcher");
+        // Rebuild the view with an unrelated state change; the card's memo version stays the
+        // same, so its builder is skipped on the cache hit.
+        rt.update(|s, tx| { s.image_seq += 1; tx.animated(); });
+        rt.frame(1.0 / 60.0);
+        for _ in 0..3 { rt.frame(1.0 / 60.0); }
+        assert!(crate::images::active_ids().contains(watch),
+            "memo hit must keep the card's image watcher active so image loads are not pruned");
+    }
 }
