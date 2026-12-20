@@ -698,7 +698,7 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
     } else if show_browse {
         Curve::tween(0.16, Easing::EASE_OUT).into()
     } else {
-        Curve::tween(0.10, Easing::EASE_IN).into()
+        Curve::tween(0.10, Easing::EASE_OUT).into()
     };
     let page = el().key(format!("page/{:?}/{}", s.tab, s.session.as_ref().map(|x| x.user_id.as_str()).unwrap_or_default()))
         .w_full().h_full().opacity(if show_browse { 1.0 } else { 0.0 }).opacity_motion(browse_fade)
@@ -724,7 +724,7 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
         } else if active {
             Curve::tween(0.16, Easing::EASE_OUT).into()
         } else {
-            Curve::tween(0.10, Easing::EASE_IN).into()
+            Curve::tween(0.10, Easing::EASE_OUT).into()
         };
         let mut wrapper = el().key(format!("overlay/{i}")).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
             .opacity(if active { 1.0 } else { 0.0 })
@@ -734,7 +734,7 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
                 wrapper.transition(sheet_transition())
             } else {
                 let enter = Curve::tween(0.16, Easing::EASE_OUT).delay(0.18);
-                let exit = Curve::tween(0.10, Easing::EASE_IN);
+                let exit = Curve::tween(0.10, Easing::EASE_OUT);
                 wrapper.transition(Transition::opacity()).transition_motion(enter, exit)
             }
         } else {
@@ -1341,17 +1341,18 @@ fn card(s: &State, ui: &Ui, scope: &str, it: &Item, w: f32, art_h: f32, page: Op
     let selected = s.selection.in_scope(sel_scope, &it.id);
     let who = s.session.as_ref().map(|x| x.user_id.as_str()).unwrap_or_default();
     // Every card with a page scope (Home rows, library grids, genre/studio and person pages)
-    // owns a plaque id scoped by that page and its own item id. The source card turns into a
-    // grey gap while its detail page is on top of the stack, leaving that matched id to the
-    // detail page's poster; Back mounts the picture again and the same handover reverses.
+    // owns a plaque id scoped by that page and its own item id. While its detail page is on top
+    // of the stack the source card keeps a transparent placeholder of the same size where its
+    // picture was: that leaves the matched id to the detail page's poster and keeps the card's
+    // text from collapsing under the fade, without painting a surface behind the flying poster.
+    // Back mounts the picture again and the same handover reverses.
     let plaque = page.map(|page| plaque_id(who, page, &it.id));
     let flying = page.is_some_and(|page| s.overlays.iter().any(|o| match o {
         crate::Overlay::Item(d) => d.from.as_ref().is_some_and(|f| f.page == page && f.card == it.id),
         _ => false,
     }));
     let art = if flying {
-        el().key(format!("plaque-gap/{}", it.id)).size(w, art_h).radius(8.0).clip_rounded(8.0)
-            .fill(ui.t.control_track)
+        el().key(format!("plaque-gap/{}", it.id)).size(w, art_h)
     } else {
         let pic = picture(s, ui, format!("card/{}/{}", page.unwrap_or(scope), it.id), url, hash, fallback)
             .key(format!("plaque-pic/{}", it.id)).size(w, art_h).radius(8.0).clip_rounded(8.0)
@@ -1549,8 +1550,9 @@ fn person_card(s: &State, ui: &Ui, p: &Person, detail_id: &str) -> El {
     let who = s.session.as_ref().map(|x| x.user_id.as_str()).unwrap_or_default();
     let flying = crate::hubs::person_flying_from(s, detail_id, &key);
     let pic = if flying {
-        el().key(format!("cast-gap/{key}")).size(CAST_D, CAST_D).radius(CAST_D / 2.0).clip_rounded(CAST_D / 2.0)
-            .fill(t.control_track)
+        // Same transparent placeholder as a card's picture: the portrait flies over, so the
+        // source slot must keep its size without painting a surface behind it.
+        el().key(format!("cast-gap/{key}")).size(CAST_D, CAST_D)
     } else {
         let morph = crate::hubs::cast_morph_id(who, detail_id, &key);
         picture(s, ui, format!("person/{key}"), s.avatar_url_w(p.image.as_ref(), CAST_D), None, &p.name)
