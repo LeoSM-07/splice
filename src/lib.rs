@@ -166,6 +166,10 @@ pub struct Detail {
     pub episodes: HashMap<String, Load<Vec<Episode>>>,
     /// The bottom "More Like This" row, fetched with the page.
     pub similar: Load<Vec<Item>>,
+    /// Whether the below-the-fold Cast & Crew / More Like This shelves have scrolled into
+    /// view and should mount their cards. Keeping them as placeholders until then keeps the
+    /// opening frames and warm re-opens light on large-layout commits.
+    pub extras_near: bool,
     /// The card this item was opened from, when a card opened it: its page (a Home row's title,
     /// or `grid/{library}`) and the card's own item id. The card's picture and this page's poster
     /// share a shared-element id made from both, so an item shown in two rows — or two episodes
@@ -1244,7 +1248,7 @@ pub fn open_from(s: &mut State, it: &Item, from: Option<CardSource>, mut tx: Opt
     }
     // Opening an item from a card while the same item is already on top just returns to it.
     if matches!(s.overlays.last(), Some(Overlay::Item(d)) if d.id == id) { return; }
-    let page = Detail { id: id.clone(), info: Load::Ready(info), partial, seasons: None, season: None, prev_season: None, overview_open: false, season_dir: 1.0, season_scroll_animate: false, season_scroll_w: None, want_season, episodes: HashMap::new(), similar: Load::Loading, from };
+    let page = Detail { id: id.clone(), info: Load::Ready(info), partial, seasons: None, season: None, prev_season: None, overview_open: false, season_dir: 1.0, season_scroll_animate: false, season_scroll_w: None, want_season, episodes: HashMap::new(), similar: Load::Loading, extras_near: false, from };
     s.overlays.push(Overlay::Item(Box::new(page)));
     if series { load_seasons(s, false); }
     load_similar(s, false);
@@ -2829,7 +2833,7 @@ fn run_desktop() {
                     id: id.into(), info: Load::Ready(info), partial: false,
                     seasons: Some(Load::Ready(seasons)), season: Some(season), prev_season: None,
                     overview_open: false, season_dir: 1.0, season_scroll_animate: false, season_scroll_w: None, want_season: None,
-                    episodes: episodes_by_season, similar: Load::Ready(Vec::new()), from: None,
+                    episodes: episodes_by_season, similar: Load::Ready(Vec::new()), extras_near: true, from: None,
                 })));
             }),
             ("detail-episode", |s| {
@@ -3269,6 +3273,7 @@ fn run_desktop() {
     // `On` on macOS, whose outline dilation made Splice's text read bold and soft.
     let app = App::new(spec).color_scheme(APPEARANCE).titlebar(rune::Titlebar::new(view::BAR_H))
         .wide_color(true).wide_color_blend(rune::WideColorBlend::Srgb)
+        .retain_large_damage(true)
         .font_smoothing(if cfg!(target_os = "macos") { rune::FontSmoothing::Off } else { rune::FontSmoothing::default() })
         .tab_visits_controls(true);
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
@@ -3319,7 +3324,18 @@ fn run_desktop() {
 
 /// Native entry: `main.rs` calls this.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn start() { run_app(); }
+pub fn start() {
+    // Rune's spatial-damage hint path requires a frame with no layer effects (opacity fades,
+    // blurred/scaled layers); Splice animates page/overlay opacity and dims rows routinely, so
+    // the hints stay unusable and building the spatial tree only adds ~4 ms to every commit on
+    // a large library layout. Rune's documented opt-out keeps the retained-paint partial-damage
+    // path fast. Set once before Rune starts; an explicit environment override wins.
+    if std::env::var_os("RUNE_SPATIAL_NODES").is_none() {
+        // SAFETY: called at process entry before Rune or Splice starts any threads.
+        unsafe { std::env::set_var("RUNE_SPATIAL_NODES", "0"); }
+    }
+    run_app();
+}
 
 /// Browser entry. Exported with JSPI so `rune::task` work can suspend on `fetch` promises while
 /// frames keep drawing; `scripts/web-build.sh` awaits it from `index.html`.
