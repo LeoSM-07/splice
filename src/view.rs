@@ -11,7 +11,7 @@ use crate::icons;
 use crate::popover;
 use crate::{Detail, Grid, Load, Screen, State, Tab};
 use rune::tok::{self, TextStyle, Theme};
-use rune::{Align, Anim, AnimExt, AutoComplete, Color, Cx, Curve, Easing, El, HasPopup, Icon, IntersectionSpec, PixelsWrap, ScrollSpec, Side, Span, Spring, SpringPair, SurfaceFit, Transition, Tx, col, el, icon, row, text, text_input};
+use rune::{Align, Anim, AnimExt, AutoComplete, Color, Cx, Curve, Easing, El, HasPopup, Icon, IntersectionSpec, PixelsWrap, ScrollSpec, Side, Span, Spring, SpringPair, SurfaceFit, Transition, Tx, col, el, icon, memo, row, text, text_input};
 use rune_kit_core::{IconButton, Kit, Palette, ScrollBar, ScrollBarStyle, SegmentedControl};
 use std::collections::HashMap;
 
@@ -48,6 +48,8 @@ pub struct NavLayout {
     field: Option<[f32; 4]>,
     account: Option<[f32; 4]>,
     pub collapsed: bool,
+    /// The titlebar Back button's width, once it has been laid out (it never changes).
+    back_w: Option<f32>,
 }
 
 impl NavLayout {
@@ -225,6 +227,7 @@ pub(crate) fn inset_focus_ring(el: El, focus: Color) -> El {
 }
 
 /// The theme plus what the view needs from the window.
+#[derive(Clone)]
 pub(crate) struct Ui {
     pub t: Theme,
     pub k: Kit,
@@ -283,8 +286,20 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     // How much room the titlebar's title has before the centred pages control. Measured from
     // last frame's layout (the control and the title both exist then), so it follows the window
     // width and the back chevron coming or going; the first frame uses a conservative estimate.
-    let title_room = match (cx.layout("titlebar/tabs"), cx.layout("titlebar/title")) {
-        (Some(tabs), Some(title)) => (tabs[0] - title[0] - 16.0).max(48.0),
+    //
+    // The title's own left edge is the titlebar row's padding, plus the Back button and the
+    // row's gap while it shows. Reading the title's rect instead made every open and Back re-run
+    // the whole view inside its commit (the chevron moves the title, so the read moved), so it's
+    // computed; only the Back button's width is learned from layout, once, the first time it shows.
+    let back_shown = s.screen == Screen::Settings || s.has_overlay();
+    let title_pad = 16f32.max(lead + 10.0);
+    let title_x = match (back_shown, s.nav_layout.back_w) {
+        (false, _) => Some(title_pad),
+        (true, Some(back_w)) => Some(title_pad + back_w + 10.0),
+        (true, None) => cx.layout("titlebar/title").map(|r| r[0]),
+    };
+    let title_room = match (cx.layout("titlebar/tabs"), title_x) {
+        (Some(tabs), Some(title_x)) => (tabs[0] - title_x - 16.0).max(48.0),
         _ => (w / 2.0 - 220.0).max(80.0),
     };
     let page = match s.screen {
@@ -312,6 +327,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     if s.palette.is_some() && player_visible && crate::pip::supported() {
         root = root.child(palette(s, &ui));
     }
+    // Developer Tools: the performance HUD (top-right corner, pointer-transparent except its
+    // reset control). Mounted only while its session toggle is on.
+    if let Some(hud) = crate::perf_hud::layer(s, &ui) { root = root.child(hud); }
     let mut layer = Vec::new();
     // The library filter bar's popover (scrim + anchored panel), built on the shared popover
     // surface like the menus below it.
@@ -361,6 +379,12 @@ pub(crate) fn titlebar_back(ui: &Ui, on: impl Fn(&mut State, &mut Tx) + 'static)
     IconButton::new(&icons::CHEVRON_LEFT).label("Back").help("Back (⌘[)")
         .on_press(on).build(&ui.k).key(TITLEBAR_BACK)
         .transition(enter)
+        // `view` places the titlebar title from this width (see `title_room`). Learning it changes
+        // nothing on screen: until then `view` reads the title's own rect.
+        .on_layout_tx(|s: &mut State, r: [f32; 4], tx: &mut Tx| {
+            if s.nav_layout.back_w != Some(r[2]) { s.nav_layout.back_w = Some(r[2]); }
+            tx.live_only();
+        })
 }
 
 fn button(ui: &Ui, key: &str, label: &str, primary: bool) -> El { button_icon(ui, key, None, label, primary) }
@@ -698,7 +722,7 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
     } else if show_browse {
         Curve::tween(0.16, Easing::EASE_OUT).into()
     } else {
-        Curve::tween(0.10, Easing::EASE_IN).into()
+        Curve::tween(0.10, Easing::EASE_OUT).into()
     };
     let page = el().key(format!("page/{:?}/{}", s.tab, s.session.as_ref().map(|x| x.user_id.as_str()).unwrap_or_default()))
         .w_full().h_full().opacity(if show_browse { 1.0 } else { 0.0 }).opacity_motion(browse_fade)
@@ -724,7 +748,7 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
         } else if active {
             Curve::tween(0.16, Easing::EASE_OUT).into()
         } else {
-            Curve::tween(0.10, Easing::EASE_IN).into()
+            Curve::tween(0.10, Easing::EASE_OUT).into()
         };
         let mut wrapper = el().key(format!("overlay/{i}")).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
             .opacity(if active { 1.0 } else { 0.0 })
@@ -734,7 +758,7 @@ fn main(s: &State, ui: &Ui, lead: f32, title_room: f32) -> El {
                 wrapper.transition(sheet_transition())
             } else {
                 let enter = Curve::tween(0.16, Easing::EASE_OUT).delay(0.18);
-                let exit = Curve::tween(0.10, Easing::EASE_IN);
+                let exit = Curve::tween(0.10, Easing::EASE_OUT);
                 wrapper.transition(Transition::opacity()).transition_motion(enter, exit)
             }
         } else {
@@ -939,6 +963,7 @@ fn result_rows(
             crate::Pick::Developer => el().size(26.0, 26.0).center().child(icon(&icons::WRENCH, 15.0).color(t.text_secondary)),
             crate::Pick::ClearCache => el().size(26.0, 26.0).center().child(icon(&icons::TRASH, 15.0).color(t.text_secondary)),
             crate::Pick::PlaybackInfo => el().size(26.0, 26.0).center().child(icon(&icons::INFO, 15.0).color(t.text_secondary)),
+            crate::Pick::PerfHud => el().size(26.0, 26.0).center().child(icon(&icons::CHART, 15.0).color(t.text_secondary)),
             _ => el().size(26.0, 26.0).center().child(icon(&icons::REFRESH, 15.0).color(t.text_secondary)),
         };
         let item_opt = match &r.pick { crate::Pick::Item(it) => Some(it.clone()), _ => None };
@@ -1256,6 +1281,69 @@ fn library(s: &State, ui: &Ui) -> El {
         .on_scroll_tail_gap(ui.h * 1.5, move |s: &mut State, far| crate::near_end(s, id.clone(), !far)))
 }
 
+/// Everything a grid card reads from State, hashed into its memo version so the card rebuilds
+/// exactly when what it shows (or what its handlers act on) changes.
+fn card_version(s: &State, ui: &Ui, scope: &str, it: &Item, card_w: f32, page: &str, sel_scope: &str) -> u64 {
+    fn bytes(h: &mut u64, bytes: &[u8]) {
+        for &b in bytes { *h ^= u64::from(b); *h = h.wrapping_mul(0x100000001b3); }
+    }
+    fn mix(h: &mut u64, v: u64) { *h ^= v; *h = h.wrapping_mul(0x100000001b3); }
+    fn str_opt(h: &mut u64, v: Option<&String>) {
+        mix(h, v.is_some() as u64);
+        if let Some(s) = v { bytes(h, s.as_bytes()); }
+    }
+    fn pair_opt(h: &mut u64, v: Option<&(String, String)>) {
+        mix(h, v.is_some() as u64);
+        if let Some((a, b)) = v { bytes(h, a.as_bytes()); mix(h, 1); bytes(h, b.as_bytes()); }
+    }
+    let mut h = 0xcbf29ce484222325u64;
+    bytes(&mut h, scope.as_bytes());
+    bytes(&mut h, page.as_bytes());
+    bytes(&mut h, sel_scope.as_bytes());
+    bytes(&mut h, &card_w.to_bits().to_le_bytes());
+    mix(&mut h, (ui.dark as u64) | ((ui.reduced as u64) << 1));
+    bytes(&mut h, &ui.w.to_bits().to_le_bytes());
+    bytes(&mut h, &ui.h.to_bits().to_le_bytes());
+    for c in ui.focus.to_oklab() { bytes(&mut h, &c.to_bits().to_le_bytes()); }
+    bytes(&mut h, s.session.as_ref().map(|x| x.user_id.as_str()).unwrap_or("").as_bytes());
+    bytes(&mut h, s.session.as_ref().map(|x| x.server.as_str()).unwrap_or("").as_bytes());
+    bytes(&mut h, &crate::scale().to_bits().to_le_bytes());
+    mix(&mut h, s.offline as u64);
+    bytes(&mut h, it.id.as_bytes());
+    bytes(&mut h, it.kind.as_bytes());
+    bytes(&mut h, it.title.as_bytes());
+    bytes(&mut h, it.sub.as_bytes());
+    pair_opt(&mut h, it.image.as_ref());
+    pair_opt(&mut h, it.backdrop.as_ref());
+    pair_opt(&mut h, it.logo.as_ref());
+    bytes(&mut h, it.year.as_bytes());
+    mix(&mut h, (it.played as u64) | ((it.favorite as u64) << 1)
+        | ((it.can_delete as u64) << 2) | ((it.progress.is_some() as u64) << 3));
+    bytes(&mut h, &it.position.to_bits().to_le_bytes());
+    if let Some(p) = it.progress { bytes(&mut h, &p.to_bits().to_le_bytes()); }
+    str_opt(&mut h, it.season_name.as_ref());
+    str_opt(&mut h, it.image_hash.as_ref());
+    str_opt(&mut h, it.backdrop_hash.as_ref());
+    bytes(&mut h, it.original.as_bytes());
+    str_opt(&mut h, it.series_id.as_ref());
+    str_opt(&mut h, it.season_id.as_ref());
+    pair_opt(&mut h, it.still.as_ref());
+    str_opt(&mut h, it.still_hash.as_ref());
+    let url = s.poster_url_w(it.image.as_ref(), card_w);
+    let ready = url.as_ref().is_some_and(|u| s.images.get(u).is_some_and(|i| i.is_ready()));
+    mix(&mut h, ready as u64);
+    if let Some(u) = url { bytes(&mut h, u.as_bytes()); }
+    let selected = s.selection.in_scope(sel_scope, &it.id);
+    let targeted = !selected && crate::selection::menu_targets_card(s, sel_scope, &it.id);
+    mix(&mut h, ((selected as u64) << 30) | ((targeted as u64) << 31));
+    let flying = s.overlays.iter().any(|o| match o {
+        crate::Overlay::Item(d) => d.from.as_ref().is_some_and(|f| f.page == page && f.card == it.id),
+        _ => false,
+    });
+    mix(&mut h, (flying as u64) << 32);
+    h
+}
+
 fn grid(s: &State, ui: &Ui, lib: &crate::api::Library, g: &Grid) -> El {
     // Auto-fill columns: as many ≥150 pt columns as fit, cards stretched to fill the row.
     let avail = ui.w - 2.0 * (PAD + INSET);
@@ -1264,22 +1352,63 @@ fn grid(s: &State, ui: &Ui, lib: &crate::api::Library, g: &Grid) -> El {
     // The page is this grid's page scope for the poster↔detail handover (`poster`); a library
     // switch changes it, so the new grid's cards never match the old page's poster.
     let page = format!("grid/{}", lib.id);
-    // FLIP-style reflow: every card is keyed by its item id, so Rune matches the same item in
-    // the new grid and glides only it to its own new position; remaining cards fade/scale in,
-    // removed ones fade/scale out from where they stood, and nothing morphs between items.
-    let motion = crate::filters::grid_move_motion(ui);
-    let presence = crate::filters::poster_motion(ui);
     let sel_scope = crate::selection::grid_scope(&lib.id);
-    let posters = g.items.iter().fold(
-        row().key(format!("grid/posters/{}", lib.id)).w_full().gap(GAP).flex_wrap()
-            .child_exit(presence),
-        |r, it| {
-            let card = poster(s, ui, &lib.id, it, card_w, Some(&page), &sel_scope)
-                .motion(motion)
-                .transition(presence);
-            r.child(card)
-        },
-    );
+    // The grid is virtualized: a 500-title page mounts only the rows in view plus overscan
+    // instead of ~2,000 nodes, so image arrivals, detail pages and fades commit in well under a
+    // 120 Hz frame instead of re-building and re-laying out every card. Rows keep the same
+    // keyed cards and motion as before; scrolling remounts cells through Rune's fast path.
+    // A card's natural height: poster art, two 6 pt gaps, the title's 1 pt top/bottom padding
+    // and one line each of BODY and SMALL (both truncate to a single line). Keep this exact so
+    // it matches the live card height and the row gap stays GAP.
+    let title_h = rune::text::measure("Ag", &[], BODY, None).1;
+    let sub_h = rune::text::measure("Ag", &[], SMALL, None).1;
+    let card_h = card_w * 1.5 + 6.0 + (title_h + 2.0) + 6.0 + sub_h;
+    let ui_owned = ui.clone();
+    let lib_key = lib.id.clone();
+    let lib_key2 = lib.id.clone();
+    let page_key = page.clone();
+    let sel_key = sel_scope.clone();
+    let count = g.items.len();
+    // The row keys are the item ids, so their hash tells Rune when the keys can have changed:
+    // otherwise every commit (an image arriving, a detail page opening) formatted every row's key
+    // to compare it with the last commit's.
+    let keys_version = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        lib.id.hash(&mut h);
+        for it in &g.items { it.id.hash(&mut h); }
+        h.finish()
+    };
+    let grid_el = col().key(format!("grid/posters/{}", lib.id)).w_full().gap(GAP)
+        .virtual_rows_version(keys_version)
+        .virtual_grid_cols(cols as usize)
+        .virtual_grid(count, (card_w, card_h),
+            move |s: &State, i| {
+                match s.grids.get(&lib_key) {
+                    Some(Load::Ready(gg)) => gg.items.get(i)
+                        .map(|it| format!("poster/{}", it.id))
+                        .unwrap_or_else(|| format!("poster/i{i}")).into(),
+                    _ => format!("poster/i{i}").into(),
+                }
+            },
+            move |s: &State, i| {
+                let Some(it) = s.grids.get(&lib_key2).and_then(|gl| match gl {
+                    Load::Ready(gg) => gg.items.get(i),
+                    _ => None,
+                }) else { return el() };
+                let version = card_version(s, &ui_owned, &lib_key2, it, card_w, &page_key, &sel_key);
+                // A memo hit skips the card builder (and its image watcher), so keep the card's
+                // watcher active explicitly: otherwise the image scheduler prunes it on the next
+                // frame and drops the poster while it is still decoding.
+                crate::images::mark_active(&format!("card/{}/{}", page_key, it.id));
+                // The memo id is the card's own key: focus_return on Back and the card's
+                // shared-element handoff address it as "poster/{id}", as before virtualization.
+                memo(format!("poster/{}", it.id), version, || {
+                    poster(s, &ui_owned, &lib_key2, it, card_w, Some(&page_key), &sel_key)
+                        .motion(crate::filters::grid_move_motion(&ui_owned))
+                        .transition(crate::filters::poster_motion(&ui_owned))
+                })
+            });
     let active = s.filters.for_lib(&lib.id).is_active();
     let mut c = col().key(format!("grid/results/{}", lib.id)).w_full().gap(20.0);
     // Keep the grid row mounted when a filter leaves nothing, so departing cards play their
@@ -1288,7 +1417,7 @@ fn grid(s: &State, ui: &Ui, lib: &crate::api::Library, g: &Grid) -> El {
     let dim = s.filters.is_dim_loading(&lib.id);
     let body = el().key(format!("grid/body/{}", lib.id)).w_full().opacity(if dim { 0.55 } else { 1.0 })
         .transition(Transition::opacity().springs(springs()))
-        .child(posters);
+        .child(grid_el);
     if g.items.is_empty() {
         c = c.child(body);
         return c.child(if active { crate::filters::empty(s, ui, lib).key(format!("grid/empty/{}", lib.id)) } else {
@@ -1341,17 +1470,18 @@ fn card(s: &State, ui: &Ui, scope: &str, it: &Item, w: f32, art_h: f32, page: Op
     let selected = s.selection.in_scope(sel_scope, &it.id);
     let who = s.session.as_ref().map(|x| x.user_id.as_str()).unwrap_or_default();
     // Every card with a page scope (Home rows, library grids, genre/studio and person pages)
-    // owns a plaque id scoped by that page and its own item id. The source card turns into a
-    // grey gap while its detail page is on top of the stack, leaving that matched id to the
-    // detail page's poster; Back mounts the picture again and the same handover reverses.
+    // owns a plaque id scoped by that page and its own item id. While its detail page is on top
+    // of the stack the source card keeps a transparent placeholder of the same size where its
+    // picture was: that leaves the matched id to the detail page's poster and keeps the card's
+    // text from collapsing under the fade, without painting a surface behind the flying poster.
+    // Back mounts the picture again and the same handover reverses.
     let plaque = page.map(|page| plaque_id(who, page, &it.id));
     let flying = page.is_some_and(|page| s.overlays.iter().any(|o| match o {
         crate::Overlay::Item(d) => d.from.as_ref().is_some_and(|f| f.page == page && f.card == it.id),
         _ => false,
     }));
     let art = if flying {
-        el().key(format!("plaque-gap/{}", it.id)).size(w, art_h).radius(8.0).clip_rounded(8.0)
-            .fill(ui.t.control_track)
+        el().key(format!("plaque-gap/{}", it.id)).size(w, art_h)
     } else {
         let pic = picture(s, ui, format!("card/{}/{}", page.unwrap_or(scope), it.id), url, hash, fallback)
             .key(format!("plaque-pic/{}", it.id)).size(w, art_h).radius(8.0).clip_rounded(8.0)
@@ -1501,30 +1631,60 @@ fn shelf(ui: &Ui, key: &str, label: &str, body: El) -> El {
 }
 
 /// The bottom "More Like This" row: the same poster cards as Home, with their hover prefetch
-/// and right-click menu. Grey stand-ins hold the row's height until the server answers.
+/// and right-click menu. Grey stand-ins hold the row's height only while the server answers.
 fn recommendations(s: &State, ui: &Ui, d: &Detail) -> El {
     let t = &ui.t;
     // It's a server-side shelf of other titles, and offline there are no other titles: leave it
     // out rather than put a note or an error on the page.
     if s.offline { return el(); }
+    // One poster card's natural height, the same formula as the library grid: art, two 6 pt
+    // gaps, the title's 1 pt padding and a single line each of BODY and SMALL (both truncate).
+    let title_h = rune::text::measure("Ag", &[], BODY, None).1;
+    let sub_h = rune::text::measure("Ag", &[], SMALL, None).1;
+    let rec_h = REC_W * 1.5 + 6.0 + (title_h + 2.0) + 6.0 + sub_h;
+    let placeholders = || (0..6).fold(row().gap(16.0), |r, i| {
+        r.child(col().key(format!("similar/wait/{i}")).w(REC_W).h(rec_h).gap(6.0)
+            .child(el().size(REC_W, REC_W * 1.5).radius(8.0).fill(t.control_track))
+            .child(bar(ui, REC_W * 0.85, 10.0))
+            .child(bar(ui, REC_W * 0.5, 9.0)))
+    });
     let (key, strip) = match &d.similar {
-        Load::Loading => ("wait".to_string(), (0..6).fold(row().gap(16.0), |r, i| {
-            r.child(col().key(format!("similar/wait/{i}")).w(REC_W).gap(6.0)
-                .child(el().size(REC_W, REC_W * 1.5).radius(8.0).fill(t.control_track))
-                .child(bar(ui, REC_W * 0.85, 10.0))
-                .child(bar(ui, REC_W * 0.5, 9.0)))
-        })),
         Load::Failed(e) => ("failed".to_string(), row().w_full().min_h(REC_H).gap(10.0).items_center()
             .child(text(format!("Couldn't load recommendations: {e}")).font(SMALL).color(ui.danger()))
             .child(button(ui, "similar-retry", "Retry", false).h(30.0).on_press(|s: &mut State| crate::retry_similar(s)))),
+        Load::Loading => ("wait".to_string(), placeholders()),
         Load::Ready(list) if list.is_empty() => return el(),
-        Load::Ready(list) => (
-            format!("list-{}-{}", list.len(), list.first().map(|i| i.id.as_str()).unwrap_or_default()),
-            list.iter().fold(row().gap(16.0), |r, it| {
-                let sel_scope = crate::selection::similar_scope(&d.id);
-                r.child(poster(s, ui, "similar", it, REC_W, None, &sel_scope))
-            }),
-        ),
+        Load::Ready(list) => {
+            // The shelf is horizontally virtualized: only the cards in the horizontal viewport
+            // plus overscan mount, so opening a detail page (or jumping to the bottom) mounts
+            // real cards immediately without building all 24 cards at once. Scrolling the strip
+            // remounts its cards through Rune's fast path.
+            let count = list.len();
+            let detail_id = d.id.clone();
+            let detail_key = detail_id.clone();
+            let ui_owned = ui.clone();
+            let sel_scope = crate::selection::similar_scope(&d.id);
+            let sel_key = sel_scope.clone();
+            let strip = row().key("similar/cols").h(rec_h).gap(16.0).px(32.0)
+                .virtual_overscan(0.5, 0.25)
+                .virtual_cols(count, REC_W,
+                    move |s: &State, i| {
+                        match s.item_page(&detail_key).map(|d| &d.similar) {
+                            Some(Load::Ready(list)) => list.get(i)
+                                .map(|it| format!("poster/{}", it.id))
+                                .unwrap_or_else(|| format!("poster/i{i}")).into(),
+                            _ => format!("poster/i{i}").into(),
+                        }
+                    },
+                    move |s: &State, i| {
+                        let Some(it) = s.item_page(&detail_id).and_then(|d| match &d.similar {
+                            Load::Ready(list) => list.get(i),
+                            _ => None,
+                        }) else { return el() };
+                        poster(s, &ui_owned, "similar", it, REC_W, None, &sel_key)
+                    });
+            (format!("list-{}-{}", list.len(), list.first().map(|i| i.id.as_str()).unwrap_or_default()), strip)
+        }
     };
     shelf(ui, "similar", "More Like This", swap(format!("similar/{key}"), strip))
 }
@@ -1549,8 +1709,9 @@ fn person_card(s: &State, ui: &Ui, p: &Person, detail_id: &str) -> El {
     let who = s.session.as_ref().map(|x| x.user_id.as_str()).unwrap_or_default();
     let flying = crate::hubs::person_flying_from(s, detail_id, &key);
     let pic = if flying {
-        el().key(format!("cast-gap/{key}")).size(CAST_D, CAST_D).radius(CAST_D / 2.0).clip_rounded(CAST_D / 2.0)
-            .fill(t.control_track)
+        // Same transparent placeholder as a card's picture: the portrait flies over, so the
+        // source slot must keep its size without painting a surface behind it.
+        el().key(format!("cast-gap/{key}")).size(CAST_D, CAST_D)
     } else {
         let morph = crate::hubs::cast_morph_id(who, detail_id, &key);
         picture(s, ui, format!("person/{key}"), s.avatar_url_w(p.image.as_ref(), CAST_D), None, &p.name)
@@ -2067,4 +2228,53 @@ fn episode(s: &State, ui: &Ui, e: &Episode, info: &Info, season_id: Option<Strin
             .child(text(meta).font(SMALL).color(t.text_secondary))
             .child(text(e.overview.as_str()).font(SMALL.lh(18.0)).color(t.text_secondary).wrap().max_lines(3)))
         .children(episode_download(s, ui, info, season_id, e))
+}
+
+#[cfg(test)]
+mod watcher_tests {
+    use super::*;
+    use rune::{Env, Runtime};
+
+    /// A memoized grid card skips the card builder on cache hits. Its image watcher must still
+    /// be reported as active for that view build, or the scheduler prunes it and drops the
+    /// poster while it is still decoding (leaving the BlurHash placeholder up forever).
+    #[test]
+    fn memoized_grid_card_watcher_stays_active_across_view_rebuilds() {
+        let mut s = State::new(None);
+        s.sync = false;
+        s.tab = Tab::Movies;
+        s.session = Some(crate::api::Session {
+            server: "http://127.0.0.1:1".into(), server_name: "Test".into(), device_id: "test".into(),
+            token: Some("test".into()), user_id: "user".into(), user_name: "User".into(), auto_play: false,
+        });
+        let lib = crate::api::Library { id: "lib".into(), name: "Movies".into(), kind: "movies".into() };
+        s.libs = Some(Load::Ready(vec![lib.clone()]));
+        s.grids.insert(lib.id.clone(), Load::Ready(Grid {
+            items: vec![crate::api::Item {
+                id: "item".into(), kind: "Movie".into(), title: "Movie".into(),
+                sub: "2026".into(), image: Some(("item".into(), "tag".into())), ..Default::default()
+            }],
+            total: 1, more: None, query: String::new(),
+        }));
+        let view = move |s: &State, _: &mut rune::Cx<State>| -> El {
+            crate::images::begin_view();
+            let lib = crate::current_library(s).expect("library");
+            let Some(Load::Ready(g)) = s.grids.get(&lib.id) else { return el() };
+            let t = theme(true);
+            let ui = Ui { k: kit(true, &t), t, dark: true, w: 1100.0, h: 760.0, reduced: false, focus: Color::srgb(0x3080ff) };
+            col().w_full().h_full().scroll(rune::ScrollSpec::default()).child(grid(s, &ui, &lib, g))
+        };
+        let mut rt = Runtime::new(s, view, (1100.0, 760.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        for _ in 0..4 { rt.frame(1.0 / 60.0); }
+        let watch = "card/grid/lib/item";
+        assert!(crate::images::active_ids().contains(watch), "first build should attach the card's image watcher");
+        // Rebuild the view with an unrelated state change; the card's memo version stays the
+        // same, so its builder is skipped on the cache hit.
+        rt.update(|s, tx| { s.image_seq += 1; tx.animated(); });
+        rt.frame(1.0 / 60.0);
+        for _ in 0..3 { rt.frame(1.0 / 60.0); }
+        assert!(crate::images::active_ids().contains(watch),
+            "memo hit must keep the card's image watcher active so image loads are not pruned");
+    }
 }

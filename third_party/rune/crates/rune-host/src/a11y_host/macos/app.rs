@@ -114,7 +114,7 @@ fn global_registry() -> &'static Arc<AppAxRegistry> {
 
 /// Re-evaluates deferred deactivation after `NSWorkspace` accessibility options change.
 #[doc(hidden)] pub fn on_workspace_display_options_changed() {
-    global_registry().workspace_changed(workspace_at_active());
+    global_registry().workspace_changed(refresh_workspace_at());
 }
 
 /// Whether app-level `AXManualAccessibility` / `AXEnhancedUserInterface` is already active
@@ -130,9 +130,104 @@ fn global_registry() -> &'static Arc<AppAxRegistry> {
     REGISTRY.get().is_some_and(|registry| registry.screen_reader_active())
 }
 
-/// Probes `NSWorkspace.sharedWorkspace` for an active system assistive client
-/// (VoiceOver or Switch Control, macOS 10.13+).
+/// Whether a system assistive client (VoiceOver or Switch Control, macOS 10.13+) is active.
+///
+/// `isVoiceOverEnabled` reads the accessibility defaults domain through `NSUserDefaults` on
+/// every call, and the accessibility turn asks after every frame while accessibility is active, so
+/// the answer is kept here and refreshed by key-value observing both properties on
+/// `NSWorkspace` (documented as KVO-compliant), and on
+/// `NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification`. Until the observer is
+/// installed (off the main thread, or if registering it failed) every call probes.
 #[doc(hidden)] pub fn workspace_at_active() -> bool {
+    match WORKSPACE_AT.load(Ordering::Acquire) {
+        AT_ON => true,
+        AT_OFF => false,
+        _ => {
+            let active = probe_workspace_at();
+            if NSThread::is_main_thread() && watch_workspace_at() {
+                // Stored after the observer is registered, so a change between the probe and the
+                // registration is still caught (the observer re-probes).
+                let _ = WORKSPACE_AT.compare_exchange(AT_UNKNOWN, if active { AT_ON } else { AT_OFF }, Ordering::AcqRel, Ordering::Acquire);
+            }
+            active
+        }
+    }
+}
+
+/// Re-probes the cached `workspace_at_active` answer (a KVO change or the display options
+/// notification) and returns it.
+fn refresh_workspace_at() -> bool {
+    let active = probe_workspace_at();
+    if WORKSPACE_WATCHED.load(Ordering::Acquire) {
+        WORKSPACE_AT.store(if active { AT_ON } else { AT_OFF }, Ordering::Release);
+    }
+    active
+}
+
+const AT_UNKNOWN: u8 = 0;
+const AT_OFF: u8 = 1;
+const AT_ON: u8 = 2;
+static WORKSPACE_AT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(AT_UNKNOWN);
+static WORKSPACE_WATCHED: AtomicBool = AtomicBool::new(false);
+
+/// Registers (once per process, main thread) a KVO observer for `voiceOverEnabled` and
+/// `switchControlEnabled` on `NSWorkspace.sharedWorkspace`. Returns whether it is installed.
+fn watch_workspace_at() -> bool {
+    static INSTALLED: OnceLock<bool> = OnceLock::new();
+    *INSTALLED.get_or_init(|| {
+        if lookup_class(c"NSWorkspace").is_none() { return false; }
+        const NAME: &CStr = c"RuneWorkspaceAssistiveObserver";
+        let class = lookup_class(NAME).or_else(|| {
+            let mut builder = rune_objc::ClassBuilder::new(class!(NSObject), NAME)?;
+            // SAFETY: `workspace_at_changed` matches `observeValueForKeyPath:ofObject:change:context:`
+            // (three objects and a pointer, void).
+            let imp = unsafe {
+                std::mem::transmute::<
+                    unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject, *mut AnyObject, *mut c_void),
+                    Imp,
+                >(workspace_at_changed)
+            };
+            // SAFETY: `v@:@@@^v` matches the registered function pointer and KVO selector ABI.
+            unsafe { builder.add_method(sel!(observeValueForKeyPath:ofObject:change:context:), imp, c"v@:@@@^v"); }
+            Some(builder.register())
+        });
+        let Some(class) = class else { return false };
+        autoreleasepool(|| {
+            // SAFETY: main thread (checked by the caller); `new` on an NSObject subclass whose +1
+            // reference is kept for the process, so the observer is never removed or freed.
+            // `NSWorkspace.sharedWorkspace` is a process-lifetime singleton, KVO-compliant for both
+            // key paths; each is registered only if the workspace answers its getter.
+            unsafe {
+                let observer: *mut AnyObject = msg_send![class, new];
+                if observer.is_null() { return false; }
+                let workspace: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
+                if workspace.is_null() { return false; }
+                for (getter, key) in [(sel!(isVoiceOverEnabled), "voiceOverEnabled"), (sel!(isSwitchControlEnabled), "switchControlEnabled")] {
+                    let ok: BOOL = msg_send![workspace, respondsToSelector: getter];
+                    if !from_objc_bool(ok) { continue; }
+                    let key = NSString::from_str(key);
+                    let (): () = msg_send![workspace, addObserver: observer, forKeyPath: key.as_objc_ptr(),
+                        options: 0usize, context: ptr::null_mut::<c_void>()];
+                }
+            }
+            WORKSPACE_WATCHED.store(true, Ordering::Release);
+            true
+        })
+    })
+}
+
+/// VoiceOver or Switch Control turned on or off: probe again rather than read the change
+/// dictionary, then re-evaluate deferred deactivation as the display options notification does.
+unsafe extern "C-unwind" fn workspace_at_changed(_: *mut AnyObject, _: Sel, _key: *mut AnyObject, _object: *mut AnyObject, _change: *mut AnyObject, _context: *mut c_void) {
+    // A panic must not unwind into AppKit.
+    drop(std::panic::catch_unwind(|| {
+        let active = refresh_workspace_at();
+        if let Some(registry) = REGISTRY.get() { registry.workspace_changed(active); }
+    }));
+}
+
+/// Asks `NSWorkspace.sharedWorkspace` whether VoiceOver or Switch Control is active.
+fn probe_workspace_at() -> bool {
     if lookup_class(c"NSWorkspace").is_none() {
         return false;
     }

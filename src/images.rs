@@ -112,6 +112,12 @@ fn scroll_dir() -> i32 { SCROLL_DIR.load(AtomicOrdering::Relaxed) }
 
 pub(crate) fn active_ids() -> HashSet<String> { ACTIVE.with(|a| a.borrow().clone()) }
 
+/// Keeps a watcher active for this view build without rebuilding its element. Memoized cards
+/// skip their builder on cache hits, so their embedded `attach_watch` does not run on every
+/// view; callers that skip a memoized subtree re-mark its watcher ids here so the scheduler
+/// does not prune them (and drop their in-flight image results).
+pub(crate) fn mark_active(id: &str) { ACTIVE.with(|a| { a.borrow_mut().insert(id.to_string()); }); }
+
 // ── Per-watcher / scheduler records ─────────────────────────────────────────────────────
 
 #[derive(Clone, Debug)]
@@ -486,6 +492,17 @@ impl State {
     /// A native worker finished fetching `url` (disk cache first, then network).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn image_job_done(&mut self, generation: u64, url: String, result: Result<Vec<u8>, String>, tx: &mut rune::Tx) {
+        // Views read only decoded (`is_ready`) images, so a fetch finishing changes nothing they
+        // show unless a branch below says so (`visible`): no view rebuild for scheduler
+        // bookkeeping. The cache's waker commits once a still-decoding image's pixels exist.
+        let mut visible = false;
+        self.fetch_done(generation, url, result, &mut visible);
+        self.pump_images();
+        if visible { tx.animated() } else { tx.live_only() }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn fetch_done(&mut self, generation: u64, url: String, result: Result<Vec<u8>, String>, visible: &mut bool) {
         if generation != self.generation { return; }
         if !self.image_inflight.remove(&url) { return; }
         let inflight = matches!(self.image_states.get(&url), Some(ImgState::Inflight));
@@ -494,9 +511,9 @@ impl State {
             match result {
                 Ok(bytes) => {
                     if wanted {
-                        // Background updates animate so the image fades in over its placeholder.
-                        tx.animated();
                         let img = self.image_cache(None).load(bytes);
+                        // Background updates animate so the image fades in over its placeholder.
+                        *visible = img.is_ready();
                         self.images.insert(url.clone(), img);
                         self.image_states.insert(url, ImgState::Done);
                     } else {
@@ -507,7 +524,7 @@ impl State {
                 }
                 Err(e) => {
                     if crate::api::unreachable(&e) && !self.offline && self.screen == crate::Screen::Main && self.session.is_some() {
-                        tx.animated();
+                        *visible = true;
                         crate::set_offline(self, true);
                     }
                     if wanted {
@@ -518,7 +535,6 @@ impl State {
                 }
             }
         }
-        self.pump_images();
     }
 }
 
