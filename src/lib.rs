@@ -3340,6 +3340,9 @@ fn run_desktop() {
     let perf_hud = crate::perf_hud::PerfHud::new();
     let hud_obs = perf_hud.clone();
     let app = app.on_frame_observation_when(perf_hud.gate(), move |obs| hud_obs.observe(&obs));
+    // Whether each drawn frame asked for the next one, so the HUD counts drops only inside runs.
+    let hud_drawn = perf_hud.clone();
+    let app = app.on_frame_drawn(move |rt| hud_drawn.after_drawn(|| rt.animating() || rt.core().scrolling()));
     let handle = app.handle();
     now_playing::init(handle.clone());
     pip::init(handle.clone());

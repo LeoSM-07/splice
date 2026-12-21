@@ -106,6 +106,11 @@ struct Stats {
     est: VecDeque<f64>,
     /// The next continuous interval starts a new run and replaces the graph/FPS history.
     pending_run: bool,
+    /// Whether Rune still wanted another frame (animating or scrolling) after the last drawn
+    /// frame, from `on_frame_drawn`, which runs after that frame's encoded report. Only then is
+    /// the gap to the next frame part of a run: a one-off redraw (a hover's commit, an image
+    /// landing) can come any time later on a still-ticking display link, and is never a drop.
+    wants_next: bool,
     dropped: u64,
     /// When the frame callback last saw a drawn frame (monotonic host time, for idle state).
     last_frame_cb: Option<Instant>,
@@ -129,6 +134,7 @@ impl Stats {
             graph: VecDeque::new(),
             est: VecDeque::new(),
             pending_run: false,
+            wants_next: false,
             dropped: 0,
             last_frame_cb: None,
             idle: true,
@@ -163,6 +169,7 @@ impl Stats {
         }
         let mut continued = false;
         if let Some(prev) = self.prev
+            && self.wants_next
             && prev.kind == ev.kind
             && !ev.urgent
             && (!REQUIRE_DISPLAY_TARGET || ev.kind == 0)
@@ -290,6 +297,15 @@ impl PerfHud {
         st.frame(sample);
     }
 
+    /// After each drawn frame (`App::on_frame_drawn`): whether Rune wants the next frame right
+    /// away, so the gap to it belongs to a continuous run. `wants_next` is only evaluated while
+    /// the HUD is on.
+    pub fn after_drawn(&self, wants_next: impl FnOnce() -> bool) {
+        if !self.gate.enabled() { return; }
+        let wants_next = wants_next();
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).wants_next = wants_next;
+    }
+
     /// Turns the HUD on for this session, resetting the run and the dropped counter and enabling
     /// Rune's gated frame observation.
     pub fn enable(&self) {
@@ -338,6 +354,8 @@ impl PerfHud {
         st.reset_session();
         st.hz = Some(hz);
         st.hz_direct = true;
+        // The seeded intervals are one animation run: every frame asked for the next.
+        st.wants_next = true;
         st.frame(FrameSample { time: t, kind: 0, hz: Some(hz), urgent: false });
         for &ms in intervals_ms {
             t = t + Duration::from_secs_f64(ms / 1000.0);
@@ -536,6 +554,8 @@ mod tests {
     use super::*;
 
     fn feed(tracker: &mut Stats, base: Instant, ms: f64, hz: Option<f64>) {
+        // Frames inside an animation: each one asked for the next.
+        tracker.wants_next = true;
         tracker.frame(FrameSample {
             time: base + Duration::from_secs_f64(ms / 1000.0),
             kind: 0,
