@@ -327,6 +327,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     if s.palette.is_some() && player_visible && crate::pip::supported() {
         root = root.child(palette(s, &ui));
     }
+    // Developer Tools: the performance HUD (top-right corner, pointer-transparent except its
+    // reset control). Mounted only while its session toggle is on.
+    if let Some(hud) = crate::perf_hud::layer(s, &ui) { root = root.child(hud); }
     let mut layer = Vec::new();
     // The library filter bar's popover (scrim + anchored panel), built on the shared popover
     // surface like the menus below it.
@@ -960,6 +963,7 @@ fn result_rows(
             crate::Pick::Developer => el().size(26.0, 26.0).center().child(icon(&icons::WRENCH, 15.0).color(t.text_secondary)),
             crate::Pick::ClearCache => el().size(26.0, 26.0).center().child(icon(&icons::TRASH, 15.0).color(t.text_secondary)),
             crate::Pick::PlaybackInfo => el().size(26.0, 26.0).center().child(icon(&icons::INFO, 15.0).color(t.text_secondary)),
+            crate::Pick::PerfHud => el().size(26.0, 26.0).center().child(icon(&icons::CHART, 15.0).color(t.text_secondary)),
             _ => el().size(26.0, 26.0).center().child(icon(&icons::REFRESH, 15.0).color(t.text_secondary)),
         };
         let item_opt = match &r.pick { crate::Pick::Item(it) => Some(it.clone()), _ => None };
