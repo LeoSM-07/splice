@@ -175,6 +175,8 @@ pub struct Uploads {
     pub(crate) spatial: Option<Box<SpatialUploadState>>,
     /// Lazily boxed persistent per-chunk GPU upload arena (`None` = 0 B heap/VRAM when unused).
     pub(crate) chunks: Option<Box<chunks::ChunkArena>>,
+    /// One zeroed image atlas page made off the UI thread (Splice patch, `spare_page`).
+    pub(crate) spare_page: super::spare_page::SparePage,
     /// Cumulative bytes staged into `Renderer::spatial_buf` across `set_spatial_nodes` calls.
     #[cfg(any(test, feature = "test-hooks"))]
     pub spatial_write_bytes: u64,
@@ -253,6 +255,7 @@ impl Default for Uploads {
             retain_cpu_for_handover: false,
             spatial: None,
             chunks: None,
+            spare_page: Default::default(),
             #[cfg(any(test, feature = "test-hooks"))]
             spatial_write_bytes: 0,
             #[cfg(any(test, feature = "test-hooks"))]

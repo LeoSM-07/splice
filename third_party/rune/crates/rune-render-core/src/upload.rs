@@ -24,6 +24,7 @@ pub mod occlude;
 mod page_ring;
 mod pages;
 pub mod prefix;
+mod spare_page;
 mod spatial;
 mod state;
 pub mod surfaces;

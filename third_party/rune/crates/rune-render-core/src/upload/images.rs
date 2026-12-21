@@ -261,7 +261,9 @@ impl Renderer {
                         && height > old.height()
                         && old.format() == rune_gpu::TextureFormat::Rgba8UnormSrgb
                 }) && images.can_copy_rows_on_grow(index);
-                let texture = Self::image_texture(device, width, height);
+                // A new page comes ready-zeroed from the spare made off the UI thread; growing a
+                // page keeps its exact (one-off) size, so it is made here.
+                let texture = if prev.is_none() { self.uploads.spare_page.take(device, width, height) } else { Self::image_texture(device, width, height) };
                 if let Some((old, _)) = &prev
                     && is_append_only_grow
                     && (staging.try_copy_texture_rows(old, &texture, old.height())

@@ -23,7 +23,8 @@ Only the crates Splice modifies are copied from the pinned checkout:
   `window/host/render/prepare.rs`.
 - `crates/rune-devtools/` — forwards the headroom before `prepare_surfaces` in hot reload and
   headless snapshot rendering.
-- `crates/rune-render-core/` — keeps the display's EDR headroom for floating-point targets in
+- `crates/rune-render-core/` — makes new image atlas pages ready-zeroed off the UI thread
+  (`upload/spare_page.rs`, patch `0003`), and keeps the display's EDR headroom for floating-point targets in
   sRGB-encoded blend mode (`upload/surfaces.rs`, where upstream currently clamps `srgb_blend`
   targets to `1.0`).
 - `crates/rune-media-surface/` — keeps the headroom for floating-point targets in sRGB blend mode
@@ -82,6 +83,18 @@ sRGB encode to `[0, 1]` whenever `srgb_blend` was true. The patch:
    shader archive, `pipeline/build.rs` also calls `rune_media_surface::register_wgsl_compiler()`
    before compiling the video pipeline (a no-op when `wgsl-compiler` is disabled).
 
+## 0003-spare-image-page.patch
+
+Generated from a pristine `2d290c88` checkout with `diff -ruN` (`rune-render-core` only). A new
+shared-storage image atlas page (`Renderer::image_texture`, 1024 × 1024 in practice) is zero-filled
+on the CPU through the driver's texture swizzle (`rune_gpu::init_shared_texture_zero`), which took
+1–5 ms on the UI thread on the frame that first needed the page — during scrolls and page
+transitions. The patch adds `upload/spare_page.rs`: `Uploads::spare_page` keeps one page of the
+last created size ready, made and zeroed on a short-lived background thread, and
+`upload/images.rs` takes new (not grown) pages from it. The page is the same texture in the same
+state, so nothing drawn changes; non-shared backends and wasm make the page inline as before.
+Measured headless on the real library browse: new-page cost on the frame 1.2–5 ms → 0.02–0.12 ms.
+
 ## Refreshing when bumping Rune
 
 1. Update the git rev in `Cargo.toml` (root, `crates/splice-core/Cargo.toml`), the
@@ -89,7 +102,8 @@ sRGB encode to `[0, 1]` whenever `srgb_blend` was true. The patch:
 2. Re-copy the pristine crates from the Cargo checkout into `crates/` (the four crates above),
    then re-apply the patches from the repository root:
    `patch -p1 < third_party/rune/patches/0001-edr-headroom.patch` and
-   `patch -p1 < third_party/rune/patches/0002-video-edr-srgb-blend.patch`
+   `patch -p1 < third_party/rune/patches/0002-video-edr-srgb-blend.patch` and
+   `patch -p1 < third_party/rune/patches/0003-spare-image-page.patch`
 3. Regenerate `third_party/rune/Cargo.toml` (and the mirrored `[workspace.dependencies]` in the
    root `Cargo.toml`) from Rune's root `[workspace.dependencies]` and lints, replacing unmodified
    `path = "crates/..."` entries with the pinned git rev.
