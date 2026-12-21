@@ -1365,7 +1365,18 @@ fn grid(s: &State, ui: &Ui, lib: &crate::api::Library, g: &Grid) -> El {
     let page_key = page.clone();
     let sel_key = sel_scope.clone();
     let count = g.items.len();
+    // The row keys are the item ids, so their hash tells Rune when the keys can have changed:
+    // otherwise every commit (an image arriving, a detail page opening) formatted every row's key
+    // to compare it with the last commit's.
+    let keys_version = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        lib.id.hash(&mut h);
+        for it in &g.items { it.id.hash(&mut h); }
+        h.finish()
+    };
     let grid_el = col().key(format!("grid/posters/{}", lib.id)).w_full().gap(GAP)
+        .virtual_rows_version(keys_version)
         .virtual_grid_cols(cols as usize)
         .virtual_grid(count, (card_w, card_h),
             move |s: &State, i| {
