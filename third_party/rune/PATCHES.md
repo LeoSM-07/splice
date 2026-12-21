@@ -20,7 +20,7 @@ Only the crates Splice modifies are copied from the pinned checkout:
 - `crates/rune-host/` — forwards the runtime's current EDR headroom (`Cx::edr_headroom()` /
   `RuntimeCore::edr_headroom()`) to the renderer on the shared offscreen/overlay/web GPU surface
   preparation hook (`render/runtime_hooks.rs`). The main window path already does this upstream in
-  `window/host/render/prepare.rs`.
+  `window/host/render/prepare.rs`. It also caches the VoiceOver / Switch Control probe (`0004`).
 - `crates/rune-devtools/` — forwards the headroom before `prepare_surfaces` in hot reload and
   headless snapshot rendering.
 - `crates/rune-render-core/` — makes new image atlas pages ready-zeroed off the UI thread
@@ -95,6 +95,19 @@ last created size ready, made and zeroed on a short-lived background thread, and
 state, so nothing drawn changes; non-shared backends and wasm make the page inline as before.
 Measured headless on the real library browse: new-page cost on the frame 1.2–5 ms → 0.02–0.12 ms.
 
+## 0004-workspace-at-cache.patch
+
+Generated from a pristine `2d290c88` checkout with `diff -ruN` (`rune-host` only). While
+accessibility is active (any AX client such as VoiceOver, Voice Control, a window manager or a
+launcher), every accessibility turn — once per drawn frame — asked
+`NSWorkspace.isVoiceOverEnabled` / `isSwitchControlEnabled`, which read the accessibility
+defaults domain through `NSUserDefaults` each time (about 1% of UI-thread time in a live
+browse profile). `a11y_host/macos/app.rs` now caches the answer and refreshes it from a
+process-lifetime KVO observer on both `NSWorkspace` properties (documented as key-value
+observable) and from `NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification`; a change
+also re-evaluates deferred deactivation as that notification does. Until the observer is
+installed (off the main thread, or if registration fails) every call probes as before.
+
 ## Refreshing when bumping Rune
 
 1. Update the git rev in `Cargo.toml` (root, `crates/splice-core/Cargo.toml`), the
@@ -103,7 +116,8 @@ Measured headless on the real library browse: new-page cost on the frame 1.2–5
    then re-apply the patches from the repository root:
    `patch -p1 < third_party/rune/patches/0001-edr-headroom.patch` and
    `patch -p1 < third_party/rune/patches/0002-video-edr-srgb-blend.patch` and
-   `patch -p1 < third_party/rune/patches/0003-spare-image-page.patch`
+   `patch -p1 < third_party/rune/patches/0003-spare-image-page.patch` and
+   `patch -p1 < third_party/rune/patches/0004-workspace-at-cache.patch`
 3. Regenerate `third_party/rune/Cargo.toml` (and the mirrored `[workspace.dependencies]` in the
    root `Cargo.toml`) from Rune's root `[workspace.dependencies]` and lints, replacing unmodified
    `path = "crates/..."` entries with the pinned git rev.
