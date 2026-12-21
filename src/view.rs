@@ -48,6 +48,8 @@ pub struct NavLayout {
     field: Option<[f32; 4]>,
     account: Option<[f32; 4]>,
     pub collapsed: bool,
+    /// The titlebar Back button's width, once it has been laid out (it never changes).
+    back_w: Option<f32>,
 }
 
 impl NavLayout {
@@ -284,8 +286,20 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     // How much room the titlebar's title has before the centred pages control. Measured from
     // last frame's layout (the control and the title both exist then), so it follows the window
     // width and the back chevron coming or going; the first frame uses a conservative estimate.
-    let title_room = match (cx.layout("titlebar/tabs"), cx.layout("titlebar/title")) {
-        (Some(tabs), Some(title)) => (tabs[0] - title[0] - 16.0).max(48.0),
+    //
+    // The title's own left edge is the titlebar row's padding, plus the Back button and the
+    // row's gap while it shows. Reading the title's rect instead made every open and Back re-run
+    // the whole view inside its commit (the chevron moves the title, so the read moved), so it's
+    // computed; only the Back button's width is learned from layout, once, the first time it shows.
+    let back_shown = s.screen == Screen::Settings || s.has_overlay();
+    let title_pad = 16f32.max(lead + 10.0);
+    let title_x = match (back_shown, s.nav_layout.back_w) {
+        (false, _) => Some(title_pad),
+        (true, Some(back_w)) => Some(title_pad + back_w + 10.0),
+        (true, None) => cx.layout("titlebar/title").map(|r| r[0]),
+    };
+    let title_room = match (cx.layout("titlebar/tabs"), title_x) {
+        (Some(tabs), Some(title_x)) => (tabs[0] - title_x - 16.0).max(48.0),
         _ => (w / 2.0 - 220.0).max(80.0),
     };
     let page = match s.screen {
@@ -362,6 +376,12 @@ pub(crate) fn titlebar_back(ui: &Ui, on: impl Fn(&mut State, &mut Tx) + 'static)
     IconButton::new(&icons::CHEVRON_LEFT).label("Back").help("Back (⌘[)")
         .on_press(on).build(&ui.k).key(TITLEBAR_BACK)
         .transition(enter)
+        // `view` places the titlebar title from this width (see `title_room`). Learning it changes
+        // nothing on screen: until then `view` reads the title's own rect.
+        .on_layout_tx(|s: &mut State, r: [f32; 4], tx: &mut Tx| {
+            if s.nav_layout.back_w != Some(r[2]) { s.nav_layout.back_w = Some(r[2]); }
+            tx.live_only();
+        })
 }
 
 fn button(ui: &Ui, key: &str, label: &str, primary: bool) -> El { button_icon(ui, key, None, label, primary) }
