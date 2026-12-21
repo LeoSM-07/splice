@@ -492,6 +492,17 @@ impl State {
     /// A native worker finished fetching `url` (disk cache first, then network).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn image_job_done(&mut self, generation: u64, url: String, result: Result<Vec<u8>, String>, tx: &mut rune::Tx) {
+        // Views read only decoded (`is_ready`) images, so a fetch finishing changes nothing they
+        // show unless a branch below says so (`visible`): no view rebuild for scheduler
+        // bookkeeping. The cache's waker commits once a still-decoding image's pixels exist.
+        let mut visible = false;
+        self.fetch_done(generation, url, result, &mut visible);
+        self.pump_images();
+        if visible { tx.animated() } else { tx.live_only() }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn fetch_done(&mut self, generation: u64, url: String, result: Result<Vec<u8>, String>, visible: &mut bool) {
         if generation != self.generation { return; }
         if !self.image_inflight.remove(&url) { return; }
         let inflight = matches!(self.image_states.get(&url), Some(ImgState::Inflight));
@@ -500,9 +511,9 @@ impl State {
             match result {
                 Ok(bytes) => {
                     if wanted {
-                        // Background updates animate so the image fades in over its placeholder.
-                        tx.animated();
                         let img = self.image_cache(None).load(bytes);
+                        // Background updates animate so the image fades in over its placeholder.
+                        *visible = img.is_ready();
                         self.images.insert(url.clone(), img);
                         self.image_states.insert(url, ImgState::Done);
                     } else {
@@ -513,7 +524,7 @@ impl State {
                 }
                 Err(e) => {
                     if crate::api::unreachable(&e) && !self.offline && self.screen == crate::Screen::Main && self.session.is_some() {
-                        tx.animated();
+                        *visible = true;
                         crate::set_offline(self, true);
                     }
                     if wanted {
@@ -524,7 +535,6 @@ impl State {
                 }
             }
         }
-        self.pump_images();
     }
 }
 
