@@ -4,6 +4,21 @@ What changed in each Splice release, newest first. This file is the source of tr
 in-app "What's new" sheet and, at release time, the GitHub release notes: add a `## X.Y.Z`
 heading (optionally with a date) and a `- ` bullet for each user-facing change.
 
+## 0.8.1 — 2026-12-21
+
+### New features
+
+- Performance monitor in Developer Tools
+
+### Improvements
+
+- Smoother browsing on 120 Hz displays
+- Smoother card-to-detail animation
+
+### Fixes
+
+- Fixed a thin line under the detail page header while scrolling
+
 ## 0.8.0 — 2026-12-18
 
 ### New features
