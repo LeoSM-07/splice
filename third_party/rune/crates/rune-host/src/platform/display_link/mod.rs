@@ -399,7 +399,9 @@ impl DisplayLink {
         }
     }
 
-    /// AppKit monitor lookup is only needed on creation and display/visibility changes.
+    /// AppKit monitor lookup is only needed on creation and display/visibility changes. A
+    /// `CADisplayLink` made for another screen (or before the window had one) is rebuilt here
+    /// for the window's current screen.
     fn update_display(&mut self, window: &Window) {
         if self.wake_signal.take_stale() {
             let _ = self.rebuild(window);

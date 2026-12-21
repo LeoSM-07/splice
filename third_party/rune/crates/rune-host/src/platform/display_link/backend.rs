@@ -119,7 +119,7 @@ impl NativeBackend {
     }
 
     #[doc(hidden)] pub fn ca_view_mismatch(&self, window: &Window) -> bool {
-        matches!(self, Self::Ca(ca) if !ca.matches_view(window))
+        matches!(self, Self::Ca(ca) if !ca.matches_view(window) || ca.screen_mismatch(window))
     }
 
     #[doc(hidden)] pub fn apply_cv_display(
