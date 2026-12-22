@@ -41,6 +41,12 @@ impl FrameHost for WindowFrame<'_> {
     type Drawable = rune_gpu::SurfaceTexture;
     type Prepared = PreparedWindowFrame;
 
+    #[inline]
+    fn frame_period(&self) -> Option<std::time::Duration> {
+        let hz = crate::window::host::draw::display_hz(self.host.win.as_ref()?)?;
+        (hz.is_finite() && hz >= 1.0).then(|| std::time::Duration::from_secs_f64(1.0 / hz))
+    }
+
     fn gate(&mut self) -> Gate {
         if self.host.poll_gpu_loss() {
             return Gate::Skip;

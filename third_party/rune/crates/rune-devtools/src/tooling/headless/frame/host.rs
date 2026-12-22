@@ -27,6 +27,12 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
     #[inline]
     fn gate(&mut self) -> Gate { Gate::Draw }
 
+    /// Only `--realtime` frames are due on a wall clock; virtual-clock frames have no deadline.
+    #[inline]
+    fn frame_period(&self) -> Option<std::time::Duration> {
+        (self.state.args.realtime && self.state.dt > 0.0).then(|| std::time::Duration::from_secs_f64(self.state.dt))
+    }
+
     #[inline]
     fn before_acquire(&mut self) {
         let s = &mut *self.state;

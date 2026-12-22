@@ -22,9 +22,9 @@ Only the crates Splice modifies are copied from the pinned checkout:
   preparation hook (`render/runtime_hooks.rs`). The main window path already does this upstream in
   `window/host/render/prepare.rs`. It also caches the VoiceOver / Switch Control probe (`0004`) and paces windows on a
   secondary high-refresh display with a `CVDisplayLink` bound to that display, logging each
-  display-link binding (`0005`).
+  display-link binding (`0005`), and gives each produced frame a CPU deadline (`0006`).
 - `crates/rune-devtools/` — forwards the headroom before `prepare_surfaces` in hot reload and
-  headless snapshot rendering.
+  headless snapshot rendering, and gives `--realtime` headless frames their deadline (`0006`).
 - `crates/rune-render-core/` — makes new image atlas pages ready-zeroed off the UI thread
   (`upload/spare_page.rs`, patch `0003`), and keeps the display's EDR headroom for floating-point targets in
   sRGB-encoded blend mode (`upload/surfaces.rs`, where upstream currently clamps `srgb_blend`
@@ -165,6 +165,38 @@ panel, 16.67 ms on the external, and it retargets both ways on the fly.
   `RUNE_DISPLAY_LINK_LOG=1`). Splice's HUD shows the latest one as a line such as
   `CV · built-in · 8.33 ms`.
 
+## 0006-frame-work-interval.patch
+
+Generated from a pristine `2d290c88` checkout with `diff -ruN` (`rune-host` and `rune-devtools`).
+
+**Symptom.** A UI that works for 1–2 ms every 8.33 ms and sleeps in between looks like a light
+load, so macOS keeps the CPU clocked down and the same frame takes several times longer. On an
+M4 Max the input frame of opening or closing a detail page needs 1.7 ms of CPU when frames run
+back to back but took 8–11 ms at real-time pace. User-interactive QoS made no difference.
+
+**Change.** `frame/work_interval.rs` (new) tells the CPU performance controller about the
+deadline with an `os_workgroup` interval. The only public way to create one is AudioToolbox's
+`AudioWorkIntervalCreate`, which Apple documents for real-time audio threads; using it for a
+render loop is outside that documentation, but only calls public API. The frame thread joins the
+workgroup on its first produced frame. `host_step::run` opens an interval once its gate has
+decided to produce a frame, with the deadline one display refresh later
+(`FrameHost::frame_period`), and finishes it on every way out. If creating, joining or starting
+fails, frames run as before. Hosts opt in through `frame_period`: the main window (from
+`display_hz`) and headless `--realtime` runs do; virtual-clock captures, overlays and CPU-first
+windows don't. Compiled only on macOS.
+
+An idle app produces no frame, so it opens no interval and gets no extra wakeup. Only the UI
+thread joins; the image workers aren't tied to one frame's deadline.
+
+**Measured** headless on an M4 Max, same binary with the interval off / on:
+
+- 30 Open/Back cycles: frames over 8.33 ms 59–75 → 1–2 a run; input-frame CPU p50 about 9.9 → 4.1 ms.
+- Browse script, cold / warm: 19 / 15 → 1 / 1 frames over 8.33 ms.
+- Idle for 60 s after drawing: 67 wakeups, about 17 ms CPU either way.
+- Energy while animating non-stop for 70 s: about 2.2 → 5.6 J (roughly +50 mW), the cost of the
+  higher clock.
+- Captured frames are the same within the ±1/255 GPU noise of two identical runs.
+
 ## Refreshing when bumping Rune
 
 1. Update the git rev in `Cargo.toml` (root, `crates/splice-core/Cargo.toml`), the
@@ -175,7 +207,8 @@ panel, 16.67 ms on the external, and it retargets both ways on the fly.
    `patch -p1 < third_party/rune/patches/0002-video-edr-srgb-blend.patch` and
    `patch -p1 < third_party/rune/patches/0003-spare-image-page.patch` and
    `patch -p1 < third_party/rune/patches/0004-workspace-at-cache.patch` and
-   `patch -p1 < third_party/rune/patches/0005-secondary-display-pacing.patch`
+   `patch -p1 < third_party/rune/patches/0005-secondary-display-pacing.patch` and
+   `patch -p1 < third_party/rune/patches/0006-frame-work-interval.patch`
 3. Regenerate `third_party/rune/Cargo.toml` (and the mirrored `[workspace.dependencies]` in the
    root `Cargo.toml`) from Rune's root `[workspace.dependencies]` and lints, replacing unmodified
    `path = "crates/..."` entries with the pinned git rev.

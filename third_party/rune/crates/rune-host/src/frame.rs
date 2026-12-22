@@ -19,3 +19,4 @@
 #[doc(hidden)] pub mod profile;
 #[doc(hidden)] pub mod stage;
 #[doc(hidden)] pub mod surface_stats;
+#[doc(hidden)] pub mod work_interval;
