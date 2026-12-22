@@ -1562,7 +1562,6 @@ dependencies = [
 [[package]]
 name = "rune-runtime"
 version = "0.0.1"
-source = "git+https://github.com/anomalyco/rune?rev=2d290c880c392249b4452c8865fdda2c8ea63514#2d290c880c392249b4452c8865fdda2c8ea63514"
 dependencies = [
  "bytemuck",
  "procwatch",

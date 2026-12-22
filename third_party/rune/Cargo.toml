@@ -3,7 +3,7 @@
 # pinned git checkout through the workspace.dependencies entries below. See PATCHES.md.
 [workspace]
 resolver = "3"
-members = ["crates/rune-devtools", "crates/rune-host", "crates/rune-media-surface", "crates/rune-render-core"]
+members = ["crates/rune-devtools", "crates/rune-host", "crates/rune-media-surface", "crates/rune-render-core", "crates/rune-runtime"]
 
 [workspace.package]
 edition = "2024"
@@ -68,7 +68,7 @@ rune-ref = { git = "https://github.com/anomalyco/rune", rev = "2d290c880c392249b
 rune-register = { git = "https://github.com/anomalyco/rune", rev = "2d290c880c392249b4452c8865fdda2c8ea63514" }
 rune-render-core = { path = "crates/rune-render-core", default-features = false }
 rune-render-fx = { git = "https://github.com/anomalyco/rune", rev = "2d290c880c392249b4452c8865fdda2c8ea63514", default-features = false }
-rune-runtime = { git = "https://github.com/anomalyco/rune", rev = "2d290c880c392249b4452c8865fdda2c8ea63514", default-features = false }
+rune-runtime = { path = "crates/rune-runtime", default-features = false }
 rune-runtime-a11y = { git = "https://github.com/anomalyco/rune", rev = "2d290c880c392249b4452c8865fdda2c8ea63514", default-features = false }
 rune-runtime-paint = { git = "https://github.com/anomalyco/rune", rev = "2d290c880c392249b4452c8865fdda2c8ea63514", default-features = false }
 rune-sha = { git = "https://github.com/anomalyco/rune", rev = "2d290c880c392249b4452c8865fdda2c8ea63514" }

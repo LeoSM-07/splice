@@ -1,11 +1,11 @@
 # Local Rune patches for Splice
 
 Splice pins Rune at **`2d290c880c392249b4452c8865fdda2c8ea63514`** (`anomalyco/rune`). This directory
-holds local, **not-upstreamed** patches to four Rune crates (split out of the older `rune`,
+holds local, **not-upstreamed** patches to five Rune crates (split out of the older `rune`,
 `rune-render` and `rune-media` crates upstream): HDR (EDR) video output on macOS keeps the
 display's real EDR headroom instead of tone-mapping everything to 1.0, and keeps that EDR output
 when the wide-color window blends in gamma-encoded sRGB (`WideColorBlend::Srgb`) instead of linear
-light.
+light. The others cover image uploads, accessibility probes, frame pacing and grid motion.
 
 Upstream now provides `Renderer::set_edr_headroom` and forwards the window's headroom in its main
 window render path (`rune-host/src/window/host/render/prepare.rs`, added in Rune's commit
@@ -33,18 +33,20 @@ Only the crates Splice modifies are copied from the pinned checkout:
   (`native_surface/hdr.rs`, `pipeline.rs` docs) and encodes PQ/HLG video through the unclamped
 extended sRGB transfer curve in `native_surface/video.wgsl`, so HDR stays EDR on Rune's
   `ExtendedSrgb` wide-color surface.
+- `crates/rune-runtime/` — springs a virtual grid's cells to their new places when its keys are
+  replaced (`runtime/motion/cell_moves.rs`, patch `0007`).
 
 Because Rune's manifests refer to workspace path dependencies, this tree also contains:
 
 - `Cargo.toml` — a minimal workspace manifest (edition/license/lints and the pinned
   `workspace.dependencies`, mirrored from Rune's `2d290c88` root manifest), with every unmodified
-  Rune crate still pointing at the pinned git rev and only the four vendored crates pointing at the
+  Rune crate still pointing at the pinned git rev and only the five vendored crates pointing at the
   local `crates/` copies.
 - `LICENSE` — Rune's MIT licence, copied from the checkout root.
 
 `Cargo.toml` at the Splice repository root applies Cargo's `[patch."https://github.com/anomalyco/rune"]`
-for just `rune-host`, `rune-devtools`, `rune-render-core` and `rune-media-surface`; Cargo.lock
-records those four as path sources, while every other Rune crate still resolves from the git REV
+for just `rune-host`, `rune-devtools`, `rune-render-core`, `rune-media-surface` and
+`rune-runtime`; Cargo.lock records those five as path sources, while every other Rune crate still resolves from the git REV
 `2d290c88`. Rune no longer ships vendored `wgpu-hal`, `naga`, `winit`, `sctk-adwaita` or
 `parley_engine` patches, so the root manifest no longer has `[patch.crates-io]` entries.
 
@@ -197,18 +199,48 @@ thread joins; the image workers aren't tied to one frame's deadline.
   higher clock.
 - Captured frames are the same within the ±1/255 GPU noise of two identical runs.
 
+## 0007-virtual-grid-moves.patch
+
+Generated from a pristine `2d290c88` checkout with `diff -ruN` (`rune-runtime` only).
+
+**Symptom.** Sorting or filtering the library shuffled the cards to their new places while the grid
+mounted every card (Splice 0.8.0). Once the grid was virtualized the cards jumped: Rune snaps the
+cells of a virtual grid, and its scroll anchoring moved the scroll offset to follow one card that
+stayed, so neither the new top of the list nor the leaving cards' exits were in view.
+
+**Change.** For virtual grids whose cells opt in with Rune's existing `El::reflow_motion`
+(`motion/cell_moves.rs`, new; no new API):
+
+- Each commit records the grid's keys and where they were. When a later commit replaces the keys, a
+  cell that mounts springs from its old place, though that place wasn't mounted.
+- A cell whose way to a place outside the window crosses the viewport, or that is still gliding, is
+  mounted there out of flow (`VirtualList::pinned_headers`) until the glides settle; then one
+  commit drops it. Pinned rows of a grid now keep their cell's width and column.
+- A cell whose way never crosses the viewport lands at once, by the rule a grid with every cell
+  mounted already follows (`unseen_presence.rs`), which now counts an unmounted old place.
+- These grids keep their scroll offset when the keys change instead of anchoring to a cell.
+
+Scrolling, new row heights, appended rows and reduced motion start no glide. Other lists and grids
+behave as before.
+
+**Measured** headless against Splice 0.8.0: the same card positions and opacity on every frame of
+the traced sorts, filters, clears, emptied grids and changes while scrolled, plain and with reduced
+motion. Exception: with three sorts overlapping within 0.4 s, two cards differ by up to 2.7 pt for
+8 frames. Mounted cards during a change: 100–900 in 0.8.0, 30–47 here.
+
 ## Refreshing when bumping Rune
 
 1. Update the git rev in `Cargo.toml` (root, `crates/splice-core/Cargo.toml`), the
    `[patch]` URLs stay the same.
-2. Re-copy the pristine crates from the Cargo checkout into `crates/` (the four crates above),
+2. Re-copy the pristine crates from the Cargo checkout into `crates/` (the five crates above),
    then re-apply the patches from the repository root:
    `patch -p1 < third_party/rune/patches/0001-edr-headroom.patch` and
    `patch -p1 < third_party/rune/patches/0002-video-edr-srgb-blend.patch` and
    `patch -p1 < third_party/rune/patches/0003-spare-image-page.patch` and
    `patch -p1 < third_party/rune/patches/0004-workspace-at-cache.patch` and
    `patch -p1 < third_party/rune/patches/0005-secondary-display-pacing.patch` and
-   `patch -p1 < third_party/rune/patches/0006-frame-work-interval.patch`
+   `patch -p1 < third_party/rune/patches/0006-frame-work-interval.patch` and
+   `patch -p1 < third_party/rune/patches/0007-virtual-grid-moves.patch`
 3. Regenerate `third_party/rune/Cargo.toml` (and the mirrored `[workspace.dependencies]` in the
    root `Cargo.toml`) from Rune's root `[workspace.dependencies]` and lints, replacing unmodified
    `path = "crates/..."` entries with the pinned git rev.
