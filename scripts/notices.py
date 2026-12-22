@@ -690,7 +690,7 @@ def common_entries(edition: str, rune_names: list[str], rune_copyright: str, car
                 "(macOS uses the system NSSpellChecker; the web build does not copy Rune's spell.wasm or spell/*.aff/.dic). "
                 "Rune's math typesetting assets (KaTeX fonts and RaTeX) are not enabled in Splice's feature set. "
                 "Splice builds the rune-host, rune-devtools, rune-media-surface and rune-render-core crates "
-                "from a local copy in third_party/rune/ carrying Splice's macOS EDR headroom, image-upload, accessibility-probe and display-pacing patches "
+                "from a local copy in third_party/rune/ carrying Splice's macOS EDR headroom, image-upload, accessibility-probe, display-pacing and frame-deadline patches "
                 "(third_party/rune/PATCHES.md); parts of the window headroom plumbing came upstream in "
                 "Rune's HDR headroom commit, the rest is not upstreamed."
             ),
