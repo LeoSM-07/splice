@@ -1406,9 +1406,11 @@ fn grid(s: &State, ui: &Ui, lib: &crate::api::Library, g: &Grid) -> El {
                 memo(format!("poster/{}", it.id), version, || {
                     poster(s, &ui_owned, &lib_key2, it, card_w, Some(&page_key), &sel_key)
                         .motion(crate::filters::grid_move_motion(&ui_owned))
+                        .reflow_motion(crate::filters::grid_move_motion(&ui_owned))
                         .transition(crate::filters::poster_motion(&ui_owned))
                 })
-            });
+            })
+        .child_exit(crate::filters::poster_motion(ui));
     let active = s.filters.for_lib(&lib.id).is_active();
     let mut c = col().key(format!("grid/results/{}", lib.id)).w_full().gap(20.0);
     // Keep the grid row mounted when a filter leaves nothing, so departing cards play their

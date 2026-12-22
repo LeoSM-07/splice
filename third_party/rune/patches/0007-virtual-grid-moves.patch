@@ -1,0 +1,392 @@
+diff -ruN a/third_party/rune/crates/rune-runtime/src/runtime/commit/apply.rs b/third_party/rune/crates/rune-runtime/src/runtime/commit/apply.rs
+--- a/third_party/rune/crates/rune-runtime/src/runtime/commit/apply.rs	2026-12-21 22:30:51
++++ b/third_party/rune/crates/rune-runtime/src/runtime/commit/apply.rs	2026-12-21 22:30:51
+@@ -436,7 +436,11 @@
+                 if tracing && !first && (enters_unseen || instant_child_enter || mount_whole_now) { self.motion.landed.note(id, rune_motion::Intent::TRANSITION | rune_motion::Intent::OPACITY); }
+                 // An instant entrance can still need a frame spring to follow a moving sibling.
+                 let join_edge = reflow && !was_present && !tx.relayout && !has_parent_virtual && !nodes[i].virtual_mount();
+-                if !was_present && old.is_none() && mount == Mount::Initial && self.motion.flying.is_empty()
++                // A cell the grid didn't have mounted glides in from where it was (`cell_moves.rs`).
++                let came_from = (reflow && !was_present && !tx.relayout && has_parent_virtual)
++                    .then(|| self.cell_came_from(&nodes, i)).flatten()
++                    .filter(|&at| at != [scene_rect.x, scene_rect.y] && !self.mounts_unseen(&nodes, &unseen, i));
++                if !was_present && old.is_none() && came_from.is_none() && mount == Mount::Initial && self.motion.flying.is_empty()
+                     && holds.is_empty() && !self.motion.has_retreating_shadows(id) && apply_scratch::is_plain_resting_mount(&nodes[i])
+                     && !(reflow && !tx.relayout && !has_parent_virtual && nodes[i].in_flow() && apply_scratch::precedes_reflowing_sibling(&nodes, types::NodeGeom::curr(&taffy, &next_overrides, &self.tree.exiting_boxes, &[], &next_origins), i, &self.scene))
+                 {
+@@ -448,11 +452,19 @@
+                 // Presence belongs to the transition. Layout tuning must not replace
+                 // the caller's enter/exit springs when this node mounts or revives.
+                 let tr = nodes[i].transition.as_deref().copied().unwrap_or_else(Transition::opacity);
+-                let mount_rect = if was_exiting { self.scene.store().target(id, prop::FRAME).unwrap_or(scene_rect) } else { scene_rect };
++                let mount_rect = if was_exiting { self.scene.store().target(id, prop::FRAME).unwrap_or(scene_rect) }
++                    else if let Some([x, y]) = came_from { MRect { x, y, ..scene_rect } } else { scene_rect };
+                 let mut spec = NodeSpec::new(mount_rect).opacity(nodes[i].vis.opacity).radius(Corners(nodes[i].vis.radii())).transition(tr);
+                 if let Some(pid) = parent_id { spec = spec.parent(pid); }
+                 exits::sync_transition_motion(&mut self.scene, id, &nodes[i]);
+                 self.scene.insert_delayed(id, spec, mount, nodes[i].vis.enter_delay);
++                if came_from.is_some() {
++                    let anim = nodes[i].frame_motion.as_deref().copied().unwrap_or(anim_l);
++                    self.scene.set_frame(id, scene_rect, LayoutAnim::new(anim));
++                    self.scene.store_mut().mark_reflow(id, prop::FRAME);
++                    if slid.is_empty() { slid.resize(nodes.len(), false); }
++                    slid[i] = true;
++                }
+                 if join_edge { self.join_reflow_edge(&nodes, types::NodeGeom::with_overrides(&taffy, &next_overrides), i); }
+                 if self.scene.phase(id) != Some(PresencePhase::Present) { scratch.entering_ids.insert(id); }
+             } else if tx.commit.lands() { self.scene.enter_now(id); }
+@@ -503,8 +515,11 @@
+                 let follows_window = tx.window_step && !is_flying
+                     && !self.scene.store().is_animating(id, prop::FRAME);
+                 // Out of sight before and after: nobody would see it move.
++                // A commit that only moves a virtual grid's window changes no cell's place, so the
++                // ones still gliding keep on.
++                let windowed = kind == relayout::CommitKind::Remount && has_parent_virtual && reflow;
+                 let out_of_sight = unseen.get(i).copied().unwrap_or(false) && nodes[i].matched.is_none()
+-                    && !is_flying;
++                    && !is_flying && !windowed;
+                 if !out_of_sight && !nodes[i].instant_changes() && live_row.is_some_and(|(root, _)| root == i) {
+                     reorder_jump = shift.unwrap_or(0.0);
+                 }
+@@ -818,6 +833,8 @@
+         if flights_may_have_changed && any_gone {
+             flying_idx.rebuild(&self.motion.flying);
+         }
++
++        self.motion.cell_moves.record(&nodes, types::NodeGeom::curr(&taffy, &next_overrides, &self.tree.exiting_boxes, &[], &next_origins), &next_summary.virtual_list, &self.commit.virtuals);
+ 
+         // Scroll viewports: a new sticky viewport opens at the end.
+         scan::sync_scroll_viewports(&mut self.scroll.scrolls, &nodes, &next_summary.scroll, &next_summary.growth, next_summary.flags.has_non_preorder(), &concealed, self.viewport, tx);
+diff -ruN a/third_party/rune/crates/rune-runtime/src/runtime/commit/measure/virtuals/window.rs b/third_party/rune/crates/rune-runtime/src/runtime/commit/measure/virtuals/window.rs
+--- a/third_party/rune/crates/rune-runtime/src/runtime/commit/measure/virtuals/window.rs	2026-12-21 22:30:51
++++ b/third_party/rune/crates/rune-runtime/src/runtime/commit/measure/virtuals/window.rs	2026-12-21 22:30:51
+@@ -347,7 +347,10 @@
+         v.keys_prefix_version = prefix_version;
+         let mut renamed_children = Vec::new();
+         let prev_len = v.logical_item_count();
+-        let anchor_offset = (!held && !pinned && !v.passed() && can_anchor).then_some(offset);
++        // A grid whose cells glide to their new places shows the move; following one of them
++        // with the scroll offset would move the rest by the difference instead.
++        let moves_cells = self.motion.is_some_and(|m| m.cell_moves.tracks(path));
++        let anchor_offset = (!held && !pinned && !v.passed() && can_anchor && !moves_cells).then_some(offset);
+         let prefix_extended = source
+             .filter(|rows| !same && !v.keys.is_empty() && v.has_unhydrated_prefix() && prev_prefix_total == Some(rows.count))
+             .and_then(|rows| {
+@@ -740,7 +743,13 @@
+             v.anchor_offset = None;
+         }
+         if force_all { v.range = 0..v.keys.len(); v.before = 0.0; v.after = 0.0; v.before_f64 = 0.0; v.after_f64 = 0.0; v.layout_origin = 0.0; v.tail_omitted = 0.0; v.pinned_headers.clear(); v.reset_col_window(); }
+-        if let Some(motion) = self.motion { motion.launches().mount_destinations(path, v); }
++        if let Some(motion) = self.motion {
++            motion.launches().mount_destinations(path, v);
++            let moves = !force_all && !tx.commit.snaps() && !tx.commit.lands() && !tx.relayout && !self.reduced_motion;
++            // Fewer rows can clamp the scroll offset: the cells cross both extents.
++            let view = moves.then(|| [offset.min(v.camera_max_offset()), offset + f64::from(v.viewport)]);
++            motion.cell_moves.mount_gliding(path, v, view);
++        }
+         // Keys are unique, including any out-of-flow rows.
+         for key in shown.iter().filter(|k| v.index_of(k).is_some_and(|i| !v.is_mounted(i))) {
+             self.virtual_culled.insert(node_path(path, Some(key), 0));
+diff -ruN a/third_party/rune/crates/rune-runtime/src/runtime/commit/measure/virtuals.rs b/third_party/rune/crates/rune-runtime/src/runtime/commit/measure/virtuals.rs
+--- a/third_party/rune/crates/rune-runtime/src/runtime/commit/measure/virtuals.rs	2026-12-21 22:30:51
++++ b/third_party/rune/crates/rune-runtime/src/runtime/commit/measure/virtuals.rs	2026-12-21 22:30:51
+@@ -658,13 +658,32 @@
+     v.selection.pins.rows().iter().filter_map(|key| v.index_of(key)).filter(|&i| !v.is_mounted(i)).collect()
+ }
+ 
+-fn pinned_headers_geom(v: &crate::el::virtual_list::VirtualList) -> crate::el::virtual_list::PinnedSlot<(usize, (f32, f32, f32))> {
+-    v.pinned_headers.map(|&h| (h, (v.pad_top + (v.item_offset(h) - v.layout_origin) as f32, v.pad_left, v.pad_right)))
++fn pinned_headers_geom(v: &crate::el::virtual_list::VirtualList) -> crate::el::virtual_list::PinnedSlot<(usize, PinnedGeom)> {
++    v.pinned_headers.map(|&h| (h, pinned_geom(v, h)))
+ }
+ 
+-fn finish_mounted_row(row: &mut El, i: usize, pinned: &[(usize, (f32, f32, f32))], sticky_depth: Option<u8>, full_row_w: Option<f32>, quiet: bool) {
++/// Where an out-of-flow row goes: its top and start insets, and its end inset unless it keeps its
++/// own width (a grid cell).
++#[doc(hidden)] pub type PinnedGeom = (f32, f32, Option<f32>);
++
++#[doc(hidden)] pub fn pinned_geom(v: &crate::el::virtual_list::VirtualList, i: usize) -> PinnedGeom {
++    if v.is_grid() && v.sticky_headers.is_none() {
++        let [start, top] = crate::runtime::motion::cell_moves::cell_inset(v, i);
++        return (top, start, None);
++    }
++    (v.pad_top + (v.item_offset(i) - v.layout_origin) as f32, v.pad_left, Some(v.pad_right))
++}
++
++#[doc(hidden)] pub fn prepare_pinned(row: &mut El, sticky_depth: Option<u8>, (top, start, end): PinnedGeom) {
++    match end {
++        Some(end) => crate::el::virtual_rows::prepare_pinned_row(row, sticky_depth, Some((top, start, end))),
++        None => { row.set_pin(Some(start), Some(top), None, None); }
++    }
++}
++
++fn finish_mounted_row(row: &mut El, i: usize, pinned: &[(usize, PinnedGeom)], sticky_depth: Option<u8>, full_row_w: Option<f32>, quiet: bool) {
+     if let Some(&(_, geom)) = pinned.iter().find(|&&(h, _)| h == i) {
+-        crate::el::virtual_rows::prepare_pinned_row(row, sticky_depth, Some(geom));
++        prepare_pinned(row, sticky_depth, geom);
+     } else {
+         if let Some(w) = full_row_w {
+             crate::el::virtual_rows::prepare_grid_full_row(row, w);
+diff -ruN a/third_party/rune/crates/rune-runtime/src/runtime/commit/remount/apply_plan.rs b/third_party/rune/crates/rune-runtime/src/runtime/commit/remount/apply_plan.rs
+--- a/third_party/rune/crates/rune-runtime/src/runtime/commit/remount/apply_plan.rs	2026-12-21 22:30:51
++++ b/third_party/rune/crates/rune-runtime/src/runtime/commit/remount/apply_plan.rs	2026-12-21 22:30:51
+@@ -450,9 +450,10 @@
+                                     break;
+                                 }
+                                 if let Some(ppos) = plan.pinned_headers.position(row_i) {
++                                    let (_, start, end) = crate::runtime::commit::measure::virtuals::pinned_geom(v, row_i);
+                                     let pinned_top = plan.pinned_tops.as_slice()[ppos];
+                                     let depth = v.sticky_header_depth(row_i);
+-                                    crate::el::virtual_rows::prepare_pinned_row(&mut row, depth, Some((pinned_top, v.pad_left, v.pad_right)));
++                                    crate::runtime::commit::measure::virtuals::prepare_pinned(&mut row, depth, (pinned_top, start, end));
+                                 } else {
+                                     if v.is_grid_full_row(row_i) {
+                                         crate::el::virtual_rows::prepare_grid_full_row(&mut row, v.grid_full_row_width());
+diff -ruN a/third_party/rune/crates/rune-runtime/src/runtime/commit/remount.rs b/third_party/rune/crates/rune-runtime/src/runtime/commit/remount.rs
+--- a/third_party/rune/crates/rune-runtime/src/runtime/commit/remount.rs	2026-12-21 22:30:51
++++ b/third_party/rune/crates/rune-runtime/src/runtime/commit/remount.rs	2026-12-21 22:30:51
+@@ -250,7 +250,10 @@
+                     pinned,
+                 );
+             }
+-            if let Some(motion) = self.motion { motion.launches().mount_destinations(&path, v); }
++            if let Some(motion) = self.motion {
++                motion.launches().mount_destinations(&path, v);
++                motion.cell_moves.mount_gliding(&path, v, None);
++            }
+             if held || !can_anchor {
+                 v.anchor = None;
+                 v.anchor_offset = None;
+diff -ruN a/third_party/rune/crates/rune-runtime/src/runtime/frame/motion.rs b/third_party/rune/crates/rune-runtime/src/runtime/frame/motion.rs
+--- a/third_party/rune/crates/rune-runtime/src/runtime/frame/motion.rs	2026-12-21 22:30:51
++++ b/third_party/rune/crates/rune-runtime/src/runtime/frame/motion.rs	2026-12-21 22:30:51
+@@ -408,6 +408,7 @@
+         // A hand scroll can stop before a launch reaches the visible window.
+         // Release its offscreen row even when there is no further scroll.
+         let release = pruned && self.commit.virtuals.iter().any(|(path, v)| self.motion.launches().has_expired_pin(path, v));
++        let release = release | self.release_settled_cells();
+         if release || ((growth_anim || scroll_anim || scroll_clamped)
+             && !self.commit.virtuals.is_empty()
+             && self.virtual_viewport_uncovered())
+diff -ruN a/third_party/rune/crates/rune-runtime/src/runtime/motion/cell_moves.rs b/third_party/rune/crates/rune-runtime/src/runtime/motion/cell_moves.rs
+--- a/third_party/rune/crates/rune-runtime/src/runtime/motion/cell_moves.rs	1969-12-31 19:00:00
++++ b/third_party/rune/crates/rune-runtime/src/runtime/motion/cell_moves.rs	2026-12-21 22:30:51
+@@ -0,0 +1,166 @@
++//! Keyed moves in a virtual grid whose cells spring their frames (`El::reflow_motion`).
++//!
++//! Replacing a grid's keys (a sort, a filter) moves the cells that stay. A cell mounted before
++//! and after springs as any reflowing element does, but a virtual grid mounts only its window, so
++//! a move can show with either end unmounted:
++//!
++//! - a cell whose new place is outside the window but whose way there crosses the viewport, or
++//!   that is still gliding, is mounted at that place, out of flow, until the glides settle
++//!   ([`CellMoves::mount_gliding`]);
++//! - a cell mounting whose old place wasn't mounted springs from where the last commit's grid had
++//!   it ([`CellMoves::came_from`]).
++//!
++//! A cell whose way never crosses the viewport lands at once, as in a grid that mounts every cell
++//! (`unseen_before_and_after`).
++//! Scrolling, new heights and rows appended at the end move no key, so they start nothing.
++use super::*;
++use crate::el::virtual_list::{Places, RowKey, VirtualList};
++
++#[derive(Default)]
++#[doc(hidden)] pub struct CellMoves {
++    /// By the list's path: each mounted grid with springing cells, as last committed.
++    grids: HashMap<String, MovingGrid>,
++}
++
++/// Where a grid's last commit had its cells, and which are on their way to a new place.
++struct MovingGrid {
++    keys: std::collections::VecDeque<RowKey>,
++    places: Places,
++    keys_gen: u64,
++    layout_gen: u64,
++    cols: usize,
++    /// Each grid row's top.
++    tops: Vec<f32>,
++    /// The first column's inset from the start edge, and the step to the next.
++    columns: (f32, f32),
++    /// The grid's and a cell's width when columns run from the right.
++    rtl: Option<(f32, f32)>,
++    /// Cells that changed place and have not all settled; they stay mounted meanwhile.
++    gliding: Vec<RowKey>,
++}
++
++fn columns(v: &VirtualList) -> (f32, f32) {
++    (v.pad_left, v.grid_cell_w + v.grid_col_gap)
++}
++
++/// Whether `v` lays cells out on one plain lattice: every cell's place follows from its index.
++fn plain_grid(v: &VirtualList) -> bool {
++    v.indexed && !v.horizontal && v.is_grid() && v.grid_cols > 0 && !v.is_col_windowed()
++        && !v.has_grid_full_rows() && v.sticky_headers.is_none()
++}
++
++/// The start and top insets of cell `i`, for one mounted outside the window's flow.
++#[doc(hidden)] pub fn cell_inset(v: &VirtualList, i: usize) -> [f32; 2] {
++    let (first, step) = columns(v);
++    [first + (i % v.grid_cols.max(1)) as f32 * step, v.pad_top + (v.item_offset(i) - v.layout_origin) as f32]
++}
++
++impl CellMoves {
++    #[inline]
++    #[doc(hidden)] pub fn tracks(&self, path: &str) -> bool {
++        !self.grids.is_empty() && self.grids.contains_key(path)
++    }
++
++    /// Mounts cells that glide to a place outside the window `v` just picked. When this commit
++    /// replaces the keys, those are the ones already gliding and the ones that cross `view`, the
++    /// viewport's extent in the list (`None` when the commit moves nothing); until they settle,
++    /// later commits keep the same ones.
++    #[doc(hidden)] pub fn mount_gliding(&self, path: &str, v: &mut VirtualList, view: Option<[f64; 2]>) {
++        if self.grids.is_empty() || !plain_grid(v) { return; }
++        let Some(grid) = self.grids.get(path) else { return };
++        let mut pins = v.pinned_headers.clone();
++        let mut pin = |key: &RowKey| {
++            if let Some(i) = v.index_of(key) && !v.is_mounted(i) && !pins.contains(i) { pins.insert_row(i); }
++        };
++        if grid.keys_gen == v.keys_gen {
++            grid.gliding.iter().for_each(&mut pin);
++        } else if let Some([start, end]) = view {
++            grid.gliding.iter().for_each(&mut pin);
++            for (i, key) in v.keys.iter().enumerate() {
++                if v.range.contains(&i) { continue; }
++                let Some(old) = grid.places.get(&grid.keys, key).and_then(|old| grid.tops.get(old / grid.cols)) else { continue };
++                let (old, new) = (f64::from(*old), f64::from(cell_inset(v, i)[1]));
++                if old.min(new) < end && old.max(new) + v.item_extent_f64(i) > start { pin(key); }
++            }
++        }
++        if pins != v.pinned_headers { v.pinned_headers = pins; }
++    }
++
++    /// Where the last commit had cell `key` in the grid at `path`, when this commit replaces the
++    /// grid's keys.
++    #[doc(hidden)] pub fn came_from(&self, path: &str, v: &VirtualList, key: &str) -> Option<[f32; 2]> {
++        let grid = self.grids.get(path).filter(|g| g.keys_gen != v.keys_gen)?;
++        let i = grid.places.get(&grid.keys, key)?;
++        let x = grid.columns.0 + (i % grid.cols) as f32 * grid.columns.1;
++        let x = grid.rtl.map_or(x, |(width, cell)| width - x - cell);
++        Some([x, *grid.tops.get(i / grid.cols)?])
++    }
++
++    /// Notes where this commit has every cell of the grids at `lists`, for the next one.
++    #[doc(hidden)] pub fn record(&mut self, nodes: &[Node], geom: types::NodeGeom<'_>, lists: &[usize], virtuals: &HashMap<String, VirtualList>) {
++        if !self.grids.is_empty() { self.grids.retain(|path, _| virtuals.contains_key(path)); }
++        for &i in lists {
++            let path = nodes[i].path.as_str();
++            let Some(v) = virtuals.get(path) else { continue };
++            let cell = nodes.get(i + 1).filter(|c| c.parent() == Some(i));
++            // An emptied grid still moves its cells: they come back.
++            if !plain_grid(v) || !cell.map_or_else(|| self.grids.contains_key(path), |c| c.vis.reflow_motion) {
++                self.grids.remove(path);
++                continue;
++            }
++            if !self.grids.contains_key(path) {
++                self.grids.insert(path.to_owned(), MovingGrid {
++                    keys: Default::default(), places: Places::default(), keys_gen: v.keys_gen.wrapping_sub(1), layout_gen: 0,
++                    cols: 1, tops: Vec::new(), columns: (0.0, 0.0), rtl: None, gliding: Vec::new(),
++                });
++            }
++            let grid = self.grids.get_mut(path).expect("inserted above");
++            let rekeyed = grid.keys_gen != v.keys_gen;
++            if rekeyed {
++                let before = std::mem::take(&mut grid.gliding);
++                grid.gliding.extend(v.mounted_indices().filter(|&c| {
++                    let key = v.keys[c].as_str();
++                    grid.places.get(&grid.keys, key).is_some_and(|old| old != c) || before.iter().any(|k| k.as_str() == key)
++                }).map(|c| v.keys[c].clone()));
++                grid.keys.clone_from(&v.keys);
++                grid.places.clone_from(&v.places);
++                grid.keys_gen = v.keys_gen;
++            }
++            if rekeyed || grid.layout_gen != v.layout_gen || grid.cols != v.grid_cols {
++                grid.cols = v.grid_cols;
++                grid.layout_gen = v.layout_gen;
++                grid.tops.clear();
++                grid.tops.extend((0..v.keys.len()).step_by(v.grid_cols).map(|first| cell_inset(v, first)[1]));
++            }
++            grid.columns = columns(v);
++            grid.rtl = (nodes[i].flow() == crate::el::Flow::Rtl).then(|| (geom.w(&nodes[i]), v.grid_cell_w));
++        }
++    }
++}
++
++impl RuntimeCore {
++    /// Where the last commit had node `i` of the commit's `nodes`, a virtual grid's cell this
++    /// commit gives a new place ([`CellMoves::came_from`]).
++    #[doc(hidden)] pub fn cell_came_from(&self, nodes: &[Node], i: usize) -> Option<[f32; 2]> {
++        if self.motion.cell_moves.grids.is_empty() || !nodes[i].vis.reflow_motion { return None; }
++        let path = nodes[nodes[i].parent()?].path.as_str();
++        self.motion.cell_moves.came_from(path, self.commit.virtuals.get(path)?, nodes[i].key.as_deref()?)
++    }
++
++    /// Forgets a grid's glides once all have settled: whether that leaves cells mounted outside
++    /// its window, for a commit to drop.
++    #[doc(hidden)] pub fn release_settled_cells(&mut self) -> bool {
++        let mut released = false;
++        for (path, grid) in &mut self.motion.cell_moves.grids {
++            if grid.gliding.is_empty() { continue; }
++            let moving = grid.gliding.iter().any(|key| {
++                self.tree.id_of_path(&node_path(path, Some(key), 0)).is_some_and(|id| self.scene.store().is_animating(id, prop::FRAME))
++            });
++            if !moving {
++                grid.gliding.clear();
++                released |= self.commit.virtuals.get(path).is_some_and(|v| !v.pinned_headers.is_empty());
++            }
++        }
++        released
++    }
++}
+\ No newline at end of file
+diff -ruN a/third_party/rune/crates/rune-runtime/src/runtime/motion/tracks.rs b/third_party/rune/crates/rune-runtime/src/runtime/motion/tracks.rs
+--- a/third_party/rune/crates/rune-runtime/src/runtime/motion/tracks.rs	2026-12-21 22:30:51
++++ b/third_party/rune/crates/rune-runtime/src/runtime/motion/tracks.rs	2026-12-21 22:30:51
+@@ -89,6 +89,8 @@
+     scroll_hold_wake: Option<(f64, f64)>,
+     /// `Tx::launch` flights, waiting for their commit or in the air.
+     #[doc(hidden)] pub launches: flights::Launches,
++    /// Virtual grids whose cells glide when their keys are replaced.
++    #[doc(hidden)] pub cell_moves: cell_moves::CellMoves,
+     /// Source-to-destination clip transitions for lifted `El::matched` flights.
+     #[doc(hidden)] pub flight_clips: flight_clip::FlightClips,
+     #[doc(hidden)] pub grows: HashMap<NodeId, GrowTrack>,
+@@ -170,6 +172,7 @@
+             image_wake: None,
+             scroll_hold_wake: None,
+             launches: Default::default(),
++            cell_moves: Default::default(),
+             flight_clips: Default::default(),
+             grows: HashMap::default(),
+             stacks: HashMap::default(),
+diff -ruN a/third_party/rune/crates/rune-runtime/src/runtime/motion/unseen_presence.rs b/third_party/rune/crates/rune-runtime/src/runtime/motion/unseen_presence.rs
+--- a/third_party/rune/crates/rune-runtime/src/runtime/motion/unseen_presence.rs	2026-12-21 22:30:51
++++ b/third_party/rune/crates/rune-runtime/src/runtime/motion/unseen_presence.rs	2026-12-21 22:30:51
+@@ -640,7 +640,15 @@
+                 |d| self.offset_rect_for_presented(o, [d[0], d[1], d[0] + d[2], d[1] + d[3]]),
+             )) {
+                 Some(b) => [b[0].min(r[0]), b[1].min(r[1]), b[2].max(r[2]), b[3].max(r[3])],
+-                None => r,
++                // A virtual grid's cell sweeps in from the place it had unmounted (`cell_moves.rs`).
++                None => match self.cell_came_from(nodes, i) {
++                    Some([x, y]) => {
++                        let to = new_geom.local(nodes, i);
++                        let (dx, dy) = (x - to.x, y - to.y);
++                        [r[0] + dx.min(0.0), r[1] + dy.min(0.0), r[2] + dx.max(0.0), r[3] + dy.max(0.0)]
++                    }
++                    None => r,
++                },
+             };
+             // Under a clip with no area nothing draws, shadows included.
+             // Room for its shadows, blur and a focus ring, which draw past its rect.
+diff -ruN a/third_party/rune/crates/rune-runtime/src/runtime/motion.rs b/third_party/rune/crates/rune-runtime/src/runtime/motion.rs
+--- a/third_party/rune/crates/rune-runtime/src/runtime/motion.rs	2026-12-21 22:30:51
++++ b/third_party/rune/crates/rune-runtime/src/runtime/motion.rs	2026-12-21 22:30:51
+@@ -6,6 +6,7 @@
+ #[doc(hidden)] pub mod content_slide;
+ #[doc(hidden)] pub mod flight_clip;
+ #[doc(hidden)] pub mod flights;
++#[doc(hidden)] pub mod cell_moves;
+ #[doc(hidden)] pub mod launches;
+ #[doc(hidden)] pub mod fold_hold;
+ #[doc(hidden)] pub mod growth_rows;
