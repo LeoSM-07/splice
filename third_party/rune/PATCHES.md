@@ -20,8 +20,9 @@ Only the crates Splice modifies are copied from the pinned checkout:
 - `crates/rune-host/` — forwards the runtime's current EDR headroom (`Cx::edr_headroom()` /
   `RuntimeCore::edr_headroom()`) to the renderer on the shared offscreen/overlay/web GPU surface
   preparation hook (`render/runtime_hooks.rs`). The main window path already does this upstream in
-  `window/host/render/prepare.rs`. It also caches the VoiceOver / Switch Control probe (`0004`) and paces each window on its own
-  screen's display link (`0005`).
+  `window/host/render/prepare.rs`. It also caches the VoiceOver / Switch Control probe (`0004`) and paces windows on a
+  secondary high-refresh display with a `CVDisplayLink` bound to that display, logging each
+  display-link binding (`0005`).
 - `crates/rune-devtools/` — forwards the headroom before `prepare_surfaces` in hot reload and
   headless snapshot rendering.
 - `crates/rune-render-core/` — makes new image atlas pages ready-zeroed off the UI thread
@@ -109,29 +110,60 @@ observable) and from `NSWorkspaceAccessibilityDisplayOptionsDidChangeNotificatio
 also re-evaluates deferred deactivation as that notification does. Until the observer is
 installed (off the main thread, or if registration fails) every call probes as before.
 
-## 0005-screen-display-link.patch
+## 0005-secondary-display-pacing.patch
 
-Generated from a pristine `2d290c88` checkout with `diff -ruN` (`rune-host` only). On macOS 14+
-Rune paces each window with a `CADisplayLink` from its content view
-(`-[NSView displayLinkWithTarget:selector:]`), made when the window is created (before it is
-shown or placed on its screen) and never rebuilt or retargeted when the window's screen
-changes: `DisplayLink::apply_display` only retargets the macOS 12–13 `CVDisplayLink`
-fallback and rebuilds a `CADisplayLink` only when the content view itself changes. With a
-60 Hz external monitor as the main display, a window on the built-in 120 Hz ProMotion panel
-animated at 60 Hz; it reached 120 Hz only when the built-in panel was the main display. The
-same holds for Splice 0.8.0 (Rune `d81a070`), so this is not a regression. Measured with a
-display link per `NSScreen` and that arrangement: the built-in screen's link ticks every
-8.33 ms although it isn't the main display, the external one's every 16.67 ms.
+Generated from a pristine `2d290c88` checkout with `diff -ruN` (`rune-host` only). Replaces an
+earlier 0005 (`0005-screen-display-link.patch`) that rebuilt the window's `CADisplayLink` from
+its `NSScreen` on screen changes and did not help.
 
-`platform/promotion/native.rs`: `CaDisplayLink::new` makes the link from the window's current
-`NSScreen` (`-[NSScreen displayLinkWithTarget:selector:]`) and records its
-`CGDirectDisplayID`, falling back to the view's link when the window has no screen yet;
-`CaDisplayLink::screen_mismatch` reports a window now on another screen (or a fallback link
-whose window has a screen now). `platform/display_link/backend.rs`: `ca_view_mismatch` includes
-it, so `DisplayLink::apply_display` — run on window moves, resizes, scale and screen changes,
-the first frame and uncover — rebuilds the link for the current screen, which also re-reads the
-period and the ProMotion vote. Display reconfiguration (plug, unplug, rearrange) already marks the
-link stale and rebuilds it.
+**Symptom.** With a 60 Hz external monitor as the primary (menu bar) display and a built-in
+120 Hz ProMotion panel beside it, a window on the built-in panel animated at 60 Hz; with the
+built-in panel primary it ran at 120 Hz. Same in Splice 0.8.0, so not a regression.
+
+**Why the earlier 0005 didn't fix it.** Rune already reaches `DisplayLink::apply_display` /
+`rebuild` on every move, resize, scale and screen change (`WindowEvent::Moved` etc.,
+`NSWindowDidChangeScreenNotification`, `NSApplicationDidChangeScreenParametersNotification`),
+so retargeting was not what was missing. The clock was the problem: on macOS 14+ every window
+is paced by a `CADisplayLink`, and from what we saw a window's `CADisplayLink` on a secondary
+high-refresh screen is delivered at the primary display's 60 Hz cadence. Which object made the
+link (view, window or `NSScreen`) and the 120 Hz `preferredFrameRateRange` vote make no
+difference, and it keeps reporting the panel's 8.33 ms `duration`. Rune's own ProMotion
+watchdog exists for this signature (callbacks at 60 Hz while `duration` says 8.33 ms); its
+remedy, rebuilding the `CADisplayLink`, can't lift a persistent cap. The measurement behind
+the earlier 0005 used display links with no window, and without a window every link (screen
+`CADisplayLink` or `CVDisplayLink`, any activation policy) ticks at 8.33 ms on the built-in
+panel. That is why it saw nothing wrong. A `CVDisplayLink` made with
+`CVDisplayLinkCreateWithActiveCGDisplays` and bound with `CVDisplayLinkSetCurrentCGDisplay`
+ticks at that display's own vsync: 8.33 ms with `videoRefreshPeriod` 8.33 ms on the built-in
+panel, 16.67 ms on the external, and it retargets both ways on the fly.
+
+**Change.**
+
+- `platform/display_link/mod.rs`: `choose_clock` picks each window's clock from its screen
+  (`pacing_screen`: `CGDirectDisplayID`, `NSScreen.maximumFramesPerSecond`,
+  `CGMainDisplayID()`, `CGDisplayIsBuiltin`). A screen faster than 60.5 Hz that isn't the
+  primary display gets a `CVDisplayLink` bound to it (Rune's existing macOS 12–13 backend with
+  its `PromotionHint` sidecar vote); every other screen keeps the view `CADisplayLink`. A window
+  on no screen keeps its current clock.
+- `DisplayLink::new` and `rebuild_inner` create the backend for that choice, and
+  `apply_display` rebuilds when a move, screen change or display reconfiguration makes the
+  window want the other clock. Plugging or unplugging a display or changing the primary marks
+  the link stale and rebuilds it through the same path. A `CVDisplayLink` moving between two
+  displays that both want it is retargeted in place by the existing `apply_cv_display`. The
+  HUD's refresh rate (`DisplayLink::refresh_hz`, from the tick's period) then comes from the
+  bound display's `videoRefreshPeriod`.
+- Safety net (`note_watchdog_rebuild`, called from `slots.rs` before a watchdog rebuild): when
+  the ProMotion watchdog rebuilds a `CADisplayLink` on a high-refresh display twice in a row, that
+  display is paced by a `CVDisplayLink` from then on (`ClockChoice::WatchdogCapped`), in case
+  the same cap ever shows up on a primary display.
+- `display_link_log.rs` (new, `rune_host::display_link_log`): every (re)binding records the
+  display, whether it is built-in and primary, its maximum rate, the clock and why, and the
+  nominal period. After 48 back-to-back paced frames it records the median display-link target
+  spacing and the median Metal presentation-time spacing (on glass). The latest binding is always
+  kept, with a generation counter. Each record goes to stderr only while enabled
+  (`set_enabled`, which Splice's performance HUD turns on while shown, or
+  `RUNE_DISPLAY_LINK_LOG=1`). Splice's HUD shows the latest one as a line such as
+  `CV · built-in · 8.33 ms`.
 
 ## Refreshing when bumping Rune
 
@@ -143,7 +175,7 @@ link stale and rebuilds it.
    `patch -p1 < third_party/rune/patches/0002-video-edr-srgb-blend.patch` and
    `patch -p1 < third_party/rune/patches/0003-spare-image-page.patch` and
    `patch -p1 < third_party/rune/patches/0004-workspace-at-cache.patch` and
-   `patch -p1 < third_party/rune/patches/0005-screen-display-link.patch`
+   `patch -p1 < third_party/rune/patches/0005-secondary-display-pacing.patch`
 3. Regenerate `third_party/rune/Cargo.toml` (and the mirrored `[workspace.dependencies]` in the
    root `Cargo.toml`) from Rune's root `[workspace.dependencies]` and lints, replacing unmodified
    `path = "crates/..."` entries with the pinned git rev.

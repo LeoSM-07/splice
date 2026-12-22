@@ -45,12 +45,111 @@ use super::macos::display_link_recovery::{
     step_attachment,
 };
 use super::promotion::{
-    FrameRateRange, ProMotionWatchdog, compute_promotion_range, effective_refresh_hz, hz_period_ns,
-    is_sub_60_cap, screen_max_refresh_hz,
+    FrameRateRange, HIGH_REFRESH_THRESHOLD_HZ, ProMotionWatchdog, compute_promotion_range,
+    effective_refresh_hz, hz_period_ns, is_sub_60_cap, screen_max_refresh_hz,
 };
 use crate::time::Instant;
 
 static NEXT_DISPLAY_LINK_ID: AtomicU64 = AtomicU64::new(1);
+
+#[allow(unsafe_code)]
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGMainDisplayID() -> u32;
+    fn CGDisplayIsBuiltin(display: u32) -> u32;
+}
+
+/// The screen a window is on, as display pacing sees it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[doc(hidden)] pub struct PacingScreen {
+    #[doc(hidden)] pub id: u32,
+    #[doc(hidden)] pub max_hz: Option<f64>,
+    /// `CGMainDisplayID()`: the display with the menu bar.
+    #[doc(hidden)] pub primary: bool,
+    #[doc(hidden)] pub builtin: bool,
+}
+
+/// The window's current `NSScreen`, or `None` while it is on no screen.
+#[allow(unsafe_code)]
+#[doc(hidden)] pub fn pacing_screen(window: &Window) -> Option<PacingScreen> {
+    let screen = super::macos::ns_window(window)?.screen()?;
+    let id = super::macos::geometry::rune_screen_id(&screen);
+    if id == 0 {
+        return None;
+    }
+    let max_hz = screen.maximum_frames_per_second().filter(|&fps| fps > 0).map(|fps| fps as f64);
+    // SAFETY: `CGMainDisplayID` and `CGDisplayIsBuiltin` are thread-safe CoreGraphics queries
+    // with no preconditions; an unknown display id answers `false`.
+    let (primary, builtin) = unsafe { (CGMainDisplayID() == id, CGDisplayIsBuiltin(id) != 0) };
+    Some(PacingScreen { id, max_hz, primary, builtin })
+}
+
+/// Why a window's frames are paced by the clock they are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)] pub enum ClockChoice {
+    /// The window's view `CADisplayLink` (macOS 14+, else the `CVDisplayLink` fallback).
+    ViewLink,
+    /// A `CVDisplayLink` bound to a high-refresh display that isn't the primary display.
+    SecondaryHighRefresh,
+    /// A `CVDisplayLink`: the ProMotion watchdog caught `CADisplayLink` below this display's
+    /// rate twice.
+    WatchdogCapped,
+}
+
+impl ClockChoice {
+    #[doc(hidden)] pub fn prefers_cv(self) -> bool {
+        self != Self::ViewLink
+    }
+
+    fn reason(self) -> &'static str {
+        match self {
+            Self::ViewLink => "default",
+            Self::SecondaryHighRefresh => "high-refresh display that isn't primary",
+            Self::WatchdogCapped => "CADisplayLink measured below the display's rate",
+        }
+    }
+}
+
+/// Picks the clock for a window on `screen`. On a high-refresh screen that isn't the primary
+/// (menu bar) display, a window's `CADisplayLink` (from its view, window or `NSScreen` alike)
+/// delivers callbacks at the primary display's 60 Hz while reporting the panel's 8.33 ms
+/// `duration`, so a window on a built-in 120 Hz ProMotion panel beside a 60 Hz main monitor
+/// animated at 60 Hz. A `CVDisplayLink` bound to the window's display ticks at that display's
+/// own vsync. `forced_cv` is a display where the ProMotion watchdog proved the same cap on a
+/// primary display. A window on no screen keeps the view link.
+#[doc(hidden)] pub fn choose_clock(screen: Option<PacingScreen>, forced_cv: Option<u32>) -> ClockChoice {
+    let Some(screen) = screen else { return ClockChoice::ViewLink };
+    if forced_cv == Some(screen.id) {
+        return ClockChoice::WatchdogCapped;
+    }
+    if !screen.primary && screen.max_hz.is_some_and(|hz| hz > HIGH_REFRESH_THRESHOLD_HZ) {
+        return ClockChoice::SecondaryHighRefresh;
+    }
+    ClockChoice::ViewLink
+}
+
+/// Display-link targets of continuously paced frames sampled after a (re)binding, to record the
+/// binding's real tick spacing (`crate::display_link_log`).
+#[doc(hidden)] pub struct RateProbe {
+    #[doc(hidden)] pub last: Option<Instant>,
+    #[doc(hidden)] pub deltas: Vec<Duration>,
+    /// The same for the frames' Metal presentation times (on-glass spacing).
+    #[doc(hidden)] pub last_presented: Option<Instant>,
+    #[doc(hidden)] pub presented: Vec<Duration>,
+}
+
+fn median_ms(deltas: &mut [Duration]) -> Option<f64> {
+    if deltas.is_empty() {
+        return None;
+    }
+    deltas.sort_unstable();
+    Some(deltas[deltas.len() / 2].as_secs_f64() * 1000.0)
+}
+
+/// Frame-to-frame target spacings a `RateProbe` collects before recording the median.
+const RATE_PROBE_SAMPLES: usize = 48;
+/// Longer gaps between paced frames are rest, not tick spacing.
+const RATE_PROBE_MAX_GAP: Duration = Duration::from_millis(40);
 
 /// Saved pre-claim state so an unchanged quiet `DisplayTick` can release its vsync slot without
 /// advancing `last_target`, shifting `CADisplayLink` phase, losing the tick/interval, or dropping
@@ -94,6 +193,16 @@ static NEXT_DISPLAY_LINK_ID: AtomicU64 = AtomicU64::new(1);
     #[doc(hidden)] pub ca_phase_shift: bool,
     #[doc(hidden)] pub last_tick_interval: Option<Duration>,
     #[doc(hidden)] pub unclaimed_tick_interval: Option<(u64, Duration)>,
+    /// The clock the current backend was created for (see [`choose_clock`]); a window moving
+    /// to a screen that wants the other clock rebuilds the link.
+    #[doc(hidden)] pub clock: ClockChoice,
+    /// A display where the ProMotion watchdog caught `CADisplayLink` capped twice.
+    #[doc(hidden)] pub forced_cv: Option<u32>,
+    /// Watchdog rebuilds of a `CADisplayLink` in a row on one display: `(display, count)`.
+    #[doc(hidden)] pub ca_watchdog_rebuilds: (u32, u8),
+    /// The binding recorded for the current display, with its rate probe while it measures.
+    #[doc(hidden)] pub binding: Option<crate::display_link_log::Binding>,
+    #[doc(hidden)] pub rate_probe: Option<RateProbe>,
 }
 
 static CREATE_FAILED: AtomicBool = AtomicBool::new(false);
@@ -222,7 +331,8 @@ impl DisplayLink {
     #[doc(hidden)] pub fn new(window: &Window, wake: crate::runtime::Waker) -> Option<Self> {
         let observer_wake = Arc::clone(&wake);
         let callback = Arc::new(Callback::new(wake, host_clock_frequency()));
-        let backend = match create_backend(window, &callback) {
+        let clock = choose_clock(pacing_screen(window), None);
+        let backend = match create_backend(window, &callback, clock.prefers_cv()) {
             Ok(backend) => {
                 clear_failure();
                 backend
@@ -256,6 +366,11 @@ impl DisplayLink {
             ca_phase_shift: false,
             last_tick_interval: None,
             unclaimed_tick_interval: None,
+            clock,
+            forced_cv: None,
+            ca_watchdog_rebuilds: (0, 0),
+            binding: None,
+            rate_probe: None,
         };
         pacing.apply_display(window);
         Some(pacing)
@@ -369,7 +484,9 @@ impl DisplayLink {
         let Some(restart) = create_restart else {
             return self.attachment.is_attached();
         };
-        match create_backend(window, &self.callback) {
+        let clock = choose_clock(pacing_screen(window), self.forced_cv);
+        self.clock = clock;
+        match create_backend(window, &self.callback, clock.prefers_cv()) {
             Ok(new_backend) => {
                 self.backend = Some(new_backend);
                 self.display = None;
@@ -399,9 +516,7 @@ impl DisplayLink {
         }
     }
 
-    /// AppKit monitor lookup is only needed on creation and display/visibility changes. A
-    /// `CADisplayLink` made for another screen (or before the window had one) is rebuilt here
-    /// for the window's current screen.
+    /// AppKit monitor lookup is only needed on creation and display/visibility changes.
     fn update_display(&mut self, window: &Window) {
         if self.wake_signal.take_stale() {
             let _ = self.rebuild(window);
@@ -411,10 +526,14 @@ impl DisplayLink {
     }
 
     fn apply_display(&mut self, window: &Window) {
-        if self
-            .backend
-            .as_ref()
-            .is_some_and(|b| b.ca_view_mismatch(window))
+        let screen = pacing_screen(window);
+        // A window on no screen (hidden, mid-reconfiguration) keeps its clock.
+        let clock = if screen.is_some() { choose_clock(screen, self.forced_cv) } else { self.clock };
+        if (clock != self.clock && self.attachment.is_attached())
+            || self
+                .backend
+                .as_ref()
+                .is_some_and(|b| b.ca_view_mismatch(window))
         {
             let _ = self.rebuild(window);
             return;
@@ -450,7 +569,91 @@ impl DisplayLink {
             self.callback.period_ns.store(ns, Ordering::Relaxed);
             self.core.set_period(Duration::from_nanos(ns));
         }
+        if changed && let Some(screen) = screen {
+            self.record_binding(screen);
+        }
         self.refresh_power_state(crate::time::now());
+    }
+
+    /// Records this window's new binding (`crate::display_link_log`) and starts measuring the
+    /// real spacing of the frames it paces.
+    fn record_binding(&mut self, screen: PacingScreen) {
+        let binding = crate::display_link_log::Binding {
+            display: screen.id,
+            builtin: screen.builtin,
+            primary: screen.primary,
+            max_hz: screen.max_hz,
+            clock: if self.backend.as_ref().is_some_and(NativeBackend::is_ca) {
+                "CADisplayLink"
+            } else {
+                "CVDisplayLink"
+            },
+            reason: self.clock.reason(),
+            nominal_ms: self.callback.period_ns.load(Ordering::Relaxed) as f64 / 1e6,
+            measured_ms: None,
+            presented_ms: None,
+        };
+        crate::display_link_log::record(binding.clone());
+        self.binding = Some(binding);
+        self.rate_probe = Some(RateProbe {
+            last: None,
+            deltas: Vec::with_capacity(RATE_PROBE_SAMPLES),
+            last_presented: None,
+            presented: Vec::with_capacity(RATE_PROBE_SAMPLES),
+        });
+    }
+
+    /// Feeds a paced frame's display-link target to the rate probe; records the binding's
+    /// measured tick spacing (median of back-to-back paced frames) once it has enough samples.
+    fn probe_rate(&mut self, target: Instant) {
+        let Some(probe) = &mut self.rate_probe else { return };
+        if let Some(last) = probe.last {
+            let gap = target.saturating_duration_since(last);
+            if !gap.is_zero() && gap <= RATE_PROBE_MAX_GAP {
+                probe.deltas.push(gap);
+            }
+        }
+        probe.last = Some(target);
+        if probe.deltas.len() < RATE_PROBE_SAMPLES {
+            return;
+        }
+        let Some(mut probe) = self.rate_probe.take() else { return };
+        if let Some(binding) = &mut self.binding {
+            binding.measured_ms = median_ms(&mut probe.deltas);
+            binding.presented_ms = median_ms(&mut probe.presented);
+            crate::display_link_log::record(binding.clone());
+        }
+    }
+
+    /// Feeds a frame's Metal presentation time to the rate probe (recorded with the ticks).
+    fn probe_presented(&mut self, presented_at: Instant) {
+        let Some(probe) = &mut self.rate_probe else { return };
+        if let Some(last) = probe.last_presented {
+            let gap = presented_at.saturating_duration_since(last);
+            if !gap.is_zero() && gap <= RATE_PROBE_MAX_GAP {
+                probe.presented.push(gap);
+            }
+        }
+        probe.last_presented = Some(presented_at);
+    }
+
+    /// Before a ProMotion-watchdog rebuild of a `CADisplayLink` on a high-refresh display: the
+    /// second one in a row on the same display means rebuilding doesn't lift the cap, so that
+    /// display is paced by a `CVDisplayLink` from this rebuild on.
+    #[doc(hidden)] pub fn note_watchdog_rebuild(&mut self, window: &Window) {
+        if !self.backend.as_ref().is_some_and(NativeBackend::is_ca) {
+            return;
+        }
+        let Some(screen) = pacing_screen(window) else { return };
+        if !screen.max_hz.is_some_and(|hz| hz > HIGH_REFRESH_THRESHOLD_HZ) {
+            return;
+        }
+        let (display, count) = self.ca_watchdog_rebuilds;
+        let count = if display == screen.id { count.saturating_add(1) } else { 1 };
+        self.ca_watchdog_rebuilds = (screen.id, count);
+        if count >= 2 {
+            self.forced_cv = Some(screen.id);
+        }
     }
 
     fn refresh_power_state(&mut self, now: Instant) {
@@ -546,6 +749,7 @@ impl DisplayLink {
         cpu_work: Duration,
     ) {
         self.last_cpu_work = Some(cpu_work);
+        self.probe_rate(target);
         let tick_interval = self.last_tick_interval.take();
         self.sync_period();
         self.core
@@ -553,6 +757,9 @@ impl DisplayLink {
     }
 
     #[doc(hidden)] pub fn note_presented(&mut self, drawable_seq: u64, presented_at: Option<Instant>) {
+        if let Some(at) = presented_at {
+            self.probe_presented(at);
+        }
         self.sync_period();
         self.core.note_presented(drawable_seq, presented_at);
     }

@@ -97,6 +97,7 @@ impl DisplayLink {
         }
         if rebuild_link {
             pacing.stats.record_watchdog_rebuild();
+            pacing.note_watchdog_rebuild(window);
             let rebuild_ok = pacing.rebuild_inner(window, false);
             if !rebuild_ok {
                 let _ = pacing.core.take_urgent();

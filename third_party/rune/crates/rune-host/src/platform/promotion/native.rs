@@ -180,12 +180,6 @@ fn new_ca_target(alive: Arc<AtomicBool>, on_tick: CaTickFn) -> Retained<AnyObjec
 #[doc(hidden)] pub struct CaDisplayLink {
     view: Option<Weak<NSView>>,
     view_ptr: usize,
-    /// The `CGDirectDisplayID` of the screen this link was made for (`NSScreen` link), or
-    /// `None` for a view link made while the window was on no screen.
-    screen_id: Option<u32>,
-    /// Whether a screen link was attempted (the window had a screen), so a view-link fallback
-    /// on that screen is not rebuilt again and again.
-    screen_tried: bool,
     link: Option<Retained<AnyObject>>,
     _target: Option<Retained<AnyObject>>,
     alive: Arc<AtomicBool>,
@@ -211,37 +205,10 @@ impl CaDisplayLink {
         }
         let view_ptr = Retained::as_ptr(&view) as usize;
         let weak_view = Weak::from_retained(&view);
-        let on_tick = Arc::new(on_tick);
-        // Pace on the window's own screen: an `NSScreen` link ticks with that display even
-        // when it isn't the main one. A view's link is made before the window is placed on
-        // its screen and tracks screens implicitly; with a 60 Hz main display it kept a
-        // window on a 120 Hz ProMotion panel at 60 Hz. `DisplayLink::apply_display`
-        // rebuilds this link whenever the window's screen changes (`screen_mismatch`).
-        let screen = crate::platform::macos::ns_window(window).and_then(|w| w.screen());
-        let screen_tried = screen.is_some();
-        let from_screen = screen.and_then(|screen| {
-            let id = crate::platform::macos::geometry::rune_screen_id(&screen);
-            let tick = Arc::clone(&on_tick);
-            // SAFETY: `screen` is a live main-thread `NSScreen`; `attach_to_object` checks
-            // `displayLinkWithTarget:selector:` (macOS 14+) before sending it.
-            let ca = unsafe {
-                Self::attach_to_object(screen.as_any_object(), Some(weak_view.clone()), view_ptr, move |a, b, c| tick(a, b, c))
-            }?;
-            Some((ca, id))
-        });
-        let mut ca = match from_screen {
-            Some((mut ca, id)) => {
-                ca.screen_id = (id != 0).then_some(id);
-                ca
-            }
-            None => {
-                let view_obj: &AnyObject = view.as_any_object();
-                // SAFETY: `view` is a live main-thread `NSView` verified to respond to
-                // `displayLinkWithTarget:selector:` above.
-                unsafe { Self::attach_to_object(view_obj, Some(weak_view), view_ptr, move |a, b, c| on_tick(a, b, c))? }
-            }
-        };
-        ca.screen_tried = screen_tried;
+        let view_obj: &AnyObject = view.as_any_object();
+        // SAFETY: `view` is a live main-thread `NSView` verified to respond to
+        // `displayLinkWithTarget:selector:` above.
+        let mut ca = unsafe { Self::attach_to_object(view_obj, Some(weak_view), view_ptr, on_tick)? };
         if !ca.add_to_main_run_loop() {
             ca.invalidate();
             return None;
@@ -288,8 +255,6 @@ impl CaDisplayLink {
         Some(Self {
             view,
             view_ptr,
-            screen_id: None,
-            screen_tried: false,
             link: Some(link),
             _target: Some(target),
             alive,
@@ -314,20 +279,6 @@ impl CaDisplayLink {
                 .as_ref()
                 .and_then(Weak::load)
                 .is_some_and(|prev| Retained::as_ptr(&prev) as usize == ptr)
-    }
-
-    /// Whether the window now sits on a different screen than this link paces (or the link was
-    /// made off-screen and the window has a screen now), so it must be rebuilt for that screen.
-    #[doc(hidden)] pub fn screen_mismatch(&self, window: &Window) -> bool {
-        let Some(screen) = crate::platform::macos::ns_window(window).and_then(|w| w.screen()) else {
-            return false;
-        };
-        let current = crate::platform::macos::geometry::rune_screen_id(&screen);
-        if current == 0 { return false; }
-        match self.screen_id {
-            Some(id) => id != current,
-            None => !self.screen_tried,
-        }
     }
 
     /// Reconciles `CADisplayLink.preferredFrameRateRange` with `desired` (`None` resets to

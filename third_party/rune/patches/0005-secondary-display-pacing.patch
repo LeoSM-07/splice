@@ -1,0 +1,446 @@
+diff -ruN a/third_party/rune/crates/rune-host/src/display_link_log.rs b/third_party/rune/crates/rune-host/src/display_link_log.rs
+--- a/third_party/rune/crates/rune-host/src/display_link_log.rs	1969-12-31 19:00:00
++++ b/third_party/rune/crates/rune-host/src/display_link_log.rs	2026-12-21 19:41:13
+@@ -0,0 +1,93 @@
++//! How each macOS window's frames are paced: the display its display link is bound to, the clock
++//! (`CADisplayLink` or `CVDisplayLink`) and its rate. Recorded at every (re)binding of a window's
++//! display link (creation, a move to another screen, display reconfiguration, a watchdog rebuild)
++//! and again once the new binding's real tick spacing has been measured from the frames it paced.
++//!
++//! The latest binding is always kept (it changes only on those rare events) for an app's own
++//! diagnostics, such as a performance HUD. Each record is also printed to stderr while enabled,
++//! with [`set_enabled`] or the `RUNE_DISPLAY_LINK_LOG` environment variable. Other platforms never
++//! record anything.
++
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++use std::sync::{Mutex, OnceLock};
++
++/// One window display-link binding.
++#[derive(Clone, Debug, PartialEq)]
++pub struct Binding {
++    /// The `CGDirectDisplayID` of the window's screen.
++    pub display: u32,
++    /// Whether that display is the built-in panel.
++    pub builtin: bool,
++    /// Whether that display is the primary (menu bar) display, `CGMainDisplayID()`.
++    pub primary: bool,
++    /// `NSScreen.maximumFramesPerSecond`, when known.
++    pub max_hz: Option<f64>,
++    /// `"CVDisplayLink"` or `"CADisplayLink"`.
++    pub clock: &'static str,
++    /// Why this clock was chosen.
++    pub reason: &'static str,
++    /// The link's nominal frame period when bound, in milliseconds.
++    pub nominal_ms: f64,
++    /// The median spacing of the display-link targets of the first continuously paced frames
++    /// after binding, in milliseconds, once measured.
++    pub measured_ms: Option<f64>,
++    /// The median spacing of those frames' Metal presentation times (on glass), in
++    /// milliseconds, when the presentation times were reported.
++    pub presented_ms: Option<f64>,
++}
++
++impl Binding {
++    /// A one-line description for logs.
++    pub fn describe(&self) -> String {
++        let max = self.max_hz.map_or_else(|| "? Hz".to_owned(), |hz| format!("{hz:.0} Hz"));
++        let hz = |ms: f64| format!("{ms:.2} ms ({:.0} Hz)", 1000.0 / ms);
++        let measured = match (self.measured_ms, self.presented_ms) {
++            (None, _) => "not measured yet".to_owned(),
++            (Some(ticks), Some(shown)) => format!("ticks {}, presented {}", hz(ticks), hz(shown)),
++            (Some(ticks), None) => format!("ticks {}, no presentation times", hz(ticks)),
++        };
++        format!(
++            "display {} ({}, {}, max {max}) paced by {} ({}), nominal {:.2} ms, {measured}",
++            self.display,
++            if self.builtin { "built-in" } else { "external" },
++            if self.primary { "primary" } else { "secondary" },
++            self.clock,
++            self.reason,
++            self.nominal_ms,
++        )
++    }
++}
++
++static ENABLED: AtomicBool = AtomicBool::new(false);
++static GENERATION: AtomicU64 = AtomicU64::new(0);
++static LATEST: Mutex<Option<Binding>> = Mutex::new(None);
++
++/// Prints each binding record to stderr while `on` (also on with `RUNE_DISPLAY_LINK_LOG`).
++pub fn set_enabled(on: bool) {
++    ENABLED.store(on, Ordering::Relaxed);
++}
++
++/// Whether binding records are printed to stderr.
++pub fn enabled() -> bool {
++    static ENV: OnceLock<bool> = OnceLock::new();
++    ENABLED.load(Ordering::Relaxed)
++        || *ENV.get_or_init(|| std::env::var_os("RUNE_DISPLAY_LINK_LOG").is_some())
++}
++
++/// Bumped on every record, so a reader can skip unchanged state with one atomic load.
++pub fn generation() -> u64 {
++    GENERATION.load(Ordering::Acquire)
++}
++
++/// The most recent binding of any window's display link, if one was recorded.
++pub fn latest() -> Option<Binding> {
++    LATEST.lock().unwrap_or_else(|e| e.into_inner()).clone()
++}
++
++#[doc(hidden)] pub fn record(binding: Binding) {
++    if enabled() {
++        eprintln!("rune display link: {}", binding.describe());
++    }
++    *LATEST.lock().unwrap_or_else(|e| e.into_inner()) = Some(binding);
++    GENERATION.fetch_add(1, Ordering::Release);
++}
+\ No newline at end of file
+diff -ruN a/third_party/rune/crates/rune-host/src/lib.rs b/third_party/rune/crates/rune-host/src/lib.rs
+--- a/third_party/rune/crates/rune-host/src/lib.rs	2026-12-21 19:41:13
++++ b/third_party/rune/crates/rune-host/src/lib.rs	2026-12-21 19:41:13
+@@ -62,6 +62,7 @@
+ pub mod app_drag;
+ pub mod clock;
+ pub mod compose;
++pub mod display_link_log;
+ pub mod frame;
+ #[doc(hidden)]
+ pub mod haptics;
+diff -ruN a/third_party/rune/crates/rune-host/src/platform/display_link/backend.rs b/third_party/rune/crates/rune-host/src/platform/display_link/backend.rs
+--- a/third_party/rune/crates/rune-host/src/platform/display_link/backend.rs	2026-12-21 19:41:13
++++ b/third_party/rune/crates/rune-host/src/platform/display_link/backend.rs	2026-12-21 19:41:13
+@@ -275,14 +275,20 @@
+     }
+ }
+ 
++/// Creates the window's display link: its view's `CADisplayLink` (macOS 14+) unless `prefer_cv`
++/// (see `choose_clock`), else a `CVDisplayLink` that `DisplayLink::apply_display` binds to the
++/// window's display.
+ #[doc(hidden)] pub fn create_backend(
+     window: &Window,
+     callback: &Arc<Callback>,
++    prefer_cv: bool,
+ ) -> Result<NativeBackend, (&'static str, i32)> {
+     let cb = Arc::clone(callback);
+-    if let Some(ca) = CaDisplayLink::new(window, move |ts, target_ts, dur| {
+-        on_ca_tick(&cb, ts, target_ts, dur)
+-    }) {
++    if !prefer_cv
++        && let Some(ca) = CaDisplayLink::new(window, move |ts, target_ts, dur| {
++            on_ca_tick(&cb, ts, target_ts, dur)
++        })
++    {
+         return Ok(NativeBackend::Ca(ca));
+     }
+     Ok(NativeBackend::Cv {
+diff -ruN a/third_party/rune/crates/rune-host/src/platform/display_link/mod.rs b/third_party/rune/crates/rune-host/src/platform/display_link/mod.rs
+--- a/third_party/rune/crates/rune-host/src/platform/display_link/mod.rs	2026-12-21 19:41:13
++++ b/third_party/rune/crates/rune-host/src/platform/display_link/mod.rs	2026-12-21 19:41:13
+@@ -45,13 +45,112 @@
+     step_attachment,
+ };
+ use super::promotion::{
+-    FrameRateRange, ProMotionWatchdog, compute_promotion_range, effective_refresh_hz, hz_period_ns,
+-    is_sub_60_cap, screen_max_refresh_hz,
++    FrameRateRange, HIGH_REFRESH_THRESHOLD_HZ, ProMotionWatchdog, compute_promotion_range,
++    effective_refresh_hz, hz_period_ns, is_sub_60_cap, screen_max_refresh_hz,
+ };
+ use crate::time::Instant;
+ 
+ static NEXT_DISPLAY_LINK_ID: AtomicU64 = AtomicU64::new(1);
+ 
++#[allow(unsafe_code)]
++#[link(name = "CoreGraphics", kind = "framework")]
++unsafe extern "C" {
++    fn CGMainDisplayID() -> u32;
++    fn CGDisplayIsBuiltin(display: u32) -> u32;
++}
++
++/// The screen a window is on, as display pacing sees it.
++#[derive(Clone, Copy, Debug, PartialEq)]
++#[doc(hidden)] pub struct PacingScreen {
++    #[doc(hidden)] pub id: u32,
++    #[doc(hidden)] pub max_hz: Option<f64>,
++    /// `CGMainDisplayID()`: the display with the menu bar.
++    #[doc(hidden)] pub primary: bool,
++    #[doc(hidden)] pub builtin: bool,
++}
++
++/// The window's current `NSScreen`, or `None` while it is on no screen.
++#[allow(unsafe_code)]
++#[doc(hidden)] pub fn pacing_screen(window: &Window) -> Option<PacingScreen> {
++    let screen = super::macos::ns_window(window)?.screen()?;
++    let id = super::macos::geometry::rune_screen_id(&screen);
++    if id == 0 {
++        return None;
++    }
++    let max_hz = screen.maximum_frames_per_second().filter(|&fps| fps > 0).map(|fps| fps as f64);
++    // SAFETY: `CGMainDisplayID` and `CGDisplayIsBuiltin` are thread-safe CoreGraphics queries
++    // with no preconditions; an unknown display id answers `false`.
++    let (primary, builtin) = unsafe { (CGMainDisplayID() == id, CGDisplayIsBuiltin(id) != 0) };
++    Some(PacingScreen { id, max_hz, primary, builtin })
++}
++
++/// Why a window's frames are paced by the clock they are.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++#[doc(hidden)] pub enum ClockChoice {
++    /// The window's view `CADisplayLink` (macOS 14+, else the `CVDisplayLink` fallback).
++    ViewLink,
++    /// A `CVDisplayLink` bound to a high-refresh display that isn't the primary display.
++    SecondaryHighRefresh,
++    /// A `CVDisplayLink`: the ProMotion watchdog caught `CADisplayLink` below this display's
++    /// rate twice.
++    WatchdogCapped,
++}
++
++impl ClockChoice {
++    #[doc(hidden)] pub fn prefers_cv(self) -> bool {
++        self != Self::ViewLink
++    }
++
++    fn reason(self) -> &'static str {
++        match self {
++            Self::ViewLink => "default",
++            Self::SecondaryHighRefresh => "high-refresh display that isn't primary",
++            Self::WatchdogCapped => "CADisplayLink measured below the display's rate",
++        }
++    }
++}
++
++/// Picks the clock for a window on `screen`. On a high-refresh screen that isn't the primary
++/// (menu bar) display, a window's `CADisplayLink` (from its view, window or `NSScreen` alike)
++/// delivers callbacks at the primary display's 60 Hz while reporting the panel's 8.33 ms
++/// `duration`, so a window on a built-in 120 Hz ProMotion panel beside a 60 Hz main monitor
++/// animated at 60 Hz. A `CVDisplayLink` bound to the window's display ticks at that display's
++/// own vsync. `forced_cv` is a display where the ProMotion watchdog proved the same cap on a
++/// primary display. A window on no screen keeps the view link.
++#[doc(hidden)] pub fn choose_clock(screen: Option<PacingScreen>, forced_cv: Option<u32>) -> ClockChoice {
++    let Some(screen) = screen else { return ClockChoice::ViewLink };
++    if forced_cv == Some(screen.id) {
++        return ClockChoice::WatchdogCapped;
++    }
++    if !screen.primary && screen.max_hz.is_some_and(|hz| hz > HIGH_REFRESH_THRESHOLD_HZ) {
++        return ClockChoice::SecondaryHighRefresh;
++    }
++    ClockChoice::ViewLink
++}
++
++/// Display-link targets of continuously paced frames sampled after a (re)binding, to record the
++/// binding's real tick spacing (`crate::display_link_log`).
++#[doc(hidden)] pub struct RateProbe {
++    #[doc(hidden)] pub last: Option<Instant>,
++    #[doc(hidden)] pub deltas: Vec<Duration>,
++    /// The same for the frames' Metal presentation times (on-glass spacing).
++    #[doc(hidden)] pub last_presented: Option<Instant>,
++    #[doc(hidden)] pub presented: Vec<Duration>,
++}
++
++fn median_ms(deltas: &mut [Duration]) -> Option<f64> {
++    if deltas.is_empty() {
++        return None;
++    }
++    deltas.sort_unstable();
++    Some(deltas[deltas.len() / 2].as_secs_f64() * 1000.0)
++}
++
++/// Frame-to-frame target spacings a `RateProbe` collects before recording the median.
++const RATE_PROBE_SAMPLES: usize = 48;
++/// Longer gaps between paced frames are rest, not tick spacing.
++const RATE_PROBE_MAX_GAP: Duration = Duration::from_millis(40);
++
+ /// Saved pre-claim state so an unchanged quiet `DisplayTick` can release its vsync slot without
+ /// advancing `last_target`, shifting `CADisplayLink` phase, losing the tick/interval, or dropping
+ /// the prior frame's CPU measurement.
+@@ -94,6 +193,16 @@
+     #[doc(hidden)] pub ca_phase_shift: bool,
+     #[doc(hidden)] pub last_tick_interval: Option<Duration>,
+     #[doc(hidden)] pub unclaimed_tick_interval: Option<(u64, Duration)>,
++    /// The clock the current backend was created for (see [`choose_clock`]); a window moving
++    /// to a screen that wants the other clock rebuilds the link.
++    #[doc(hidden)] pub clock: ClockChoice,
++    /// A display where the ProMotion watchdog caught `CADisplayLink` capped twice.
++    #[doc(hidden)] pub forced_cv: Option<u32>,
++    /// Watchdog rebuilds of a `CADisplayLink` in a row on one display: `(display, count)`.
++    #[doc(hidden)] pub ca_watchdog_rebuilds: (u32, u8),
++    /// The binding recorded for the current display, with its rate probe while it measures.
++    #[doc(hidden)] pub binding: Option<crate::display_link_log::Binding>,
++    #[doc(hidden)] pub rate_probe: Option<RateProbe>,
+ }
+ 
+ static CREATE_FAILED: AtomicBool = AtomicBool::new(false);
+@@ -222,7 +331,8 @@
+     #[doc(hidden)] pub fn new(window: &Window, wake: crate::runtime::Waker) -> Option<Self> {
+         let observer_wake = Arc::clone(&wake);
+         let callback = Arc::new(Callback::new(wake, host_clock_frequency()));
+-        let backend = match create_backend(window, &callback) {
++        let clock = choose_clock(pacing_screen(window), None);
++        let backend = match create_backend(window, &callback, clock.prefers_cv()) {
+             Ok(backend) => {
+                 clear_failure();
+                 backend
+@@ -256,6 +366,11 @@
+             ca_phase_shift: false,
+             last_tick_interval: None,
+             unclaimed_tick_interval: None,
++            clock,
++            forced_cv: None,
++            ca_watchdog_rebuilds: (0, 0),
++            binding: None,
++            rate_probe: None,
+         };
+         pacing.apply_display(window);
+         Some(pacing)
+@@ -369,7 +484,9 @@
+         let Some(restart) = create_restart else {
+             return self.attachment.is_attached();
+         };
+-        match create_backend(window, &self.callback) {
++        let clock = choose_clock(pacing_screen(window), self.forced_cv);
++        self.clock = clock;
++        match create_backend(window, &self.callback, clock.prefers_cv()) {
+             Ok(new_backend) => {
+                 self.backend = Some(new_backend);
+                 self.display = None;
+@@ -409,10 +526,14 @@
+     }
+ 
+     fn apply_display(&mut self, window: &Window) {
+-        if self
+-            .backend
+-            .as_ref()
+-            .is_some_and(|b| b.ca_view_mismatch(window))
++        let screen = pacing_screen(window);
++        // A window on no screen (hidden, mid-reconfiguration) keeps its clock.
++        let clock = if screen.is_some() { choose_clock(screen, self.forced_cv) } else { self.clock };
++        if (clock != self.clock && self.attachment.is_attached())
++            || self
++                .backend
++                .as_ref()
++                .is_some_and(|b| b.ca_view_mismatch(window))
+         {
+             let _ = self.rebuild(window);
+             return;
+@@ -448,9 +569,93 @@
+             self.callback.period_ns.store(ns, Ordering::Relaxed);
+             self.core.set_period(Duration::from_nanos(ns));
+         }
++        if changed && let Some(screen) = screen {
++            self.record_binding(screen);
++        }
+         self.refresh_power_state(crate::time::now());
+     }
+ 
++    /// Records this window's new binding (`crate::display_link_log`) and starts measuring the
++    /// real spacing of the frames it paces.
++    fn record_binding(&mut self, screen: PacingScreen) {
++        let binding = crate::display_link_log::Binding {
++            display: screen.id,
++            builtin: screen.builtin,
++            primary: screen.primary,
++            max_hz: screen.max_hz,
++            clock: if self.backend.as_ref().is_some_and(NativeBackend::is_ca) {
++                "CADisplayLink"
++            } else {
++                "CVDisplayLink"
++            },
++            reason: self.clock.reason(),
++            nominal_ms: self.callback.period_ns.load(Ordering::Relaxed) as f64 / 1e6,
++            measured_ms: None,
++            presented_ms: None,
++        };
++        crate::display_link_log::record(binding.clone());
++        self.binding = Some(binding);
++        self.rate_probe = Some(RateProbe {
++            last: None,
++            deltas: Vec::with_capacity(RATE_PROBE_SAMPLES),
++            last_presented: None,
++            presented: Vec::with_capacity(RATE_PROBE_SAMPLES),
++        });
++    }
++
++    /// Feeds a paced frame's display-link target to the rate probe; records the binding's
++    /// measured tick spacing (median of back-to-back paced frames) once it has enough samples.
++    fn probe_rate(&mut self, target: Instant) {
++        let Some(probe) = &mut self.rate_probe else { return };
++        if let Some(last) = probe.last {
++            let gap = target.saturating_duration_since(last);
++            if !gap.is_zero() && gap <= RATE_PROBE_MAX_GAP {
++                probe.deltas.push(gap);
++            }
++        }
++        probe.last = Some(target);
++        if probe.deltas.len() < RATE_PROBE_SAMPLES {
++            return;
++        }
++        let Some(mut probe) = self.rate_probe.take() else { return };
++        if let Some(binding) = &mut self.binding {
++            binding.measured_ms = median_ms(&mut probe.deltas);
++            binding.presented_ms = median_ms(&mut probe.presented);
++            crate::display_link_log::record(binding.clone());
++        }
++    }
++
++    /// Feeds a frame's Metal presentation time to the rate probe (recorded with the ticks).
++    fn probe_presented(&mut self, presented_at: Instant) {
++        let Some(probe) = &mut self.rate_probe else { return };
++        if let Some(last) = probe.last_presented {
++            let gap = presented_at.saturating_duration_since(last);
++            if !gap.is_zero() && gap <= RATE_PROBE_MAX_GAP {
++                probe.presented.push(gap);
++            }
++        }
++        probe.last_presented = Some(presented_at);
++    }
++
++    /// Before a ProMotion-watchdog rebuild of a `CADisplayLink` on a high-refresh display: the
++    /// second one in a row on the same display means rebuilding doesn't lift the cap, so that
++    /// display is paced by a `CVDisplayLink` from this rebuild on.
++    #[doc(hidden)] pub fn note_watchdog_rebuild(&mut self, window: &Window) {
++        if !self.backend.as_ref().is_some_and(NativeBackend::is_ca) {
++            return;
++        }
++        let Some(screen) = pacing_screen(window) else { return };
++        if !screen.max_hz.is_some_and(|hz| hz > HIGH_REFRESH_THRESHOLD_HZ) {
++            return;
++        }
++        let (display, count) = self.ca_watchdog_rebuilds;
++        let count = if display == screen.id { count.saturating_add(1) } else { 1 };
++        self.ca_watchdog_rebuilds = (screen.id, count);
++        if count >= 2 {
++            self.forced_cv = Some(screen.id);
++        }
++    }
++
+     fn refresh_power_state(&mut self, now: Instant) {
+         let (low_power, thermal) = power_state();
+         self.core.set_capped(low_power);
+@@ -544,6 +749,7 @@
+         cpu_work: Duration,
+     ) {
+         self.last_cpu_work = Some(cpu_work);
++        self.probe_rate(target);
+         let tick_interval = self.last_tick_interval.take();
+         self.sync_period();
+         self.core
+@@ -551,6 +757,9 @@
+     }
+ 
+     #[doc(hidden)] pub fn note_presented(&mut self, drawable_seq: u64, presented_at: Option<Instant>) {
++        if let Some(at) = presented_at {
++            self.probe_presented(at);
++        }
+         self.sync_period();
+         self.core.note_presented(drawable_seq, presented_at);
+     }
+diff -ruN a/third_party/rune/crates/rune-host/src/platform/display_link/slots.rs b/third_party/rune/crates/rune-host/src/platform/display_link/slots.rs
+--- a/third_party/rune/crates/rune-host/src/platform/display_link/slots.rs	2026-12-21 19:41:13
++++ b/third_party/rune/crates/rune-host/src/platform/display_link/slots.rs	2026-12-21 19:41:13
+@@ -97,6 +97,7 @@
+         }
+         if rebuild_link {
+             pacing.stats.record_watchdog_rebuild();
++            pacing.note_watchdog_rebuild(window);
+             let rebuild_ok = pacing.rebuild_inner(window, false);
+             if !rebuild_ok {
+                 let _ = pacing.core.take_urgent();

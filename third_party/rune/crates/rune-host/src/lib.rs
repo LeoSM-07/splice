@@ -62,6 +62,7 @@ pub mod app;
 pub mod app_drag;
 pub mod clock;
 pub mod compose;
+pub mod display_link_log;
 pub mod frame;
 #[doc(hidden)]
 pub mod haptics;
