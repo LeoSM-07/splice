@@ -4,6 +4,17 @@ What changed in each Splice release, newest first. This file is the source of tr
 in-app "What's new" sheet and, at release time, the GitHub release notes: add a `## X.Y.Z`
 heading (optionally with a date) and a `- ` bullet for each user-facing change.
 
+## 0.8.2 — 2026-12-21
+
+### Improvements
+
+- Smoother browsing
+
+### Fixes
+
+- Fixed missing animation when sorting and filtering
+- Fixed animations running at 60 fps on the laptop display with an external monitor
+
 ## 0.8.1 — 2026-12-21
 
 ### New features
