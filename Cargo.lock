@@ -2123,6 +2123,7 @@ dependencies = [
  "ring",
  "rune",
  "rune-core",
+ "rune-host",
  "rune-kit-core",
  "serde",
  "serde_json",

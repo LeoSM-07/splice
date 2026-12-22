@@ -266,6 +266,10 @@ pub(crate) struct PerfHud {
     dropped: LiveText,
     meta: LiveText,
     graph: LiveShape,
+    /// macOS: which display and clock pace the window (`rune_host::display_link_log`), and the
+    /// record generation last shown (`u64::MAX` forces a refresh).
+    clock: LiveText,
+    clock_gen: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl PerfHud {
@@ -277,6 +281,20 @@ impl PerfHud {
             dropped: LiveText::new("0 dropped"),
             meta: LiveText::new("budget — ms · — Hz"),
             graph: LiveShape::new(Shape::new()),
+            clock: LiveText::new("clock —"),
+            clock_gen: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
+        }
+    }
+
+    /// macOS: shows the latest display-link binding when Rune recorded a new one.
+    fn sync_clock(&self) {
+        #[cfg(target_os = "macos")]
+        {
+            use std::sync::atomic::Ordering;
+            let generation = rune_host::display_link_log::generation();
+            if self.clock_gen.swap(generation, Ordering::Relaxed) != generation {
+                self.clock.set(clock_text(rune_host::display_link_log::latest().as_ref()));
+            }
         }
     }
 
@@ -317,11 +335,18 @@ impl PerfHud {
         };
         self.publish(&snap);
         self.gate.set_enabled(true);
+        // While the HUD is on, Rune also prints each display-link (re)binding to stderr.
+        #[cfg(target_os = "macos")]
+        rune_host::display_link_log::set_enabled(true);
+        self.clock_gen.store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
+        self.sync_clock();
     }
 
     /// Turns the HUD off: disables the frame gate and cancels the pending idle wake.
     pub fn disable(&self, tx: &mut Tx) {
         self.gate.set_enabled(false);
+        #[cfg(target_os = "macos")]
+        rune_host::display_link_log::set_enabled(false);
         tx.cancel_wake(IDLE_WAKE);
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         st.reset_session();
@@ -388,6 +413,7 @@ impl PerfHud {
     /// (consumed by the same frame's live latch, so no extra frame is scheduled), and arms one
     /// wake to flip to "idle" after the last active frame.
     pub fn tick(&self, tx: &mut Tx) {
+        self.sync_clock();
         let now = Instant::now();
         let (snap, wake) = {
             let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -462,6 +488,20 @@ fn meta_text(snap: &Snapshot) -> String {
     }
 }
 
+/// The HUD's clock line: the clock pacing the window, its display, and the measured spacing of
+/// presented frames (else of display-link ticks; `~` nominal until measured), e.g.
+/// "CV · built-in · 8.33 ms" (CV = `CVDisplayLink`, CA = `CADisplayLink`).
+#[cfg(target_os = "macos")]
+fn clock_text(binding: Option<&rune_host::display_link_log::Binding>) -> String {
+    let Some(b) = binding else { return "clock —".into() };
+    let clock = if b.clock == "CVDisplayLink" { "CV" } else { "CA" };
+    let screen = if b.builtin { "built-in" } else { "external" };
+    match b.presented_ms.or(b.measured_ms) {
+        Some(ms) => format!("{clock} · {screen} · {ms:.2} ms"),
+        None => format!("{clock} · {screen} · ~{:.2} ms", b.nominal_ms),
+    }
+}
+
 fn graph_shape(snap: &Snapshot) -> Shape {
     let Some(colors) = snap.palette else { return Shape::new(); };
     let budget = snap.period_ms;
@@ -529,11 +569,16 @@ pub(crate) fn layer(s: &crate::State, ui: &Ui) -> Option<El> {
 
     let meta = text("budget 00.0 ms · 000 Hz").font(HUD_SMALL).color(t.text_secondary)
         .live_text(&s.perf_hud.meta);
+    // macOS: which clock and display pace the window (Rune's display-link binding record).
+    let clock = cfg!(target_os = "macos").then(|| {
+        text("CA · external · ~00.00 ms").key("perf-hud/clock").font(HUD_SMALL)
+            .color(t.text_secondary).live_text(&s.perf_hud.clock)
+    });
 
     let card = col().key("perf-hud/card").role("status").label("Performance monitor")
         .w(HUD_W).px(HUD_PX).py(HUD_PY).gap(HUD_GAP)
         .radius(popover::SURFACE_R).fill(popover::menu_bg(t))
-        .child(top).child(graph).child(meta);
+        .child(top).child(graph).child(meta).children(clock);
     let card = ui.k.elevate(card, &popover::menu_elevation(t));
 
     // Non-interactive surface except the reset control: with no handlers on the card/root,
