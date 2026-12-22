@@ -1,11 +1,11 @@
 # Local Rune patches for Splice
 
 Splice pins Rune at **`2d290c880c392249b4452c8865fdda2c8ea63514`** (`anomalyco/rune`). This directory
-holds local, **not-upstreamed** patches to four Rune crates (split out of the older `rune`,
+holds local, **not-upstreamed** patches to five Rune crates (split out of the older `rune`,
 `rune-render` and `rune-media` crates upstream): HDR (EDR) video output on macOS keeps the
 display's real EDR headroom instead of tone-mapping everything to 1.0, and keeps that EDR output
 when the wide-color window blends in gamma-encoded sRGB (`WideColorBlend::Srgb`) instead of linear
-light.
+light. The others cover image uploads, accessibility probes, frame pacing and grid motion.
 
 Upstream now provides `Renderer::set_edr_headroom` and forwards the window's headroom in its main
 window render path (`rune-host/src/window/host/render/prepare.rs`, added in Rune's commit
@@ -20,9 +20,11 @@ Only the crates Splice modifies are copied from the pinned checkout:
 - `crates/rune-host/` — forwards the runtime's current EDR headroom (`Cx::edr_headroom()` /
   `RuntimeCore::edr_headroom()`) to the renderer on the shared offscreen/overlay/web GPU surface
   preparation hook (`render/runtime_hooks.rs`). The main window path already does this upstream in
-  `window/host/render/prepare.rs`. It also caches the VoiceOver / Switch Control probe (`0004`).
+  `window/host/render/prepare.rs`. It also caches the VoiceOver / Switch Control probe (`0004`) and paces windows on a
+  secondary high-refresh display with a `CVDisplayLink` bound to that display, logging each
+  display-link binding (`0005`), and gives each produced frame a CPU deadline (`0006`).
 - `crates/rune-devtools/` — forwards the headroom before `prepare_surfaces` in hot reload and
-  headless snapshot rendering.
+  headless snapshot rendering, and gives `--realtime` headless frames their deadline (`0006`).
 - `crates/rune-render-core/` — makes new image atlas pages ready-zeroed off the UI thread
   (`upload/spare_page.rs`, patch `0003`), and keeps the display's EDR headroom for floating-point targets in
   sRGB-encoded blend mode (`upload/surfaces.rs`, where upstream currently clamps `srgb_blend`
@@ -31,18 +33,20 @@ Only the crates Splice modifies are copied from the pinned checkout:
   (`native_surface/hdr.rs`, `pipeline.rs` docs) and encodes PQ/HLG video through the unclamped
 extended sRGB transfer curve in `native_surface/video.wgsl`, so HDR stays EDR on Rune's
   `ExtendedSrgb` wide-color surface.
+- `crates/rune-runtime/` — springs a virtual grid's cells to their new places when its keys are
+  replaced (`runtime/motion/cell_moves.rs`, patch `0007`).
 
 Because Rune's manifests refer to workspace path dependencies, this tree also contains:
 
 - `Cargo.toml` — a minimal workspace manifest (edition/license/lints and the pinned
   `workspace.dependencies`, mirrored from Rune's `2d290c88` root manifest), with every unmodified
-  Rune crate still pointing at the pinned git rev and only the four vendored crates pointing at the
+  Rune crate still pointing at the pinned git rev and only the five vendored crates pointing at the
   local `crates/` copies.
 - `LICENSE` — Rune's MIT licence, copied from the checkout root.
 
 `Cargo.toml` at the Splice repository root applies Cargo's `[patch."https://github.com/anomalyco/rune"]`
-for just `rune-host`, `rune-devtools`, `rune-render-core` and `rune-media-surface`; Cargo.lock
-records those four as path sources, while every other Rune crate still resolves from the git REV
+for just `rune-host`, `rune-devtools`, `rune-render-core`, `rune-media-surface` and
+`rune-runtime`; Cargo.lock records those five as path sources, while every other Rune crate still resolves from the git REV
 `2d290c88`. Rune no longer ships vendored `wgpu-hal`, `naga`, `winit`, `sctk-adwaita` or
 `parley_engine` patches, so the root manifest no longer has `[patch.crates-io]` entries.
 
@@ -108,16 +112,135 @@ observable) and from `NSWorkspaceAccessibilityDisplayOptionsDidChangeNotificatio
 also re-evaluates deferred deactivation as that notification does. Until the observer is
 installed (off the main thread, or if registration fails) every call probes as before.
 
+## 0005-secondary-display-pacing.patch
+
+Generated from a pristine `2d290c88` checkout with `diff -ruN` (`rune-host` only). Replaces an
+earlier 0005 (`0005-screen-display-link.patch`) that rebuilt the window's `CADisplayLink` from
+its `NSScreen` on screen changes and did not help.
+
+**Symptom.** With a 60 Hz external monitor as the primary (menu bar) display and a built-in
+120 Hz ProMotion panel beside it, a window on the built-in panel animated at 60 Hz; with the
+built-in panel primary it ran at 120 Hz. Same in Splice 0.8.0, so not a regression.
+
+**Why the earlier 0005 didn't fix it.** Rune already reaches `DisplayLink::apply_display` /
+`rebuild` on every move, resize, scale and screen change (`WindowEvent::Moved` etc.,
+`NSWindowDidChangeScreenNotification`, `NSApplicationDidChangeScreenParametersNotification`),
+so retargeting was not what was missing. The clock was the problem: on macOS 14+ every window
+is paced by a `CADisplayLink`, and from what we saw a window's `CADisplayLink` on a secondary
+high-refresh screen is delivered at the primary display's 60 Hz cadence. Which object made the
+link (view, window or `NSScreen`) and the 120 Hz `preferredFrameRateRange` vote make no
+difference, and it keeps reporting the panel's 8.33 ms `duration`. Rune's own ProMotion
+watchdog exists for this signature (callbacks at 60 Hz while `duration` says 8.33 ms); its
+remedy, rebuilding the `CADisplayLink`, can't lift a persistent cap. The measurement behind
+the earlier 0005 used display links with no window, and without a window every link (screen
+`CADisplayLink` or `CVDisplayLink`, any activation policy) ticks at 8.33 ms on the built-in
+panel. That is why it saw nothing wrong. A `CVDisplayLink` made with
+`CVDisplayLinkCreateWithActiveCGDisplays` and bound with `CVDisplayLinkSetCurrentCGDisplay`
+ticks at that display's own vsync: 8.33 ms with `videoRefreshPeriod` 8.33 ms on the built-in
+panel, 16.67 ms on the external, and it retargets both ways on the fly.
+
+**Change.**
+
+- `platform/display_link/mod.rs`: `choose_clock` picks each window's clock from its screen
+  (`pacing_screen`: `CGDirectDisplayID`, `NSScreen.maximumFramesPerSecond`,
+  `CGMainDisplayID()`, `CGDisplayIsBuiltin`). A screen faster than 60.5 Hz that isn't the
+  primary display gets a `CVDisplayLink` bound to it (Rune's existing macOS 12–13 backend with
+  its `PromotionHint` sidecar vote); every other screen keeps the view `CADisplayLink`. A window
+  on no screen keeps its current clock.
+- `DisplayLink::new` and `rebuild_inner` create the backend for that choice, and
+  `apply_display` rebuilds when a move, screen change or display reconfiguration makes the
+  window want the other clock. Plugging or unplugging a display or changing the primary marks
+  the link stale and rebuilds it through the same path. A `CVDisplayLink` moving between two
+  displays that both want it is retargeted in place by the existing `apply_cv_display`. The
+  HUD's refresh rate (`DisplayLink::refresh_hz`, from the tick's period) then comes from the
+  bound display's `videoRefreshPeriod`.
+- Safety net (`note_watchdog_rebuild`, called from `slots.rs` before a watchdog rebuild): when
+  the ProMotion watchdog rebuilds a `CADisplayLink` on a high-refresh display twice in a row, that
+  display is paced by a `CVDisplayLink` from then on (`ClockChoice::WatchdogCapped`), in case
+  the same cap ever shows up on a primary display.
+- `display_link_log.rs` (new, `rune_host::display_link_log`): every (re)binding records the
+  display, whether it is built-in and primary, its maximum rate, the clock and why, and the
+  nominal period. After 48 back-to-back paced frames it records the median display-link target
+  spacing and the median Metal presentation-time spacing (on glass). The latest binding is always
+  kept, with a generation counter. Each record goes to stderr only while enabled
+  (`set_enabled`, which Splice's performance HUD turns on while shown, or
+  `RUNE_DISPLAY_LINK_LOG=1`). Splice's HUD shows the latest one as a line such as
+  `CV · built-in · 8.33 ms`.
+
+## 0006-frame-work-interval.patch
+
+Generated from a pristine `2d290c88` checkout with `diff -ruN` (`rune-host` and `rune-devtools`).
+
+**Symptom.** A UI that works for 1–2 ms every 8.33 ms and sleeps in between looks like a light
+load, so macOS keeps the CPU clocked down and the same frame takes several times longer. On an
+M4 Max the input frame of opening or closing a detail page needs 1.7 ms of CPU when frames run
+back to back but took 8–11 ms at real-time pace. User-interactive QoS made no difference.
+
+**Change.** `frame/work_interval.rs` (new) tells the CPU performance controller about the
+deadline with an `os_workgroup` interval. The only public way to create one is AudioToolbox's
+`AudioWorkIntervalCreate`, which Apple documents for real-time audio threads; using it for a
+render loop is outside that documentation, but only calls public API. The frame thread joins the
+workgroup on its first produced frame. `host_step::run` opens an interval once its gate has
+decided to produce a frame, with the deadline one display refresh later
+(`FrameHost::frame_period`), and finishes it on every way out. If creating, joining or starting
+fails, frames run as before. Hosts opt in through `frame_period`: the main window (from
+`display_hz`) and headless `--realtime` runs do; virtual-clock captures, overlays and CPU-first
+windows don't. Compiled only on macOS.
+
+An idle app produces no frame, so it opens no interval and gets no extra wakeup. Only the UI
+thread joins; the image workers aren't tied to one frame's deadline.
+
+**Measured** headless on an M4 Max, same binary with the interval off / on:
+
+- 30 Open/Back cycles: frames over 8.33 ms 59–75 → 1–2 a run; input-frame CPU p50 about 9.9 → 4.1 ms.
+- Browse script, cold / warm: 19 / 15 → 1 / 1 frames over 8.33 ms.
+- Idle for 60 s after drawing: 67 wakeups, about 17 ms CPU either way.
+- Energy while animating non-stop for 70 s: about 2.2 → 5.6 J (roughly +50 mW), the cost of the
+  higher clock.
+- Captured frames are the same within the ±1/255 GPU noise of two identical runs.
+
+## 0007-virtual-grid-moves.patch
+
+Generated from a pristine `2d290c88` checkout with `diff -ruN` (`rune-runtime` only).
+
+**Symptom.** Sorting or filtering the library shuffled the cards to their new places while the grid
+mounted every card (Splice 0.8.0). Once the grid was virtualized the cards jumped: Rune snaps the
+cells of a virtual grid, and its scroll anchoring moved the scroll offset to follow one card that
+stayed, so neither the new top of the list nor the leaving cards' exits were in view.
+
+**Change.** For virtual grids whose cells opt in with Rune's existing `El::reflow_motion`
+(`motion/cell_moves.rs`, new; no new API):
+
+- Each commit records the grid's keys and where they were. When a later commit replaces the keys, a
+  cell that mounts springs from its old place, though that place wasn't mounted.
+- A cell whose way to a place outside the window crosses the viewport, or that is still gliding, is
+  mounted there out of flow (`VirtualList::pinned_headers`) until the glides settle; then one
+  commit drops it. Pinned rows of a grid now keep their cell's width and column.
+- A cell whose way never crosses the viewport lands at once, by the rule a grid with every cell
+  mounted already follows (`unseen_presence.rs`), which now counts an unmounted old place.
+- These grids keep their scroll offset when the keys change instead of anchoring to a cell.
+
+Scrolling, new row heights, appended rows and reduced motion start no glide. Other lists and grids
+behave as before.
+
+**Measured** headless against Splice 0.8.0: the same card positions and opacity on every frame of
+the traced sorts, filters, clears, emptied grids and changes while scrolled, plain and with reduced
+motion. Exception: with three sorts overlapping within 0.4 s, two cards differ by up to 2.7 pt for
+8 frames. Mounted cards during a change: 100–900 in 0.8.0, 30–47 here.
+
 ## Refreshing when bumping Rune
 
 1. Update the git rev in `Cargo.toml` (root, `crates/splice-core/Cargo.toml`), the
    `[patch]` URLs stay the same.
-2. Re-copy the pristine crates from the Cargo checkout into `crates/` (the four crates above),
+2. Re-copy the pristine crates from the Cargo checkout into `crates/` (the five crates above),
    then re-apply the patches from the repository root:
    `patch -p1 < third_party/rune/patches/0001-edr-headroom.patch` and
    `patch -p1 < third_party/rune/patches/0002-video-edr-srgb-blend.patch` and
    `patch -p1 < third_party/rune/patches/0003-spare-image-page.patch` and
-   `patch -p1 < third_party/rune/patches/0004-workspace-at-cache.patch`
+   `patch -p1 < third_party/rune/patches/0004-workspace-at-cache.patch` and
+   `patch -p1 < third_party/rune/patches/0005-secondary-display-pacing.patch` and
+   `patch -p1 < third_party/rune/patches/0006-frame-work-interval.patch` and
+   `patch -p1 < third_party/rune/patches/0007-virtual-grid-moves.patch`
 3. Regenerate `third_party/rune/Cargo.toml` (and the mirrored `[workspace.dependencies]` in the
    root `Cargo.toml`) from Rune's root `[workspace.dependencies]` and lints, replacing unmodified
    `path = "crates/..."` entries with the pinned git rev.

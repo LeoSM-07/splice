@@ -275,14 +275,20 @@ unsafe extern "C-unwind" fn tick(
     }
 }
 
+/// Creates the window's display link: its view's `CADisplayLink` (macOS 14+) unless `prefer_cv`
+/// (see `choose_clock`), else a `CVDisplayLink` that `DisplayLink::apply_display` binds to the
+/// window's display.
 #[doc(hidden)] pub fn create_backend(
     window: &Window,
     callback: &Arc<Callback>,
+    prefer_cv: bool,
 ) -> Result<NativeBackend, (&'static str, i32)> {
     let cb = Arc::clone(callback);
-    if let Some(ca) = CaDisplayLink::new(window, move |ts, target_ts, dur| {
-        on_ca_tick(&cb, ts, target_ts, dur)
-    }) {
+    if !prefer_cv
+        && let Some(ca) = CaDisplayLink::new(window, move |ts, target_ts, dur| {
+            on_ca_tick(&cb, ts, target_ts, dur)
+        })
+    {
         return Ok(NativeBackend::Ca(ca));
     }
     Ok(NativeBackend::Cv {

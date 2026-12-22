@@ -115,6 +115,12 @@ use crate::window::Missed;
     /// Updates idle/presented state, frame reports, traces, and next-frame scheduling.
     #[inline]
     fn settle(&mut self, _submitted: Instant, _info: &StepInfo) {}
+
+    /// The time one produced frame has before it's due (the display refresh period), used as
+    /// the frame's work-interval deadline for the CPU performance controller
+    /// ([`crate::frame::work_interval`]). `None` (the default) gives no hint.
+    #[inline]
+    fn frame_period(&self) -> Option<std::time::Duration> { None }
 }
 
 #[inline(always)]
@@ -152,9 +158,12 @@ fn run_acquire<H: FrameHost>(phase: &mut Phase, host: &mut H) -> Option<H::Drawa
     let mut phase = Phase::Start;
     let Effects::One(Effect::Gate) = step(&mut phase, Event::Begin) else { unreachable!() };
     let gate = host.gate();
+    // Open only once the gate has decided to produce a frame: an idle app never gets here.
+    let mut _interval = crate::frame::work_interval::FrameInterval::IDLE;
     let (mut drawable, mut info) = match step(&mut phase, Event::Gate(gate.kind())) {
         Effects::None => return phase.outcome(),
         Effects::One(Effect::FrameMove) => {
+            _interval.begin(host.frame_period());
             host.before_acquire();
             let Effects::One(Effect::PreReblend) = step(&mut phase, Event::FrameMoved) else { unreachable!() };
             if !run_pre_reblend(&mut phase, host) {
@@ -169,6 +178,7 @@ fn run_acquire<H: FrameHost>(phase: &mut Phase, host: &mut H) -> Option<H::Drawa
             (drawable, info)
         }
         Effects::One(Effect::QuietStep) => {
+            _interval.begin(host.frame_period());
             let info = host.step_quiet();
             let event = if host.is_unchanged(&info) { Event::QuietUnchanged } else { Event::QuietChanged };
             match step(&mut phase, event) {
@@ -187,6 +197,7 @@ fn run_acquire<H: FrameHost>(phase: &mut Phase, host: &mut H) -> Option<H::Drawa
             }
         }
         Effects::One(Effect::PreReblend) => {
+            _interval.begin(host.frame_period());
             let Gate::PreStepped(info) = gate else { unreachable!() };
             if !run_pre_reblend(&mut phase, host) {
                 return phase.outcome();

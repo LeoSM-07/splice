@@ -10,7 +10,7 @@ license = "MIT"
 
 [package]
 name = "splice"
-version = "0.8.1"
+version = "0.8.2"
 edition = "2024"
 
 [lib]
@@ -42,6 +42,9 @@ notify = "9"
 # it the artwork already in the image cache. Splice owns this objc2 stack directly; Rune no longer pulls objc2 transitively.
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
+# Rune's window host (already in the graph through `rune`, patched to third_party/rune): the perf
+# HUD reads its display-link binding record (`rune_host::display_link_log`, patch 0005).
+rune-host = { git = "https://github.com/anomalyco/rune", rev = "2d290c880c392249b4452c8865fdda2c8ea63514", default-features = false }
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["NSImage"] }
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFString", "CFNumber", "CFCGTypes", "objc2"] }
@@ -89,6 +92,7 @@ rune-host = { path = "third_party/rune/crates/rune-host" }
 rune-devtools = { path = "third_party/rune/crates/rune-devtools" }
 rune-render-core = { path = "third_party/rune/crates/rune-render-core" }
 rune-media-surface = { path = "third_party/rune/crates/rune-media-surface" }
+rune-runtime = { path = "third_party/rune/crates/rune-runtime" }
 
 # Rune's pinned rev no longer ships vendored third-party crate patches (`wgpu-hal`, `naga`,
 # `winit`, `sctk-adwaita`, `parley_engine`); its GPU, window, text and a11y backends are
@@ -173,7 +177,7 @@ rune-ref = { git = "https://github.com/anomalyco/rune", rev = "2d290c880c392249b
 rune-register = { git = "https://github.com/anomalyco/rune", rev = "2d290c880c392249b4452c8865fdda2c8ea63514" }
 rune-render-core = { path = "third_party/rune/crates/rune-render-core", default-features = false }
 rune-render-fx = { git = "https://github.com/anomalyco/rune", rev = "2d290c880c392249b4452c8865fdda2c8ea63514", default-features = false }
-rune-runtime = { git = "https://github.com/anomalyco/rune", rev = "2d290c880c392249b4452c8865fdda2c8ea63514", default-features = false }
+rune-runtime = { path = "third_party/rune/crates/rune-runtime", default-features = false }
 rune-runtime-a11y = { git = "https://github.com/anomalyco/rune", rev = "2d290c880c392249b4452c8865fdda2c8ea63514", default-features = false }
 rune-runtime-paint = { git = "https://github.com/anomalyco/rune", rev = "2d290c880c392249b4452c8865fdda2c8ea63514", default-features = false }
 rune-sha = { git = "https://github.com/anomalyco/rune", rev = "2d290c880c392249b4452c8865fdda2c8ea63514" }

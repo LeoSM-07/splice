@@ -1562,7 +1562,6 @@ dependencies = [
 [[package]]
 name = "rune-runtime"
 version = "0.0.1"
-source = "git+https://github.com/anomalyco/rune?rev=2d290c880c392249b4452c8865fdda2c8ea63514#2d290c880c392249b4452c8865fdda2c8ea63514"
 dependencies = [
  "bytemuck",
  "procwatch",
@@ -2103,7 +2102,7 @@ checksum = "e8e2fb0f499abb4d162f2bedad68f5ef91a1682b5a03596ddb67efd37768d100"
 
 [[package]]
 name = "splice"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "base64",
  "blake3",
@@ -2123,6 +2122,7 @@ dependencies = [
  "ring",
  "rune",
  "rune-core",
+ "rune-host",
  "rune-kit-core",
  "serde",
  "serde_json",
@@ -2135,7 +2135,7 @@ dependencies = [
 
 [[package]]
 name = "splice-core"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "base64",
  "blake3",
@@ -2153,7 +2153,7 @@ dependencies = [
 
 [[package]]
 name = "splice-ffi"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "serde",
  "serde_json",
