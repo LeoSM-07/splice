@@ -25,7 +25,10 @@ pub struct Meta {
     pub image: Option<(String, String)>,
     /// Chapters in order, with their image tags.
     pub chapters: Vec<Chapter>,
-    pub trickplay: Option<TrickplaySet>,}
+    pub trickplay: Option<TrickplaySet>,
+    /// The item's synopsis (Jellyfin's Overview), empty when it has none.
+    pub overview: String,
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct QueueEp {
@@ -33,6 +36,9 @@ pub struct QueueEp {
     pub season: Option<u64>,
     pub number: Option<u64>,
     pub title: String,
+    /// The episode's synopsis, so the queue's current row can show it without another request.
+    #[serde(default)]
+    pub overview: String,
     pub still: Option<(String, String)>,
     pub played: bool,
     /// 0..1 when partly watched.
@@ -55,7 +61,7 @@ pub fn meta(s: &Session, id: &str) -> Result<Meta, String> {
 
 /// The item's favourite flag and series; with `extras`, also chapters and trickplay.
 pub fn meta_with(s: &Session, id: &str, extras: bool) -> Result<Meta, String> {
-    let fields = if extras { "&Fields=Chapters,Trickplay" } else { "" };
+    let fields = if extras { "&Fields=Overview,Chapters,Trickplay" } else { "&Fields=Overview" };
     let v = get(s, &format!("/Items/{id}?userId={}{fields}", s.user_id))?;
     let own = v["ImageTags"]["Primary"].as_str().map(|t| (id.to_string(), t.to_string()));
     let series_poster = match (v["SeriesId"].as_str(), v["SeriesPrimaryImageTag"].as_str()) {
@@ -72,7 +78,9 @@ pub fn meta_with(s: &Session, id: &str, extras: bool) -> Result<Meta, String> {
         number: v["IndexNumber"].as_u64(),
         image: own.or(series_poster),
         chapters: if extras { crate::trickplay::parse_chapters(&v["Chapters"]) } else { Vec::new() },
-        trickplay: if extras { TrickplaySet::parse(&v["Trickplay"]) } else { None },    })
+        trickplay: if extras { TrickplaySet::parse(&v["Trickplay"]) } else { None },
+        overview: v["Overview"].as_str().unwrap_or_default().to_string(),
+    })
 }
 
 /// Every episode of a series, in order.
@@ -85,6 +93,7 @@ pub fn series_episodes(s: &Session, series: &str) -> Result<Vec<QueueEp>, String
             season: x["ParentIndexNumber"].as_u64(),
             number: x["IndexNumber"].as_u64(),
             title: x["Name"].as_str().unwrap_or_default().into(),
+            overview: x["Overview"].as_str().unwrap_or_default().to_string(),
             still: tag(x, &id, "Primary"),
             played: ud["Played"].as_bool().unwrap_or(false),
             progress: ud["PlayedPercentage"].as_f64().filter(|p| *p > 0.0).map(|p| p / 100.0),

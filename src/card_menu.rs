@@ -48,6 +48,9 @@ pub struct Target {
     pub favorite: bool,
     pub position: f64,
     pub can_delete: bool,
+    /// The item's synopsis when the target came from a detail page or episode row; queued
+    /// entries keep it so the current row needs no extra request.
+    pub overview: String,
     /// The card, for the "Go to" items.
     pub(crate) item: Option<Item>,
     /// An episode row's series and season, which its download needs.
@@ -62,14 +65,15 @@ impl Target {
         Target {
             id: it.id.clone(), kind: it.kind.clone(), title: it.title.clone(), sub: it.sub.clone(),
             played: it.played, favorite: it.favorite, position: it.position, can_delete: it.can_delete,
-            item: Some(it.clone()), series: None, links: Vec::new(),
+            overview: String::new(), item: Some(it.clone()), series: None, links: Vec::new(),
         }
     }
 
     pub fn episode(e: &Episode, info: &Info, season_id: Option<String>) -> Target {
         Target {
             id: e.id.clone(), kind: "Episode".into(), title: info.title.clone(), sub: e.title.clone(),
-            played: e.played, favorite: e.favorite, position: e.resume, can_delete: e.can_delete, item: None,
+            played: e.played, favorite: e.favorite, position: e.resume, can_delete: e.can_delete,
+            overview: e.overview.clone(), item: None,
             series: Some((info.clone(), season_id, e.clone())), links: Vec::new(),
         }
     }
@@ -80,7 +84,7 @@ impl Target {
         Target {
             id: info.id.clone(), kind: info.kind.clone(), title: info.title.clone(), sub: info.year.clone(),
             played: info.played, favorite: info.favorite, position: info.resume, can_delete: info.can_delete,
-            item: None, series: None, links: Vec::new(),
+            overview: info.overview.clone(), item: None, series: None, links: Vec::new(),
         }
     }
 
@@ -91,7 +95,7 @@ impl Target {
         if let Some(tmdb) = &info.tmdb { links.push(("Open on TMDB", format!("https://www.themoviedb.org/person/{tmdb}"))); }
         Target {
             id: info.id.clone(), kind: "Person".into(), title: info.name.clone(), sub: String::new(),
-            played: false, favorite: info.favorite, position: 0.0, can_delete: false, item: None, series: None, links,
+            played: false, favorite: info.favorite, position: 0.0, can_delete: false, overview: String::new(), item: None, series: None, links,
         }
     }
 

@@ -849,12 +849,22 @@ fn load_meta(s: &mut State, instance: u64, item_id: String, lab: bool) {
         };
         let series = meta.series_id.clone();
         let meta_series = series.clone();
+        let meta_item = item_id.clone();
+        let meta_overview = meta.overview.clone();
         h.update(move |s, _| {
             {
                 let Some(p) = s.playing.as_mut().filter(|p| p.instance == instance) else { return };
                 p.favorite = meta.favorite;
                 p.meta = Some(meta);
                 p.prefs.resolve(meta_series);
+                // Keep a custom queue's entry for this item in step with its metadata, so the
+                // synopsis survives jumping away and back (series queues carry it already).
+                if !meta_overview.trim().is_empty()
+                    && let Some(e) = p.queue.iter_mut().find(|e| e.id == meta_item)
+                    && e.overview.trim().is_empty()
+                {
+                    e.overview = meta_overview;
+                }
             }
             apply_resolved_prefs(s, instance);
             crate::trickplay::want_chapters(s);
