@@ -20,6 +20,7 @@ use std::ffi::{CStr, CString, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 /// The mpv client handle. libmpv's client API is thread-safe.
 struct Handle(*mut mpv_handle);
@@ -49,6 +50,9 @@ pub struct Player {
     output_hdr: Arc<AtomicBool>,
     /// Set when a paused/steady surface should be re-rendered into a fresh frame (Picture in Picture).
     redraw: Arc<AtomicBool>,
+    /// Serializes seeks and recreates the decoder (and its VideoToolbox session) before each one;
+    /// see `seek`.
+    seek_state: Arc<Mutex<SeekState>>,
     pub surface: NativeSurface,
 }
 
@@ -94,6 +98,47 @@ fn display_hdr_capable() -> bool {
     current > 1.01 || potential > 1.01
 }
 
+struct SeekState {
+    /// Next fallback threshold to set; starts at 2 because mpv's default is 3.
+    toggle: bool,
+    in_flight: bool,
+    pending: Option<Vec<String>>,
+    /// When to send a queued seek after the previous one finished (lets the decoder settle).
+    send_at: Option<Instant>,
+}
+
+impl SeekState {
+    fn new() -> SeekState {
+        SeekState { toggle: false, in_flight: false, pending: None, send_at: None }
+    }
+}
+
+fn send_async(mpv: &Handle, args: &[&str]) {
+    let owned: Vec<CString> = args.iter().map(|a| cstr(a)).collect();
+    let mut ptrs: Vec<*const std::ffi::c_char> = owned.iter().map(|c| c.as_ptr()).collect();
+    ptrs.push(std::ptr::null());
+    unsafe { mpv_command_async(mpv.0, 0, ptrs.as_mut_ptr()) };
+}
+
+fn send_seek(mpv: &Handle, st: &mut SeekState, args: &[String]) {
+    let value = if st.toggle { "3" } else { "2" };
+    st.toggle = !st.toggle;
+    send_async(mpv, &["set", "hwdec-software-fallback", value]);
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    send_async(mpv, &refs);
+}
+
+fn note_seek_end(seek_state: &Mutex<SeekState>) {
+    let mut st = seek_state.lock().unwrap();
+    if !st.in_flight || st.send_at.is_some() { return; }
+    if st.pending.is_some() {
+        // Give the previous seek's decoder work time to finish before reinitializing it.
+        st.send_at = Some(Instant::now() + Duration::from_millis(50));
+    } else {
+        st.in_flight = false;
+    }
+}
+
 impl Player {
     /// Starts playing `opts.url`; `on_event` runs on the event thread.
     pub fn start(opts: Options, surface: NativeSurface, on_event: impl Fn(Event) + Send + 'static) -> Result<Player, String> {
@@ -111,6 +156,14 @@ impl Player {
         set("terminal", "no");
         set("cache", "yes");
         set("demuxer-max-bytes", "150MiB");
+        // Use libavformat's demuxers instead of mpv's native Matroska one. mpv's native
+        // demuxer hands every H.264 track's first packet to `vd_lavc` at decoder init to probe
+        // the x264 build; with VideoToolbox that decodes frame 0 into a session that
+        // `avcodec_flush_buffers` never flushes (the hwaccel has no `.flush` callback), so a
+        // later seek to an open-GOP recovery-point keyframe can reuse stale references and
+        // corrupt frames until the next keyframe. libavformat doesn't set `first_packet`, so
+        // the probe is skipped.
+        set("demuxer", "lavf");
         set("sub-auto", "no");
         set("audio-display", "no");
         set("force-media-title", &opts.title);
@@ -135,9 +188,10 @@ impl Player {
         let rc = unsafe { mpv_initialize(raw) };
         if rc < 0 { unsafe { mpv_terminate_destroy(raw) }; return Err(format!("mpv: {}", error(rc))); }
 
-        for name in ["time-pos", "duration", "pause", "volume", "mute", "speed", "track-list", "paused-for-cache", "seeking", "demuxer-cache-state", "video-params", "video-out-params"] {
+        for name in ["time-pos", "duration", "pause", "volume", "mute", "speed", "track-list", "paused-for-cache", "demuxer-cache-state", "video-params", "video-out-params"] {
             unsafe { mpv_observe_property(raw, 0, cstr(name).as_ptr(), MPV_FORMAT_NONE) };
         }
+        unsafe { mpv_observe_property(raw, 0, cstr("seeking").as_ptr(), MPV_FORMAT_FLAG) };
 
         let quit = Arc::new(AtomicBool::new(false));
         let wake_render = Arc::new((Mutex::new(false), Condvar::new()));
@@ -156,21 +210,41 @@ impl Player {
             unsafe { mpv_terminate_destroy(raw) };
             return Err(e);
         }
+        let seek_state = Arc::new(Mutex::new(SeekState::new()));
         let events = {
-            let (mpv, quit) = (mpv.clone(), quit.clone());
+            let (mpv, quit, seeks) = (mpv.clone(), quit.clone(), seek_state.clone());
             std::thread::Builder::new().name("mpv-events".into())
-                .spawn(move || event_thread(mpv, quit, on_event)).map_err(|e| e.to_string())?
+                .spawn(move || event_thread(mpv, quit, seeks, on_event)).map_err(|e| e.to_string())?
         };
-        let player = Player { mpv, quit, render: Some(render), events: Some(events), wake_render, output_hdr, redraw, surface };
+        let player = Player { mpv, quit, render: Some(render), events: Some(events), wake_render, output_hdr, redraw, seek_state, surface };
         player.command(&["loadfile", &opts.url, "replace"]);
         Ok(player)
     }
 
     pub fn command(&self, args: &[&str]) {
-        let owned: Vec<CString> = args.iter().map(|a| cstr(a)).collect();
-        let mut ptrs: Vec<*const std::ffi::c_char> = owned.iter().map(|c| c.as_ptr()).collect();
-        ptrs.push(std::ptr::null());
-        unsafe { mpv_command_async(self.mpv.0, 0, ptrs.as_mut_ptr()) };
+        send_async(&self.mpv, args);
+    }
+
+    /// Seeks, recreating the video decoder (and its VideoToolbox session) immediately before
+    /// the seek. FFmpeg's VideoToolbox hwaccel has no `flush` callback, so
+    /// `avcodec_flush_buffers` (and mpv's seek/decoder reset) only clears libavcodec's
+    /// software DPB. On open-GOP streams whose keyframes are non-IDR recovery points, the new
+    /// GOP can then collide with stale references in the hardware session and show corrupted
+    /// blocks until the next keyframe. Changing an option with mpv's UPDATE_HWDEC flag makes
+    /// mpv run `reinit` on the decoder; the two values are equivalent fallback thresholds,
+    /// alternated so mpv always sees a change. Seeks that arrive while one is still running are
+    /// queued and sent after it finishes (and settles), because reinitializing the decoder
+    /// mid-seek makes VideoToolbox fail and fall back to software.
+    pub fn seek(&self, args: &[&str]) {
+        let mut st = self.seek_state.lock().unwrap();
+        let owned: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
+        if st.in_flight {
+            st.pending = Some(owned);
+            return;
+        }
+        st.in_flight = true;
+        st.send_at = None;
+        send_seek(&self.mpv, &mut st, &owned);
     }
 
     pub fn set(&self, name: &str, value: &str) {
@@ -296,21 +370,60 @@ fn snapshot(mpv: &Handle) -> Snapshot {
     }
 }
 
-fn event_thread(mpv: Arc<Handle>, quit: Arc<AtomicBool>, on_event: impl Fn(Event)) {
-    let mut last_sent = std::time::Instant::now() - std::time::Duration::from_secs(1);
+fn event_thread(mpv: Arc<Handle>, quit: Arc<AtomicBool>, seek_state: Arc<Mutex<SeekState>>, on_event: impl Fn(Event)) {
+    let mut last_sent = Instant::now() - Duration::from_secs(1);
     let mut dirty = false;
     while !quit.load(Ordering::SeqCst) {
-        let ev = unsafe { &*mpv_wait_event(mpv.0, 0.25) };
+        let timeout = {
+            let st = seek_state.lock().unwrap();
+            match st.send_at {
+                Some(at) => at.saturating_duration_since(Instant::now()).min(Duration::from_millis(250)),
+                None => Duration::from_millis(250),
+            }
+        };
+        let ev = unsafe { &*mpv_wait_event(mpv.0, timeout.as_secs_f64()) };
         match ev.event_id {
             MPV_EVENT_SHUTDOWN => break,
-            MPV_EVENT_PROPERTY_CHANGE | MPV_EVENT_FILE_LOADED => dirty = true,
-            MPV_EVENT_PLAYBACK_RESTART => { on_event(Event::Seeked(snapshot(&mpv))); dirty = false; last_sent = std::time::Instant::now(); }
+            MPV_EVENT_PROPERTY_CHANGE => {
+                dirty = true;
+                let p = unsafe { &*(ev.data as *const mpv_event_property) };
+                if !p.name.is_null()
+                    && unsafe { CStr::from_ptr(p.name) }.to_bytes() == b"seeking"
+                    && p.format == MPV_FORMAT_FLAG
+                    && !p.data.is_null()
+                    && unsafe { *(p.data as *const std::ffi::c_int) } == 0
+                {
+                    note_seek_end(&seek_state);
+                }
+            }
+            MPV_EVENT_FILE_LOADED => dirty = true,
+            MPV_EVENT_PLAYBACK_RESTART => {
+                if get(&mpv, "seeking").is_some_and(|v| v == "no") {
+                    note_seek_end(&seek_state);
+                }
+                on_event(Event::Seeked(snapshot(&mpv)));
+                dirty = false;
+                last_sent = Instant::now();
+            }
             MPV_EVENT_END_FILE => {
                 let end = unsafe { &*(ev.data as *const mpv_event_end_file) };
                 let error = (end.reason == MPV_END_FILE_REASON_ERROR).then(|| error(end.error));
                 on_event(Event::Ended { eof: end.reason == MPV_END_FILE_REASON_EOF, error });
             }
             _ => {}
+        }
+        {
+            let mut st = seek_state.lock().unwrap();
+            if let Some(at) = st.send_at {
+                if Instant::now() >= at {
+                    st.send_at = None;
+                    if let Some(args) = st.pending.take() {
+                        send_seek(&mpv, &mut st, &args);
+                    } else {
+                        st.in_flight = false;
+                    }
+                }
+            }
         }
         // keep-open: the natural end parks paused on the last frame with eof-reached.
         if dirty && get(&mpv, "eof-reached").is_some_and(|v| v == "yes") {
