@@ -563,7 +563,9 @@ fn bottom_bar(s: &State, p: &Playing, ui: &Ui) -> El {
     let vol = if p.snap.muted { 0.0 } else { p.vol_scrub.unwrap_or(p.snap.volume) };
     let vol_icon = if vol <= 0.0 { &ic::VOLUME_OFF } else if vol < 50.0 { &ic::VOLUME_LOW } else { &ic::VOLUME_HIGH };
     let volume = el().key("player/volume").w(84.0).h(22.0).items_center().cursor(Cursor::Pointer)
-        .role("slider").label("Volume").focusable(true)
+        // Like the seek bar: Tab / Shift-Tab and assistive technology focus it, but a mouse
+        // press or drag never leaves it focused, so player shortcuts work as if unfocused.
+        .role("slider").label("Volume").focusable(true).keyboard_focus_only()
         .a11y_value(if p.snap.muted { "Muted".to_string() } else { format!("{vol:.0}%") })
         .range_value(vol, 0.0, 100.0).range_step(5.0)
         .child(el().w_full().h(4.0).radius(2.0).fill(white(0.25))
@@ -632,7 +634,10 @@ fn seek_bar(s: &State, p: &Playing) -> El {
     track = track.child(el().h_full().w_frac(frac).radius(thick / 2.0).fill(white(0.95)));
     let pos = p.position();
     let mut bar = el().key("player/seek").grow(1.0).min_w(0.0).h(22.0).items_center().cursor(Cursor::Pointer)
-        .role("slider").label("Seek").focusable(true)
+        // Tab / Shift-Tab focus it (ring and slider keys); a mouse press or drag never takes
+        // focus (and clears any earlier focus), so player shortcuts and seek feedback behave
+        // as if nothing were focused.
+        .role("slider").label("Seek").focusable(true).keyboard_focus_only()
         .a11y_value(format!("{} of {}", clock(pos), clock(dur)))
         .range_value(pos, 0.0, dur.max(0.0)).range_step(5.0)
         .child(track)
