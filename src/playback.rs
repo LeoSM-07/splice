@@ -479,6 +479,9 @@ fn start(
     let local = crate::downloads::local(s, &item_id);
     let local_path = local.as_ref().map(|(p, _, _)| std::path::PathBuf::from(p));
     let offline = s.offline;
+    // Offline there is no server to ask: the download's own index supplies the item's synopsis
+    // and the other downloaded episodes of its series as the queue.
+    let offline_entry = (offline && local_path.is_some()).then(|| s.dl.get(&item_id).cloned()).flatten();
     let resume = crate::downloads::resume_for(s, &item_id).unwrap_or(resume);
     let gp = prefs();
     let cap = quality(gp.quality);
@@ -503,9 +506,17 @@ fn start(
     });
     crate::now_playing::sync(s);
     if lab && !seeded { load_segments(s, instance, item_id.clone()); }
-    // Offline local playback has nobody to ask: the local trickplay cache is all it needs.
+    // Offline local playback has nobody to ask: the local trickplay cache and the download's
+    // saved metadata and series downloads are all it needs.
     if local_path.is_none() || !offline {
         load_meta(s, instance, item_id.clone(), lab, local_path.clone());
+    } else if let Some(entry) = offline_entry {
+        let meta = crate::downloads::offline_meta(&entry);
+        let queue = entry.series_id.as_deref().map(|series| crate::downloads::offline_queue(s, series)).unwrap_or_default();
+        if let Some(p) = s.playing.as_mut() {
+            p.meta = Some(meta);
+            if !queue.is_empty() && queue.iter().any(|e| e.id == p.item_id) { p.queue = queue; }
+        }
     }
     if let Some((path, media_source_id, subs)) = local {
         if api::env_os("SPLICE_DEBUG").is_some() { eprintln!("splice: playing from disk {path}"); }
@@ -918,10 +929,19 @@ fn load_meta(s: &mut State, instance: u64, item_id: String, lab: bool, local_pat
         let series = meta.series_id.clone();
         let meta_series = series.clone();
         let meta_item = item_id.clone();
+        let meta_overview = meta.overview.clone();
         h.update(move |s, _| {
             let Some(p) = s.playing.as_mut().filter(|p| p.instance == instance) else { return };
             p.favorite = meta.favorite;
             p.meta = Some(meta);
+            // Keep a custom queue's entry for this item in step with its metadata, so the
+            // synopsis survives jumping away and back (series queues carry it already).
+            if !meta_overview.trim().is_empty()
+                && let Some(e) = p.queue.iter_mut().find(|e| e.id == meta_item)
+                && e.overview.trim().is_empty()
+            {
+                e.overview = meta_overview;
+            }
             // A downloaded file uses its local thumbnails, never the server's sheets; the local
             // generator and cache stay behind the scrub previews setting.
             if show_previews && let Some(path) = local_path.as_ref() {

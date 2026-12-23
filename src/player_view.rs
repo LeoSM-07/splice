@@ -8,7 +8,7 @@ use crate::State;
 use crate::player_icons as ic;
 use crate::view::{inset_focus_ring, Ui};
 use crate::playback::{self as pb, Playing, SKIPS, SPEEDS, clock};
-use rune::tok::TextStyle;
+use rune::tok::{TextStyle, Theme};
 use crate::popover;
 use rune::{Align, Color, Cursor, Cycle, DotCycle, DotCycleDot, Drag, El, GrowthSpec, HasPopup, Icon, Key, KeyEvent, Mods, Phase, ScrollSpec, Side, Spring, SpringPair, SurfaceFit, Transition, Tx, col, el, icon, row, text};
 use std::rc::Rc;
@@ -24,6 +24,24 @@ const INFO_KEY: TextStyle = TextStyle::new(10.5, 400.0);
 
 /// The queue panel's width.
 const QUEUE_W: f32 = 360.0;
+
+/// Queue geometry, in points: the list's side padding, its 2-point row gap, the row padding and
+/// the thumbnail column. The synopsis wraps to the card's inner width, so its measured lines give
+/// the row's exact height before it mounts.
+const QUEUE_LIST_PAD: f32 = 8.0;
+const QUEUE_ROW_GAP: f32 = 2.0;
+const QUEUE_ROW_H: f32 = 84.0;
+const QUEUE_SEASON_H: f32 = 28.0;
+const QUEUE_ROW_PAD: f32 = 8.0;
+const QUEUE_STILL_W: f32 = 120.0;
+const QUEUE_STILL_H: f32 = 68.0;
+const QUEUE_TEXT_GAP: f32 = 12.0;
+const QUEUE_CARD_W: f32 = QUEUE_W - 2.0 * QUEUE_LIST_PAD - 2.0 * QUEUE_ROW_PAD;
+const QUEUE_TEXT_W: f32 = QUEUE_CARD_W - QUEUE_STILL_W - QUEUE_TEXT_GAP;
+const SYNOPSIS_GAP: f32 = 10.0;
+const SYNOPSIS_BOTTOM_PAD: f32 = 10.0;
+const SYNOPSIS_LH: f32 = 18.0;
+const SYNOPSIS: TextStyle = SMALL.lh(SYNOPSIS_LH);
 
 /// Opacity curve for one dot of the buffering spinner: each dot peaks in turn, so the ring
 /// reads as a chaser rotating around the centre.
@@ -680,19 +698,53 @@ fn queue_items(p: &Playing) -> Vec<QueueItem> {
     items
 }
 
+/// The current episode's synopsis for the queue row: the queue entry's own Overview when it
+/// has one, else the player's metadata for the same item while a custom queue catches up. Only
+/// the current item gets one.
+fn current_overview<'a>(p: &'a Playing, e: &'a crate::player_api::QueueEp) -> Option<&'a str> {
+    if e.id != p.item_id { return None; }
+    let text = if !e.overview.trim().is_empty() {
+        e.overview.as_str()
+    } else {
+        p.meta.as_ref().map(|m| m.overview.as_str()).unwrap_or("")
+    };
+    let text = text.trim();
+    (!text.is_empty()).then_some(text)
+}
+
+fn queue_text_height(text: &str, style: TextStyle, width: Option<f32>) -> f32 {
+    rune::text::measure(text, &[], style, width).1
+}
+
+fn queue_title_height(title: &str) -> f32 {
+    let line = queue_text_height("Ag", LABEL, None);
+    queue_text_height(title, LABEL, Some(QUEUE_TEXT_W)).min(line * 2.0)
+}
+
+/// One queue row's exact height, known before it mounts so the panel's initial scroll and jumps
+/// to the first or last episode land on the taller current card without a late reflow.
+fn queue_row_height(p: &Playing, e: &crate::player_api::QueueEp) -> f32 {
+    let Some(synopsis) = current_overview(p, e) else { return QUEUE_ROW_H; };
+    let head = queue_text_height("Ag", TINY, None) + 3.0 + queue_title_height(&e.title);
+    QUEUE_ROW_PAD + QUEUE_STILL_H.max(head) + SYNOPSIS_GAP
+        + queue_text_height(synopsis, SYNOPSIS, Some(QUEUE_CARD_W)) + SYNOPSIS_BOTTOM_PAD
+}
+
 /// The queue panel's rows, built lazily: a series can hold hundreds of episodes, so only the
-/// window around the viewport is laid out and the rows in it are built. Rows are 84 points plus
-/// the list's 2-point gap; season headers measure themselves.
+/// window around the viewport is laid out and the rows in it are built. Ordinary rows are 84
+/// points; the current row grows to hold its synopsis, with its height measured up front.
 fn queue_panel(p: &Playing, ui: &Ui) -> El {
     let accent = ui.accent();
     let focus = ui.focus;
+    let theme = ui.t;
     let items = Rc::new(queue_items(p));
     let count = items.len();
-    let row_h = 86.0;
+    let row_h = QUEUE_ROW_H + QUEUE_ROW_GAP;
     let current = p.queue_index().map(|i| format!("player/queue/{}", p.queue[i].id));
     let key_items = items.clone();
+    let height_items = items.clone();
     let build_items = items.clone();
-    let list = col().key("player/queue-rows").w_full().gap(2.0).px(8.0).pb(16.0)
+    let list = col().key("player/queue-rows").w_full().gap(QUEUE_ROW_GAP).px(QUEUE_LIST_PAD).pb(16.0)
         .growth(GrowthSpec::default())
         .virtual_rows(count, row_h,
             move |s: &State, i| {
@@ -709,9 +761,16 @@ fn queue_panel(p: &Playing, ui: &Ui) -> El {
                 let Some(p) = s.playing.as_ref() else { return el() };
                 match build_items[i] {
                     QueueItem::Season(season) => queue_season(season),
-                    QueueItem::Ep(j) => p.queue.get(j).map_or_else(el, |e| queue_row(s, p, e, accent, focus)),
+                    QueueItem::Ep(j) => p.queue.get(j).map_or_else(el, |e| queue_row(s, p, e, accent, focus, theme)),
                 }
-            });
+            })
+        .virtual_row_heights(move |s: &State, i| {
+            let p = s.playing.as_ref()?;
+            match *height_items.get(i)? {
+                QueueItem::Season(_) => Some(QUEUE_SEASON_H),
+                QueueItem::Ep(j) => Some(p.queue.get(j).map_or(QUEUE_ROW_H, |e| queue_row_height(p, e))),
+            }
+        });
     // The list is remounted when the item changes so `on_mount` lands it on the new current
     // episode. Only while the panel is open: the first open (and every reopen) asks for the same
     // from `pb::toggle_queue`, which also keeps a closed panel from measuring an unread list.
@@ -733,14 +792,18 @@ fn queue_panel(p: &Playing, ui: &Ui) -> El {
 /// Its height is whole points so the rows above the current episode add up to a whole-point
 /// scroll offset and the default view lands on the same pixel as before the earlier rows existed.
 fn queue_season(season: u64) -> El {
-    row().h(28.0).w_full().pl(8.0).pr(8.0).items_center()
+    row().h(QUEUE_SEASON_H).w_full().pl(8.0).pr(8.0).items_center()
         .child(text(format!("Season {season}")).font(TINY).color(white(0.6)))
 }
 
-fn queue_row(s: &State, p: &Playing, e: &crate::player_api::QueueEp, accent: Color, focus: Color) -> El {
+fn queue_row(
+    s: &State, p: &Playing, e: &crate::player_api::QueueEp,
+    accent: Color, focus: Color, theme: Theme,
+) -> El {
     let current = e.id == p.item_id;
-    let still = el().w(120.0).h(68.0).radius(6.0).clip_rounded(6.0).fill(white(0.08));
-    let mut still = match s.still_url_w(e.still.as_ref(), 120.0).and_then(|u| s.images.get(&u)) {
+    let synopsis = current_overview(p, e);
+    let still = el().w(QUEUE_STILL_W).h(QUEUE_STILL_H).radius(6.0).clip_rounded(6.0).fill(white(0.08));
+    let mut still = match s.still_url_w(e.still.as_ref(), QUEUE_STILL_W).and_then(|u| s.images.get(&u)) {
         Some(img) if img.is_ready() => still.pixels_fit(img.pixels(), SurfaceFit::Fill),
         _ => still,
     };
@@ -762,14 +825,30 @@ fn queue_row(s: &State, p: &Playing, e: &crate::player_api::QueueEp, accent: Col
     else if e.runtime > 0.0 { meta = format!("{meta} · {}m", (e.runtime / 60.0).round() as u64); }
     let id = e.id.clone();
     let label = format!("{} {}", meta, e.title);
-    let r = row().key(format!("player/queue/{}", e.id)).w_full().padding(8.0).gap(12.0).items_center().radius(8.0)
+    let fill = if current { white(0.1) } else { black(0.0) };
+    let hover = white(if current { 0.12 } else { 0.06 });
+    let head = || col().gap(3.0).grow(1.0).min_w(0.0)
+        .child(text(meta.as_str()).font(TINY).color(white(if current { 0.9 } else { 0.6 })))
+        .child(text(e.title.as_str()).font(LABEL).color(white(1.0)).wrap().max_lines(2));
+    let mut r = match synopsis {
+        Some(syn) => {
+            // The synopsis fades on the panel's own settle spring when the current episode changes;
+            // the player root's motion spring (none under Reduce Motion) animates the row height.
+            let syn_el = text(syn).key(format!("player/queue/{}/synopsis", e.id))
+                .font(SYNOPSIS).color(theme.text_secondary).wrap().w_full()
+                .transition(Transition::opacity());
+            col().w_full().px(QUEUE_ROW_PAD).pt(QUEUE_ROW_PAD).pb(SYNOPSIS_BOTTOM_PAD)
+                .gap(SYNOPSIS_GAP).radius(8.0)
+                .child(row().w_full().gap(QUEUE_TEXT_GAP).items_center().child(still).child(head()))
+                .child(syn_el)
+                .description(syn.to_owned())
+        }
+        None => row().w_full().padding(QUEUE_ROW_PAD).gap(QUEUE_TEXT_GAP).items_center().radius(8.0)
+            .child(still).child(head()),
+    };
+    r = r.key(format!("player/queue/{}", e.id))
         .role("button").label(label).focusable(true).cursor(Cursor::Pointer)
-        .fill(if current { white(0.1) } else { black(0.0) })
-        .hover_fill(white(if current { 0.12 } else { 0.06 })).press_fill(white(0.14))
-        .child(still)
-        .child(col().gap(3.0).grow(1.0).min_w(0.0)
-            .child(text(meta).font(TINY).color(white(if current { 0.9 } else { 0.6 })))
-            .child(text(e.title.as_str()).font(LABEL).color(white(1.0)).wrap().max_lines(2)));
+        .fill(fill).hover_fill(hover).press_fill(white(0.14));
     let r = inset_focus_ring(r, focus);
     if current { r } else { r.on_press(move |s: &mut State, tx: &mut Tx| { tx.instant(); pb::jump(s, &id) }) }
 }
