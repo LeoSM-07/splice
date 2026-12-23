@@ -25,23 +25,9 @@ const INFO_KEY: TextStyle = TextStyle::new(10.5, 400.0);
 /// The queue panel's width.
 const QUEUE_W: f32 = 360.0;
 
-/// Which layout the current episode's synopsis uses in the Up Next panel.
-#[allow(dead_code)]
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SynopsisLayout {
-    /// Under the title, in the thumbnail's text column.
-    Column,
-    /// Across the full card width, under the thumbnail and title.
-    Below,
-}
-
-/// The queue synopsis layout. Both layouts share the same data, heights and motion; switch this
-/// constant to compare them.
-const SYNOPSIS_LAYOUT: SynopsisLayout = SynopsisLayout::Below;
-
 /// Queue geometry, in points: the list's side padding, its 2-point row gap, the row padding and
-/// the thumbnail column. The synopsis wraps to the text column (Column) or the card's full inner
-/// width (Below), so its measured lines give the row's exact height before it mounts.
+/// the thumbnail column. The synopsis wraps to the card's inner width, so its measured lines give
+/// the row's exact height before it mounts.
 const QUEUE_LIST_PAD: f32 = 8.0;
 const QUEUE_ROW_GAP: f32 = 2.0;
 const QUEUE_ROW_H: f32 = 84.0;
@@ -52,7 +38,8 @@ const QUEUE_STILL_H: f32 = 68.0;
 const QUEUE_TEXT_GAP: f32 = 12.0;
 const QUEUE_CARD_W: f32 = QUEUE_W - 2.0 * QUEUE_LIST_PAD - 2.0 * QUEUE_ROW_PAD;
 const QUEUE_TEXT_W: f32 = QUEUE_CARD_W - QUEUE_STILL_W - QUEUE_TEXT_GAP;
-const SYNOPSIS_GAP: f32 = 6.0;
+const SYNOPSIS_GAP: f32 = 10.0;
+const SYNOPSIS_BOTTOM_PAD: f32 = 10.0;
 const SYNOPSIS_LH: f32 = 18.0;
 const SYNOPSIS: TextStyle = SMALL.lh(SYNOPSIS_LH);
 
@@ -739,16 +726,8 @@ fn queue_title_height(title: &str) -> f32 {
 fn queue_row_height(p: &Playing, e: &crate::player_api::QueueEp) -> f32 {
     let Some(synopsis) = current_overview(p, e) else { return QUEUE_ROW_H; };
     let head = queue_text_height("Ag", TINY, None) + 3.0 + queue_title_height(&e.title);
-    match SYNOPSIS_LAYOUT {
-        SynopsisLayout::Column => {
-            let text_col = head + SYNOPSIS_GAP + queue_text_height(synopsis, SYNOPSIS, Some(QUEUE_TEXT_W));
-            QUEUE_ROW_PAD * 2.0 + QUEUE_STILL_H.max(text_col)
-        }
-        SynopsisLayout::Below => {
-            QUEUE_ROW_PAD * 2.0 + QUEUE_STILL_H.max(head) + SYNOPSIS_GAP
-                + queue_text_height(synopsis, SYNOPSIS, Some(QUEUE_CARD_W))
-        }
-    }
+    QUEUE_ROW_PAD + QUEUE_STILL_H.max(head) + SYNOPSIS_GAP
+        + queue_text_height(synopsis, SYNOPSIS, Some(QUEUE_CARD_W)) + SYNOPSIS_BOTTOM_PAD
 }
 
 /// The queue panel's rows, built lazily: a series can hold hundreds of episodes, so only the
@@ -858,15 +837,11 @@ fn queue_row(
             let syn_el = text(syn).key(format!("player/queue/{}/synopsis", e.id))
                 .font(SYNOPSIS).color(theme.text_secondary).wrap().w_full()
                 .transition(Transition::opacity());
-            let card = match SYNOPSIS_LAYOUT {
-                SynopsisLayout::Column => row().w_full().padding(QUEUE_ROW_PAD).gap(QUEUE_TEXT_GAP).items_start().radius(8.0)
-                    .child(still)
-                    .child(head().child(syn_el.pt(3.0))),
-                SynopsisLayout::Below => col().w_full().padding(QUEUE_ROW_PAD).gap(SYNOPSIS_GAP).radius(8.0)
-                    .child(row().w_full().gap(QUEUE_TEXT_GAP).items_center().child(still).child(head()))
-                    .child(syn_el),
-            };
-            card.description(syn.to_owned())
+            col().w_full().px(QUEUE_ROW_PAD).pt(QUEUE_ROW_PAD).pb(SYNOPSIS_BOTTOM_PAD)
+                .gap(SYNOPSIS_GAP).radius(8.0)
+                .child(row().w_full().gap(QUEUE_TEXT_GAP).items_center().child(still).child(head()))
+                .child(syn_el)
+                .description(syn.to_owned())
         }
         None => row().w_full().padding(QUEUE_ROW_PAD).gap(QUEUE_TEXT_GAP).items_center().radius(8.0)
             .child(still).child(head()),
