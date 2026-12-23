@@ -6,7 +6,7 @@
 
 use crate::State;
 use crate::player_icons as ic;
-use crate::view::{inset_focus_ring, Ui};
+use crate::view::{FOCUS_RING_W, inset_focus_ring, Ui};
 use crate::playback::{self as pb, Playing, SKIPS, SPEEDS, clock};
 use rune::tok::{TextStyle, Theme};
 use crate::popover;
@@ -508,7 +508,7 @@ fn bottom_bar(s: &State, p: &Playing, ui: &Ui) -> El {
 
     let timeline = row().w_full().gap(12.0).items_center()
         .child(text(clock(pos)).font(TIME).color(white(0.9)).min_w(44.0))
-        .child(seek_bar(s, p))
+        .child(seek_bar(s, p, ui))
         .child(text(format!("−{}", clock(dur - pos))).font(TIME).color(white(0.9)).min_w(44.0));
 
     // Left: previous, skip back, play/pause, skip forward, next, ends at.
@@ -616,7 +616,7 @@ fn bottom_bar(s: &State, p: &Playing, ui: &Ui) -> El {
 
 /// The seek bar, with a tooltip over the pointer while hovered or dragged: the time there, the
 /// chapter, and the trickplay thumbnail when the server has them.
-fn seek_bar(s: &State, p: &Playing) -> El {
+fn seek_bar(s: &State, p: &Playing, ui: &Ui) -> El {
     let dur = p.snap.duration;
     let frac = if dur > 0.0 { (p.position() / dur).clamp(0.0, 1.0) as f32 } else { 0.0 };
     // The contiguous run mpv has buffered past the playhead, as a width: a quiet grey segment
@@ -633,6 +633,9 @@ fn seek_bar(s: &State, p: &Playing) -> El {
     let pos = p.position();
     let mut bar = el().key("player/seek").grow(1.0).min_w(0.0).h(22.0).items_center().cursor(Cursor::Pointer)
         .role("slider").label("Seek").focusable(true)
+        // Ring only when the keys put focus here (Tab / Shift-Tab): a click focuses the bar
+        // without a ring, and the arrow keys that follow must not light one either.
+        .focus_visible_within_ring(FOCUS_RING_W, 0.0, ui.focus)
         .a11y_value(format!("{} of {}", clock(pos), clock(dur)))
         .range_value(pos, 0.0, dur.max(0.0)).range_step(5.0)
         .child(track)
