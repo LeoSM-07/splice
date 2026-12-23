@@ -19,6 +19,9 @@ pub struct Frame {
 pub struct Thumbnailer {
     mpv: Handle,
     duration: f64,
+    /// Alternates the fallback threshold so each seek reinitializes the decoder (and its
+    /// VideoToolbox session); see `Player::seek`.
+    reinit_toggle: AtomicBool,
 }
 
 impl Thumbnailer {
@@ -39,6 +42,7 @@ impl Thumbnailer {
         set("hr-seek", "no");
         set("untimed", "yes");
         set("hr-seek-framedrop", "no");
+        set("demuxer", "lavf");
         set("idle", "yes");
         set("terminal", "no");
         set("input-default-bindings", "no");
@@ -71,7 +75,7 @@ impl Thumbnailer {
             unsafe { mpv_terminate_destroy(raw) };
             return Err("No video duration for thumbnails.".into());
         }
-        Ok(Thumbnailer { mpv, duration })
+        Ok(Thumbnailer { mpv, duration, reinit_toggle: AtomicBool::new(false) })
     }
 
     pub fn duration(&self) -> f64 { self.duration }
@@ -81,7 +85,12 @@ impl Thumbnailer {
         if stop.load(Ordering::Relaxed) { return Err("stopped".into()); }
         drain_events(&self.mpv);
         let t = format!("{secs:.3}");
-        command(&self.mpv, &["seek", &t, "absolute+exact"])?;
+        // Let the decoder from the previous grab settle before reinitializing it; doing this
+        // immediately after its playback restart makes VideoToolbox fail.
+        std::thread::sleep(Duration::from_millis(30));
+        let fallback = if self.reinit_toggle.fetch_xor(true, Ordering::Relaxed) { "3" } else { "2" };
+        command_async(&self.mpv, &["set", "hwdec-software-fallback", fallback]);
+        command_async(&self.mpv, &["seek", &t, "absolute+exact"]);
         wait_event(&self.mpv, MPV_EVENT_PLAYBACK_RESTART, Duration::from_secs(8), stop)?;
         if stop.load(Ordering::Relaxed) { return Err("stopped".into()); }
         screenshot_raw(&self.mpv)
@@ -117,6 +126,13 @@ impl Drop for Thumbnailer {
     fn drop(&mut self) {
         unsafe { mpv_terminate_destroy(self.mpv.0) };
     }
+}
+
+fn command_async(mpv: &Handle, args: &[&str]) {
+    let owned: Vec<CString> = args.iter().map(|a| cstr(a)).collect();
+    let mut ptrs: Vec<*const std::ffi::c_char> = owned.iter().map(|c| c.as_ptr()).collect();
+    ptrs.push(std::ptr::null());
+    unsafe { mpv_command_async(mpv.0, 0, ptrs.as_mut_ptr()) };
 }
 
 fn command(mpv: &Handle, args: &[&str]) -> Result<(), String> {

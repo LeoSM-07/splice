@@ -105,7 +105,9 @@ impl Playing {
     pub fn position(&self) -> f64 { self.scrub.unwrap_or(self.snap.time) }
 
     fn cmd(&self, args: &[&str]) {
-        if let Some(p) = &self.player { p.command(args); }
+        if let Some(p) = &self.player {
+            if args.first() == Some(&"seek") { p.seek(args); } else { p.command(args); }
+        }
     }
 
     /// Where the current item sits in `queue`.
