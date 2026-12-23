@@ -64,6 +64,16 @@ pub struct Options {
     /// the native demuxer supplies first_packet and vd_lavc probes it into a VideoToolbox
     /// session that avcodec_flush_buffers cannot flush, including on every decoder reinit.
     pub lavf: bool,
+    /// Select this subtitle track (mpv subtitle track id) before the file opens; None selects
+    /// none. Preselecting at open avoids a refresh seek later when subtitles are first shown.
+    pub sub_sid: Option<i64>,
+    /// Whether subtitles are visible from the start.
+    pub sub_visible: bool,
+    /// Let mpv choose the initial subtitle track (for local downloads with sidecar subtitle files).
+    pub sub_auto: bool,
+    /// A second preloaded subtitle track (mpv subtitle track id) kept selected hidden for a
+    /// fast menu switch between the two most likely tracks.
+    pub secondary_sid: Option<i64>,
     pub title: String,
     /// Tests: no audio device at all.
     pub silent: bool,
@@ -211,6 +221,20 @@ impl Player {
         set("demuxer-max-bytes", "150MiB");
         if opts.lavf { set("demuxer", "lavf"); }
         set("sub-auto", "no");
+        set("sub-visibility", if opts.sub_visible { "yes" } else { "no" });
+        match opts.sub_sid {
+            Some(id) => { set("sid", &id.to_string()); }
+            None if opts.sub_auto => { set("sid", "auto"); }
+            None => { set("sid", "no"); }
+        }
+        match opts.secondary_sid {
+            Some(id) => { set("secondary-sid", &id.to_string()); }
+            None => { set("secondary-sid", "no"); }
+        }
+        set("secondary-sub-visibility", "no");
+        set("secondary-sub-ass-override", "scale");
+        set("secondary-sub-pos", "100");
+        set("secondary-sub-scale", "1");
         set("audio-display", "no");
         set("force-media-title", &opts.title);
         set("user-agent", "Splice");
@@ -334,7 +358,17 @@ impl Player {
     }
 
     pub fn set(&self, name: &str, value: &str) {
-        unsafe { mpv_set_property_string(self.mpv.0, cstr(name).as_ptr(), cstr(value).as_ptr()) };
+        // Asynchronous so a busy core (demuxing, seeking) never blocks the UI thread; the client
+        // API copies both strings before returning.
+        let name = cstr(name);
+        let value = cstr(value);
+        let mut ptr = value.as_ptr() as *mut std::ffi::c_char;
+        unsafe {
+            mpv_set_property_async(
+                self.mpv.0, 0, name.as_ptr(), MPV_FORMAT_STRING,
+                (&mut ptr as *mut *mut std::ffi::c_char).cast(),
+            );
+        }
     }
 
     pub fn get(&self, name: &str) -> Option<String> { get(&self.mpv, name) }
