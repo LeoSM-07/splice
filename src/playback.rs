@@ -92,10 +92,13 @@ pub struct Playing {
     sub_primary: Option<i64>,
     /// mpv's secondary subtitle selection slot; preloaded hidden for a smooth menu switch.
     sub_secondary: Option<i64>,
-    /// Set while waiting for a sub-add ... select command to expose its new track id.
-    adopt_sub: bool,
-    /// The previously selected primary track id to ignore while adopting a new external track.
-    adopt_sub_skip: Option<i64>,
+    /// mpv chose the primary subtitle track itself at open (sid=auto); adopt it from the first
+    /// snapshot that lists tracks.
+    auto_sub: bool,
+    /// Whether the mpv auto-selected track should be visible when adopted.
+    auto_sub_visible: bool,
+    /// Pending sub-add ... select request (external subtitle) and the state to restore on failure.
+    pending_external: Option<PendingExternal>,
     /// Provider names for subtitles downloaded in this playback (stream index → provider),
     /// used only to disambiguate menu labels.
     subtitle_providers: std::collections::HashMap<i64, String>,
@@ -141,19 +144,66 @@ impl Playing {
     pub fn position(&self) -> f64 { self.scrub.unwrap_or_else(|| self.display_time()) }
 
     fn apply_snapshot(&mut self, mut snap: Snapshot) {
-        if self.adopt_sub {
-            let selected: Vec<i64> = snap.tracks.iter()
-                .filter(|t| t.kind == "sub" && t.selected)
-                .map(|t| t.id)
-                .collect();
-            let adopted = selected.into_iter().find(|id| {
-                Some(*id) != self.adopt_sub_skip && Some(*id) != self.sub_secondary
-            });
+        if self.auto_sub && !snap.tracks.is_empty() {
+            let (primary, secondary) = selected_sub_slots(&snap);
+            self.sub_primary = primary;
+            self.sub_secondary = secondary;
+            if self.auto_sub_visible && primary.is_some() {
+                self.subs_on = true;
+                self.sub_track = primary;
+            } else {
+                self.subs_on = false;
+                self.sub_track = None;
+            }
+            self.auto_sub = false;
+        } else if let Some(pending) = &self.pending_external {
+            let (raw_primary, raw_secondary) = selected_sub_slots(&snap);
+            let new_external = |id: i64| {
+                snap.tracks.iter().any(|t| t.kind == "sub" && t.id == id && t.external)
+            };
+            let adopted = raw_primary
+                .filter(|id| new_external(*id) && Some(*id) != pending.previous_primary
+                    && Some(*id) != pending.previous_secondary)
+                .or_else(|| snap.tracks.iter()
+                    .find(|t| t.kind == "sub" && t.external && t.selected
+                        && Some(t.id) != pending.previous_primary
+                        && Some(t.id) != pending.previous_secondary)
+                    .map(|t| t.id));
             if let Some(id) = adopted {
+                let pending = self.pending_external.take().unwrap();
                 self.sub_primary = Some(id);
-                if self.subs_on { self.sub_track = Some(id); }
-                self.adopt_sub = false;
-                self.adopt_sub_skip = None;
+                self.sub_secondary = raw_secondary
+                    .filter(|s| *s != id && Some(*s) != pending.previous_primary);
+                self.auto_sub = false;
+                if pending.show {
+                    self.subs_on = true;
+                    self.sub_track = Some(id);
+                    if let Some(m) = &self.player {
+                        m.set("secondary-sub-visibility", "no");
+                        m.set("sub-visibility", "yes");
+                    }
+                    if pending.announce {
+                        self.sub_notice = Some(Notice::new(format!("Subtitles: {}", pending.label)));
+                    }
+                } else {
+                    self.subs_on = false;
+                    self.sub_track = None;
+                    if let Some(m) = &self.player {
+                        m.set("sub-visibility", "no");
+                        m.set("secondary-sub-visibility", "no");
+                    }
+                }
+                if let Some(d) = pending.downloaded {
+                    self.prefs.record_sub_stream(&d.stream);
+                    if let Some(pb) = &mut self.pb {
+                        pb.streams = d.new_pb.streams;
+                        pb.default_subtitle = Some(d.stream_index);
+                    }
+                    self.subtitle_providers.clear();
+                    if !d.provider.is_empty() {
+                        self.subtitle_providers.insert(d.stream_index, d.provider);
+                    }
+                }
             }
         }
         refresh_sub_selection(self, &mut snap);
@@ -572,7 +622,7 @@ fn start(
         last_scrub_seek: Instant::now(), sheets: Vec::new(),        started: false, last_report: Instant::now(), last_paused: false, local: local.is_some(),
         transcode: false, quality: cap.bits, subs_applied: false,
         subs_on: false, sub_track: None, sub_primary: None, sub_secondary: None,
-        adopt_sub: false, adopt_sub_skip: None,
+        auto_sub: false, auto_sub_visible: false, pending_external: None,
         subtitle_providers: std::collections::HashMap::new(), skip, prefs, sleep, watch,
     });
     crate::now_playing::sync(s);
@@ -810,6 +860,23 @@ fn refresh_sub_selection(p: &Playing, snap: &mut Snapshot) {
     }
 }
 
+fn selected_sub_slots(snap: &Snapshot) -> (Option<i64>, Option<i64>) {
+    let mut primary = None;
+    let mut secondary = None;
+    for t in &snap.tracks {
+        if t.kind != "sub" || !t.selected { continue; }
+        match t.main_selection {
+            Some(0) => primary = Some(t.id),
+            Some(1) => secondary = Some(t.id),
+            _ => {
+                if primary.is_none() { primary = Some(t.id); }
+                else if secondary.is_none() { secondary = Some(t.id); }
+            }
+        }
+    }
+    (primary, secondary)
+}
+
 fn refresh_sub_selection_now(p: &mut Playing) {
     let (on, track) = (p.subs_on, p.sub_track);
     for t in &mut p.snap.tracks {
@@ -818,8 +885,16 @@ fn refresh_sub_selection_now(p: &mut Playing) {
 }
 
 fn show_subtitle_track(p: &mut Playing, id: i64) {
-    p.adopt_sub = false;
-    p.adopt_sub_skip = None;
+    p.auto_sub = false;
+    if !p.snap.tracks.iter().any(|t| t.kind == "sub" && t.id == id) {
+        if p.sub_primary == Some(id) { p.sub_primary = None; }
+        if p.sub_secondary == Some(id) { p.sub_secondary = None; }
+        p.sub_track = None;
+        p.subs_on = false;
+        refresh_sub_selection_now(p);
+        hide_subtitles(p);
+        return;
+    }
     if p.sub_primary != Some(id) && p.sub_secondary == Some(id) {
         p.sub_track = Some(id);
         p.subs_on = true;
@@ -881,12 +956,90 @@ fn preload_subtitles(p: &mut Playing, primary: Option<i64>, secondary: Option<i6
     }
     p.subs_on = false;
     p.sub_track = None;
-    p.adopt_sub = false;
-    p.adopt_sub_skip = None;
+    p.auto_sub = false;
     refresh_sub_selection_now(p);
     if let Some(m) = &p.player {
         m.set("sub-visibility", "no");
         m.set("secondary-sub-visibility", "no");
+    }
+}
+
+#[derive(Clone)]
+struct PendingDownload {
+    new_pb: api::Playback,
+    stream_index: i64,
+    provider: String,
+    stream: api::MediaStream,
+}
+
+#[derive(Clone)]
+struct PendingExternal {
+    reply_id: u64,
+    label: String,
+    show: bool,
+    announce: bool,
+    previous_on: bool,
+    previous_track: Option<i64>,
+    previous_primary: Option<i64>,
+    previous_secondary: Option<i64>,
+    previous_notice: Option<Notice<String>>,
+    downloaded: Option<PendingDownload>,
+}
+
+fn begin_external_select(
+    p: &mut Playing, url: &str, label: &str, show: bool, announce: bool,
+    downloaded: Option<PendingDownload>,
+) {
+    let previous_on = p.subs_on;
+    let previous_track = p.sub_track;
+    let previous_primary = p.sub_primary;
+    let previous_secondary = p.sub_secondary;
+    if !previous_on {
+        if let Some(m) = &p.player {
+            m.set("sub-visibility", "no");
+            m.set("secondary-sub-visibility", "no");
+        }
+    }
+    p.auto_sub = false;
+    let Some(player) = &p.player else { return };
+    let reply_id = player.command_tracked(&["sub-add", url, "select", label]);
+    p.pending_external = Some(PendingExternal {
+        reply_id, label: label.to_string(), show, announce,
+        previous_on, previous_track, previous_primary, previous_secondary,
+        previous_notice: p.sub_notice.clone(), downloaded,
+    });
+}
+
+fn fail_pending_external(p: &mut Playing) {
+    let Some(pending) = p.pending_external.take() else { return };
+    p.subs_on = pending.previous_on;
+    p.sub_track = pending.previous_track;
+    p.sub_primary = pending.previous_primary;
+    p.sub_secondary = pending.previous_secondary;
+    p.sub_notice = pending.previous_notice;
+    p.auto_sub = false;
+    refresh_sub_selection_now(p);
+    if let Some(m) = &p.player {
+        let secondary_shown = pending.previous_on
+            && pending.previous_track.is_some()
+            && pending.previous_track == pending.previous_secondary
+            && pending.previous_secondary != pending.previous_primary;
+        let primary_shown = pending.previous_on && !secondary_shown
+            && pending.previous_primary.is_some();
+        match (primary_shown, secondary_shown) {
+            (true, false) => {
+                m.set("sub-visibility", "yes");
+                m.set("secondary-sub-visibility", "no");
+            }
+            (false, true) => {
+                m.set("sub-visibility", "no");
+                m.set("secondary-sub-visibility", "yes");
+            }
+            _ => {
+                m.set("sub-visibility", "no");
+                m.set("secondary-sub-visibility", "no");
+            }
+        }
     }
 }
 
@@ -927,25 +1080,47 @@ fn preferred_subtitle_choice(p: &Playing, pb: &Playback) -> Option<SubtitleChoic
     None
 }
 
-/// The embedded subtitle stream to keep selected hidden while subtitles are logically off: it
-/// mirrors what the next C press would turn on (last-used mpv track, else the server default,
-/// else the first subtitle track). External-only picks cannot be preselected without fetching.
-fn hidden_preload_stream(p: &Playing, pb: &Playback) -> Option<i64> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PreloadTarget {
+    Embedded(i64),
+    External(i64),
+}
+
+fn predicted_preferred_id(pb: &Playback) -> Option<i64> {
+    let target = pb.default_subtitle?;
     let embedded = embedded_subtitle_streams(&pb.streams);
-    if embedded.is_empty() { return None; }
-    if let Some(id) = papi::last_subtitle(&p.item_id) {
-        if id >= 1 && (id as usize) <= embedded.len() {
-            return Some(embedded[id as usize - 1].index);
-        }
-        return None;
+    if let Some(pos) = embedded.iter().position(|s| s.index == target) {
+        return Some(pos as i64 + 1);
     }
-    if let Some(i) = pb.default_subtitle {
-        if embedded.iter().any(|s| s.index == i) { return Some(i); }
-        if pb.streams.iter().any(|s| s.index == i && s.kind.eq_ignore_ascii_case("Subtitle")) {
-            return None;
-        }
+    let external = external_subtitles(&pb.streams);
+    external.iter().position(|s| s.index == target)
+        .map(|pos| (embedded.len() + pos + 1) as i64)
+}
+
+/// The subtitle track C turns on while subtitles are off, predicted from the stream metadata
+/// before mpv has exposed its track list. Uses the same selection rule as the runtime toggle.
+fn predicted_on_id(p: &Playing, pb: &Playback) -> Option<i64> {
+    let embedded = embedded_subtitle_streams(&pb.streams).len();
+    let external = external_subtitles(&pb.streams).len();
+    if embedded + external == 0 { return None; }
+    let ids = (1..=embedded as i64).chain((1..=external as i64).map(|i| embedded as i64 + i));
+    let tracks: Vec<papi::SubTrack> = ids
+        .map(|id| papi::SubTrack { id, label: String::new(), selected: false })
+        .collect();
+    papi::subtitle_on_choice(&tracks, papi::last_subtitle(&p.item_id), predicted_preferred_id(pb))
+        .map(|t| t.id)
+}
+
+fn preload_target(p: &Playing, pb: &Playback) -> Option<PreloadTarget> {
+    let embedded = embedded_subtitle_streams(&pb.streams);
+    let external = external_subtitles(&pb.streams);
+    let id = predicted_on_id(p, pb)?;
+    if id >= 1 && (id as usize) <= embedded.len() {
+        Some(PreloadTarget::Embedded(id))
+    } else {
+        let pos = id as usize - embedded.len() - 1;
+        external.get(pos).map(|s| PreloadTarget::External(s.index))
     }
-    embedded.first().map(|s| s.index)
 }
 
 struct StartupSubtitles {
@@ -953,6 +1128,12 @@ struct StartupSubtitles {
     primary: Option<i64>,
     secondary: Option<i64>,
     auto: bool,
+}
+
+fn pref_off_resolved(p: &Playing) -> bool {
+    p.prefs.needs_tracks()
+        && p.prefs.pref_snapshot().and_then(|pref| pref.subtitle.as_ref())
+            .is_some_and(|sp| matches!(sp, crate::series_prefs::SubPref::Off))
 }
 
 fn subtitle_is_text(stream: &api::MediaStream) -> bool {
@@ -981,53 +1162,69 @@ fn secondary_embedded_ordinal(streams: &[api::MediaStream], primary: Option<i64>
     None
 }
 
-/// What mpv should select and show at file open. For remote/direct playback the stream list
-/// tells us the preferred embedded subtitle ordinals without opening the file first; a local
-/// download has no stream list, so preload the first two subtitle tracks hidden for a fast C
-/// press and menu switch.
+/// Startup subtitle selection. Without a remembered choice or server default, let mpv itself
+/// pick the primary track (sid=auto) exactly as before: mpv chooses default and matching forced
+/// tracks. A hidden second slot preloads the track C would turn on if mpv picks none. External
+/// picks are selected through the pending-request path so the old track never flashes.
 fn startup_subtitles(p: &Playing, pb: &Playback, sub_files: &[String]) -> StartupSubtitles {
     if pb.streams.is_empty() {
         if !sub_files.is_empty() {
-            let off = p.prefs.needs_tracks()
-                && p.prefs.pref_snapshot().and_then(|pref| pref.subtitle.as_ref())
-                    .is_some_and(|sp| matches!(sp, crate::series_prefs::SubPref::Off));
+            let off = pref_off_resolved(p);
             return StartupSubtitles { visible: !off, primary: None, secondary: None, auto: true };
         }
-        // Local downloads have no stream metadata to tell text from bitmap subtitles: only
-        // preload the first track hidden.
-        return StartupSubtitles { visible: false, primary: Some(1), secondary: None, auto: false };
+        let off = pref_off_resolved(p);
+        return StartupSubtitles { visible: !off, primary: None, secondary: Some(1), auto: true };
     }
     let embedded = embedded_subtitle_streams(&pb.streams);
     match preferred_subtitle_choice(p, pb) {
         Some(SubtitleChoice::Stream(i)) => {
             let stream = pb.streams.iter().find(|s| s.index == i);
             if stream.is_some_and(external_subtitle) {
-                let secondary = secondary_embedded_ordinal(&pb.streams, None);
-                StartupSubtitles { visible: true, primary: None, secondary, auto: false }
+                let secondary = preload_target(p, pb)
+                    .and_then(|target| match target {
+                        PreloadTarget::Embedded(id) => Some(id),
+                        PreloadTarget::External(_) => (!embedded.is_empty()).then_some(1),
+                    });
+                StartupSubtitles { visible: false, primary: None, secondary, auto: false }
             } else if let Some(ord) = embedded_subtitle_ordinal(&pb.streams, i) {
                 let secondary = secondary_embedded_ordinal(&pb.streams, Some(i));
                 StartupSubtitles { visible: true, primary: Some(ord), secondary, auto: false }
             } else {
-                StartupSubtitles { visible: true, primary: None, secondary: None, auto: false }
+                StartupSubtitles { visible: false, primary: None, secondary: None, auto: false }
             }
         }
-        Some(SubtitleChoice::Off) | None => {
-            let preload = hidden_preload_stream(p, pb);
-            let primary = if let Some(i) = preload {
-                embedded_subtitle_ordinal(&pb.streams, i)
-            } else {
-                None
+        Some(SubtitleChoice::Off) => {
+            match preload_target(p, pb) {
+                Some(PreloadTarget::Embedded(id)) => {
+                    let secondary = if id != 1 && embedded.len() > 1 {
+                        Some(1)
+                    } else {
+                        let stream = embedded.get(id as usize - 1).map(|s| s.index);
+                        stream.and_then(|s| secondary_embedded_ordinal(&pb.streams, Some(s)))
+                    };
+                    StartupSubtitles { visible: false, primary: Some(id), secondary, auto: false }
+                }
+                Some(PreloadTarget::External(_)) => {
+                    let secondary = (!embedded.is_empty()).then_some(1);
+                    StartupSubtitles { visible: false, primary: None, secondary, auto: false }
+                }
+                None => StartupSubtitles { visible: false, primary: None, secondary: None, auto: false },
+            }
+        }
+        None => {
+            let secondary = match preload_target(p, pb) {
+                Some(PreloadTarget::Embedded(id)) => Some(id),
+                Some(PreloadTarget::External(_)) => (!embedded.is_empty()).then_some(1),
+                None => None,
             };
-            let secondary = secondary_embedded_ordinal(&pb.streams, preload);
-            StartupSubtitles { visible: false, primary, secondary, auto: false }
+            StartupSubtitles { visible: true, primary: None, secondary, auto: true }
         }
     }
 }
 
 /// Adds every External subtitle the server offered through mpv's sub-add (the URL already
-/// carries the token) and applies the effective startup subtitle state. The chosen embedded
-/// track was already selected by the mpv sid option at open, so this normally only reconciles
-/// the visibilities and adds external tracks without a refresh seek.
+/// carries the token) and applies the effective startup subtitle state. Embedded picks were
+/// selected by mpv options at open; external picks wait for their command reply before showing.
 fn apply_startup_subtitles(p: &mut Playing) {
     let Some(pb) = p.pb.clone() else { return };
     let debug = api::env_os("SPLICE_DEBUG").is_some();
@@ -1040,27 +1237,27 @@ fn apply_startup_subtitles(p: &mut Playing) {
             eprintln!("splice: subtitle pick stream={} codec={:?} delivery={:?}", sel.index, sel.codec, sel.delivery);
         }
     }
+    let hidden_external = if selected_stream.is_none() && !p.subs_on {
+        match preload_target(p, &pb) {
+            Some(PreloadTarget::External(index)) => Some(index),
+            _ => None,
+        }
+    } else {
+        None
+    };
     let external: Vec<api::MediaStream> = external_subtitles(&pb.streams).into_iter().cloned().collect();
     for s in &external {
         let Some(url) = s.delivery_url.as_deref() else { continue };
         let select = selected_stream.as_ref().is_some_and(|sel| sel.index == s.index);
+        let preload = hidden_external == Some(s.index);
         if debug {
-            eprintln!("splice: sub-add stream={} url={} select={select}", s.index, api::redact_url(url));
+            eprintln!("splice: sub-add stream={} url={} select={select} preload={preload}", s.index, api::redact_url(url));
         }
         let label = papi::subtitle_stream_label(s);
         if select {
-            let old = p.sub_primary;
-            if let Some(player) = &p.player {
-                player.command(&["sub-add", url, "select", &label]);
-                player.set("secondary-sub-visibility", "no");
-                player.set("sub-visibility", "yes");
-            }
-            p.subs_on = true;
-            p.sub_track = None;
-            p.sub_primary = None;
-            p.adopt_sub = true;
-            p.adopt_sub_skip = old;
-            refresh_sub_selection_now(p);
+            begin_external_select(p, url, &label, true, false, None);
+        } else if preload {
+            begin_external_select(p, url, &label, false, false, None);
         } else if let Some(player) = &p.player {
             player.command(&["sub-add", url, "auto", &label]);
         }
@@ -1071,18 +1268,44 @@ fn apply_startup_subtitles(p: &mut Playing) {
     match selected_stream {
         Some(sel) if external_subtitle(&sel) => {}
         Some(sel) => {
-            if let Some(track) = embedded_subtitle_track(&p.snap.tracks, &pb.streams, &sel) {
-                if debug { eprintln!("splice: sid {} for subtitle stream {}", track.id, sel.index); }
-                show_subtitle_track(p, track.id);
-            } else if let Some(ord) = embedded_subtitle_ordinal(&pb.streams, sel.index) {
-                show_subtitle_track(p, ord);
-            } else if debug {
-                eprintln!("splice: no embedded mpv track for subtitle stream {}", sel.index);
+            let track = embedded_subtitle_track(&p.snap.tracks, &pb.streams, &sel)
+                .map(|t| t.id)
+                .or_else(|| embedded_subtitle_ordinal(&pb.streams, sel.index)
+                    .filter(|ord| p.snap.tracks.iter().any(|t| t.kind == "sub" && t.id == *ord)));
+            if let Some(id) = track {
+                if debug { eprintln!("splice: sid {} for subtitle stream {}", id, sel.index); }
+                show_subtitle_track(p, id);
+            } else {
+                if debug {
+                    eprintln!("splice: no mpv subtitle track for stream {}", sel.index);
+                }
+                if p.sub_primary.is_some_and(|id| !p.snap.tracks.iter().any(|t| t.kind == "sub" && t.id == id)) {
+                    p.sub_primary = None;
+                }
+                if p.sub_secondary.is_some_and(|id| !p.snap.tracks.iter().any(|t| t.kind == "sub" && t.id == id)) {
+                    p.sub_secondary = None;
+                }
+                p.sub_track = None;
+                p.subs_on = false;
+                refresh_sub_selection_now(p);
+                hide_subtitles(p);
             }
         }
         None => {
+            if p.pending_external.is_some() {
+                return;
+            }
             let plan = startup_subtitles(p, &pb, &[]);
-            preload_subtitles(p, plan.primary, plan.secondary);
+            if plan.auto {
+                if !plan.visible {
+                    p.sub_track = None;
+                    p.subs_on = false;
+                    refresh_sub_selection_now(p);
+                    hide_subtitles(p);
+                }
+            } else {
+                preload_subtitles(p, plan.primary, plan.secondary);
+            }
         }
     }
 }
@@ -1114,28 +1337,24 @@ fn track_index(streams: &[api::MediaStream], kind: &str, track: &mpv::Track) -> 
     }
 }
 
+/// The mpv subtitle track corresponding to a Jellyfin subtitle stream: embedded tracks match
+/// by ff-index/order/metadata, external tracks by their sub-add order.
+fn mpv_subtitle_track(streams: &[api::MediaStream], tracks: &[mpv::Track], stream: &api::MediaStream) -> Option<i64> {
+    if external_subtitle(stream) {
+        let pos = external_subtitles(streams).iter().position(|s| s.index == stream.index)?;
+        return tracks.iter().filter(|t| t.kind == "sub" && t.external).nth(pos).map(|t| t.id);
+    }
+    embedded_subtitle_track(tracks, streams, stream).map(|t| t.id)
+}
+
 /// The mpv subtitle track corresponding to the server's default/preferred subtitle stream, when
-/// one was picked (and it matches a track the decoder exposes).
+/// one was picked (and it matches a track the decoder exposes). Uses the same stream-to-track
+/// mapping as the hidden preload prediction so C and the preloaded track agree.
 fn preferred_subtitle_id(p: &Playing) -> Option<i64> {
     let pb = p.pb.as_ref()?;
     let target = pb.default_subtitle?;
     let stream = pb.streams.iter().find(|s| s.index == target && s.kind.eq_ignore_ascii_case("Subtitle"))?;
-    let tracks: Vec<&mpv::Track> = p.snap.tracks.iter().filter(|t| t.kind == "sub").collect();
-    if let [only] = tracks[..] { return Some(only.id); }
-    let mut best: Option<(i32, i64)> = None;
-    let mut tied = false;
-    for t in tracks {
-        let n = stream_track_score(stream, t);
-        match best {
-            Some((b, _)) if n == b => tied = true,
-            Some((b, _)) if n < b => continue,
-            _ => { best = Some((n, t.id)); tied = false; }
-        }
-    }
-    match best {
-        Some((n, id)) if n > 0 && !tied => Some(id),
-        _ => None,
-    }
+    mpv_subtitle_track(&pb.streams, &p.snap.tracks, stream)
 }
 
 /// Starts mpv on what `play` found to play.
@@ -1177,12 +1396,20 @@ fn begin(s: &mut State, instance: u64, r: Result<Playback, String>, sub_files: V
                 Ok(player) => {
                     p.player = Some(player);
                     p.transcode = pb.transcode;
-                    p.subs_on = subs.visible;
-                    p.sub_primary = subs.primary;
-                    p.sub_secondary = subs.secondary;
-                    p.sub_track = if subs.visible { subs.primary } else { None };
-                    p.adopt_sub = subs.auto;
-                    p.adopt_sub_skip = None;
+                    p.auto_sub = subs.auto;
+                    p.auto_sub_visible = subs.visible;
+                    if subs.auto {
+                        p.subs_on = false;
+                        p.sub_track = None;
+                        p.sub_primary = None;
+                        p.sub_secondary = subs.secondary;
+                    } else {
+                        p.subs_on = subs.visible;
+                        p.sub_primary = subs.primary;
+                        p.sub_secondary = subs.secondary;
+                        p.sub_track = if subs.visible { subs.primary } else { None };
+                    }
+                    p.pending_external = None;
                     if api::env_os("SPLICE_DEBUG").is_some() {
                         for s in pb.streams.iter().filter(|s| s.kind.eq_ignore_ascii_case("Subtitle")) {
                             eprintln!("splice: subtitle stream {} codec={:?} delivery={:?} url={}",
@@ -1466,9 +1693,21 @@ fn on_event(s: &mut State, instance: u64, ev: Event, tx: &mut Tx) {
             if p.started { report(s, "Playing/Progress", Some("timeupdate")); }
             skip_observe(s);
         }
+        Event::CommandReply { id, error, snapshot } => {
+            if p.pending_external.as_ref().is_some_and(|pending| pending.reply_id == id) {
+                if error.is_some() {
+                    fail_pending_external(p);
+                } else {
+                    p.apply_snapshot(snapshot);
+                    if let Some(t) = p.active_preview().or(p.seek_target) { p.snap.time = t; }
+                }
+            }
+        }
         Event::Ended { eof: true, .. } => {
             p.seek_target = None;
             p.watch_preview = None;
+            p.auto_sub = false;
+            p.pending_external = None;
             if p.snap.duration > 0.0 { p.snap.time = p.snap.duration; }
             // The sleep timer's End of episode choice parks paused at the last frame instead of
             // rolling on; one that already fired also blocks autoplay.
@@ -1504,6 +1743,8 @@ fn on_event(s: &mut State, instance: u64, ev: Event, tx: &mut Tx) {
         Event::Ended { eof: false, error } => {
             p.seek_target = None;
             p.watch_preview = None;
+            p.auto_sub = false;
+            p.pending_external = None;
             p.error = Some(error.unwrap_or_else(|| "Playback stopped.".into()));
         }
     }
@@ -1856,28 +2097,12 @@ pub fn apply_downloaded_subtitle(
     }
     let label = papi::subtitle_stream_label(&stream);
     let stream_index = stream.index;
-    p.prefs.record_sub_stream(&stream);
-    if let Some(pb) = &mut p.pb {
-        pb.streams = new_pb.streams;
-        pb.default_subtitle = Some(stream_index);
-    }
-    p.subtitle_providers.clear();
-    let provider = provider.trim();
-    if !provider.is_empty() { p.subtitle_providers.insert(stream_index, provider.to_string()); }
-    let old = p.sub_primary;
-    if let Some(player) = &p.player {
-        player.command(&["sub-add", &url, "select", &label]);
-        player.set("secondary-sub-visibility", "no");
-        player.set("sub-visibility", "yes");
-    }
-    p.subs_on = true;
-    p.sub_track = None;
-    p.sub_primary = None;
-    p.adopt_sub = true;
-    p.adopt_sub_skip = old;
-    refresh_sub_selection_now(p);
+    let provider = provider.trim().to_string();
     p.active = Instant::now();
-    p.sub_notice = Some(Notice::new(format!("Subtitles: {label}")));
+    begin_external_select(
+        p, &url, &label, true, true,
+        Some(PendingDownload { new_pb, stream_index, provider, stream }),
+    );
     Ok(())
 }
 

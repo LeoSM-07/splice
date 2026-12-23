@@ -729,7 +729,7 @@ mod tests {
     fn track(id: i64, kind: &str, lang: &str, title: &str) -> Track {
         Track {
             id, kind: kind.into(), title: Some(title.into()), lang: Some(lang.into()),
-            codec: Some("srt".into()), selected: false, external: false, channels: None,
+            codec: Some("srt".into()), selected: false, main_selection: None, external: false, channels: None,
             forced: false, hearing_impaired: false, ff_index: None,
         }
     }

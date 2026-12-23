@@ -655,6 +655,7 @@ fn tracks_from(pb: &Playback, audio: Option<i64>, sub: Option<i64>) -> Vec<Track
             lang: s.language.clone(),
             codec: s.codec.clone(),
             selected: if kind == "audio" { audio == Some(s.index) } else { sub == Some(s.index) },
+            main_selection: None,
             external: s.is_external,
             forced: s.forced,
             hearing_impaired: s.hearing_impaired,

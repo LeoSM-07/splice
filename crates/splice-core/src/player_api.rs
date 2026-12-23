@@ -305,16 +305,21 @@ pub enum SubtitleToggle {
     NoTracks,
 }
 
-/// Picks the next subtitle state: on → off (remembering the active track); off → the last-used
-/// track for the item, else the server's preferred/default track, else the first one available.
+/// The subtitle track a press of C turns on while subtitles are off: the last-used track for
+/// the item, else the server's preferred/default track, else the first one available.
+pub fn subtitle_on_choice<'a>(tracks: &'a [SubTrack], last_used: Option<i64>, preferred: Option<i64>) -> Option<&'a SubTrack> {
+    let last = last_used.and_then(|id| tracks.iter().find(|t| t.id == id));
+    let pref = preferred.and_then(|id| tracks.iter().find(|t| t.id == id));
+    last.or(pref).or_else(|| tracks.first())
+}
+
+/// Picks the next subtitle state: on → off (remembering the active track); off → the track
+/// subtitle_on_choice selects.
 pub fn subtitle_toggle(tracks: &[SubTrack], last_used: Option<i64>, preferred: Option<i64>) -> SubtitleToggle {
     if let Some(t) = tracks.iter().find(|t| t.selected) {
         return SubtitleToggle::Off { id: t.id };
     }
-    let Some(first) = tracks.first() else { return SubtitleToggle::NoTracks };
-    let pick = last_used.and_then(|id| tracks.iter().find(|t| t.id == id))
-        .or_else(|| preferred.and_then(|id| tracks.iter().find(|t| t.id == id)))
-        .unwrap_or(first);
+    let Some(pick) = subtitle_on_choice(tracks, last_used, preferred) else { return SubtitleToggle::NoTracks };
     SubtitleToggle::On { id: pick.id, label: pick.label.clone() }
 }
 

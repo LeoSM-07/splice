@@ -18,7 +18,7 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_void};
 use std::io::{Read, Seek};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -36,9 +36,13 @@ pub enum Event {
     Changed(Snapshot),
     /// A seek finished (playback restarted at the new position).
     Seeked(Snapshot),
+    /// A tagged asynchronous command finished, with a fresh snapshot.
+    CommandReply { id: u64, error: Option<String>, snapshot: Snapshot },
     /// The file ended: `true` at its natural end, `false` on an error.
     Ended { eof: bool, error: Option<String> },
 }
+
+const TRACKED_COMMAND: u64 = 1 << 63;
 
 pub struct Player {
     mpv: Arc<Handle>,
@@ -54,6 +58,8 @@ pub struct Player {
     /// Serializes seeks and recreates the decoder (and its VideoToolbox session) before each one;
     /// see `seek`.
     seek_state: Arc<Mutex<SeekState>>,
+    /// Next reply_userdata for commands that report back through Event::CommandReply.
+    next_command: AtomicU64,
     pub surface: NativeSurface,
 }
 
@@ -286,13 +292,21 @@ impl Player {
             std::thread::Builder::new().name("mpv-events".into())
                 .spawn(move || event_thread(mpv, quit, seeks, on_event)).map_err(|e| e.to_string())?
         };
-        let player = Player { mpv, quit, render: Some(render), events: Some(events), wake_render, output_hdr, redraw, seek_state, surface };
+        let player = Player { mpv, quit, render: Some(render), events: Some(events), wake_render, output_hdr, redraw, seek_state,
+            next_command: AtomicU64::new(0), surface };
         player.command(&["loadfile", &opts.url, "replace"]);
         Ok(player)
     }
 
     pub fn command(&self, args: &[&str]) {
         let _ = send_async(&self.mpv, 0, args);
+    }
+
+    /// Runs a command asynchronously and reports its completion through Event::CommandReply.
+    pub fn command_tracked(&self, args: &[&str]) -> u64 {
+        let id = TRACKED_COMMAND | self.next_command.fetch_add(1, Ordering::Relaxed);
+        let _ = send_async(&self.mpv, id, args);
+        id
     }
 
     /// Seeks, recreating the video decoder (and its VideoToolbox session) immediately before
@@ -621,6 +635,7 @@ fn event_thread(mpv: Arc<Handle>, quit: Arc<AtomicBool>, seek_state: Arc<Mutex<S
         };
         let ev = unsafe { &*mpv_wait_event(mpv.0, timeout.as_secs_f64()) };
         let mut emit_seeked = false;
+        let mut command_reply: Option<(u64, Option<String>)> = None;
         match ev.event_id {
             MPV_EVENT_SHUTDOWN => break,
             MPV_EVENT_PROPERTY_CHANGE => {
@@ -652,19 +667,24 @@ fn event_thread(mpv: Arc<Handle>, quit: Arc<AtomicBool>, seek_state: Arc<Mutex<S
                 seek_state.lock().unwrap().loaded = true;
             }
             MPV_EVENT_COMMAND_REPLY => {
-                let mut st = seek_state.lock().unwrap();
-                if let SeekPhase::Seeking { id, seen_seeking, .. } = st.phase {
-                    if id == ev.reply_userdata {
-                        if ev.error < 0 {
-                            let final_seek = st.pending.is_none();
-                            finish_seek(&mut st);
-                            if final_seek { st.report = true; }
-                        } else {
-                            st.phase = SeekPhase::Seeking {
-                                id, deadline: Instant::now() + SEEK_TIMEOUT, seen_seeking, accepted: true,
-                            };
+                {
+                    let mut st = seek_state.lock().unwrap();
+                    if let SeekPhase::Seeking { id, seen_seeking, .. } = st.phase {
+                        if id == ev.reply_userdata && (ev.reply_userdata & TRACKED_COMMAND) == 0 {
+                            if ev.error < 0 {
+                                let final_seek = st.pending.is_none();
+                                finish_seek(&mut st);
+                                if final_seek { st.report = true; }
+                            } else {
+                                st.phase = SeekPhase::Seeking {
+                                    id, deadline: Instant::now() + SEEK_TIMEOUT, seen_seeking, accepted: true,
+                                };
+                            }
                         }
                     }
+                }
+                if ev.reply_userdata & TRACKED_COMMAND != 0 {
+                    command_reply = Some((ev.reply_userdata, (ev.error < 0).then(|| error(ev.error))));
                 }
             }
             MPV_EVENT_PLAYBACK_RESTART => {
@@ -716,6 +736,9 @@ fn event_thread(mpv: Arc<Handle>, quit: Arc<AtomicBool>, seek_state: Arc<Mutex<S
             on_event(Event::Seeked(snapshot(&mpv)));
             dirty = false;
             last_sent = Instant::now();
+        }
+        if let Some((id, error)) = command_reply {
+            on_event(Event::CommandReply { id, error, snapshot: snapshot(&mpv) });
         }
         // Timers, deferred sends and timeout recovery.
         let mut report_now = false;
