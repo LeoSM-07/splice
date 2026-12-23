@@ -156,58 +156,99 @@ impl Playing {
                 self.sub_track = None;
             }
             self.auto_sub = false;
-        } else if let Some(pending) = &self.pending_external {
-            let (raw_primary, raw_secondary) = selected_sub_slots(&snap);
-            let new_external = |id: i64| {
-                snap.tracks.iter().any(|t| t.kind == "sub" && t.id == id && t.external)
-            };
-            let adopted = raw_primary
-                .filter(|id| new_external(*id) && Some(*id) != pending.previous_primary
-                    && Some(*id) != pending.previous_secondary)
-                .or_else(|| snap.tracks.iter()
-                    .find(|t| t.kind == "sub" && t.external && t.selected
-                        && Some(t.id) != pending.previous_primary
-                        && Some(t.id) != pending.previous_secondary)
-                    .map(|t| t.id));
-            if let Some(id) = adopted {
-                let pending = self.pending_external.take().unwrap();
-                self.sub_primary = Some(id);
-                self.sub_secondary = raw_secondary
-                    .filter(|s| *s != id && Some(*s) != pending.previous_primary);
-                self.auto_sub = false;
-                if pending.show {
-                    self.subs_on = true;
-                    self.sub_track = Some(id);
-                    if let Some(m) = &self.player {
-                        m.set("secondary-sub-visibility", "no");
-                        m.set("sub-visibility", "yes");
-                    }
-                    if pending.announce {
-                        self.sub_notice = Some(Notice::new(format!("Subtitles: {}", pending.label)));
-                    }
-                } else {
-                    self.subs_on = false;
-                    self.sub_track = None;
-                    if let Some(m) = &self.player {
-                        m.set("sub-visibility", "no");
-                        m.set("secondary-sub-visibility", "no");
-                    }
-                }
-                if let Some(d) = pending.downloaded {
-                    self.prefs.record_sub_stream(&d.stream);
-                    if let Some(pb) = &mut self.pb {
-                        pb.streams = d.new_pb.streams;
-                        pb.default_subtitle = Some(d.stream_index);
-                    }
-                    self.subtitle_providers.clear();
-                    if !d.provider.is_empty() {
-                        self.subtitle_providers.insert(d.stream_index, d.provider);
-                    }
-                }
-            }
         }
         refresh_sub_selection(self, &mut snap);
         self.snap = snap;
+    }
+
+    fn finish_external(&mut self, snap: Snapshot, failure: bool) {
+        let Some(pending) = self.pending_external.take() else { return };
+        let time = self.active_preview().or(self.seek_target);
+        self.apply_snapshot(snap);
+        if let Some(t) = time { self.snap.time = t; }
+        let new_id = if failure {
+            None
+        } else {
+            let streams = pending.downloaded.as_ref()
+                .map(|d| d.new_pb.streams.as_slice())
+                .or_else(|| self.pb.as_ref().map(|pb| pb.streams.as_slice()));
+            let mapped = streams.and_then(|ss| {
+                let stream = ss.iter().find(|s| s.index == pending.stream_index && s.kind.eq_ignore_ascii_case("Subtitle"))?;
+                let expected_external = external_subtitles(ss).len();
+                let actual_external = self.snap.tracks.iter().filter(|t| t.kind == "sub" && t.external).count();
+                if expected_external != actual_external { return None; }
+                mpv_subtitle_track(ss, &self.snap.tracks, stream)
+            }).filter(|id| !pending.before_ids.contains(id));
+            mapped.or_else(|| {
+                let candidates: Vec<i64> = self.snap.tracks.iter()
+                    .filter(|t| t.kind == "sub" && t.external && !pending.before_ids.contains(&t.id))
+                    .map(|t| t.id)
+                    .collect();
+                candidates.iter().rev()
+                    .find(|id| self.snap.tracks.iter().any(|t| t.id == **id && t.title.as_deref() == Some(pending.label.as_str())))
+                    .copied()
+                    .or_else(|| candidates.last().copied())
+            })
+        };
+        if let Some(id) = new_id {
+            let should_show = pending.requested_show || (pending.auto_show && !pending.touched);
+            if should_show {
+                let item_id = self.item_id.clone();
+                self.sub_primary = Some(id);
+                if self.sub_secondary == Some(id) { self.sub_secondary = None; }
+                self.sub_track = Some(id);
+                self.subs_on = true;
+                refresh_sub_selection_now(self);
+                if let Some(m) = &self.player {
+                    m.set("sid", &id.to_string());
+                    m.set("secondary-sub-visibility", "no");
+                    m.set("sub-visibility", "yes");
+                }
+                if pending.requested_show { papi::remember_subtitle(&item_id, id); }
+                if pending.announce || pending.requested_show {
+                    self.sub_notice = Some(Notice::new(format!("Subtitles: {}", pending.label)));
+                }
+            } else if !pending.touched && !self.subs_on {
+                self.sub_primary = Some(id);
+                if self.sub_secondary == Some(id) { self.sub_secondary = None; }
+                self.sub_track = None;
+                self.subs_on = false;
+                refresh_sub_selection_now(self);
+                if let Some(m) = &self.player {
+                    m.set("sid", &id.to_string());
+                    m.set("sub-visibility", "no");
+                    m.set("secondary-sub-visibility", "no");
+                }
+            }
+        } else if pending.requested_show {
+            let item_id = self.item_id.clone();
+            let tracks = self.subtitle_tracks();
+            match papi::subtitle_toggle(&tracks, papi::last_subtitle(&item_id), preferred_subtitle_id(self)) {
+                papi::SubtitleToggle::NoTracks => {
+                    hide_subtitles(self);
+                    self.sub_notice = Some(Notice::new("No subtitles".into()));
+                }
+                papi::SubtitleToggle::Off { .. } => hide_subtitles(self),
+                papi::SubtitleToggle::On { id, label } => {
+                    show_subtitle_track(self, id);
+                    papi::remember_subtitle(&item_id, id);
+                    self.sub_notice = Some(Notice::new(format!("Subtitles: {label}")));
+                }
+            }
+        }
+        if !failure && let Some(d) = pending.downloaded {
+            if !pending.touched {
+                self.prefs.record_sub_stream(&d.stream);
+            }
+            if let Some(pb) = &mut self.pb {
+                pb.streams = d.new_pb.streams;
+                pb.default_subtitle = Some(d.stream_index);
+            }
+            self.subtitle_providers.clear();
+            if !d.provider.is_empty() {
+                self.subtitle_providers.insert(d.stream_index, d.provider);
+            }
+        }
     }
 
     fn cmd(&mut self, args: &[&str]) {
@@ -884,7 +925,15 @@ fn refresh_sub_selection_now(p: &mut Playing) {
     }
 }
 
+fn note_subtitle_override(p: &mut Playing) {
+    if let Some(pending) = &mut p.pending_external {
+        pending.touched = true;
+        pending.requested_show = false;
+    }
+}
+
 fn show_subtitle_track(p: &mut Playing, id: i64) {
+    note_subtitle_override(p);
     p.auto_sub = false;
     if !p.snap.tracks.iter().any(|t| t.kind == "sub" && t.id == id) {
         if p.sub_primary == Some(id) { p.sub_primary = None; }
@@ -919,6 +968,7 @@ fn show_subtitle_track(p: &mut Playing, id: i64) {
 }
 
 fn hide_subtitles(p: &mut Playing) {
+    note_subtitle_override(p);
     p.subs_on = false;
     refresh_sub_selection_now(p);
     if let Some(m) = &p.player {
@@ -975,26 +1025,26 @@ struct PendingDownload {
 #[derive(Clone)]
 struct PendingExternal {
     reply_id: u64,
+    stream_index: i64,
     label: String,
-    show: bool,
+    auto_show: bool,
     announce: bool,
-    previous_on: bool,
-    previous_track: Option<i64>,
-    previous_primary: Option<i64>,
-    previous_secondary: Option<i64>,
-    previous_notice: Option<Notice<String>>,
+    c_target: bool,
+    requested_show: bool,
+    touched: bool,
+    before_ids: Vec<i64>,
     downloaded: Option<PendingDownload>,
 }
 
 fn begin_external_select(
-    p: &mut Playing, url: &str, label: &str, show: bool, announce: bool,
-    downloaded: Option<PendingDownload>,
+    p: &mut Playing, url: &str, label: &str, stream_index: i64, c_target: bool,
+    auto_show: bool, announce: bool, downloaded: Option<PendingDownload>,
 ) {
-    let previous_on = p.subs_on;
-    let previous_track = p.sub_track;
-    let previous_primary = p.sub_primary;
-    let previous_secondary = p.sub_secondary;
-    if !previous_on {
+    let before_ids: Vec<i64> = p.snap.tracks.iter()
+        .filter(|t| t.kind == "sub")
+        .map(|t| t.id)
+        .collect();
+    if !p.subs_on {
         if let Some(m) = &p.player {
             m.set("sub-visibility", "no");
             m.set("secondary-sub-visibility", "no");
@@ -1002,45 +1052,11 @@ fn begin_external_select(
     }
     p.auto_sub = false;
     let Some(player) = &p.player else { return };
-    let reply_id = player.command_tracked(&["sub-add", url, "select", label]);
+    let reply_id = player.command_tracked(&["sub-add", url, "auto", label]);
     p.pending_external = Some(PendingExternal {
-        reply_id, label: label.to_string(), show, announce,
-        previous_on, previous_track, previous_primary, previous_secondary,
-        previous_notice: p.sub_notice.clone(), downloaded,
+        reply_id, stream_index, label: label.to_string(), auto_show, announce,
+        c_target, requested_show: false, touched: false, before_ids, downloaded,
     });
-}
-
-fn fail_pending_external(p: &mut Playing) {
-    let Some(pending) = p.pending_external.take() else { return };
-    p.subs_on = pending.previous_on;
-    p.sub_track = pending.previous_track;
-    p.sub_primary = pending.previous_primary;
-    p.sub_secondary = pending.previous_secondary;
-    p.sub_notice = pending.previous_notice;
-    p.auto_sub = false;
-    refresh_sub_selection_now(p);
-    if let Some(m) = &p.player {
-        let secondary_shown = pending.previous_on
-            && pending.previous_track.is_some()
-            && pending.previous_track == pending.previous_secondary
-            && pending.previous_secondary != pending.previous_primary;
-        let primary_shown = pending.previous_on && !secondary_shown
-            && pending.previous_primary.is_some();
-        match (primary_shown, secondary_shown) {
-            (true, false) => {
-                m.set("sub-visibility", "yes");
-                m.set("secondary-sub-visibility", "no");
-            }
-            (false, true) => {
-                m.set("sub-visibility", "no");
-                m.set("secondary-sub-visibility", "yes");
-            }
-            _ => {
-                m.set("sub-visibility", "no");
-                m.set("secondary-sub-visibility", "no");
-            }
-        }
-    }
 }
 
 fn embedded_subtitle_streams(streams: &[api::MediaStream]) -> Vec<&api::MediaStream> {
@@ -1255,9 +1271,9 @@ fn apply_startup_subtitles(p: &mut Playing) {
         }
         let label = papi::subtitle_stream_label(s);
         if select {
-            begin_external_select(p, url, &label, true, false, None);
+            begin_external_select(p, url, &label, s.index, true, true, false, None);
         } else if preload {
-            begin_external_select(p, url, &label, false, false, None);
+            begin_external_select(p, url, &label, s.index, true, false, false, None);
         } else if let Some(player) = &p.player {
             player.command(&["sub-add", url, "auto", &label]);
         }
@@ -1695,12 +1711,7 @@ fn on_event(s: &mut State, instance: u64, ev: Event, tx: &mut Tx) {
         }
         Event::CommandReply { id, error, snapshot } => {
             if p.pending_external.as_ref().is_some_and(|pending| pending.reply_id == id) {
-                if error.is_some() {
-                    fail_pending_external(p);
-                } else {
-                    p.apply_snapshot(snapshot);
-                    if let Some(t) = p.active_preview().or(p.seek_target) { p.snap.time = t; }
-                }
+                p.finish_external(snapshot, error.is_some());
             }
         }
         Event::Ended { eof: true, .. } => {
@@ -2100,7 +2111,7 @@ pub fn apply_downloaded_subtitle(
     let provider = provider.trim().to_string();
     p.active = Instant::now();
     begin_external_select(
-        p, &url, &label, true, true,
+        p, &url, &label, stream_index, false, true, true,
         Some(PendingDownload { new_pb, stream_index, provider, stream }),
     );
     Ok(())
@@ -2124,6 +2135,26 @@ pub fn toggle_subtitles(s: &mut State) {
     let Some(p) = s.playing.as_mut() else { return };
     p.active = Instant::now();
     let item_id = p.item_id.clone();
+    if !p.subs_on {
+        let pending = p.pending_external.as_ref().map(|pd| (pd.c_target, pd.requested_show));
+        if let Some((c_target, requested_show)) = pending {
+            if requested_show {
+                if let Some(pd) = &mut p.pending_external {
+                    pd.requested_show = false;
+                }
+                hide_subtitles(p);
+                p.sub_notice = Some(Notice::new("Subtitles off".into()));
+                return;
+            }
+            if c_target || p.subtitle_tracks().is_empty() {
+                let Some(pd) = &mut p.pending_external else { return };
+                pd.requested_show = true;
+                let label = pd.label.clone();
+                p.sub_notice = Some(Notice::new(format!("Subtitles: {label}")));
+                return;
+            }
+        }
+    }
     let tracks = p.subtitle_tracks();
     let action = papi::subtitle_toggle(&tracks, papi::last_subtitle(&item_id), preferred_subtitle_id(p));
     match action {
