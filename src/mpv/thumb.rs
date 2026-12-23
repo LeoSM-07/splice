@@ -42,7 +42,7 @@ impl Thumbnailer {
         set("hr-seek", "no");
         set("untimed", "yes");
         set("hr-seek-framedrop", "no");
-        set("demuxer", "lavf");
+        if super::matroska_is_h264(path) { set("demuxer", "lavf"); }
         set("idle", "yes");
         set("terminal", "no");
         set("input-default-bindings", "no");

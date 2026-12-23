@@ -87,6 +87,8 @@ pub struct Playing {
     /// The Labs audio modes last sent to the browser's Web Audio graph.
     audio_applied: (bool, bool),
     last_scrub_seek: Instant,
+    /// Optimistic Watch Together target while its seek request is in flight.
+    watch_preview: Option<(f64, Instant)>,
     /// Trickplay sheets asked for, oldest first.
     pub(crate) sheets: Vec<String>,
     started: bool,
@@ -134,7 +136,22 @@ impl Playing {
             || self.queue_open || self.chapters_open || self.hover.is_some() || self.active.elapsed() < Duration::from_secs(3)
     }
 
-    pub fn position(&self) -> f64 { self.scrub.unwrap_or(self.snap.time) }
+    fn active_preview(&self) -> Option<f64> {
+        self.watch_preview.filter(|(_, at)| at.elapsed() < Duration::from_secs(2)).map(|(t, _)| t)
+    }
+
+    pub fn preview_seek(&mut self, t: f64) {
+        self.watch_preview = Some((t, Instant::now()));
+        self.snap.time = t;
+    }
+
+    pub fn clear_preview(&mut self) { self.watch_preview = None; }
+
+    fn preview_target(&self) -> Option<f64> { self.active_preview() }
+
+    pub fn display_time(&self) -> f64 { self.active_preview().unwrap_or(self.snap.time) }
+
+    pub fn position(&self) -> f64 { self.scrub.unwrap_or_else(|| self.display_time()) }
 
     fn cmd(&self, name: &str, value: &str) {
         if let Some(p) = &self.player { p.command(name, value); }
@@ -563,7 +580,7 @@ fn start(
         meta: None, favorite: false, queue: Vec::new(), queue_custom: false, queue_open: false, chapters_open: false, hover: None, drag: None,
         speed_notice: None, sub_notice: None, mode_notice: None,
         transcode_state: TranscodeState::default(), info: PlaybackInfoState::default(), audio_applied: (false, false),
-        last_scrub_seek: Instant::now(), sheets: Vec::new(),        started: false, last_report: Instant::now(), last_paused: false,
+        last_scrub_seek: Instant::now(), watch_preview: None, sheets: Vec::new(),        started: false, last_report: Instant::now(), last_paused: false,
         transcode: false, quality: cap.bits, audio, sub, hls: caps.hls,
         subtitle_providers: std::collections::HashMap::new(), skip, prefs, sleep, watch,
     });
@@ -1077,6 +1094,7 @@ pub fn watch_set_paused(s: &mut State, paused: bool) {
 pub fn watch_seek(s: &mut State, secs: f64) {
     with(s, |p| {
         let t = secs.max(0.0);
+        if p.preview_target().is_some_and(|v| (v - t).abs() <= 0.5) { p.clear_preview(); }
         p.snap.time = t;
         p.cmd("seek", &format!("{t:.3}"));
         p.last_report = Instant::now() - Duration::from_secs(11);

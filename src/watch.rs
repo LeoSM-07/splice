@@ -122,6 +122,7 @@ pub fn reset(s: &mut State, leave: bool) {
     s.watch.pending_pause = None;
     s.watch.toast = None;
     s.watch.session_key.clear();
+    if let Some(p) = s.playing.as_mut() { p.clear_preview(); }
 }
 
 impl Watch {
@@ -264,9 +265,12 @@ pub fn seek(s: &mut State, secs: f64) -> bool {
     if !s.watch.engine.as_ref().is_some_and(|e| e.in_group()) {
         return false;
     }
+    let target = secs.max(0.0);
+    if let Some(p) = s.playing.as_mut() { p.preview_seek(target); }
     let now = wt::now_ms();
-    let fx = s.watch.engine.as_mut().map(|e| e.user_seek(now, secs)).unwrap_or_default();
+    let fx = s.watch.engine.as_mut().map(|e| e.user_seek(now, target)).unwrap_or_default();
     pump(s, fx);
+    crate::now_playing::sync(s);
     true
 }
 
@@ -274,7 +278,7 @@ pub fn seek_by(s: &mut State, delta: f64) -> bool {
     if !s.watch.engine.as_ref().is_some_and(|e| e.in_group()) {
         return false;
     }
-    let cur = s.playing.as_ref().map(|p| p.snap.time).unwrap_or(0.0);
+    let cur = s.playing.as_ref().map(|p| p.display_time()).unwrap_or(0.0);
     let dur = s.playing.as_ref().map(|p| p.snap.duration).unwrap_or(0.0);
     seek(s, (cur + delta).clamp(0.0, dur.max(0.0)))
 }
@@ -575,7 +579,7 @@ fn player_report(s: &State) -> PlayerReport {
     let Some(p) = s.playing.as_ref() else { return PlayerReport::default() };
     PlayerReport {
         item_id: Some(p.item_id.clone()),
-        position: p.snap.time,
+        position: p.display_time(),
         duration: p.snap.duration,
         paused: p.snap.paused,
         loaded: p.snap.loaded && p.player.is_some(),

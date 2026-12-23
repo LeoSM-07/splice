@@ -17,6 +17,7 @@ use rune::native_surface::{ColorGamut, ColorInfo, Matrix, Transfer};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_void};
+use std::io::{Read, Seek};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -59,6 +60,10 @@ pub struct Player {
 pub struct Options {
     pub url: String,
     pub start: f64,
+    /// Use libavformat's demuxer instead of mpv's native one. Required for H.264 Matroska:
+    /// the native demuxer supplies first_packet and vd_lavc probes it into a VideoToolbox
+    /// session that avcodec_flush_buffers cannot flush, including on every decoder reinit.
+    pub lavf: bool,
     pub title: String,
     /// Tests: no audio device at all.
     pub silent: bool,
@@ -98,45 +103,93 @@ fn display_hdr_capable() -> bool {
     current > 1.01 || potential > 1.01
 }
 
+const SEEK_SETTLE: Duration = Duration::from_millis(50);
+const SEEK_TIMEOUT: Duration = Duration::from_secs(8);
+
+#[derive(Clone)]
+struct SeekRequest {
+    target: f64,
+    /// Seek flags with the mode normalized to absolute (e.g. "absolute+exact").
+    flags: String,
+}
+
+#[derive(Clone, Copy)]
+enum SeekPhase {
+    Idle,
+    Seeking { id: u64, deadline: Instant, seen_seeking: bool, accepted: bool },
+}
+
 struct SeekState {
     /// Next fallback threshold to set; starts at 2 because mpv's default is 3.
     toggle: bool,
-    in_flight: bool,
-    pending: Option<Vec<String>>,
-    /// When to send a queued seek after the previous one finished (lets the decoder settle).
-    send_at: Option<Instant>,
+    /// Start position from the playback options, used for relative seeks before load.
+    start: f64,
+    loaded: bool,
+    /// Playback started once; seeks before this are queued instead of rejected by mpv.
+    ready: bool,
+    phase: SeekPhase,
+    /// Effective target of the seek currently sent to mpv (seconds).
+    active_target: Option<f64>,
+    /// Latest queued request, already merged with any earlier queued request.
+    pending: Option<SeekRequest>,
+    next_id: u64,
+    /// A failed seek needs a UI reset (emitted as a completed-seek snapshot).
+    report: bool,
+    /// Do not recreate the decoder again until this settle time after a seek ends.
+    cooldown: Option<Instant>,
+    /// A final seek completion was already reported, so ignore the restart right after it.
+    quiet_restart_until: Option<Instant>,
+    /// Last observed decoder is software (no VideoToolbox session to rebuild on seeks).
+    software_decoding: bool,
 }
 
 impl SeekState {
-    fn new() -> SeekState {
-        SeekState { toggle: false, in_flight: false, pending: None, send_at: None }
+    fn new(start: f64) -> SeekState {
+        SeekState {
+            toggle: false, start, loaded: false, ready: false, phase: SeekPhase::Idle,
+            active_target: None, pending: None, next_id: 1, report: false,
+            cooldown: None, quiet_restart_until: None, software_decoding: false,
+        }
     }
 }
 
-fn send_async(mpv: &Handle, args: &[&str]) {
+fn send_async(mpv: &Handle, userdata: u64, args: &[&str]) -> i32 {
     let owned: Vec<CString> = args.iter().map(|a| cstr(a)).collect();
     let mut ptrs: Vec<*const std::ffi::c_char> = owned.iter().map(|c| c.as_ptr()).collect();
     ptrs.push(std::ptr::null());
-    unsafe { mpv_command_async(mpv.0, 0, ptrs.as_mut_ptr()) };
+    unsafe { mpv_command_async(mpv.0, userdata, ptrs.as_mut_ptr()) }
 }
 
-fn send_seek(mpv: &Handle, st: &mut SeekState, args: &[String]) {
-    let value = if st.toggle { "3" } else { "2" };
-    st.toggle = !st.toggle;
-    send_async(mpv, &["set", "hwdec-software-fallback", value]);
-    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    send_async(mpv, &refs);
+fn finish_seek(st: &mut SeekState) {
+    st.active_target = None;
+    st.phase = SeekPhase::Idle;
+    st.cooldown = Some(Instant::now() + SEEK_SETTLE);
 }
 
-fn note_seek_end(seek_state: &Mutex<SeekState>) {
-    let mut st = seek_state.lock().unwrap();
-    if !st.in_flight || st.send_at.is_some() { return; }
-    if st.pending.is_some() {
-        // Give the previous seek's decoder work time to finish before reinitializing it.
-        st.send_at = Some(Instant::now() + Duration::from_millis(50));
-    } else {
-        st.in_flight = false;
+fn send_request(mpv: &Handle, st: &mut SeekState, req: SeekRequest) -> bool {
+    // Only a hardware decoder has a VideoToolbox session to recreate; with software decoding
+    // there is no stale hardware DPB, and toggling the fallback option would just make mpv
+    // retry an unavailable hardware decoder on every seek.
+    if !st.software_decoding {
+        let value = if st.toggle { "3" } else { "2" };
+        st.toggle = !st.toggle;
+        let _ = send_async(mpv, 0, &["set", "hwdec-software-fallback", value]);
     }
+    let id = st.next_id;
+    st.next_id = st.next_id.wrapping_add(1);
+    let target = format!("{:.3}", req.target);
+    let rc = send_async(mpv, id, &["seek", target.as_str(), req.flags.as_str()]);
+    if rc < 0 {
+        st.active_target = None;
+        st.phase = SeekPhase::Idle;
+        st.cooldown = Some(Instant::now() + SEEK_SETTLE);
+        if st.pending.is_none() { st.report = true; }
+        return false;
+    }
+    st.active_target = Some(req.target);
+    st.phase = SeekPhase::Seeking { id, deadline: Instant::now() + SEEK_TIMEOUT, seen_seeking: false, accepted: false };
+    st.quiet_restart_until = None;
+    true
 }
 
 impl Player {
@@ -156,14 +209,7 @@ impl Player {
         set("terminal", "no");
         set("cache", "yes");
         set("demuxer-max-bytes", "150MiB");
-        // Use libavformat's demuxers instead of mpv's native Matroska one. mpv's native
-        // demuxer hands every H.264 track's first packet to `vd_lavc` at decoder init to probe
-        // the x264 build; with VideoToolbox that decodes frame 0 into a session that
-        // `avcodec_flush_buffers` never flushes (the hwaccel has no `.flush` callback), so a
-        // later seek to an open-GOP recovery-point keyframe can reuse stale references and
-        // corrupt frames until the next keyframe. libavformat doesn't set `first_packet`, so
-        // the probe is skipped.
-        set("demuxer", "lavf");
+        if opts.lavf { set("demuxer", "lavf"); }
         set("sub-auto", "no");
         set("audio-display", "no");
         set("force-media-title", &opts.title);
@@ -210,7 +256,7 @@ impl Player {
             unsafe { mpv_terminate_destroy(raw) };
             return Err(e);
         }
-        let seek_state = Arc::new(Mutex::new(SeekState::new()));
+        let seek_state = Arc::new(Mutex::new(SeekState::new(opts.start)));
         let events = {
             let (mpv, quit, seeks) = (mpv.clone(), quit.clone(), seek_state.clone());
             std::thread::Builder::new().name("mpv-events".into())
@@ -222,7 +268,7 @@ impl Player {
     }
 
     pub fn command(&self, args: &[&str]) {
-        send_async(&self.mpv, args);
+        let _ = send_async(&self.mpv, 0, args);
     }
 
     /// Seeks, recreating the video decoder (and its VideoToolbox session) immediately before
@@ -233,18 +279,58 @@ impl Player {
     /// blocks until the next keyframe. Changing an option with mpv's UPDATE_HWDEC flag makes
     /// mpv run `reinit` on the decoder; the two values are equivalent fallback thresholds,
     /// alternated so mpv always sees a change. Seeks that arrive while one is still running are
-    /// queued and sent after it finishes (and settles), because reinitializing the decoder
-    /// mid-seek makes VideoToolbox fail and fall back to software.
-    pub fn seek(&self, args: &[&str]) {
+    /// merged and sent after it finishes (and settles), because reinitializing the decoder
+    /// mid-seek makes VideoToolbox fail and fall back to software. Consecutive relative seeks
+    /// add up, while absolute seeks replace the queued target. Returns the resulting absolute
+    /// target in seconds for optimistic playback UI.
+    pub fn seek(&self, args: &[&str]) -> Option<f64> {
+        let raw: f64 = args.get(1)?.parse().ok()?;
+        if !raw.is_finite() { return None; }
+        let flags = args.get(2).copied().unwrap_or("");
+        let now_pos = get(&self.mpv, "time-pos").and_then(|s| s.parse::<f64>().ok()).filter(|v| v.is_finite());
+        let duration = get(&self.mpv, "duration").and_then(|s| s.parse::<f64>().ok()).filter(|v| v.is_finite() && *v > 0.0);
+        let tokens: Vec<&str> = flags.split('+').filter(|s| !s.is_empty()).collect();
+        let relative = tokens.iter().any(|t| matches!(*t, "relative" | "relative-percent"));
+        let percent = tokens.iter().any(|t| matches!(*t, "relative-percent" | "absolute-percent"));
         let mut st = self.seek_state.lock().unwrap();
-        let owned: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
-        if st.in_flight {
-            st.pending = Some(owned);
-            return;
+        let target = if relative {
+            let base = if let Some(p) = &st.pending {
+                p.target
+            } else if matches!(st.phase, SeekPhase::Seeking { .. }) {
+                st.active_target.unwrap_or_else(|| now_pos.unwrap_or(st.start))
+            } else if st.ready {
+                now_pos.unwrap_or(st.start)
+            } else {
+                st.start
+            };
+            base + if percent { duration.unwrap_or(0.0) * raw / 100.0 } else { raw }
+        } else if percent {
+            duration.unwrap_or(0.0) * raw / 100.0
+        } else {
+            raw
+        };
+        let target = match duration {
+            Some(d) => target.clamp(0.0, d),
+            None => target.max(0.0),
+        };
+        let mut normalized = String::from("absolute");
+        for t in tokens.iter().filter(|t| !matches!(**t, "relative" | "absolute" | "relative-percent" | "absolute-percent")) {
+            normalized.push('+');
+            normalized.push_str(t);
         }
-        st.in_flight = true;
-        st.send_at = None;
-        send_seek(&self.mpv, &mut st, &owned);
+        let req = SeekRequest { target, flags: normalized };
+        let now = Instant::now();
+        let ready = matches!(st.phase, SeekPhase::Idle) && st.loaded && st.ready
+            && st.cooldown.is_none_or(|t| now >= t);
+        if ready {
+            st.pending = None;
+            st.cooldown = None;
+            send_request(&self.mpv, &mut st, req);
+        } else {
+            st.pending = Some(req);
+        }
+        if st.report { unsafe { mpv_wakeup(self.mpv.0) }; }
+        Some(target)
     }
 
     pub fn set(&self, name: &str, value: &str) {
@@ -323,6 +409,115 @@ fn buffered_ahead(mpv: &Handle, time: f64) -> f64 {
     end.map_or(0.0, |end| (end - time).max(0.0))
 }
 
+fn read_ebml_vint<R: std::io::Read>(r: &mut R, id: bool) -> std::io::Result<Option<(u64, bool)>> {
+    let mut first = [0u8; 1];
+    if r.read(&mut first)? == 0 { return Ok(None); }
+    let b = first[0];
+    if b == 0 { return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid EBML vint")); }
+    let len = b.leading_zeros() as usize + 1;
+    if len > 8 || (id && len > 4) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "EBML vint too long"));
+    }
+    let mut val = if id {
+        b as u64
+    } else {
+        let mask = if len == 8 { 0 } else { (1u8 << (8 - len)) - 1 };
+        (b & mask) as u64
+    };
+    for _ in 1..len {
+        let mut byte = [0u8; 1];
+        r.read_exact(&mut byte)?;
+        val = (val << 8) | byte[0] as u64;
+    }
+    let unknown = !id && val == ((1u64 << (7 * len)) - 1);
+    Ok(Some((val, unknown)))
+}
+
+fn read_ebml_uint<R: std::io::Read>(r: &mut R, len: u64) -> Option<u64> {
+    if len > 8 { return None; }
+    let mut v = 0u64;
+    for _ in 0..len {
+        let mut b = [0u8; 1];
+        r.read_exact(&mut b).ok()?;
+        v = (v << 8) | b[0] as u64;
+    }
+    Some(v)
+}
+
+fn matroska_track_h264<R: std::io::Read + std::io::Seek>(r: &mut R, end: u64) -> Option<bool> {
+    let mut kind = None;
+    let mut codec = None;
+    loop {
+        let pos = r.stream_position().ok()?;
+        if pos >= end { break; }
+        let (id, _) = read_ebml_vint(r, true).ok()??;
+        let (size, unknown) = read_ebml_vint(r, false).ok()??;
+        if unknown { return None; }
+        let start = r.stream_position().ok()?;
+        let stop = start.checked_add(size)?;
+        if stop > end { return None; }
+        match id {
+            0x83 => kind = read_ebml_uint(r, size),
+            0x86 => {
+                if size > 64 { return None; }
+                let mut buf = vec![0u8; size as usize];
+                r.read_exact(&mut buf).ok()?;
+                codec = Some(String::from_utf8_lossy(&buf).trim_end_matches('\0').to_string());
+            }
+            _ => {}
+        }
+        r.seek(std::io::SeekFrom::Start(stop)).ok()?;
+    }
+    if kind == Some(1) {
+        Some(codec? == "V_MPEG4/ISO/AVC")
+    } else {
+        Some(false)
+    }
+}
+
+fn matroska_tracks_h264<R: std::io::Read + std::io::Seek>(r: &mut R, end: u64) -> Option<bool> {
+    loop {
+        let pos = r.stream_position().ok()?;
+        if pos >= end { return Some(false); }
+        let (id, _) = read_ebml_vint(r, true).ok()??;
+        let (size, unknown) = read_ebml_vint(r, false).ok()??;
+        if unknown { return None; }
+        let start = r.stream_position().ok()?;
+        let stop = start.checked_add(size)?;
+        if stop > end { return None; }
+        if id == 0xAE && matroska_track_h264(r, stop)? {
+            return Some(true);
+        }
+        r.seek(std::io::SeekFrom::Start(stop)).ok()?;
+    }
+}
+
+/// Whether a local file is a Matroska container with an H.264 video track. Unparseable
+/// Matroska headers answer true (use libavformat's demuxer, the safe choice). Other containers
+/// answer false: mpv's native Matroska demuxer is the one that sets first_packet.
+pub fn matroska_is_h264(path: &std::path::Path) -> bool {
+    let Ok(file) = std::fs::File::open(path) else { return false; };
+    let mut r = std::io::BufReader::new(file);
+    let Ok(Some((id, _))) = read_ebml_vint(&mut r, true) else { return false; };
+    if id != 0x1A45DFA3 { return false; }
+    let Ok(Some((size, unknown))) = read_ebml_vint(&mut r, false) else { return true; };
+    if unknown || size > 1 << 20 { return true; }
+    if r.seek(std::io::SeekFrom::Current(size as i64)).is_err() { return true; }
+    loop {
+        let Ok(Some((id, _))) = read_ebml_vint(&mut r, true) else { return true; };
+        if id == 0x1F43B675 { return true; }
+        let Ok(Some((size, unknown))) = read_ebml_vint(&mut r, false) else { return true; };
+        if id == 0x18538067 { continue; }
+        if unknown { return true; }
+        if id == 0x1654AE6B {
+            let Ok(start) = r.stream_position() else { return true; };
+            let Some(end) = start.checked_add(size) else { return true; };
+            return matroska_tracks_h264(&mut r, end).unwrap_or(true);
+        }
+        if r.seek(std::io::SeekFrom::Current(size as i64)).is_err() { return true; }
+    }
+}
+
 /// What mpv's decoded `video-params` say about the source's dynamic range.
 #[derive(Clone, Copy, Debug, Default)]
 struct SourceHdr {
@@ -376,12 +571,22 @@ fn event_thread(mpv: Arc<Handle>, quit: Arc<AtomicBool>, seek_state: Arc<Mutex<S
     while !quit.load(Ordering::SeqCst) {
         let timeout = {
             let st = seek_state.lock().unwrap();
-            match st.send_at {
-                Some(at) => at.saturating_duration_since(Instant::now()).min(Duration::from_millis(250)),
-                None => Duration::from_millis(250),
+            let now = Instant::now();
+            let mut t = Duration::from_millis(250);
+            match st.phase {
+                SeekPhase::Seeking { deadline, .. } => t = t.min(deadline.saturating_duration_since(now)),
+                SeekPhase::Idle if st.pending.is_some() && st.ready => {
+                    t = match st.cooldown {
+                        Some(due) => t.min(due.saturating_duration_since(now)),
+                        None => Duration::ZERO,
+                    };
+                }
+                SeekPhase::Idle => {}
             }
+            t
         };
         let ev = unsafe { &*mpv_wait_event(mpv.0, timeout.as_secs_f64()) };
+        let mut emit_seeked = false;
         match ev.event_id {
             MPV_EVENT_SHUTDOWN => break,
             MPV_EVENT_PROPERTY_CHANGE => {
@@ -391,39 +596,128 @@ fn event_thread(mpv: Arc<Handle>, quit: Arc<AtomicBool>, seek_state: Arc<Mutex<S
                     && unsafe { CStr::from_ptr(p.name) }.to_bytes() == b"seeking"
                     && p.format == MPV_FORMAT_FLAG
                     && !p.data.is_null()
-                    && unsafe { *(p.data as *const std::ffi::c_int) } == 0
                 {
-                    note_seek_end(&seek_state);
+                    let seeking = unsafe { *(p.data as *const std::ffi::c_int) } != 0;
+                    let mut st = seek_state.lock().unwrap();
+                    if let SeekPhase::Seeking { seen_seeking, accepted, .. } = &mut st.phase {
+                        if seeking {
+                            *seen_seeking = true;
+                        } else if *seen_seeking || *accepted {
+                            let final_seek = st.pending.is_none();
+                            finish_seek(&mut st);
+                            if final_seek {
+                                st.report = true;
+                                st.quiet_restart_until = Some(Instant::now() + Duration::from_millis(150));
+                            }
+                        }
+                    }
                 }
             }
-            MPV_EVENT_FILE_LOADED => dirty = true,
-            MPV_EVENT_PLAYBACK_RESTART => {
-                if get(&mpv, "seeking").is_some_and(|v| v == "no") {
-                    note_seek_end(&seek_state);
+            MPV_EVENT_FILE_LOADED => {
+                dirty = true;
+                seek_state.lock().unwrap().loaded = true;
+            }
+            MPV_EVENT_COMMAND_REPLY => {
+                let mut st = seek_state.lock().unwrap();
+                if let SeekPhase::Seeking { id, seen_seeking, .. } = st.phase {
+                    if id == ev.reply_userdata {
+                        if ev.error < 0 {
+                            let final_seek = st.pending.is_none();
+                            finish_seek(&mut st);
+                            if final_seek { st.report = true; }
+                        } else {
+                            st.phase = SeekPhase::Seeking {
+                                id, deadline: Instant::now() + SEEK_TIMEOUT, seen_seeking, accepted: true,
+                            };
+                        }
+                    }
                 }
-                on_event(Event::Seeked(snapshot(&mpv)));
-                dirty = false;
-                last_sent = Instant::now();
+            }
+            MPV_EVENT_PLAYBACK_RESTART => {
+                let mut st = seek_state.lock().unwrap();
+                st.ready = true;
+                // Only trust the decoder type when settled: mid-seek reinitialization can
+                // transiently report "no" before the hardware decoder is rebuilt.
+                if matches!(st.phase, SeekPhase::Idle) && st.pending.is_none() {
+                    if let Some(hw) = get(&mpv, "hwdec-current") {
+                        st.software_decoding = hw == "no";
+                    }
+                }
+                let now = Instant::now();
+                let quiet = st.quiet_restart_until.is_some_and(|until| now < until);
+                if st.quiet_restart_until.is_some_and(|until| now >= until) {
+                    st.quiet_restart_until = None;
+                }
+                if !quiet {
+                    if let SeekPhase::Seeking { seen_seeking, accepted, .. } = st.phase {
+                        if (seen_seeking || accepted) && get(&mpv, "seeking").is_some_and(|v| v == "no") {
+                            let final_seek = st.pending.is_none();
+                            finish_seek(&mut st);
+                            if final_seek { emit_seeked = true; }
+                        }
+                    } else if matches!(st.phase, SeekPhase::Idle) && st.pending.is_none() && !st.report {
+                        emit_seeked = true;
+                    }
+                }
             }
             MPV_EVENT_END_FILE => {
                 let end = unsafe { &*(ev.data as *const mpv_event_end_file) };
                 let error = (end.reason == MPV_END_FILE_REASON_ERROR).then(|| error(end.error));
+                {
+                    let mut st = seek_state.lock().unwrap();
+                    st.phase = SeekPhase::Idle;
+                    st.active_target = None;
+                    st.pending = None;
+                    st.report = false;
+                    st.cooldown = None;
+                    st.quiet_restart_until = None;
+                    st.ready = false;
+                    st.loaded = false;
+                }
                 on_event(Event::Ended { eof: end.reason == MPV_END_FILE_REASON_EOF, error });
             }
             _ => {}
         }
+        if emit_seeked {
+            on_event(Event::Seeked(snapshot(&mpv)));
+            dirty = false;
+            last_sent = Instant::now();
+        }
+        // Timers, deferred sends and timeout recovery.
+        let mut report_now = false;
         {
             let mut st = seek_state.lock().unwrap();
-            if let Some(at) = st.send_at {
-                if Instant::now() >= at {
-                    st.send_at = None;
-                    if let Some(args) = st.pending.take() {
-                        send_seek(&mpv, &mut st, &args);
-                    } else {
-                        st.in_flight = false;
+            let now = Instant::now();
+            match st.phase {
+                SeekPhase::Seeking { deadline, .. } if now >= deadline => {
+                    let final_seek = st.pending.is_none();
+                    finish_seek(&mut st);
+                    if final_seek { report_now = true; }
+                }
+                SeekPhase::Idle => {
+                    if st.ready && st.pending.is_some() && st.cooldown.is_none_or(|t| now >= t) {
+                        let req = st.pending.take().unwrap();
+                        st.cooldown = None;
+                        send_request(&mpv, &mut st, req);
+                    }
+                    if st.pending.is_none() && st.cooldown.is_some_and(|t| now >= t) {
+                        st.cooldown = None;
                     }
                 }
+                _ => {}
             }
+            if st.quiet_restart_until.is_some_and(|until| now >= until) {
+                st.quiet_restart_until = None;
+            }
+            if st.report && matches!(st.phase, SeekPhase::Idle) && st.pending.is_none() {
+                st.report = false;
+                report_now = true;
+            }
+        }
+        if report_now {
+            on_event(Event::Seeked(snapshot(&mpv)));
+            dirty = false;
+            last_sent = Instant::now();
         }
         // keep-open: the natural end parks paused on the last frame with eof-reached.
         if dirty && get(&mpv, "eof-reached").is_some_and(|v| v == "yes") {
@@ -435,7 +729,7 @@ fn event_thread(mpv: Arc<Handle>, quit: Arc<AtomicBool>, seek_state: Arc<Mutex<S
         if dirty && last_sent.elapsed().as_millis() >= 200 {
             on_event(Event::Changed(snapshot(&mpv)));
             dirty = false;
-            last_sent = std::time::Instant::now();
+            last_sent = Instant::now();
         }
     }
 }

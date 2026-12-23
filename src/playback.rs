@@ -23,6 +23,10 @@ pub struct Playing {
     pub player: Option<mpv::Player>,
     pb: Option<Playback>,
     pub snap: Snapshot,
+    /// Target of the newest queued seek, until the decoder lands there.
+    seek_target: Option<f64>,
+    /// Optimistic Watch Together target while its seek request is in flight.
+    watch_preview: Option<(f64, Instant)>,
     pub error: Option<String>,
     /// Seek bar / volume being dragged, in seconds / percent.
     pub scrub: Option<f64>,
@@ -102,11 +106,36 @@ impl Playing {
             || self.queue_open || self.chapters_open || self.hover.is_some() || self.active.elapsed() < Duration::from_secs(3)
     }
 
-    pub fn position(&self) -> f64 { self.scrub.unwrap_or(self.snap.time) }
+    fn active_preview(&self) -> Option<f64> {
+        self.watch_preview.filter(|(_, at)| at.elapsed() < Duration::from_secs(2)).map(|(t, _)| t)
+    }
 
-    fn cmd(&self, args: &[&str]) {
-        if let Some(p) = &self.player {
-            if args.first() == Some(&"seek") { p.seek(args); } else { p.command(args); }
+    /// Shows a Watch Together seek target while its request is in flight, so rapid presses add up.
+    pub fn preview_seek(&mut self, t: f64) {
+        self.watch_preview = Some((t, Instant::now()));
+        self.snap.time = t;
+    }
+
+    pub fn clear_preview(&mut self) { self.watch_preview = None; }
+
+    fn preview_target(&self) -> Option<f64> { self.active_preview() }
+
+    /// Time the player is heading for while seeks are queued, otherwise the decoder's time.
+    pub fn display_time(&self) -> f64 {
+        self.active_preview().or(self.seek_target).unwrap_or(self.snap.time)
+    }
+
+    pub fn position(&self) -> f64 { self.scrub.unwrap_or_else(|| self.display_time()) }
+
+    fn cmd(&mut self, args: &[&str]) {
+        if args.first() == Some(&"seek") {
+            let target = self.player.as_ref().and_then(|p| p.seek(args));
+            if let Some(t) = target {
+                self.seek_target = Some(t);
+                self.snap.time = t;
+            }
+        } else if let Some(p) = &self.player {
+            p.command(args);
         }
     }
 
@@ -499,6 +528,8 @@ fn start(
     s.playing = Some(Playing {
         instance, item_id: item_id.clone(), title, subtitle, resume, surface, player: None, pb: None,
         snap: Snapshot { paused: false, speed: 1.0, volume: gp.volume, muted: gp.muted, ..Default::default() },
+        seek_target: None,
+        watch_preview: None,
         error: None, scrub: None, vol_scrub: None, active: Instant::now(), keyboard_focus: false, pending_click: None, full_screen: false, pip: false,
         meta: None, favorite: false, queue: Vec::new(), queue_custom: false, queue_open: false, chapters_open: false, hover: None, drag: None,
         speed_notice: None, sub_notice: None, mode_notice: None,
@@ -530,7 +561,7 @@ fn start(
             transcode_info: api::TranscodeInfo::default(),
             streams: Vec::new(), default_audio: None, default_subtitle: None,
         };
-        begin(s, instance, Ok(pb), subs);
+        begin(s, instance, Ok(pb), subs, local_path.clone());
         if let Some(lp) = &local_path {
             crate::local_trickplay::start(s, instance, &tp_item, lp, resume);
         }
@@ -551,7 +582,7 @@ fn start(
         }
         let r = api::playback(&session, &item_id, &opts);
         let Some(h) = handle else { return };
-        h.update(move |s, _| begin(s, instance, r, vec![]));
+        h.update(move |s, _| begin(s, instance, r, vec![], None));
     });
 }
 
@@ -813,7 +844,7 @@ fn preferred_subtitle_id(p: &Playing) -> Option<i64> {
 }
 
 /// Starts mpv on what `play` found to play.
-fn begin(s: &mut State, instance: u64, r: Result<Playback, String>, sub_files: Vec<String>) {
+fn begin(s: &mut State, instance: u64, r: Result<Playback, String>, sub_files: Vec<String>, local_file: Option<std::path::PathBuf>) {
     let Some(h) = s.handle.clone() else { return };
     // Couldn't reach the server for the stream: notice the outage behind the player too.
     if matches!(&r, Err(e) if api::unreachable(e)) { crate::downloads::set_offline(s, true); }
@@ -822,9 +853,17 @@ fn begin(s: &mut State, instance: u64, r: Result<Playback, String>, sub_files: V
         Err(e) => p.error = Some(e),
         Ok(pb) => {
             let gp = prefs();
+            let video_codec = pb.streams.iter()
+                .find(|s| s.kind.eq_ignore_ascii_case("Video"))
+                .and_then(|s| s.codec.as_deref());
+            let lavf = match video_codec {
+                Some(codec) => codec.eq_ignore_ascii_case("h264"),
+                None => local_file.as_deref().map_or(true, |path| mpv::matroska_is_h264(path)),
+            };
             let opts = mpv::Options {
                 url: pb.url.clone(),
                 start: p.resume,
+                lavf,
                 title: p.title.clone(),
                 silent: api::env_os("SPLICE_TEST_SILENT").is_some(),
                 sub_files,
@@ -1088,10 +1127,11 @@ fn on_event(s: &mut State, instance: u64, ev: Event, tx: &mut Tx) {
     let Some(p) = s.playing.as_mut().filter(|p| p.instance == instance) else { return };
     match ev {
         Event::Changed(snap) => {
-            if api::env_os("SPLICE_DEBUG").is_some() {
-                eprintln!("splice: t={:.2}/{:.1} paused={} tracks={}", snap.time, snap.duration, snap.paused, snap.tracks.len());
-            }
             p.snap = snap;
+            if let Some(t) = p.active_preview().or(p.seek_target) { p.snap.time = t; }
+            if api::env_os("SPLICE_DEBUG").is_some() {
+                eprintln!("splice: t={:.2}/{:.1} paused={} tracks={}", p.snap.time, p.snap.duration, p.snap.paused, p.snap.tracks.len());
+            }
             maybe_apply_subtitles(p);
             apply_audio_modes(p, &prefs());
             apply_show_prefs(p);
@@ -1111,6 +1151,7 @@ fn on_event(s: &mut State, instance: u64, ev: Event, tx: &mut Tx) {
             skip_observe(s);
         }
         Event::Seeked(snap) => {
+            p.seek_target = None;
             p.snap = snap;
             let (wt, paused, started) = (p.snap.time, p.snap.paused, p.started);
             p.watch.observe(wt, paused, started, true);
@@ -1120,6 +1161,8 @@ fn on_event(s: &mut State, instance: u64, ev: Event, tx: &mut Tx) {
             skip_observe(s);
         }
         Event::Ended { eof: true, .. } => {
+            p.seek_target = None;
+            p.watch_preview = None;
             if p.snap.duration > 0.0 { p.snap.time = p.snap.duration; }
             // The sleep timer's End of episode choice parks paused at the last frame instead of
             // rolling on; one that already fired also blocks autoplay.
@@ -1153,6 +1196,8 @@ fn on_event(s: &mut State, instance: u64, ev: Event, tx: &mut Tx) {
             }
         }
         Event::Ended { eof: false, error } => {
+            p.seek_target = None;
+            p.watch_preview = None;
             p.error = Some(error.unwrap_or_else(|| "Playback stopped.".into()));
         }
     }
@@ -1266,6 +1311,7 @@ pub fn watch_set_paused(s: &mut State, paused: bool) {
 pub fn watch_seek(s: &mut State, secs: f64) {
     with(s, |p| {
         let t = secs.max(0.0);
+        if p.preview_target().is_some_and(|v| (v - t).abs() <= 0.5) { p.clear_preview(); }
         p.snap.time = t;
         p.cmd(&["seek", &format!("{t:.3}"), "absolute+exact"]);
     });
