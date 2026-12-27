@@ -594,7 +594,7 @@ fn play_entry(t: &Target, restart: bool) -> Option<crate::playback::PlayEntry> {
             id: t.id.clone(), season: None, number: None, title: queue_title,
             overview: t.overview.clone(),
             still: t.image(), played: t.played, progress: t.progress(), resume: t.position,
-            runtime: 0.0, parent, subtitle, series_id,
+            runtime: 0.0, parent, subtitle, is_episode: t.kind == "Episode", series_id,
         },
     })
 }

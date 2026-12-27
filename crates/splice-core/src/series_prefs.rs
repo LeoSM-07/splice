@@ -566,6 +566,32 @@ fn schedule_save(rev: u64) {
 
 // ── Per-playback session ─────────────────────────────────────────────────────────────
 
+/// What the caller knows about a playback's bucket before its metadata arrives.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ChoiceHint {
+    /// An episode whose series is not known yet: leave unresolved until metadata arrives.
+    #[default]
+    Unknown,
+    /// A movie or other non-episode: its own item bucket.
+    Item,
+    /// An episode whose series is already known.
+    Series(String),
+}
+
+impl ChoiceHint {
+    /// A hint for an item of Jellyfin's kind (`"Episode"`, `"Movie"`, …).
+    pub fn for_item(kind: &str, series_id: Option<String>) -> Self {
+        if kind.eq_ignore_ascii_case("Episode") {
+            match series_id {
+                Some(series) => ChoiceHint::Series(series),
+                None => ChoiceHint::Unknown,
+            }
+        } else {
+            ChoiceHint::Item
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Session {
     enabled: bool,
@@ -576,17 +602,19 @@ pub struct Session {
     /// Whether this playback remembers into a show or a movie bucket ("show"/"movie").
     kind: Option<String>,
     resolved: bool,
+    /// The resolved bucket was confirmed by the item's own metadata (not only a caller hint).
+    confirmed: bool,
     series_id: Option<String>,
     key: Option<String>,
     pref: Option<Pref>,
     audio_applied: bool,
     subtitle_applied: bool,
     speed_applied: bool,
-    /// Choices made before the series key resolved; merged over the saved pref on resolve.
+    /// Choices made this playback that haven't been written to a confirmed bucket yet: either
+    /// before the series key resolved, or while a caller's hint awaits metadata confirmation.
     pending_audio: Option<AudioPref>,
     pending_subtitle: Option<SubPref>,
     pending_speed: Option<f64>,
-    /// A recap choice made before the series key resolved; applied on resolve.
     pending_recap_auto: Option<bool>,
 }
 
@@ -595,7 +623,7 @@ impl Session {
         Session {
             enabled, profile: profile_key(session), item_id: item_id.to_string(),
             title: title.to_string(), kind: None,
-            resolved: false, series_id: None, key: None, pref: None,
+            resolved: false, confirmed: false, series_id: None, key: None, pref: None,
             audio_applied: false, subtitle_applied: false, speed_applied: false,
             pending_audio: None, pending_subtitle: None, pending_speed: None,
             pending_recap_auto: None,
@@ -606,20 +634,25 @@ impl Session {
     pub fn is_resolved(&self) -> bool { self.resolved }
     pub fn series_id(&self) -> Option<&str> { self.series_id.as_deref() }
 
-    /// The item's metadata arrived: settle which bucket this playback remembers into (the
-    /// series for an episode, the item for a movie) and load what was saved. Returns true when a
-    /// remembered pref exists.
-    pub fn resolve(&mut self, series_id: Option<String>) -> bool {
-        if self.resolved { return self.pref.is_some(); }
-        self.resolved = true;
-        self.kind = Some(if series_id.is_some() { "show" } else { "movie" }.into());
-        self.series_id = series_id;
-        let key = self.series_id.clone().unwrap_or_else(|| self.item_id.clone());
-        self.key = Some(key.clone());
-        let speed_locked = self.speed_applied;
-        let mut pref = load_pref(&self.profile, &key).filter(Pref::has_any);
-        // A choice made before metadata arrived is newer than anything saved from an earlier
-        // episode: merge it on top and persist it as soon as the show is known.
+    fn bucket_for(&self, series_id: &Option<String>) -> (String, String) {
+        let kind = if series_id.is_some() { "show" } else { "movie" }.to_string();
+        let key = series_id.clone().unwrap_or_else(|| self.item_id.clone());
+        (kind, key)
+    }
+
+    fn stamp(&self, pref: &mut Pref) {
+        let title = self.title.trim();
+        if !title.is_empty() { pref.title = Some(title.to_string()); }
+        if let Some(kind) = &self.kind { pref.kind = Some(kind.clone()); }
+    }
+
+    fn has_pending(&self) -> bool {
+        self.pending_audio.is_some() || self.pending_subtitle.is_some()
+            || self.pending_speed.is_some() || self.pending_recap_auto.is_some()
+    }
+
+    /// Overlays choices made this playback onto `pref`, taking them out of the pending slots.
+    fn take_pending(&mut self, pref: &mut Option<Pref>) -> bool {
         let mut changed = false;
         if let Some(a) = self.pending_audio.take() {
             pref.get_or_insert_with(Pref::default).audio = Some(a);
@@ -637,26 +670,104 @@ impl Session {
             pref.get_or_insert_with(Pref::default).auto_skip_recaps = Some(auto);
             changed = true;
         }
-        if changed {
-            if let Some(p) = &mut pref {
-                let title = self.title.trim();
-                if !title.is_empty() { p.title = Some(title.to_string()); }
-                if let Some(kind) = &self.kind { p.kind = Some(kind.clone()); }
-            }
-            if let Some(p) = &pref && p.has_any() {
-                store_pref(&self.profile, &key, p.clone());
-                if std::env::var_os("SPLICE_DEBUG").is_some() {
-                    eprintln!("splice: remember {key}: {}", summary(p));
-                }
+        changed
+    }
+
+    fn commit(&mut self, key: &str, pref: Option<Pref>, store: bool) {
+        let pref = pref.filter(Pref::has_any);
+        if store && let Some(p) = &pref {
+            store_pref(&self.profile, key, p.clone());
+            if std::env::var_os("SPLICE_DEBUG").is_some() {
+                eprintln!("splice: remember {key}: {}", summary(p));
             }
         }
-        self.pref = pref.filter(Pref::has_any);
+        self.pref = pref;
+    }
+
+    fn sync_applied(&mut self, speed_locked: bool) {
         // With nothing remembered there is nothing to apply automatically: mark each side
         // settled so choices the person makes later in this playback are only recorded, never
         // re-applied as if they had been remembered from an earlier episode.
         self.audio_applied = self.pref.as_ref().is_none_or(|p| p.audio.is_none());
         self.subtitle_applied = self.pref.as_ref().is_none_or(|p| p.subtitle.is_none());
         self.speed_applied = speed_locked || self.pref.as_ref().is_none_or(|p| p.speed.is_none());
+    }
+
+    /// Resolves the bucket from what the caller already knows (a show or movie), before the
+    /// item's metadata arrives. The hint is provisional: choices made until metadata confirms
+    /// (or corrects) it are held in memory, never written under a guessed bucket.
+    pub fn apply_hint(&mut self, hint: ChoiceHint) -> bool {
+        if self.resolved { return self.pref.is_some(); }
+        let series_id = match hint {
+            ChoiceHint::Unknown => return false,
+            ChoiceHint::Item => None,
+            ChoiceHint::Series(series) => Some(series),
+        };
+        let (kind, key) = self.bucket_for(&series_id);
+        self.resolved = true;
+        self.confirmed = false;
+        self.kind = Some(kind);
+        self.series_id = series_id;
+        self.key = Some(key.clone());
+        let pref = load_pref(&self.profile, &key).filter(Pref::has_any);
+        self.pref = pref;
+        let speed_locked = self.speed_applied;
+        self.sync_applied(speed_locked);
+        self.pref.is_some()
+    }
+
+    /// The item's metadata arrived: settle which bucket this playback remembers into (the
+    /// series for an episode, the item for a movie) and load what was saved. If a provisional
+    /// hint disagrees, switch to the metadata's bucket from now on, carrying only the choices
+    /// made during this playback. Returns true when a remembered pref exists.
+    pub fn resolve(&mut self, series_id: Option<String>) -> bool {
+        let (kind, key) = self.bucket_for(&series_id);
+        if self.resolved {
+            let same = self.kind.as_deref() == Some(kind.as_str())
+                && self.series_id == series_id;
+            if same {
+                if !self.confirmed {
+                    self.confirmed = true;
+                    if self.has_pending() {
+                        let mut pref = self.pref.clone();
+                        self.take_pending(&mut pref);
+                        if let Some(p) = &mut pref { self.stamp(p); }
+                        self.commit(&key, pref, true);
+                    }
+                }
+                return self.pref.is_some();
+            }
+            // The hint was wrong: never keep (or write) its bucket's preferences. Carry only
+            // this playback's own choices onto the authoritative bucket and persist those there.
+            self.resolved = true;
+            self.confirmed = true;
+            self.kind = Some(kind);
+            self.series_id = series_id;
+            self.key = Some(key.clone());
+            let mut pref = load_pref(&self.profile, &key).filter(Pref::has_any);
+            let changed = self.take_pending(&mut pref);
+            if changed {
+                if let Some(p) = &mut pref { self.stamp(p); }
+            }
+            self.commit(&key, pref, changed);
+            self.sync_applied(false);
+            return self.pref.is_some();
+        }
+        self.resolved = true;
+        self.confirmed = true;
+        let speed_locked = self.speed_applied;
+        self.kind = Some(kind);
+        self.series_id = series_id;
+        self.key = Some(key.clone());
+        let mut pref = load_pref(&self.profile, &key).filter(Pref::has_any);
+        // A choice made before metadata arrived is newer than anything saved from an earlier
+        // episode: merge it on top and persist it as soon as the show is known.
+        let changed = self.take_pending(&mut pref);
+        if changed {
+            if let Some(p) = &mut pref { self.stamp(p); }
+        }
+        self.commit(&key, pref, changed);
+        self.sync_applied(speed_locked);
         self.pref.is_some()
     }
 
@@ -706,13 +817,14 @@ impl Session {
     }
 
     pub fn can_forget(&self) -> bool {
-        self.enabled && self.resolved && self.pref.as_ref().is_some_and(Pref::has_any)
+        self.enabled && self.resolved && self.confirmed
+            && self.pref.as_ref().is_some_and(Pref::has_any)
     }
 
     /// "Forget settings for this show": removes the saved choices and stops applying them in
     /// this playback. Returns true when something was stored.
     pub fn forget(&mut self) -> bool {
-        if !self.enabled || !self.resolved { return false; }
+        if !self.enabled || !self.resolved || !self.confirmed { return false; }
         let Some(key) = self.key.clone() else { return false };
         let existed = remove_pref(&self.profile, &key);
         if existed && std::env::var_os("SPLICE_DEBUG").is_some() {
@@ -734,15 +846,14 @@ impl Session {
         let Some(key) = self.key.clone() else { return };
         let mut pref = self.pref.clone().unwrap_or_default();
         f(&mut pref);
-        let title = self.title.trim();
-        if !title.is_empty() { pref.title = Some(title.to_string()); }
-        if let Some(kind) = &self.kind { pref.kind = Some(kind.clone()); }
-        if pref.has_any() {
+        self.stamp(&mut pref);
+        if !pref.has_any() { return; }
+        self.pref = Some(pref.clone());
+        if self.confirmed {
             store_pref(&self.profile, &key, pref.clone());
             if std::env::var_os("SPLICE_DEBUG").is_some() {
                 eprintln!("splice: remember {key}: {}", summary(&pref));
             }
-            self.pref = Some(pref);
         }
     }
 
@@ -756,19 +867,20 @@ impl Session {
             self.pending_recap_auto = Some(auto);
             return;
         }
+        if !self.confirmed { self.pending_recap_auto = Some(auto); }
         // Independent of the per-show audio/subtitle "Remember choices" setting.
         let Some(key) = self.key.clone() else { return };
         let mut pref = self.pref.clone().unwrap_or_default();
         pref.auto_skip_recaps = Some(auto);
-        let title = self.title.trim();
-        if !title.is_empty() { pref.title = Some(title.to_string()); }
-        if let Some(kind) = &self.kind { pref.kind = Some(kind.clone()); }
+        self.stamp(&mut pref);
         if pref.has_any() {
-            store_pref(&self.profile, &key, pref.clone());
-            if std::env::var_os("SPLICE_DEBUG").is_some() {
-                eprintln!("splice: remember {key}: auto-skip recaps = {auto}");
+            self.pref = Some(pref.clone());
+            if self.confirmed {
+                store_pref(&self.profile, &key, pref);
+                if std::env::var_os("SPLICE_DEBUG").is_some() {
+                    eprintln!("splice: remember {key}: auto-skip recaps = {auto}");
+                }
             }
-            self.pref = Some(pref);
         }
     }
 
@@ -782,6 +894,7 @@ impl Session {
         if !self.enabled { return; }
         let v = (v * 100.0).round() / 100.0;
         if !self.resolved { self.pending_speed = Some(v); return; }
+        if !self.confirmed { self.pending_speed = Some(v); }
         self.mutate(|p| p.speed = Some(v));
         // If the decoder hasn't started yet, start it at this speed; if it is already running,
         // applying the same speed again on the next snapshot is harmless.
@@ -791,12 +904,14 @@ impl Session {
     pub fn record_audio(&mut self, pref: AudioPref) {
         if !self.enabled || (pref.lang.is_none() && pref.title.is_none()) { return; }
         if !self.resolved { self.pending_audio = Some(pref); return; }
+        if !self.confirmed { self.pending_audio = Some(pref.clone()); }
         self.mutate(|p| p.audio = Some(pref));
     }
 
     pub fn record_subtitle(&mut self, pref: SubPref) {
         if !self.enabled { return; }
         if !self.resolved { self.pending_subtitle = Some(pref); return; }
+        if !self.confirmed { self.pending_subtitle = Some(pref.clone()); }
         self.mutate(|p| p.subtitle = Some(pref));
     }
 

@@ -1968,10 +1968,14 @@ fn play_button(_s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
         .w(PLAY_W).h(PLAY_H).center().radius(8.0)
         .fill(if enabled { t.text } else { t.text.alpha(0.35) })
         .child(words);
-    let series = (info.kind == "Series").then(|| info.id.clone());
+    let hint = match info.kind.as_str() {
+        "Series" => crate::series_prefs::ChoiceHint::Series(info.id.clone()),
+        "Episode" => crate::series_prefs::ChoiceHint::Unknown,
+        _ => crate::series_prefs::ChoiceHint::Item,
+    };
     match target.filter(|_| enabled) {
         Some((id, title, sub, resume, _, _)) => b.hover_fill(t.text.alpha(0.85)).cursor(rune::Cursor::Pointer)
-            .on_press(move |s: &mut State| crate::playback::play_in_series(s, id.clone(), title.clone(), sub.clone(), resume, series.clone())),
+            .on_press(move |s: &mut State| crate::playback::play_with_hint(s, id.clone(), title.clone(), sub.clone(), resume, hint.clone())),
         None => b,
     }
 }
@@ -2220,7 +2224,7 @@ fn episode(s: &State, ui: &Ui, e: &Episode, info: &Info, season_id: Option<Strin
         .cursor(rune::Cursor::Pointer)
         .on_press(move |s: &mut State, tx: &mut Tx| {
             if crate::selection::click_plain(s, &scope_plain, &id_plain, tx) { return; }
-            crate::playback::play_in_series(s, id.clone(), series.clone(), name.clone(), resume, Some(series_id.clone()))
+            crate::playback::play_with_hint(s, id.clone(), series.clone(), name.clone(), resume, crate::series_prefs::ChoiceHint::Series(series_id.clone()))
         })
         .on_press_with(rune::Mods::CMD, move |s: &mut State, tx: &mut Tx| crate::selection::click_modified(s, &scope_toggle, &id_toggle, crate::selection::Modifier::Toggle, tx))
         .on_press_with(rune::Mods::SHIFT, move |s: &mut State, tx: &mut Tx| crate::selection::click_modified(s, &scope_range, &id_range, crate::selection::Modifier::Range, tx))
