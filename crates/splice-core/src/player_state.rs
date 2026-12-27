@@ -264,6 +264,9 @@ pub struct Track {
     pub codec: Option<String>,
     #[serde(default)]
     pub selected: bool,
+    /// mpv's selection slot for a selected track (0 primary, 1 secondary).
+    #[serde(default, rename = "main-selection")]
+    pub main_selection: Option<i64>,
     #[serde(default)]
     pub external: bool,
     #[serde(default)]

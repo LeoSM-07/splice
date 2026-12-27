@@ -587,6 +587,52 @@ pub fn episodes(s: &State, series: &str, season: &str) -> Vec<Episode> {
     }).collect()
 }
 
+// ── Offline player metadata and queue ─────────────────────────────────────────────────
+
+/// What the player shows for a downloaded item when the server can't be asked: its own saved
+/// metadata, including the synopsis, so the current episode's details still work offline.
+pub fn offline_meta(e: &Entry) -> crate::player_api::Meta {
+    crate::player_api::Meta {
+        series_id: e.series_id.clone(),
+        name: e.title.clone(),
+        kind: e.kind.clone(),
+        series_name: (!e.series.is_empty()).then(|| e.series.clone()),
+        season: e.season,
+        number: e.number,
+        image: e.still.clone().or_else(|| e.poster.clone()),
+        overview: e.overview.clone(),
+        ..Default::default()
+    }
+}
+
+/// The finished downloads of `series` as a play queue, in playing order, with their saved
+/// overviews. Offline playback has no server episode list, so the downloaded episodes are it.
+pub fn offline_queue(s: &State, series: &str) -> Vec<crate::player_api::QueueEp> {
+    let mut list: Vec<&Entry> = s.dl.entries.iter()
+        .filter(|e| e.kind == "Episode" && e.status == Status::Done && e.series_id.as_deref() == Some(series))
+        .collect();
+    list.sort_by_key(|e| (e.season.unwrap_or(0), e.number.unwrap_or(0), e.added));
+    list.into_iter().map(|e| crate::player_api::QueueEp {
+        id: e.id.clone(), season: e.season, number: e.number, title: e.title.clone(),
+        overview: e.overview.clone(), still: e.still.clone().or_else(|| e.poster.clone()),
+        played: false, progress: None, resume: e.resume,
+        runtime: runtime_seconds(e.runtime.as_deref()),
+        parent: Some(if e.series.is_empty() { e.title.clone() } else { e.series.clone() }),
+        subtitle: Some(e.title.clone()),
+    }).collect()
+}
+
+/// "45m" or "1h 5m" as seconds; 0 when unparseable.
+fn runtime_seconds(text: Option<&str>) -> f64 {
+    let Some(text) = text else { return 0.0 };
+    let mut secs = 0.0;
+    for part in text.split_whitespace() {
+        if let Some(h) = part.strip_suffix('h').and_then(|v| v.parse::<f64>().ok()) { secs += h * 3600.0; }
+        else if let Some(m) = part.strip_suffix('m').and_then(|v| v.parse::<f64>().ok()) { secs += m * 60.0; }
+    }
+    secs
+}
+
 // ── Actions ───────────────────────────────────────────────────────────────────────────
 
 /// Queues `new` (paused or failed ones already there continue), and copies their artwork.

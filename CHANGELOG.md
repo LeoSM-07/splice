@@ -4,6 +4,18 @@ What changed in each Splice release, newest first. This file is the source of tr
 in-app "What's new" sheet and, at release time, the GitHub release notes: add a `## X.Y.Z`
 heading (optionally with a date) and a `- ` bullet for each user-facing change.
 
+## 0.8.3 — 2026-12-27
+
+### New features
+
+- Episode synopsis in Up Next
+
+### Fixes
+
+- Fixed distorted video after skipping
+- Fixed pause when turning on subtitles
+- Fixed keyboard shortcuts after clicking a slider
+
 ## 0.8.2 — 2026-12-21
 
 ### Improvements

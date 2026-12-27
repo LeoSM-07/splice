@@ -586,6 +586,7 @@ fn play_entry(t: &Target, restart: bool) -> Option<crate::playback::PlayEntry> {
         id: t.id.clone(), title: t.title.clone(), subtitle: t.sub.clone(), resume,
         queue: crate::player_api::QueueEp {
             id: t.id.clone(), season: None, number: None, title: queue_title,
+            overview: t.overview.clone(),
             still: t.image(), played: t.played, progress: t.progress(), resume: t.position,
             runtime: 0.0, parent, subtitle,
         },

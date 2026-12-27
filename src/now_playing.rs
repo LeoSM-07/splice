@@ -195,7 +195,7 @@ fn presentation(s: &State) -> Option<Presentation> {
     let prefs = crate::playback::prefs();
     let error = p.error.is_some();
     let loaded = snap.loaded && !error;
-    let mut elapsed = snap.time.max(0.0);
+    let mut elapsed = p.display_time().max(0.0);
     if snap.duration > 0.0 { elapsed = elapsed.min(snap.duration); }
     Some(Presentation {
         item_id: p.item_id.clone(),

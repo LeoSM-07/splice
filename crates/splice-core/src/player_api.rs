@@ -25,7 +25,10 @@ pub struct Meta {
     pub image: Option<(String, String)>,
     /// Chapters in order, with their image tags.
     pub chapters: Vec<Chapter>,
-    pub trickplay: Option<TrickplaySet>,}
+    pub trickplay: Option<TrickplaySet>,
+    /// The item's synopsis (Jellyfin's Overview), empty when it has none.
+    pub overview: String,
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct QueueEp {
@@ -33,6 +36,9 @@ pub struct QueueEp {
     pub season: Option<u64>,
     pub number: Option<u64>,
     pub title: String,
+    /// The episode's synopsis, so the queue's current row can show it without another request.
+    #[serde(default)]
+    pub overview: String,
     pub still: Option<(String, String)>,
     pub played: bool,
     /// 0..1 when partly watched.
@@ -55,7 +61,7 @@ pub fn meta(s: &Session, id: &str) -> Result<Meta, String> {
 
 /// The item's favourite flag and series; with `extras`, also chapters and trickplay.
 pub fn meta_with(s: &Session, id: &str, extras: bool) -> Result<Meta, String> {
-    let fields = if extras { "&Fields=Chapters,Trickplay" } else { "" };
+    let fields = if extras { "&Fields=Overview,Chapters,Trickplay" } else { "&Fields=Overview" };
     let v = get(s, &format!("/Items/{id}?userId={}{fields}", s.user_id))?;
     let own = v["ImageTags"]["Primary"].as_str().map(|t| (id.to_string(), t.to_string()));
     let series_poster = match (v["SeriesId"].as_str(), v["SeriesPrimaryImageTag"].as_str()) {
@@ -72,7 +78,9 @@ pub fn meta_with(s: &Session, id: &str, extras: bool) -> Result<Meta, String> {
         number: v["IndexNumber"].as_u64(),
         image: own.or(series_poster),
         chapters: if extras { crate::trickplay::parse_chapters(&v["Chapters"]) } else { Vec::new() },
-        trickplay: if extras { TrickplaySet::parse(&v["Trickplay"]) } else { None },    })
+        trickplay: if extras { TrickplaySet::parse(&v["Trickplay"]) } else { None },
+        overview: v["Overview"].as_str().unwrap_or_default().to_string(),
+    })
 }
 
 /// Every episode of a series, in order.
@@ -85,6 +93,7 @@ pub fn series_episodes(s: &Session, series: &str) -> Result<Vec<QueueEp>, String
             season: x["ParentIndexNumber"].as_u64(),
             number: x["IndexNumber"].as_u64(),
             title: x["Name"].as_str().unwrap_or_default().into(),
+            overview: x["Overview"].as_str().unwrap_or_default().to_string(),
             still: tag(x, &id, "Primary"),
             played: ud["Played"].as_bool().unwrap_or(false),
             progress: ud["PlayedPercentage"].as_f64().filter(|p| *p > 0.0).map(|p| p / 100.0),
@@ -296,16 +305,21 @@ pub enum SubtitleToggle {
     NoTracks,
 }
 
-/// Picks the next subtitle state: on → off (remembering the active track); off → the last-used
-/// track for the item, else the server's preferred/default track, else the first one available.
+/// The subtitle track a press of C turns on while subtitles are off: the last-used track for
+/// the item, else the server's preferred/default track, else the first one available.
+pub fn subtitle_on_choice<'a>(tracks: &'a [SubTrack], last_used: Option<i64>, preferred: Option<i64>) -> Option<&'a SubTrack> {
+    let last = last_used.and_then(|id| tracks.iter().find(|t| t.id == id));
+    let pref = preferred.and_then(|id| tracks.iter().find(|t| t.id == id));
+    last.or(pref).or_else(|| tracks.first())
+}
+
+/// Picks the next subtitle state: on → off (remembering the active track); off → the track
+/// subtitle_on_choice selects.
 pub fn subtitle_toggle(tracks: &[SubTrack], last_used: Option<i64>, preferred: Option<i64>) -> SubtitleToggle {
     if let Some(t) = tracks.iter().find(|t| t.selected) {
         return SubtitleToggle::Off { id: t.id };
     }
-    let Some(first) = tracks.first() else { return SubtitleToggle::NoTracks };
-    let pick = last_used.and_then(|id| tracks.iter().find(|t| t.id == id))
-        .or_else(|| preferred.and_then(|id| tracks.iter().find(|t| t.id == id)))
-        .unwrap_or(first);
+    let Some(pick) = subtitle_on_choice(tracks, last_used, preferred) else { return SubtitleToggle::NoTracks };
     SubtitleToggle::On { id: pick.id, label: pick.label.clone() }
 }
 
