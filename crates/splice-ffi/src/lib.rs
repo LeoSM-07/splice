@@ -791,6 +791,7 @@ pub fn default_playback_options() -> PlaybackOptionsRecord {
         recap_mode: Option<String>,
         play_next_on_credits: Option<bool>,
         remember_choices: Option<bool>,
+        remember_choices_migrated: bool,
         up_next_card: Option<bool>,
         watch_stats: Option<bool>,
     }
@@ -812,7 +813,7 @@ pub fn default_playback_options() -> PlaybackOptionsRecord {
         up_next: saved.up_next_card.unwrap_or(true),
         auto_play: true,
         countdown_blocked: false,
-        remember_choices: saved.remember_choices.unwrap_or_else(splice_core::series_prefs::remembered_choices_from_disk),
+        remember_choices: splice_core::series_prefs::resolve_remember_choices(saved.remember_choices, saved.remember_choices_migrated),
         watch_stats: saved.watch_stats.unwrap_or_else(|| splice_core::labs::legacy_on("watch-stats")),
         max_bitrate: 0,
         max_height: None,

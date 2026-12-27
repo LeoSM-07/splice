@@ -68,6 +68,11 @@ fn options_for(s: &State) -> PlaybackOptions {
 /// Plays `item_id` from `resume` seconds: presents the player at once (black, with AVKit's
 /// spinner), then lets the core fetch `PlaybackInfo` and load the stream.
 pub fn play(s: &mut State, item_id: String, title: String, subtitle: String, resume: f64) {
+    play_in_series(s, item_id, title, subtitle, resume, None);
+}
+
+/// [`play`]; iOS resolves the series from the item's metadata, so the hint is not needed.
+pub fn play_in_series(s: &mut State, item_id: String, title: String, subtitle: String, resume: f64, _series: Option<String>) {
     let (Some(session), Some(handle)) = (s.session.clone(), s.handle.clone()) else { return };
     if !start(session, handle, item_id.clone(), title, subtitle, resume, options_for(s)) {
         crate::toast::play_failed(s);

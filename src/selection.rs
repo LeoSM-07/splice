@@ -582,13 +582,19 @@ fn play_entry(t: &Target, restart: bool) -> Option<crate::playback::PlayEntry> {
     } else {
         (t.title.clone(), Some(t.title.clone()), Some(t.sub.clone()))
     };
+    let series_id = if t.kind == "Episode" {
+        t.series.as_ref().map(|(info, _, _)| info.id.clone())
+            .or_else(|| t.item_ref().and_then(|i| i.series_id.clone()))
+    } else {
+        None
+    };
     Some(crate::playback::PlayEntry {
         id: t.id.clone(), title: t.title.clone(), subtitle: t.sub.clone(), resume,
         queue: crate::player_api::QueueEp {
             id: t.id.clone(), season: None, number: None, title: queue_title,
             overview: t.overview.clone(),
             still: t.image(), played: t.played, progress: t.progress(), resume: t.position,
-            runtime: 0.0, parent, subtitle,
+            runtime: 0.0, parent, subtitle, series_id,
         },
     })
 }

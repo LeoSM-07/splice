@@ -99,6 +99,14 @@ impl Target {
         }
     }
 
+    /// The episode's series when it is already known, so playback can resolve the show's
+    /// remembered choices as the file opens.
+    pub fn series_id_hint(&self) -> Option<String> {
+        if self.kind != "Episode" { return None; }
+        self.series.as_ref().map(|(info, _, _)| info.id.clone())
+            .or_else(|| self.item.as_ref().and_then(|i| i.series_id.clone()))
+    }
+
     /// The display name, for the delete dialog.
     pub fn name(&self) -> String {
         if self.kind == "Episode" && !self.sub.is_empty() { self.sub.clone() } else { self.title.clone() }
@@ -294,8 +302,8 @@ pub fn pick(s: &mut State, t: &Target, id: &str, tx: &mut Tx) {
         return;
     }
     match id {
-        "play" => crate::playback::play(s, t.id.clone(), t.title.clone(), t.sub.clone(), if t.played { 0.0 } else { t.position }),
-        "restart" => crate::playback::play(s, t.id.clone(), t.title.clone(), t.sub.clone(), 0.0),
+        "play" => crate::playback::play_in_series(s, t.id.clone(), t.title.clone(), t.sub.clone(), if t.played { 0.0 } else { t.position }, t.series_id_hint()),
+        "restart" => crate::playback::play_in_series(s, t.id.clone(), t.title.clone(), t.sub.clone(), 0.0, t.series_id_hint()),
         "show" => if let Some(it) = &t.item {
             // The series itself, at its first season (as its card would open).
             let series = Item {
