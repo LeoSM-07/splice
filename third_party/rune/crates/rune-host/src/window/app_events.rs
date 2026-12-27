@@ -410,6 +410,16 @@ impl Windows {
         }
     }
 
+    /// Delivers a macOS activation/display-wake cursor re-sync request to every live host.
+    #[doc(hidden)] pub fn cursor_resync(&mut self, event_loop: &ActiveEventLoop) {
+        self.active_space_watch.clear_queued();
+        for host in self.hosts.iter_mut().flatten() {
+            if !host.finished() {
+                host.cursor_resync(event_loop);
+            }
+        }
+    }
+
     /// Delivers a system wall-clock, time-zone, or sleep/wake notification to every live host.
     #[doc(hidden)] pub fn clock_change(
         &mut self,

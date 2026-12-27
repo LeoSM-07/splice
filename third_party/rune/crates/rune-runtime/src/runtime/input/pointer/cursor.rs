@@ -50,6 +50,16 @@ impl RuntimeCore {
         self.observe_pointer_move(x, y, |rt| rt.move_pointer(app, x, y, true, true));
     }
 
+    /// Sets the pointer's view position from the OS without dispatching a pointer move, touching
+    /// hover, or marking the frame dirty. A window host uses it to re-resolve the cursor after a
+    /// macOS Space, activation or display re-entry when no mouse-move event arrived.
+    #[doc(hidden)] pub fn sync_pointer_position_quiet(&mut self, x: f32, y: f32) {
+        if self.pointer_position_locked() || !x.is_finite() || !y.is_finite() {
+            return;
+        }
+        self.pointer.pos = Some((x, y));
+    }
+
     /// Queues `Action::PointerMove` for every allowed ancestor of `top` (including `top`) whose
     /// hit rect contains `(x, y)` and carries `El::on_pointer_move`, in ascending paint order.
     #[doc(hidden)] pub fn queue_pointer_move_hits(&mut self, x: f32, y: f32, top: usize) {

@@ -257,6 +257,30 @@ impl Host {
         self.publish();
     }
 
+    /// Re-reads the real pointer and this window's active-Space/key/frontmost state and re-applies
+    /// the wanted cursor without requesting a redraw or waking timers. Used on macOS Space,
+    /// activation, uncover and display-wake re-entry, when no mouse-move event may arrive.
+    #[cfg(target_os = "macos")]
+    #[doc(hidden)] pub fn resync_macos_cursor_in_turn(&mut self) {
+        if !self.started || self.life.finished() || self.poll_gpu_loss() { return; }
+        let Some(w) = self.win.as_ref() else { return; };
+        let state = crate::platform::macos::cursor::system_cursor_state(&w.window);
+        let pointer = if self.life.shown() {
+            state
+                .pointer
+                .and_then(|(x, y)| self.app.map_window_point(x as f32, y as f32))
+        } else {
+            None
+        };
+        let pointer_here = pointer.is_some();
+        if let Some((x, y)) = pointer {
+            self.app.rt_mut().sync_pointer_position_quiet(x, y);
+        }
+        if let Some(w) = self.win.as_mut() {
+            w.apply_cursor_core_resynced(self.app.rt(), state.focused, pointer_here);
+        }
+    }
+
     #[doc(hidden)] pub fn apply_pending_in_turn(&mut self, event_loop: &ActiveEventLoop) {
         if !self.started || self.life.finished() || (!self.shared.asks_window() && !self.app.has_updates()) { return; }
         self.drain(event_loop, false);

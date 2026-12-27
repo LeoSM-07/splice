@@ -42,12 +42,28 @@ impl OsCursor {
     /// area), and the arrow once when it stops being active. Because Win32 applies `SetCursor`
     /// immediately, an inactive host must leave the cursor to whichever window has the pointer.
     #[doc(hidden)] pub fn apply(&mut self, window: &Arc<Window>, want: Cursor, active: bool) {
+        self.apply_with(window, want, active, false);
+    }
+
+    /// Applies `want` even when it matches what was last applied, and on macOS also sets the
+    /// `NSCursor` directly: after a Space switch, app activation or display wake the system may
+    /// have put the arrow back while the window was away, and the cached cursor is then stale.
+    #[doc(hidden)] pub fn apply_reentry(&mut self, window: &Arc<Window>, want: Cursor, active: bool) {
+        self.apply_with(window, want, active, true);
+    }
+
+    fn apply_with(&mut self, window: &Arc<Window>, want: Cursor, active: bool, force: bool) {
         let scale = image_scale(window);
         let rescaled =
             active && os_image(want).is_some() && std::mem::replace(&mut self.scale, scale) != scale;
-        let Some(next) = next(&mut self.applied, want, active).or(rescaled.then_some(want)) else {
-            self.reassert();
-            return;
+        let changed = next(&mut self.applied, want, active).or(rescaled.then_some(want));
+        let next = match changed {
+            Some(next) => next,
+            None if force && active => self.applied.1,
+            None => {
+                self.reassert();
+                return;
+            }
         };
         #[cfg(target_os = "macos")]
         let Some(next) = crate::platform::macos::cursor::window_cursor(window, next) else { return };
@@ -76,6 +92,10 @@ impl OsCursor {
                 }
                 window.set_cursor(icon(other));
             }
+        }
+        #[cfg(target_os = "macos")]
+        if force && active && !crate::platform::macos::cursor::pointer_over_resize_border(window) {
+            crate::platform::macos::cursor::set_ns_cursor(next);
         }
     }
 
