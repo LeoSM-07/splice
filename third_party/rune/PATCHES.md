@@ -5,7 +5,7 @@ holds local, **not-upstreamed** patches to five Rune crates (split out of the ol
 `rune-render` and `rune-media` crates upstream): HDR (EDR) video output on macOS keeps the
 display's real EDR headroom instead of tone-mapping everything to 1.0, and keeps that EDR output
 when the wide-color window blends in gamma-encoded sRGB (`WideColorBlend::Srgb`) instead of linear
-light. The others cover image uploads, accessibility probes, frame pacing and grid motion.
+light. The others cover image uploads, accessibility probes, frame pacing, grid motion and macOS cursor re-entry.
 
 Upstream now provides `Renderer::set_edr_headroom` and forwards the window's headroom in its main
 window render path (`rune-host/src/window/host/render/prepare.rs`, added in Rune's commit
@@ -228,6 +228,44 @@ the traced sorts, filters, clears, emptied grids and changes while scrolled, pla
 motion. Exception: with three sorts overlapping within 0.4 s, two cards differ by up to 2.7 pt for
 8 frames. Mounted cards during a change: 100–900 in 0.8.0, 30–47 here.
 
+## 0008-cursor-reentry.patch
+
+Generated from the 0001–0007-patched tree with `diff -ruN` (`rune-host` and `rune-runtime`;
+applies after 0007).
+
+**Symptom.** In a full-screen player whose controls are hidden (`El::cursor(Cursor::Hidden)`),
+three-finger swiping to another Space shows the cursor there; swiping back to the player with the
+pointer unmoved leaves the controls hidden but the cursor visible until the mouse moves. The same
+happened after Mission Control, Cmd-Tab/another app, display wake and full-screen transitions.
+
+**Cause.** On macOS `Cursor::Hidden` is a transparent cursor rect installed through winit's
+`set_cursor` and cached in `OsCursor::applied`. While the window is away the system shows its
+normal cursor on the other Space/app and may reset the window's cursor; no mouse-move or
+pointer-enter arrives when returning without moving the pointer. If a `CursorLeft` did arrive,
+`rt.pointer()` is `None` too, so `OsCursor::apply` sees a cached `(true, Hidden)` or an inactive
+host and never sets the hidden cursor again. The macOS active-Space observer only ran when an app
+installed `on_active_space`, and no host re-synced focus/pointer/uncover/display-wake state.
+
+**Change.**
+
+- macOS `ActiveSpaceWatch` now always runs for live windows and also observes
+  `NSApplicationDidBecomeActiveNotification` and display sleep/wake notifications; a new
+  `WakeEvent::CursorResync` wakes live hosts without a timer or redraw.
+- `Host::resync_macos_cursor_in_turn` reads AppKit's live state: app active, key window,
+  `isOnActiveSpace`, `isVisible`, pointer in the content view, and
+  `+[NSWindow windowNumberAtPoint:belowWindowWithWindowNumber:0]` equal to this window. It updates
+  only `RuntimeCore::sync_pointer_position_quiet` (no hover handler, frame dirty or wake) and calls
+  `Win::apply_cursor_core_resynced`. Triggered on active-Space change, app activation/display wake,
+  focus/unfocus, occlusion covered/uncovered and macOS geometry events; the existing live-resize
+  deferral guard still applies.
+- `OsCursor::apply_reentry` bypasses the `(active, cursor)` cache and, when the app is focused and
+  the window is actually under the pointer, sets the resolved `NSCursor` directly
+  (`NSCursor.set`, never hide/unhide). Hidden and image cursors still go through the existing
+  cursor-rect/image paths, and direct `set` is skipped on a titled resizable window's outer resize
+  border. When the window is not the focused front window under the pointer, the host applies the
+  inactive/default cursor only to its own window and never touches the system cursor, so other
+  Spaces, apps and displays keep their visible normal cursor.
+
 ## Refreshing when bumping Rune
 
 1. Update the git rev in `Cargo.toml` (root, `crates/splice-core/Cargo.toml`), the
@@ -240,7 +278,8 @@ motion. Exception: with three sorts overlapping within 0.4 s, two cards differ b
    `patch -p1 < third_party/rune/patches/0004-workspace-at-cache.patch` and
    `patch -p1 < third_party/rune/patches/0005-secondary-display-pacing.patch` and
    `patch -p1 < third_party/rune/patches/0006-frame-work-interval.patch` and
-   `patch -p1 < third_party/rune/patches/0007-virtual-grid-moves.patch`
+   `patch -p1 < third_party/rune/patches/0007-virtual-grid-moves.patch` and
+   `patch -p1 < third_party/rune/patches/0008-cursor-reentry.patch`
 3. Regenerate `third_party/rune/Cargo.toml` (and the mirrored `[workspace.dependencies]` in the
    root `Cargo.toml`) from Rune's root `[workspace.dependencies]` and lints, replacing unmodified
    `path = "crates/..."` entries with the pinned git rev.

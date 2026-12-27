@@ -96,10 +96,15 @@ use super::*;
     #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
     DisplaysChanged,
     /// macOS: the active Space changed (`NSWorkspaceActiveSpaceDidChangeNotification`); delivered
-    /// to every live host's `on_active_space` hook.
+    /// to every live host's `on_active_space` hook and cursor re-sync.
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     ActiveSpaceChanged,
+    /// macOS: the app became active or the display/system woke; live hosts re-read the real
+    /// pointer/focus state and re-apply the cursor without requesting a redraw.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    CursorResync,
     /// macOS: coalesced screen-parameter or window-screen notification; re-check EDR headroom.
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -341,6 +346,8 @@ use super::*;
     fn wants_active_space_watch(&self) -> bool { false }
     /// Delivers a macOS active-Space change notification to this host.
     fn active_space_changed(&mut self, _event_loop: &ActiveEventLoop) {}
+    /// Delivers a macOS activation/display-wake cursor re-sync request to this host.
+    fn cursor_resync(&mut self, _event_loop: &ActiveEventLoop) {}
     /// Applies what was asked of it through its handle since the last wake, now rather than
     /// when that wake arrives.
     fn apply_pending(&mut self, _event_loop: &ActiveEventLoop) {}

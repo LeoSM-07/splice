@@ -245,6 +245,8 @@ impl Host {
         }
         #[cfg(target_os = "windows")]
         self.sync_windows_input_pane_focus();
+        #[cfg(target_os = "macos")]
+        self.resync_macos_cursor_in_turn();
     }
 
     #[doc(hidden)] pub fn on_keyboard_input(&mut self, event_loop: &ActiveEventLoop, event: winit::event::KeyEvent) {
