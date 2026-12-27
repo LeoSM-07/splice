@@ -472,6 +472,8 @@ impl Host {
             WindowEvent::RotationGesture { delta, phase, .. } => self.on_rotation(delta, phase),
             WindowEvent::DoubleTapGesture { .. } => self.on_double_tap(),
             WindowEvent::CursorEntered { .. } => {
+                #[cfg(target_os = "macos")]
+                self.resync_macos_cursor_in_turn();
                 #[cfg(all(
                     unix,
                     not(target_os = "macos"),

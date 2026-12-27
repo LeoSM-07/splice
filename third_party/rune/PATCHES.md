@@ -256,8 +256,8 @@ installed `on_active_space`, and no host re-synced focus/pointer/uncover/display
   `+[NSWindow windowNumberAtPoint:belowWindowWithWindowNumber:0]` equal to this window. It updates
   only `RuntimeCore::sync_pointer_position_quiet` (no hover handler, frame dirty or wake) and calls
   `Win::apply_cursor_core_resynced`. Triggered on active-Space change, app activation/display wake,
-  focus/unfocus, occlusion covered/uncovered and macOS geometry events; the existing live-resize
-  deferral guard still applies.
+  focus/unfocus, occlusion covered/uncovered, pointer entry and macOS geometry events; the
+  existing live-resize deferral guard still applies.
 - `OsCursor::apply_reentry` bypasses the `(active, cursor)` cache and, when the app is focused and
   the window is actually under the pointer, sets the resolved `NSCursor` directly
   (`NSCursor.set`, never hide/unhide). Hidden and image cursors still go through the existing

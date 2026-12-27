@@ -1,6 +1,6 @@
 diff -ruN a/third_party/rune/crates/rune-host/src/input/cursor/os.rs b/third_party/rune/crates/rune-host/src/input/cursor/os.rs
---- a/third_party/rune/crates/rune-host/src/input/cursor/os.rs	2026-12-27 15:35:27
-+++ b/third_party/rune/crates/rune-host/src/input/cursor/os.rs	2026-12-27 15:35:27
+--- a/third_party/rune/crates/rune-host/src/input/cursor/os.rs	2026-12-27 15:39:41
++++ b/third_party/rune/crates/rune-host/src/input/cursor/os.rs	2026-12-27 15:39:41
 @@ -42,12 +42,28 @@
      /// area), and the arrow once when it stops being active. Because Win32 applies `SetCursor`
      /// immediately, an inactive host must leave the cursor to whichever window has the pointer.
@@ -45,8 +45,8 @@ diff -ruN a/third_party/rune/crates/rune-host/src/input/cursor/os.rs b/third_par
      }
  
 diff -ruN a/third_party/rune/crates/rune-host/src/platform/macos/cursor.rs b/third_party/rune/crates/rune-host/src/platform/macos/cursor.rs
---- a/third_party/rune/crates/rune-host/src/platform/macos/cursor.rs	2026-12-27 15:35:27
-+++ b/third_party/rune/crates/rune-host/src/platform/macos/cursor.rs	2026-12-27 15:35:27
+--- a/third_party/rune/crates/rune-host/src/platform/macos/cursor.rs	2026-12-27 15:39:41
++++ b/third_party/rune/crates/rune-host/src/platform/macos/cursor.rs	2026-12-27 15:39:41
 @@ -9,7 +9,8 @@
  use std::cell::RefCell;
  
@@ -142,8 +142,8 @@ diff -ruN a/third_party/rune/crates/rune-host/src/platform/macos/cursor.rs b/thi
  
  /// `[NSCursor set]` for `cursor`. Main thread.
 diff -ruN a/third_party/rune/crates/rune-host/src/window/app_events.rs b/third_party/rune/crates/rune-host/src/window/app_events.rs
---- a/third_party/rune/crates/rune-host/src/window/app_events.rs	2026-12-27 15:35:27
-+++ b/third_party/rune/crates/rune-host/src/window/app_events.rs	2026-12-27 15:35:27
+--- a/third_party/rune/crates/rune-host/src/window/app_events.rs	2026-12-27 15:39:41
++++ b/third_party/rune/crates/rune-host/src/window/app_events.rs	2026-12-27 15:39:41
 @@ -410,6 +410,16 @@
          }
      }
@@ -162,8 +162,8 @@ diff -ruN a/third_party/rune/crates/rune-host/src/window/app_events.rs b/third_p
      #[doc(hidden)] pub fn clock_change(
          &mut self,
 diff -ruN a/third_party/rune/crates/rune-host/src/window/chrome/platform_sync.rs b/third_party/rune/crates/rune-host/src/window/chrome/platform_sync.rs
---- a/third_party/rune/crates/rune-host/src/window/chrome/platform_sync.rs	2026-12-27 15:35:27
-+++ b/third_party/rune/crates/rune-host/src/window/chrome/platform_sync.rs	2026-12-27 15:35:27
+--- a/third_party/rune/crates/rune-host/src/window/chrome/platform_sync.rs	2026-12-27 15:39:41
++++ b/third_party/rune/crates/rune-host/src/window/chrome/platform_sync.rs	2026-12-27 15:39:41
 @@ -289,6 +289,32 @@
          self.apply_cursor_core_unchecked(rt, focused);
      }
@@ -198,8 +198,8 @@ diff -ruN a/third_party/rune/crates/rune-host/src/window/chrome/platform_sync.rs
      /// clears, even when the window is idle and receives no redraw or pointer motion.
      #[cfg(target_os = "macos")]
 diff -ruN a/third_party/rune/crates/rune-host/src/window/displays/macos.rs b/third_party/rune/crates/rune-host/src/window/displays/macos.rs
---- a/third_party/rune/crates/rune-host/src/window/displays/macos.rs	2026-12-27 15:35:27
-+++ b/third_party/rune/crates/rune-host/src/window/displays/macos.rs	2026-12-27 15:35:27
+--- a/third_party/rune/crates/rune-host/src/window/displays/macos.rs	2026-12-27 15:39:41
++++ b/third_party/rune/crates/rune-host/src/window/displays/macos.rs	2026-12-27 15:39:41
 @@ -56,56 +56,125 @@
      }
  }
@@ -353,8 +353,8 @@ diff -ruN a/third_party/rune/crates/rune-host/src/window/displays/macos.rs b/thi
      }
  }
 diff -ruN a/third_party/rune/crates/rune-host/src/window/displays/watch.rs b/third_party/rune/crates/rune-host/src/window/displays/watch.rs
---- a/third_party/rune/crates/rune-host/src/window/displays/watch.rs	2026-12-27 15:35:27
-+++ b/third_party/rune/crates/rune-host/src/window/displays/watch.rs	2026-12-27 15:35:27
+--- a/third_party/rune/crates/rune-host/src/window/displays/watch.rs	2026-12-27 15:39:41
++++ b/third_party/rune/crates/rune-host/src/window/displays/watch.rs	2026-12-27 15:39:41
 @@ -561,8 +561,8 @@
  }
  
@@ -380,8 +380,8 @@ diff -ruN a/third_party/rune/crates/rune-host/src/window/displays/watch.rs b/thi
                  true
              } else {
 diff -ruN a/third_party/rune/crates/rune-host/src/window/handler.rs b/third_party/rune/crates/rune-host/src/window/handler.rs
---- a/third_party/rune/crates/rune-host/src/window/handler.rs	2026-12-27 15:35:27
-+++ b/third_party/rune/crates/rune-host/src/window/handler.rs	2026-12-27 15:35:27
+--- a/third_party/rune/crates/rune-host/src/window/handler.rs	2026-12-27 15:39:41
++++ b/third_party/rune/crates/rune-host/src/window/handler.rs	2026-12-27 15:39:41
 @@ -322,6 +322,11 @@
                      this.cleanup(event_loop);
                      return;
@@ -395,8 +395,8 @@ diff -ruN a/third_party/rune/crates/rune-host/src/window/handler.rs b/third_part
                      this.power(event_loop, *power_event);
                      this.cleanup(event_loop);
 diff -ruN a/third_party/rune/crates/rune-host/src/window/host/any_host/turn.rs b/third_party/rune/crates/rune-host/src/window/host/any_host/turn.rs
---- a/third_party/rune/crates/rune-host/src/window/host/any_host/turn.rs	2026-12-27 15:35:27
-+++ b/third_party/rune/crates/rune-host/src/window/host/any_host/turn.rs	2026-12-27 15:35:27
+--- a/third_party/rune/crates/rune-host/src/window/host/any_host/turn.rs	2026-12-27 15:39:41
++++ b/third_party/rune/crates/rune-host/src/window/host/any_host/turn.rs	2026-12-27 15:39:41
 @@ -257,6 +257,30 @@
          self.publish();
      }
@@ -429,8 +429,8 @@ diff -ruN a/third_party/rune/crates/rune-host/src/window/host/any_host/turn.rs b
          if !self.started || self.life.finished() || (!self.shared.asks_window() && !self.app.has_updates()) { return; }
          self.drain(event_loop, false);
 diff -ruN a/third_party/rune/crates/rune-host/src/window/host/any_host.rs b/third_party/rune/crates/rune-host/src/window/host/any_host.rs
---- a/third_party/rune/crates/rune-host/src/window/host/any_host.rs	2026-12-27 15:35:27
-+++ b/third_party/rune/crates/rune-host/src/window/host/any_host.rs	2026-12-27 15:35:27
+--- a/third_party/rune/crates/rune-host/src/window/host/any_host.rs	2026-12-27 15:39:41
++++ b/third_party/rune/crates/rune-host/src/window/host/any_host.rs	2026-12-27 15:39:41
 @@ -314,8 +314,20 @@
          #[cfg(not(target_os = "macos"))]
          { false }
@@ -455,8 +455,8 @@ diff -ruN a/third_party/rune/crates/rune-host/src/window/host/any_host.rs b/thir
      fn wants_network_watch(&self) -> bool { !self.life.finished() && self.app.rt().wants_network_watch() }
      fn network_status_changed(&mut self, event_loop: &ActiveEventLoop, status: crate::NetworkStatus, watch_gen: u64) { self.in_turn(|h| h.network_status_changed_in_turn(event_loop, status, watch_gen)) }
 diff -ruN a/third_party/rune/crates/rune-host/src/window/host/events/user.rs b/third_party/rune/crates/rune-host/src/window/host/events/user.rs
---- a/third_party/rune/crates/rune-host/src/window/host/events/user.rs	2026-12-27 15:35:27
-+++ b/third_party/rune/crates/rune-host/src/window/host/events/user.rs	2026-12-27 15:35:27
+--- a/third_party/rune/crates/rune-host/src/window/host/events/user.rs	2026-12-27 15:39:41
++++ b/third_party/rune/crates/rune-host/src/window/host/events/user.rs	2026-12-27 15:39:41
 @@ -377,6 +377,7 @@
              | WakeEvent::AppColorScheme
              | WakeEvent::DisplaysChanged
@@ -466,8 +466,8 @@ diff -ruN a/third_party/rune/crates/rune-host/src/window/host/events/user.rs b/t
              | WakeEvent::ClipboardChange
              | WakeEvent::DesktopPointer
 diff -ruN a/third_party/rune/crates/rune-host/src/window/host/events/window/keys.rs b/third_party/rune/crates/rune-host/src/window/host/events/window/keys.rs
---- a/third_party/rune/crates/rune-host/src/window/host/events/window/keys.rs	2026-12-27 15:35:27
-+++ b/third_party/rune/crates/rune-host/src/window/host/events/window/keys.rs	2026-12-27 15:35:27
+--- a/third_party/rune/crates/rune-host/src/window/host/events/window/keys.rs	2026-12-27 15:39:41
++++ b/third_party/rune/crates/rune-host/src/window/host/events/window/keys.rs	2026-12-27 15:39:41
 @@ -245,6 +245,8 @@
          }
          #[cfg(target_os = "windows")]
@@ -478,8 +478,8 @@ diff -ruN a/third_party/rune/crates/rune-host/src/window/host/events/window/keys
  
      #[doc(hidden)] pub fn on_keyboard_input(&mut self, event_loop: &ActiveEventLoop, event: winit::event::KeyEvent) {
 diff -ruN a/third_party/rune/crates/rune-host/src/window/host/events/window/mod.rs b/third_party/rune/crates/rune-host/src/window/host/events/window/mod.rs
---- a/third_party/rune/crates/rune-host/src/window/host/events/window/mod.rs	2026-12-27 15:35:27
-+++ b/third_party/rune/crates/rune-host/src/window/host/events/window/mod.rs	2026-12-27 15:35:27
+--- a/third_party/rune/crates/rune-host/src/window/host/events/window/mod.rs	2026-12-27 15:39:41
++++ b/third_party/rune/crates/rune-host/src/window/host/events/window/mod.rs	2026-12-27 15:39:41
 @@ -349,6 +349,8 @@
                  let was_covered = self.life.covered();
                  let rest_before = self.rest;
@@ -504,7 +504,16 @@ diff -ruN a/third_party/rune/crates/rune-host/src/window/host/events/window/mod.
          match event {
              WindowEvent::Moved(_) => self.on_moved(event_loop, display_changed),
              WindowEvent::Resized(size) => self.on_resized(event_loop, size, display_changed),
-@@ -497,6 +507,10 @@
+@@ -462,6 +472,8 @@
+             WindowEvent::RotationGesture { delta, phase, .. } => self.on_rotation(delta, phase),
+             WindowEvent::DoubleTapGesture { .. } => self.on_double_tap(),
+             WindowEvent::CursorEntered { .. } => {
++                #[cfg(target_os = "macos")]
++                self.resync_macos_cursor_in_turn();
+                 #[cfg(all(
+                     unix,
+                     not(target_os = "macos"),
+@@ -497,6 +509,10 @@
                  self.on_mouse_other(state, button, event_loop)
              }
              _ => {}
@@ -516,8 +525,8 @@ diff -ruN a/third_party/rune/crates/rune-host/src/window/host/events/window/mod.
      }
  
 diff -ruN a/third_party/rune/crates/rune-host/src/window/wake.rs b/third_party/rune/crates/rune-host/src/window/wake.rs
---- a/third_party/rune/crates/rune-host/src/window/wake.rs	2026-12-27 15:35:27
-+++ b/third_party/rune/crates/rune-host/src/window/wake.rs	2026-12-27 15:35:27
+--- a/third_party/rune/crates/rune-host/src/window/wake.rs	2026-12-27 15:39:41
++++ b/third_party/rune/crates/rune-host/src/window/wake.rs	2026-12-27 15:39:41
 @@ -96,10 +96,15 @@
      #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
      DisplaysChanged,
@@ -545,8 +554,8 @@ diff -ruN a/third_party/rune/crates/rune-host/src/window/wake.rs b/third_party/r
      /// when that wake arrives.
      fn apply_pending(&mut self, _event_loop: &ActiveEventLoop) {}
 diff -ruN a/third_party/rune/crates/rune-runtime/src/runtime/input/pointer/cursor.rs b/third_party/rune/crates/rune-runtime/src/runtime/input/pointer/cursor.rs
---- a/third_party/rune/crates/rune-runtime/src/runtime/input/pointer/cursor.rs	2026-12-27 15:35:27
-+++ b/third_party/rune/crates/rune-runtime/src/runtime/input/pointer/cursor.rs	2026-12-27 15:35:27
+--- a/third_party/rune/crates/rune-runtime/src/runtime/input/pointer/cursor.rs	2026-12-27 15:39:41
++++ b/third_party/rune/crates/rune-runtime/src/runtime/input/pointer/cursor.rs	2026-12-27 15:39:41
 @@ -50,6 +50,16 @@
          self.observe_pointer_move(x, y, |rt| rt.move_pointer(app, x, y, true, true));
      }
