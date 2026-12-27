@@ -40,6 +40,10 @@ pub struct Playing {
     /// Picture in Picture is showing the system PiP window; the player screen is hidden
     /// and the library underneath is usable.
     pub pip: bool,
+    /// Whether the window was already full screen when this player session opened. Closing a
+    /// player that opened on a pre-existing full-screen window keeps that full screen; one opened
+    /// windowed owns any full screen it enters and leaves it on close.
+    pub opened_full_screen: bool,
     /// Favourite flag, chapters and trickplay, once fetched.
     pub meta: Option<Meta>,
     pub favorite: bool,
@@ -695,12 +699,15 @@ fn start(
     let mut prefs = crate::series_prefs::Session::new(choices, &session, &item_id, &title);
     prefs.apply_hint(hint);
     let watch = crate::watch_stats::Recorder::begin(crate::watch_stats::enabled(s), &session, &item_id);
+    let opened_full_screen = s.full_screen();
+    crate::fs_debug(format_args!("player open full_screen={opened_full_screen}"));
     s.playing = Some(Playing {
         instance, item_id: item_id.clone(), title, subtitle, resume, surface, player: None, pb: None,
         snap: Snapshot { paused: false, speed: 1.0, volume: gp.volume, muted: gp.muted, ..Default::default() },
         seek_target: None,
         watch_preview: None,
         error: None, scrub: None, vol_scrub: None, active: Instant::now(), keyboard_focus: false, pending_click: None, pip: false,
+        opened_full_screen,
         meta: None, favorite: false, queue: Vec::new(), queue_custom: false, queue_open: false, chapters_open: false, hover: None, drag: None,
         speed_notice: None, sub_notice: None, mode_notice: None,
         transcode_state: TranscodeState::default(), info: PlaybackInfoState::default(), audio_af: String::new(),
@@ -777,7 +784,7 @@ pub fn set_quality(s: &mut State, bits: u32) {
     if p.local || s.offline { return; }
     let (item_id, title, subtitle) = (p.item_id.clone(), p.title.clone(), p.subtitle.clone());
     let at = if p.snap.loaded { p.snap.time } else { p.resume };
-    let (queue, custom, open) = (p.queue.clone(), p.queue_custom, p.queue_open);
+    let (queue, custom, open, opened_full_screen) = (p.queue.clone(), p.queue_custom, p.queue_open, p.opened_full_screen);
     let (audio, sub) = picks(p);
     let source = p.pb.as_ref().map(|pb| pb.media_source_id.clone());
     let choices = p.prefs.clone();
@@ -788,6 +795,7 @@ pub fn set_quality(s: &mut State, bits: u32) {
         n.queue = queue;
         n.queue_custom = custom;
         n.queue_open = open;
+        n.opened_full_screen = opened_full_screen;
         n.prefs = choices;
         n.prefs.restarted(true);
     }
@@ -1649,9 +1657,9 @@ pub fn jump(s: &mut State, id: &str) {
         let seed = if lab { p.skip.take_prefetched(&ep.id) } else { None };
         let series = p.prefs.series_id().map(str::to_string);
         let hint = queue_hint(&ep, series.as_deref(), p.queue_custom);
-        Some((ep, p.queue.clone(), p.queue_custom, p.queue_open, p.title.clone(), hint, seed, p.sleep))
+        Some((ep, p.queue.clone(), p.queue_custom, p.queue_open, p.opened_full_screen, p.title.clone(), hint, seed, p.sleep))
     };
-    let Some((ep, queue, custom, open, title, hint, seed, sleep)) = found else { return };
+    let Some((ep, queue, custom, open, opened_full_screen, title, hint, seed, sleep)) = found else { return };
     let resume = if ep.played { 0.0 } else { ep.resume };
     let (new_title, new_sub) = if let Some(sub) = &ep.subtitle {
         (ep.parent.clone().unwrap_or_else(|| ep.title.clone()), sub.clone())
@@ -1663,6 +1671,7 @@ pub fn jump(s: &mut State, id: &str) {
         n.queue = queue;
         n.queue_custom = custom;
         n.queue_open = open;
+        n.opened_full_screen = opened_full_screen;
     }
     crate::now_playing::sync(s);
 }
@@ -1873,11 +1882,15 @@ pub fn stop(s: &mut State, tx: Option<&mut Tx>) {
     let watch = std::mem::take(&mut p.watch);
     watch.finish(p.meta.as_ref(), &p.title, &p.subtitle);
     for u in p.sheets.drain(..) { s.forget_image(&u); }
-    // Leaving the player always asks for a windowed window (no-op when already windowed); the
-    // host serializes this behind any in-flight enter so a close during the animation still ends
+    // A player opened on an already-full-screen window keeps that full screen; one opened
+    // windowed owns any full screen it entered while open and leaves it on close. When closing
+    // windowed, still ask for windowed unconditionally: it is a host/window no-op if already
+    // windowed, and it queues behind an in-flight enter so closing during the animation ends
     // windowed. Never flip a local copy: the real window state is the only source of truth.
-    if let Some(tx) = tx {
-        crate::fs_debug(format_args!("close player request exit (full_screen={})", s.full_screen()));
+    if p.opened_full_screen {
+        crate::fs_debug(format_args!("close player keeps pre-existing full_screen (real={})", s.full_screen()));
+    } else if let Some(tx) = tx {
+        crate::fs_debug(format_args!("close player request exit (real={})", s.full_screen()));
         tx.set_full_screen(false);
     }
     let (session, player) = (s.session.clone(), p.player.take());
@@ -2751,12 +2764,16 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             if tx.focused() == Some("player/recap-cancel") { tx.focus_when_shown("player/skip", false); }
         }
         Key::Escape => {
-            if s.full_screen() {
-                crate::fs_debug(format_args!("key Escape full_screen=true -> exit full screen"));
+            let opened_full_screen = s.playing.as_ref().is_some_and(|p| p.opened_full_screen);
+            if s.full_screen() && !opened_full_screen {
+                crate::fs_debug(format_args!("key Escape full_screen=true owned -> exit full screen"));
                 with(s, |p| p.active = Instant::now());
                 tx.set_full_screen(false);
             } else {
-                crate::fs_debug(format_args!("key Escape full_screen=false -> close player"));
+                crate::fs_debug(format_args!(
+                    "key Escape full_screen={} opened_full_screen={opened_full_screen} -> close player",
+                    s.full_screen(),
+                ));
                 stop(s, Some(tx));
             }
         }

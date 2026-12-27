@@ -634,6 +634,21 @@ impl RuneWindowDelegate {
 
         let old_fullscreen = self.state().fullscreen.borrow().clone();
         if fullscreen == old_fullscreen {
+            // AppKit silently ignores `toggleFullScreen:` for some windows (a sheet is open, the
+            // window is minimized, or it is on another Space). Our cached desired state then
+            // equals the retried request while AppKit's real style mask never changed. If no
+            // transition is running and the window's actual state disagrees, retry the toggle
+            // instead of swallowing every later request.
+            let actual_fullscreen = self.window().style_mask().contains(NSWindowStyleMask::FullScreen);
+            let want_fullscreen = fullscreen.is_some();
+            if actual_fullscreen != want_fullscreen {
+                match (old_fullscreen.as_ref(), fullscreen.as_ref()) {
+                    (None, None) | (Some(Fullscreen::Borderless(_)), Some(Fullscreen::Borderless(_))) => {
+                        self.window().toggle_full_screen(None);
+                    }
+                    _ => {}
+                }
+            }
             return;
         }
 

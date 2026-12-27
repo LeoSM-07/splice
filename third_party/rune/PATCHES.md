@@ -37,8 +37,10 @@ extended sRGB transfer curve in `native_surface/video.wgsl`, so HDR stays EDR on
 - `crates/rune-runtime/` — springs a virtual grid's cells to their new places when its keys are
   replaced (`runtime/motion/cell_moves.rs`, patch `0007`).
 - `crates/rune-window/` — posts internal failure notifications from AppKit's
-  `windowDidFailToEnterFullScreen:` / `windowDidFailToExitFullScreen:` delegate callbacks and keeps
-  a full-screen wish requested during a transition instead of dropping it on failure (patch `0009`).
+  `windowDidFailToEnterFullScreen:` / `windowDidFailToExitFullScreen:` delegate callbacks, keeps
+  a full-screen wish requested during a transition instead of dropping it on failure, and retries
+  a cached full-screen request when AppKit's style mask disagrees and no transition is running
+  (patch `0009`).
 
 Because Rune's manifests refer to workspace path dependencies, this tree also contains:
 
@@ -272,13 +274,15 @@ installed `on_active_space`, and no host re-synced focus/pointer/uncover/display
 
 ## 0009-fullscreen-transitions.patch
 
-Generated from the 0001–0008-patched tree with `diff -ruN` (`rune-host` and the newly vendored
-`rune-window`, both compared against their 0001–0008/pristine state; applies after 0008).
+Generated from the 0001–0008-patched tree (`90b5d83`'s `rune-host` and pristine `rune-window`
+at `2d290c88`) with `diff -ruN`; applies after 0008.
 
 **Symptom.** A Splice player could get stuck in a "hybrid" full screen: the window was windowed
 with visible traffic lights overlapping player chrome (titlebar inset 0), the controls hidden, and
-the app unresponsive to Escape until quit. Splice also kept its own optimistic `Playing.full_screen`
-flag that diverged from the real window on failed/external transitions.
+the app unresponsive to Escape until quit. The same state could also follow an interrupted native
+transition (display sleep/wake, display unplug, sheet, minimized window or another Space ignoring
+a request). Splice also kept its own optimistic `Playing.full_screen` flag that diverged from the
+real window on failed/external transitions.
 
 **Cause and change.**
 
@@ -287,25 +291,43 @@ flag that diverged from the real window on failed/external transitions.
   notification names for its failed-transition delegate methods, so `rune-window` posts internal
   `RuneWindowDidFailToEnterFullScreenNotification` /
   `RuneWindowDidFailToExitFullScreenNotification` notifications after calling its delegate update.
-  A failed exit now returns the state machine to `FullScreen` instead of leaving it stuck in
-  `Exiting` (where `Cx::is_full_screen` was false while the window stayed full screen, and a
-  `Sync` of full-screen flags was a no-op).
-- **One serialized wish (`full_screen.rs`, `mac.rs`, `surface/win.rs`, `host/lifecycle.rs`).**
-  `Wish` records the latest requested state. While a request is in flight (including before
-  AppKit posts `Will*`), later requests only update the wish; it is dispatched after
-  `Did*` reaches its target. A failed/abandoned transition folds the wish back to the real window
-  state (never retrying a failed enter in a loop), while a queued opposing wish is dispatched once
-  after the transition settles.
-- **No chrome/z-order mutations or blocking during the AppKit animation
-  (`traffic_lights.rs`, `window/chrome.rs`, `host/events/window/geometry.rs`, `events/paint.rs`).**
-  Suspend traffic-light placement/visibility mutations for the window while `Entering`/`Exiting`
-  (including AppKit's `-layout` hook, since `NSWindowStyleMask::FullScreen` can clear before the
-  exit animation ends). Defer Metal surface reconfiguration and synchronous `presentsWithTransaction`
-  resize draws while transitioning; pick up the settled size/viewport in
-  `finish_macos_full_screen_geometry` after `Did*`/`Fail*`.
-- **rune-window (`macos/window_delegate.rs`).** Preserve `target_fullscreen` across
-  `on_did_fail_enter_fullscreen` / `on_did_fail_exit_fullscreen` and apply it against the restored
-  window state after the failure, instead of clearing the latest wish.
+  A failed exit returns the state machine to `FullScreen` instead of leaving it stuck in
+  `Exiting`. `FullScreenWatch` also observes workspace wake, screens wake and screen-parameter
+  changes, reconciling a still-`Entering`/`Exiting` state against the window's actual style mask
+  when a transition loses its terminal callback.
+- **One serialized wish with confirmation (`full_screen.rs`, `mac.rs`, `surface/win.rs`,
+  `host/lifecycle.rs`).** `Wish` records the latest requested state and whether AppKit confirmed
+  an in-flight request with `Will*`. A request AppKit silently ignores no longer swallows later
+  requests: a later same-target request re-dispatches, while a request back to the real state
+  cancels the pending dispatch yet still reverses a late `Will*`. Once a transition is in flight,
+  later requests update only the wish and are dispatched after `Did*` reaches its target. A
+  failed/abandoned transition folds the wish back to the real window state (never retrying a
+  failed enter in a loop), while a queued opposing wish is dispatched once after the transition
+  settles.
+- **Transition look and motion kept at 0.8.3's path (`host/events/window/geometry.rs`,
+  `surface/win.rs`, `platform/macos/surface.rs`).** During AppKit's native transition, resize
+  events still update the runtime viewport and the window surface. Synchronous
+  `presentsWithTransaction` resize draws are skipped in favour of the ordinary asynchronous
+  redraw (`MacResizeDrawInputs.full_screen_transition` → `RequestRedraw`), so no
+  `wait_until_scheduled()` runs inside the animation. For opaque windows, `Win::resize_surface`
+  sets `CAMetalLayer.drawableSize` directly with `resize_drawable_without_drain` instead of
+  calling `Surface::configure`, avoiding `configure_direct`'s unbounded
+  `waitUntilCompleted` drain; format, colour space and drawable count do not change on a
+  dimensions-only resize. Other surfaces (alpha windows, non-native backends) keep the existing
+  configure path.
+- **Traffic lights restored to 0.8.3's timing (`traffic_lights.rs`, `window/chrome.rs`).**
+  Placement and visibility mutations are not suspended during transitions. Instead, `place_in`
+  and `set_hidden` skip buttons whose window is not the main `NSWindow` (during full-screen exit
+  the standard buttons can still belong to AppKit's detached full-screen titlebar window).
+- **rune-window (`macos/window_delegate.rs`, `macos/fullscreen.rs`).** Preserve
+  `target_fullscreen` across `on_did_fail_enter_fullscreen` / `on_did_fail_exit_fullscreen`
+  and apply it against the restored window state after the failure instead of clearing the latest
+  wish. In `set_fullscreen_inner`, if the cached `fullscreen` already equals the requested target
+  but the window's real style mask disagrees and no transition is running, retry
+  `toggleFullScreen:` so a silently ignored request does not poison the cache.
+- **Diagnostics.** `SPLICE_DEBUG` is read once into a `OnceLock` instead of on every
+  `debug_log` call, and full-screen logs include the wish's confirmation flag and recovery
+  events.
 
 ## Refreshing when bumping Rune
 

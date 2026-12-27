@@ -7,6 +7,8 @@ mod card_menu;
 mod changelog;
 mod dialog_modal;
 mod edition;
+#[cfg(all(splice_dev, target_os = "macos"))]
+mod fs_soak;
 mod filters;
 mod hubs;
 // Downloads (files on disk, offline playback, the Downloads page) are the macOS app's. The web
@@ -298,7 +300,8 @@ impl Default for Search {
 
 /// Timestamped, private full-screen diagnostics under `SPLICE_DEBUG` (never titles/URLs).
 pub(crate) fn fs_debug(args: std::fmt::Arguments<'_>) {
-    if api::env_os("SPLICE_DEBUG").is_none() { return; }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| api::env_os("SPLICE_DEBUG").is_some()) { return; }
     let ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0u128, |d| d.as_millis());
@@ -3371,6 +3374,8 @@ fn run_desktop() {
     let handle = app.handle();
     now_playing::init(handle.clone());
     pip::init(handle.clone());
+    #[cfg(all(splice_dev, target_os = "macos"))]
+    crate::fs_soak::init(handle.clone());
     let ready = handle.clone();
     let hud_state = perf_hud.clone();
     app.init(move || State::new_with_hud(Some(handle), hud_state))

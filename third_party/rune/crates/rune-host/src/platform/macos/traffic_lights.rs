@@ -38,28 +38,8 @@ thread_local! {
     /// Each window's spot, by its `NSWindow` pointer (a trusted internal key, so Fx-hashed), for the
     /// layout hook that runs on every titlebar `-layout`.
     static SPOTS: RefCell<FxHashMap<usize, (f64, f64)>> = RefCell::default();
-    /// Windows whose AppKit full-screen transition is animating: no placement or visibility
-    /// mutation of the traffic lights or their titlebar container is allowed until it settles.
-    static SUSPENDED: RefCell<FxHashSet<usize>> = RefCell::default();
     /// Set while the hook places, so the frames it sets don't place again.
     static PLACING: Cell<bool> = const { Cell::new(false) };
-}
-
-/// Pauses (or resumes) all traffic-light frame and visibility mutations for `win` while AppKit
-/// animates a native full-screen transition. The window's `-layout` hook also consults this, not
-/// only the style mask: AppKit can clear `NSWindowStyleMask::FullScreen` before the exit
-/// animation finishes.
-#[doc(hidden)] pub(crate) fn set_suspended(win: &NSWindow, suspended: bool) {
-    let key = win.as_objc_ptr() as usize;
-    SUSPENDED.with(|s| {
-        let mut set = s.borrow_mut();
-        if suspended { set.insert(key); } else { set.remove(&key); }
-    });
-}
-
-fn is_suspended(win: &NSWindow) -> bool {
-    let key = win.as_objc_ptr() as usize;
-    SUSPENDED.with(|s| s.borrow().contains(&key))
 }
 
 /// Classes whose `-layout` Rune has already hooked, by class pointer.
@@ -85,14 +65,15 @@ impl Drop for Spot {
 /// When hiding, drops any stored placement spot so the `-layout` hook stops repositioning them.
 #[doc(hidden)] pub fn set_hidden(window: &Window, hidden: bool) {
     let Some(win) = rune_ns_window(window) else { return };
-    if is_suspended(&win) { return; }
     if hidden {
         SPOTS.with(|s| s.borrow_mut().remove(&(Retained::as_ptr(&win) as usize)));
     } else if win.style_mask().contains(NSWindowStyleMask::FullScreen) {
         return;
     }
     for button in [NSWindowButton::CloseButton, NSWindowButton::MiniaturizeButton, NSWindowButton::ZoomButton] {
-        if let Some(view) = win.standard_window_button(button) {
+        if let Some(view) = win.standard_window_button(button)
+            && view.window().is_some_and(|w| std::ptr::eq(w.as_ptr(), win.as_ptr()))
+        {
             view.set_hidden(hidden);
         }
     }
@@ -108,12 +89,16 @@ impl Drop for Spot {
 }
 
 fn place_in(win: &NSWindow, (x, y): (f64, f64)) {
-    if win.style_mask().contains(NSWindowStyleMask::FullScreen) || is_suspended(win) {
+    if win.style_mask().contains(NSWindowStyleMask::FullScreen) {
         return;
     }
     let buttons = [NSWindowButton::CloseButton, NSWindowButton::MiniaturizeButton, NSWindowButton::ZoomButton]
         .map(|b| win.standard_window_button(b));
     let [Some(close), Some(mini), Some(zoom)] = buttons else { return };
+    // During AppKit's full-screen exit the controls can still live in the detached full-screen
+    // titlebar window. Never reposition those; once they return to `win`, its layout hook or the
+    // normal chrome sync places them in the same pass.
+    if !close.window().is_some_and(|w| std::ptr::eq(w.as_ptr(), win.as_ptr())) { return; }
     let Some(parent) = close.superview() else { return };
     let Some(container) = parent.superview() else { return };
     // SAFETY: live views on the main thread.
@@ -155,7 +140,6 @@ unsafe fn after_layout(this: *mut AnyObject) {
     // SAFETY: `SPOTS` is only populated on the main thread for live titlebar `NSView`s.
     let view = unsafe { &*(this.cast::<NSView>()) };
     let Some(win) = view.window() else { return };
-    if is_suspended(&win) { return; }
     let Some(spot) = SPOTS.try_with(|s| s.borrow().get(&(Retained::as_ptr(&win) as usize)).copied()).ok().flatten() else { return };
     place_in(&win, spot);
 }

@@ -39,8 +39,8 @@ impl State {
         matches!(self, Self::Entering | Self::FullScreen)
     }
 
-    /// Whether AppKit is animating into or out of full screen. Chrome layout must not mutate
-    /// the window's traffic lights or synchronously draw/present inside this interval.
+    /// Whether AppKit is animating into or out of full screen. Synchronous resize draws are
+    /// deferred to the ordinary asynchronous redraw path while transitioning.
     #[doc(hidden)] pub const fn is_transitioning(self) -> bool {
         matches!(self, Self::Entering | Self::Exiting)
     }
@@ -142,13 +142,17 @@ impl State {
     actual: bool,
     wanted: bool,
     issued: Option<bool>,
+    /// Whether AppKit ever reported `WillEnter` / `WillExit` for `issued`. A request AppKit
+    /// silently ignored (sheet open, minimized, another Space) stays unconfirmed: a later
+    /// request must be able to retry it instead of being swallowed forever.
+    confirmed: bool,
     dispatch: Option<bool>,
 }
 
 impl Wish {
     /// A settled window whose real full-screen state is `actual`.
     #[doc(hidden)] pub const fn new(actual: bool) -> Self {
-        Self { actual, wanted: actual, issued: None, dispatch: None }
+        Self { actual, wanted: actual, issued: None, confirmed: false, dispatch: None }
     }
 
     /// Initial wish matching a window's observed transition phase.
@@ -156,8 +160,8 @@ impl Wish {
         match state {
             State::Windowed => Self::new(false),
             State::FullScreen => Self::new(true),
-            State::Entering => Self { actual: false, wanted: true, issued: Some(true), dispatch: None },
-            State::Exiting => Self { actual: true, wanted: false, issued: Some(false), dispatch: None },
+            State::Entering => Self { actual: false, wanted: true, issued: Some(true), confirmed: true, dispatch: None },
+            State::Exiting => Self { actual: true, wanted: false, issued: Some(false), confirmed: true, dispatch: None },
         }
     }
 
@@ -169,32 +173,53 @@ impl Wish {
     #[doc(hidden)] pub const fn issued(self) -> Option<bool> { self.issued }
     /// Whether a platform call is waiting to be dispatched by the host.
     #[doc(hidden)] pub const fn has_dispatch(self) -> bool { self.dispatch.is_some() }
+    /// Whether AppKit confirmed the in-flight target with a `Will*` callback.
+    #[doc(hidden)] pub const fn issued_confirmed(self) -> bool { self.confirmed }
 
     fn schedule_if_idle(&mut self) {
         if self.issued.is_none() && self.wanted != self.actual {
             self.issued = Some(self.wanted);
+            self.confirmed = false;
             self.dispatch = Some(self.wanted);
         }
     }
 
-    /// Records a user/app request, queueing it if a transition is already in flight.
+    /// Records a user/app request, queueing it if an AppKit transition is confirmed in flight.
+    /// An unconfirmed request (AppKit never posted `Will*` yet) is not allowed to swallow later
+    /// requests: a later request for the same target dispatches again, and one back to the real
+    /// state cancels the queued dispatch while still catching a late `Will*` and reversing it.
     #[doc(hidden)] pub fn request(&mut self, request: Request) {
         self.wanted = match request {
             Request::Set(on) => on,
             Request::Toggle => !self.wanted,
         };
-        self.schedule_if_idle();
+        match self.issued {
+            Some(_) if !self.confirmed => {
+                if self.wanted == self.actual {
+                    self.dispatch = None;
+                } else {
+                    self.issued = Some(self.wanted);
+                    self.dispatch = Some(self.wanted);
+                }
+            }
+            Some(_) => {}
+            None => self.schedule_if_idle(),
+        }
     }
 
     /// AppKit reported `WillEnter` / `WillExit` with the given target. An externally started
     /// transition (green button, Window menu, Split View) becomes the in-flight target; our own
     /// already-issued target keeps any wish queued meanwhile.
     #[doc(hidden)] pub fn transition_started(&mut self, target: bool) {
-        if self.issued.is_none() {
+        if self.issued != Some(target) {
+            let had_issued = self.issued.is_some();
             self.issued = Some(target);
-            self.wanted = target;
+            if !had_issued {
+                self.wanted = target;
+            }
             self.dispatch = None;
         }
+        self.confirmed = true;
     }
 
     /// AppKit reported a settled state (`DidEnter`/`DidExit` or a failure callback). If the
@@ -202,6 +227,7 @@ impl Wish {
     /// abandoned transition) the wish collapses to where the window actually landed.
     #[doc(hidden)] pub fn settled(&mut self, actual: bool) {
         let issued = self.issued.take();
+        self.confirmed = false;
         self.actual = actual;
         if issued == Some(actual) {
             self.schedule_if_idle();
