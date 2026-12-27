@@ -6,6 +6,7 @@ use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 
 use rune_objc::app_kit::{
     NSAppearance, NSApplication, NSApplicationPresentationOptions, NSRequestUserAttentionType,
@@ -70,6 +71,14 @@ pub(crate) struct DelegateState {
     pub(crate) pending_fullscreen: RefCell<Option<Fullscreen>>,
     pub(crate) target_fullscreen: RefCell<Option<Option<Fullscreen>>>,
     pub(crate) in_fullscreen_transition: Cell<bool>,
+    /// Whether AppKit posted WillEnter/WillExit for the current transition.
+    pub(crate) fullscreen_transition_confirmed: Cell<bool>,
+    /// Direction of the transition we started: Some(true) = enter, Some(false) = exit.
+    pub(crate) fullscreen_transition_expected: Cell<Option<bool>>,
+    /// When the native toggle for the current transition was sent (for ignored-request recovery).
+    pub(crate) fullscreen_toggle_at: Cell<Option<Instant>>,
+    /// Whether a deferred apply-pending-fullscreen callback is already scheduled.
+    pub(crate) fullscreen_apply_scheduled: Cell<bool>,
     pub(crate) fullscreen_hide: Cell<FullscreenHideState>,
     pub(crate) standard_frame: Cell<Option<NSRect>>,
     pub(crate) is_simple_fullscreen: Cell<bool>,
@@ -202,6 +211,8 @@ unsafe extern "C-unwind" fn imp_will_exit_fs(this: *mut AnyObject, _cmd: Sel, _:
     let d = unsafe { del_ref(this) };
     if let Some(d) = d {
         d.ivars().in_fullscreen_transition.set(true);
+        d.ivars().fullscreen_transition_confirmed.set(true);
+        d.ivars().fullscreen_transition_expected.set(Some(false));
         let action = d.step_fullscreen_hide(FullscreenHideEvent::WillExitFullScreen);
         d.apply_fullscreen_hide_action(action);
     }
@@ -267,6 +278,13 @@ unsafe extern "C-unwind" fn imp_retry_initial_fs(this: *mut AnyObject, _cmd: Sel
         && let Some(num) = down_ref::<NSNumber>(tok, class!(NSNumber))
     {
         d.retry_initial_fullscreen_if_current(num.unsigned_long_long_value());
+    }
+}
+
+unsafe extern "C-unwind" fn imp_apply_pending_fs(this: *mut AnyObject, _cmd: Sel, _token: *const AnyObject) {
+    // SAFETY: Valid `RuneWindowDelegate` receiver; the selector carries no useful object.
+    if let Some(d) = unsafe { del_ref(this) } {
+        d.apply_pending_fullscreen_after_transition();
     }
 }
 
@@ -344,6 +362,7 @@ impl RuneWindowDelegate {
                     super::occlusion::register(b);
                     add_m!(b, sel!(windowDidChangeScreen:), imp_did_change_screen, FnNotif, ENC_VOID_1);
                     add_m!(b, sel!(retryInitialFullScreen:), imp_retry_initial_fs, unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *const AnyObject), ENC_VOID_1);
+                    add_m!(b, sel!(applyPendingFullscreen:), imp_apply_pending_fs, unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *const AnyObject), ENC_VOID_1);
                     add_m!(b, sel!(observeValueForKeyPath:ofObject:change:context:), imp_observe_value, unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *const AnyObject, *const AnyObject, *const NSDictionary, *mut c_void), ENC_VOID_4_KVO);
                     add_m!(b, sel!(dealloc), imp_dealloc, unsafe extern "C-unwind" fn(*mut AnyObject, Sel), ENC_VOID_0);
                 }
@@ -398,35 +417,69 @@ impl RuneWindowDelegate {
             *self.ivars().fullscreen.borrow_mut() = Some(Fullscreen::Borderless(monitor));
         }
         self.ivars().in_fullscreen_transition.set(true);
+        self.ivars().fullscreen_transition_confirmed.set(true);
+        self.ivars().fullscreen_transition_expected.set(Some(true));
         let action = self.step_fullscreen_hide(FullscreenHideEvent::WillEnterFullScreen);
         self.apply_fullscreen_hide_action(action);
     }
 
     fn on_did_enter_fullscreen(&self) {
+        // Ignore a stale completion of an older exit when a new enter is in progress.
+        if self.ivars().fullscreen_transition_expected.get() == Some(false) {
+            return;
+        }
         self.ivars().initial_fullscreen.set(false);
         self.invalidate_fullscreen_retry();
-        self.ivars().in_fullscreen_transition.set(false);
         self.reassert_exclusive_fullscreen_level();
         let action = self.step_fullscreen_hide(FullscreenHideEvent::DidEnterFullScreen);
         if action != FullscreenHideAction::None {
+            self.clear_fullscreen_transition();
             self.ivars().target_fullscreen.replace(None);
             self.apply_fullscreen_hide_action(action);
             return;
         }
-        if let Some(target) = self.ivars().target_fullscreen.take() {
-            self.set_fullscreen(target);
-        }
+        // Keep `in_fullscreen_transition` set until the deferred apply runs. A request arriving
+        // after this callback but before AppKit's notification finishes is stored in
+        // `target_fullscreen` and applied once the callback has returned, instead of being
+        // overwritten or lost to a re-entrant toggle.
+        self.schedule_apply_pending_fullscreen();
     }
 
     fn on_did_exit_fullscreen(&self) {
+        // Ignore a stale completion of an older enter when a new exit is in progress.
+        if self.ivars().fullscreen_transition_expected.get() == Some(true) {
+            return;
+        }
         self.restore_state_from_fullscreen();
-        self.ivars().in_fullscreen_transition.set(false);
         let action = self.step_fullscreen_hide(FullscreenHideEvent::DidExitFullScreen);
         if action != FullscreenHideAction::None {
+            self.clear_fullscreen_transition();
             self.ivars().target_fullscreen.replace(None);
             self.apply_fullscreen_hide_action(action);
             return;
         }
+        self.schedule_apply_pending_fullscreen();
+    }
+
+    fn schedule_apply_pending_fullscreen(&self) {
+        if self.ivars().fullscreen_apply_scheduled.get() {
+            return;
+        }
+        self.ivars().fullscreen_apply_scheduled.set(true);
+        // SAFETY: `self` is a live delegate on the main thread; the selector is registered on
+        // its class and takes one ignored object argument.
+        unsafe {
+            self.perform_selector_with_object_after_delay(
+                sel!(applyPendingFullscreen:),
+                None,
+                0.0,
+            );
+        }
+    }
+
+    pub(crate) fn apply_pending_fullscreen_after_transition(&self) {
+        self.ivars().fullscreen_apply_scheduled.set(false);
+        self.clear_fullscreen_transition();
         if let Some(target) = self.ivars().target_fullscreen.take() {
             self.set_fullscreen(target);
         }
@@ -443,12 +496,12 @@ impl RuneWindowDelegate {
     }
 
     fn on_did_fail_enter_fullscreen(&self) {
-        self.ivars().in_fullscreen_transition.set(false);
-        let target = self.ivars().target_fullscreen.take();
+        let target = self.ivars().target_fullscreen.borrow().clone();
         let action = self.step_fullscreen_hide(FullscreenHideEvent::DidFailToEnterFullScreen);
         if action != FullscreenHideAction::None {
             self.ivars().initial_fullscreen.set(false);
             self.invalidate_fullscreen_retry();
+            self.clear_fullscreen_transition();
             self.ivars().target_fullscreen.replace(None);
             self.restore_state_from_fullscreen();
             self.apply_fullscreen_hide_action(action);
@@ -456,13 +509,13 @@ impl RuneWindowDelegate {
         }
         let retry_fs = self.ivars().fullscreen.borrow().clone();
         self.restore_state_from_fullscreen();
-        // Keep the latest wish requested while the enter was in flight. Applying it after the
-        // failure compares against the restored windowed state, so an opposing queued wish (or
-        // an explicit re-request) is honoured once without retrying a failed enter in a loop.
-        if let Some(target) = target {
-            self.set_fullscreen(target);
+        // Keep a wish requested while the enter was in flight. It is applied after this delegate
+        // callback returns (through the deferred apply) against the restored windowed state.
+        if target.is_some() {
+            self.schedule_apply_pending_fullscreen();
             return;
         }
+        self.clear_fullscreen_transition();
         if self.ivars().initial_fullscreen.get()
             && !self.ivars().closing.get()
             && self.window().is_visible()
@@ -483,8 +536,7 @@ impl RuneWindowDelegate {
     }
 
     fn on_did_fail_exit_fullscreen(&self) {
-        self.ivars().in_fullscreen_transition.set(false);
-        let target = self.ivars().target_fullscreen.take();
+        let target = self.ivars().target_fullscreen.borrow().clone();
         if self.window().style_mask().contains(NSWindowStyleMask::FullScreen)
             && self.ivars().fullscreen.borrow().is_none()
         {
@@ -493,12 +545,15 @@ impl RuneWindowDelegate {
         }
         let action = self.step_fullscreen_hide(FullscreenHideEvent::DidFailToExitFullScreen);
         if action != FullscreenHideAction::None {
+            self.clear_fullscreen_transition();
             self.ivars().target_fullscreen.replace(None);
             self.apply_fullscreen_hide_action(action);
             return;
         }
-        if let Some(target) = target {
-            self.set_fullscreen(target);
+        if target.is_some() {
+            self.schedule_apply_pending_fullscreen();
+        } else {
+            self.clear_fullscreen_transition();
         }
     }
 
@@ -578,6 +633,10 @@ impl RuneWindowDelegate {
             pending_fullscreen: RefCell::new(None),
             target_fullscreen: RefCell::new(None),
             in_fullscreen_transition: Cell::new(false),
+            fullscreen_transition_confirmed: Cell::new(false),
+            fullscreen_transition_expected: Cell::new(None),
+            fullscreen_toggle_at: Cell::new(None),
+            fullscreen_apply_scheduled: Cell::new(false),
             fullscreen_hide: Cell::new(FullscreenHideState::Windowed),
             standard_frame: Cell::new(None),
             is_simple_fullscreen: Cell::new(false),

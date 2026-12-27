@@ -3,6 +3,7 @@
 #![allow(unsafe_code)]
 
 use std::ptr;
+use std::time::{Duration, Instant};
 
 use rune_objc::app_kit::{
     NSAppearance, NSAppearanceNameAqua, NSApplication, NSApplicationPresentationOptions, NSScreen,
@@ -33,6 +34,12 @@ use crate::window::{Fullscreen, Theme, WindowLevel};
 
 pub(crate) const DEFAULT_STANDARD_FRAME: NSRect =
     NSRect::new(NSPoint::new(50.0, 50.0), NSSize::new(800.0, 600.0));
+
+/// If AppKit never posted `Will*` for the last native toggle (it silently ignores toggles for a
+/// sheet, minimized window or another Space), allow a later request to start a fresh toggle
+/// after this grace instead of queueing forever behind the ignored one. Healthy `Will*`
+/// callbacks arrive within ~12 ms on macOS.
+const IGNORED_TOGGLE_STALE: Duration = Duration::from_secs(1);
 
 pub(crate) fn window_level_to_ns(level: WindowLevel) -> NSWindowLevel {
     match level {
@@ -350,7 +357,7 @@ impl RuneWindowDelegate {
             if let Some(fs) = self.state().pending_fullscreen.take() {
                 self.set_fullscreen_inner(Some(fs), false);
             } else {
-                self.window().toggle_full_screen(None);
+                self.toggle_full_screen_native(true);
             }
         }
     }
@@ -381,7 +388,7 @@ impl RuneWindowDelegate {
                     self.set_fullscreen(None);
                 } else {
                     self.window().set_level(window_level_to_ns(self.state().window_level.get()));
-                    self.window().toggle_full_screen(None);
+                    self.toggle_full_screen_native(false);
                 }
             }
         }
@@ -595,6 +602,26 @@ impl RuneWindowDelegate {
             .or_else(|| self.state().pending_fullscreen.borrow().clone())
     }
 
+    /// Starts the native toggle for a requested full-screen target. Marks the transition active
+    /// immediately (before AppKit's `Will*` callback) so any request arriving in the gap is
+    /// stored in `target_fullscreen` instead of overwriting the cached state or toggling again.
+    fn toggle_full_screen_native(&self, target_fullscreen: bool) {
+        let state = self.state();
+        state.in_fullscreen_transition.set(true);
+        state.fullscreen_transition_confirmed.set(false);
+        state.fullscreen_transition_expected.set(Some(target_fullscreen));
+        state.fullscreen_toggle_at.set(Some(Instant::now()));
+        self.window().toggle_full_screen(None);
+    }
+
+    pub(crate) fn clear_fullscreen_transition(&self) {
+        let state = self.state();
+        state.in_fullscreen_transition.set(false);
+        state.fullscreen_transition_confirmed.set(false);
+        state.fullscreen_transition_expected.set(None);
+        state.fullscreen_toggle_at.set(None);
+    }
+
     pub(crate) fn set_fullscreen(&self, fullscreen: Option<Fullscreen>) {
         self.set_fullscreen_inner(fullscreen, false);
     }
@@ -612,8 +639,21 @@ impl RuneWindowDelegate {
             return;
         }
         if self.state().in_fullscreen_transition.get() {
-            self.state().target_fullscreen.replace(Some(fullscreen));
-            return;
+            let ignored_stale = !self.state().fullscreen_transition_confirmed.get()
+                && self.state()
+                    .fullscreen_toggle_at
+                    .get()
+                    .is_some_and(|at| at.elapsed() >= IGNORED_TOGGLE_STALE);
+            if ignored_stale {
+                // The previous toggle was ignored by AppKit (no Will* in the grace window).
+                // Let this request become the fresh native toggle.
+                self.clear_fullscreen_transition();
+            } else {
+                // Preserve the latest target while AppKit's transition/deferred completion is in
+                // progress; never overwrite the cached fullscreen state or drop the wish.
+                self.state().target_fullscreen.replace(Some(fullscreen));
+                return;
+            }
         }
         if !allow_while_hidden
             && !self.window().is_visible()
@@ -644,7 +684,7 @@ impl RuneWindowDelegate {
             if actual_fullscreen != want_fullscreen {
                 match (old_fullscreen.as_ref(), fullscreen.as_ref()) {
                     (None, None) | (Some(Fullscreen::Borderless(_)), Some(Fullscreen::Borderless(_))) => {
-                        self.window().toggle_full_screen(None);
+                        self.toggle_full_screen_native(want_fullscreen);
                     }
                     _ => {}
                 }
@@ -726,16 +766,16 @@ impl RuneWindowDelegate {
                     );
                 }
                 self.window().set_level(target_level);
-                self.window().toggle_full_screen(None);
+                self.toggle_full_screen_native(true);
             }
             (Some(Fullscreen::Borderless(_)), None) => {
                 self.window().set_level(target_level);
-                self.window().toggle_full_screen(None);
+                self.toggle_full_screen_native(false);
             }
             (Some(Fullscreen::Exclusive(mode)), None) => {
                 restore_and_release_display(&mode.monitor());
                 self.window().set_level(target_level);
-                self.window().toggle_full_screen(None);
+                self.toggle_full_screen_native(false);
             }
             (Some(Fullscreen::Borderless(_)), Some(Fullscreen::Exclusive(_))) => {
                 self.state().save_presentation_opts.set(Some(app.presentation_options()));

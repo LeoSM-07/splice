@@ -1,35 +1,6 @@
-diff -ruN a/third_party/rune/crates/rune-host/src/platform/macos/surface.rs b/third_party/rune/crates/rune-host/src/platform/macos/surface.rs
---- a/third_party/rune/crates/rune-host/src/platform/macos/surface.rs	2026-12-27 15:40:48
-+++ b/third_party/rune/crates/rune-host/src/platform/macos/surface.rs	2026-12-27 16:36:37
-@@ -402,6 +402,25 @@
-     set_drawable_size(surface, width, height);
- }
- 
-+/// Resizes the `CAMetalLayer` drawable to `(width, height)` without a full `Surface::configure`
-+/// or its in-flight GPU drain. Returns `false` when the surface is not Rune's native Metal
-+/// layer path (callers then fall back to `configure`).
-+///
-+/// Used only for dimensions-only resizes during an AppKit full-screen transition, where the
-+/// layer format, colour space and drawable count are unchanged and the main thread must not
-+/// block in `configure_direct`'s unbounded `waitUntilCompleted` drain.
-+#[doc(hidden)] pub fn resize_drawable_without_drain(
-+    surface: &rune_gpu::Surface<'_>,
-+    width: u32,
-+    height: u32,
-+) -> bool {
-+    let size = CGSize::new(f64::from(width.max(1)), f64::from(height.max(1)));
-+    crate::gpu::with_layer(surface, |layer| {
-+        // SAFETY: `layer` is a live `CAMetalLayer` on the main thread under wgpu's lock.
-+        unsafe { let (): () = msg_send![layer, setDrawableSize: size]; }
-+    }).is_some()
-+}
-+
- /// Sets `CAMetalLayer.drawableSize` to `(width, height)` (clamped to at least 1×1) on either
- /// Rune's native Metal backend or wgpu's Metal backend.
- ///
 diff -ruN a/third_party/rune/crates/rune-host/src/platform/macos/traffic_lights.rs b/third_party/rune/crates/rune-host/src/platform/macos/traffic_lights.rs
 --- a/third_party/rune/crates/rune-host/src/platform/macos/traffic_lights.rs	2026-12-27 15:40:48
-+++ b/third_party/rune/crates/rune-host/src/platform/macos/traffic_lights.rs	2026-12-27 16:36:37
++++ b/third_party/rune/crates/rune-host/src/platform/macos/traffic_lights.rs	2026-12-27 17:46:32
 @@ -71,7 +71,9 @@
          return;
      }
@@ -52,28 +23,27 @@ diff -ruN a/third_party/rune/crates/rune-host/src/platform/macos/traffic_lights.
      let Some(parent) = close.superview() else { return };
      let Some(container) = parent.superview() else { return };
      // SAFETY: live views on the main thread.
-diff -ruN a/third_party/rune/crates/rune-host/src/platform/macos.rs b/third_party/rune/crates/rune-host/src/platform/macos.rs
---- a/third_party/rune/crates/rune-host/src/platform/macos.rs	2026-12-27 15:40:48
-+++ b/third_party/rune/crates/rune-host/src/platform/macos.rs	2026-12-27 16:36:37
-@@ -68,7 +68,7 @@
- #[doc(hidden)] pub use surface::{
-     PresumeShown, apply_wide_color_layer, disable_layer_actions, flush_launch_transaction,
-     flush_present_transaction, has_metal_device, has_metal_device_for, launching, pin_contents, pin_contents_top_left,
--    present_with_transaction, set_contents_gravity, set_drawable_size, set_layer_contents_gravity,
-+    present_with_transaction, resize_drawable_without_drain, set_contents_gravity, set_drawable_size, set_layer_contents_gravity,
-     surface_occluded, sync_contents_scale, window_occluded,
- };
- use geometry::{overlay_rect_on, overlay_rect_on_sized_with, rune_screen_id};
 diff -ruN a/third_party/rune/crates/rune-host/src/window/chrome/full_screen.rs b/third_party/rune/crates/rune-host/src/window/chrome/full_screen.rs
 --- a/third_party/rune/crates/rune-host/src/window/chrome/full_screen.rs	2026-12-27 15:40:48
-+++ b/third_party/rune/crates/rune-host/src/window/chrome/full_screen.rs	2026-12-27 16:36:38
-@@ -38,6 +38,17 @@
++++ b/third_party/rune/crates/rune-host/src/window/chrome/full_screen.rs	2026-12-27 17:46:32
+@@ -5,8 +5,9 @@
+ //! `NSWindowWillExitFullScreenNotification`, and `NSWindowDidExitFullScreenNotification`.
+ //! Following Chromium's `NativeWidgetMac::IsFullscreen()` (`target_fullscreen_state_`), Rune
+ //! flips `Cx::is_full_screen()` at the `Will*` notifications so custom titlebars adapt before
+-//! AppKit's Space animation starts, and reconciles on `Did*` and OS state sync when a
+-//! transition settles or fails.
++//! AppKit's Space animation starts. While AppKit animates a transition, only its matching
++//! `Did*` / failure callback settles the transition and releases the serialized request queue;
++//! live flags never settle an in-flight transition.
+ #![cfg_attr(not(any(test, feature = "test-hooks", target_os = "macos")), allow(dead_code))]
+ 
+ use crate::machine::Effects;
+@@ -38,6 +39,16 @@
      #[doc(hidden)] pub const fn is_full_screen(self) -> bool {
          matches!(self, Self::Entering | Self::FullScreen)
      }
 +
-+    /// Whether AppKit is animating into or out of full screen. Synchronous resize draws are
-+    /// deferred to the ordinary asynchronous redraw path while transitioning.
++    /// Whether AppKit is animating into or out of full screen.
 +    #[doc(hidden)] pub const fn is_transitioning(self) -> bool {
 +        matches!(self, Self::Entering | Self::Exiting)
 +    }
@@ -85,7 +55,7 @@ diff -ruN a/third_party/rune/crates/rune-host/src/window/chrome/full_screen.rs b
  }
  
  /// Events driving the macOS full-screen transition state machine.
-@@ -51,10 +62,14 @@
+@@ -51,10 +62,15 @@
      WillExit,
      /// `NSWindowDidExitFullScreenNotification`.
      DidExit,
@@ -95,37 +65,60 @@ diff -ruN a/third_party/rune/crates/rune-host/src/window/chrome/full_screen.rs b
 +    /// AppKit delegate `windowDidFailToExitFullScreen:` (an aborted or refused exit).
 +    FailExit,
      /// Observed OS window state from `sync_chrome_core`: winit's `window.fullscreen().is_some()`
-     /// and AppKit's `NSWindowStyleMask::FullScreen`. Reconciles missed notifications and failed
+-    /// and AppKit's `NSWindowStyleMask::FullScreen`. Reconciles missed notifications and failed
 -    /// enter transitions where winit's `windowDidFailToEnterFullScreen:` clears `fullscreen`
 -    /// without a `DidExit` notification.
-+    /// or abandoned transitions when a callback was never delivered.
++    /// and AppKit's `NSWindowStyleMask::FullScreen`. Live flags are diagnostic only: they never
++    /// change state or settle an in-flight transition. Stale recovery lives in the host watch and
++    /// is gated on a generous elapsed-time limit checked on real events.
      Sync { winit_full_screen: bool, style_mask_full_screen: bool },
  }
  
-@@ -82,9 +97,21 @@
-         (State::Entering | State::FullScreen | State::Exiting, Event::DidExit) => State::Windowed,
-         (State::Windowed, Event::DidExit) => return Effects::none(),
+@@ -68,31 +84,198 @@
+ }
  
-+        // AppKit's delegate failure callbacks: an enter that did not happen leaves the window
-+        // windowed, and an exit that was refused/abandoned leaves it in full screen. Both must
-+        // redraw so the chrome flags stop reflecting the in-flight transition.
-+        (State::Entering | State::Exiting, Event::FailEnter) => State::Windowed,
-+        (State::Windowed | State::FullScreen, Event::FailEnter) => return Effects::none(),
-+        (State::Entering | State::Exiting, Event::FailExit) => State::FullScreen,
-+        (State::Windowed | State::FullScreen, Event::FailExit) => return Effects::none(),
-+
-         (State::Windowed, Event::Sync { style_mask_full_screen: true, .. }) => State::FullScreen,
+ /// Advances the macOS full-screen transition state machine.
++///
++/// `Will*` changes the visible phase and direction. A `Did*` or failure callback only settles a
++/// transition of the matching direction: an out-of-order old `DidExit` after a new `WillEnter`
++/// (or `DidEnter` after `WillExit`) is ignored rather than resetting the new transition. Live
++/// `Sync` observations never change state.
+ #[doc(hidden)] pub fn step(state: &mut State, event: Event) -> Effects<Effect> {
+     let next = match (*state, event) {
+         (State::Windowed | State::Exiting, Event::WillEnter) => State::Entering,
+         (State::Entering | State::FullScreen, Event::WillEnter) => return Effects::none(),
+ 
+-        (State::Windowed | State::Entering | State::Exiting, Event::DidEnter) => State::FullScreen,
+-        (State::FullScreen, Event::DidEnter) => return Effects::none(),
++        (State::Entering, Event::DidEnter) => State::FullScreen,
++        (State::Windowed | State::FullScreen | State::Exiting, Event::DidEnter) => return Effects::none(),
+ 
+         (State::FullScreen | State::Entering, Event::WillExit) => State::Exiting,
+         (State::Windowed | State::Exiting, Event::WillExit) => return Effects::none(),
+ 
+-        (State::Entering | State::FullScreen | State::Exiting, Event::DidExit) => State::Windowed,
+-        (State::Windowed, Event::DidExit) => return Effects::none(),
++        (State::Exiting, Event::DidExit) => State::Windowed,
++        (State::Windowed | State::Entering | State::FullScreen, Event::DidExit) => return Effects::none(),
+ 
+-        (State::Windowed, Event::Sync { style_mask_full_screen: true, .. }) => State::FullScreen,
 -        (State::Windowed, Event::Sync { style_mask_full_screen: false, .. }) => return Effects::none(),
-+        (State::Windowed, Event::Sync { .. }) => return Effects::none(),
++        // AppKit's delegate failure callbacks settle only the matching in-flight transition:
++        // a failed enter leaves the window windowed; a refused/abandoned exit leaves it in full
++        // screen. Both must redraw so the chrome flags stop reflecting the in-flight state.
++        (State::Entering, Event::FailEnter) => State::Windowed,
++        (State::Windowed | State::FullScreen | State::Exiting, Event::FailEnter) => return Effects::none(),
++        (State::Exiting, Event::FailExit) => State::FullScreen,
++        (State::Windowed | State::FullScreen | State::Entering, Event::FailExit) => return Effects::none(),
  
-+        // Both live flags report windowed: recover a missed/failed exit or a failed enter.
-+        // A windowed+full-screen flag pair is normal mid-transition (AppKit's style bit or
-+        // winit's cached fullscreen can lead the other), so it never settles early here; the
-+        // delegate callbacks (including FailExit) are the authoritative finish/failure signals.
-         (
-             State::Entering | State::FullScreen | State::Exiting,
-             Event::Sync { winit_full_screen: false, style_mask_full_screen: false },
-@@ -93,6 +120,144 @@
+-        (
+-            State::Entering | State::FullScreen | State::Exiting,
+-            Event::Sync { winit_full_screen: false, style_mask_full_screen: false },
+-        ) => State::Windowed,
+-        (State::Entering | State::FullScreen | State::Exiting, Event::Sync { .. }) => return Effects::none(),
++        // Live window flags are logged and used only by the host's stale recovery, never to
++        // settle a transition or release its queued request.
++        (_, Event::Sync { .. }) => return Effects::none(),
      };
      *state = next;
      Effects::one(Effect::Redraw)
@@ -140,20 +133,20 @@ diff -ruN a/third_party/rune/crates/rune-host/src/window/chrome/full_screen.rs b
 +
 +/// Serialized full-screen wish for a macOS window.
 +///
-+/// AppKit runs one full-screen Space transition at a time. While one is in flight (or our own
-+/// request has been handed to rune-window and AppKit has not notified its start yet), later
-+/// requests update only the latest wish; the wish is dispatched once the transition settles.
-+/// A failed or aborted transition folds the wish back to the window's real state, except when a
-+/// newer request queued during the transition asks for the other state (then it is dispatched
-+/// after the failure, provided it differs from where the window actually landed).
++/// AppKit runs one full-screen Space transition at a time. A dispatched request stays issued
++/// until AppKit's own `Will*` / `Did*` / failure callback (or the host's generous stale-timeout
++/// recovery) settles it; live window flags never clear it. Later requests update only the latest
++/// wish while a request is in flight and are dispatched once the transition settles. A failed or
++/// aborted transition folds the wish back to the window's real state, except when a newer
++/// request queued during the transition asks for the other state (then it is dispatched after
++/// the failure, provided it differs from where the window actually landed).
 +#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 +#[doc(hidden)] pub struct Wish {
 +    actual: bool,
 +    wanted: bool,
 +    issued: Option<bool>,
-+    /// Whether AppKit ever reported `WillEnter` / `WillExit` for `issued`. A request AppKit
-+    /// silently ignored (sheet open, minimized, another Space) stays unconfirmed: a later
-+    /// request must be able to retry it instead of being swallowed forever.
++    /// Whether AppKit reported `WillEnter` / `WillExit` for `issued`. A dispatched request
++    /// that AppKit silently ignores (sheet open, minimized, another Space) stays unconfirmed.
 +    confirmed: bool,
 +    dispatch: Option<bool>,
 +}
@@ -193,26 +186,19 @@ diff -ruN a/third_party/rune/crates/rune-host/src/window/chrome/full_screen.rs b
 +        }
 +    }
 +
-+    /// Records a user/app request, queueing it if an AppKit transition is confirmed in flight.
-+    /// An unconfirmed request (AppKit never posted `Will*` yet) is not allowed to swallow later
-+    /// requests: a later request for the same target dispatches again, and one back to the real
-+    /// state cancels the queued dispatch while still catching a late `Will*` and reversing it.
++    /// Records a user/app request. A later request never clears or re-dispatches an already
++    /// issued request: it only updates the latest wish (cancelling an unsent platform call when
++    /// the wish returns to the settled state). The host retries an ignored unconfirmed request
++    /// after its stale timeout, once the window is still settled in its actual state.
 +    #[doc(hidden)] pub fn request(&mut self, request: Request) {
 +        self.wanted = match request {
 +            Request::Set(on) => on,
 +            Request::Toggle => !self.wanted,
 +        };
-+        match self.issued {
-+            Some(_) if !self.confirmed => {
-+                if self.wanted == self.actual {
-+                    self.dispatch = None;
-+                } else {
-+                    self.issued = Some(self.wanted);
-+                    self.dispatch = Some(self.wanted);
-+                }
-+            }
-+            Some(_) => {}
-+            None => self.schedule_if_idle(),
++        if self.issued.is_none() {
++            self.schedule_if_idle();
++        } else if self.dispatch.is_some() && self.wanted == self.actual {
++            self.dispatch = None;
 +        }
 +    }
 +
@@ -231,9 +217,9 @@ diff -ruN a/third_party/rune/crates/rune-host/src/window/chrome/full_screen.rs b
 +        self.confirmed = true;
 +    }
 +
-+    /// AppKit reported a settled state (`DidEnter`/`DidExit` or a failure callback). If the
-+    /// in-flight target was reached, a queued opposing wish is scheduled; otherwise (failure or
-+    /// abandoned transition) the wish collapses to where the window actually landed.
++    /// AppKit reported a matching settled state (`DidEnter`/`DidExit` or a failure callback). If
++    /// the in-flight target was reached, a queued opposing wish is scheduled; otherwise (failure
++    /// or abandoned transition) the wish collapses to where the window actually landed.
 +    #[doc(hidden)] pub fn settled(&mut self, actual: bool) {
 +        let issued = self.issued.take();
 +        self.confirmed = false;
@@ -246,20 +232,48 @@ diff -ruN a/third_party/rune/crates/rune-host/src/window/chrome/full_screen.rs b
 +        }
 +    }
 +
-+    /// Reconciles with live window flags from `sync_chrome_core` without disturbing an
-+    /// unsent request; settled flags settle an in-flight transition, idle flags just refresh
-+    /// the observed state.
++    /// Refreshes the observed settled state from live flags only while no request is issued or
++    /// waiting to dispatch. It never clears or settles an issued request.
 +    #[doc(hidden)] pub fn observe_live(&mut self, settled_actual: Option<bool>) {
-+        if self.dispatch.is_some() {
++        if self.dispatch.is_some() || self.issued.is_some() {
 +            return;
 +        }
-+        match settled_actual {
-+            Some(actual) if self.issued.is_some() => self.settled(actual),
-+            Some(actual) => {
-+                self.actual = actual;
-+                self.wanted = actual;
-+            }
-+            None => {}
++        if let Some(actual) = settled_actual {
++            self.actual = actual;
++            self.wanted = actual;
++        }
++    }
++
++    /// Recovery for a dispatched request whose confirm callback never arrived: `None` if there
++    /// is nothing stale to retry, `Some(false)` if the wish returned to `actual` and was
++    /// cleared, or `Some(true)` when the desired target is queued to be sent again.
++    #[doc(hidden)] pub fn retry_unconfirmed(&mut self) -> Option<bool> {
++        if self.confirmed || self.issued.is_none() || self.issued == Some(self.actual) {
++            return None;
++        }
++        if self.wanted == self.actual {
++            self.issued = None;
++            self.dispatch = None;
++            return Some(false);
++        }
++        self.issued = Some(self.wanted);
++        self.confirmed = false;
++        self.dispatch = Some(self.wanted);
++        Some(true)
++    }
++
++    /// Settles a transition whose completion callback never arrived, after the host's generous
++    /// stale timeout, using the real window state read from AppKit. Never resizes the window.
++    /// If the in-flight target actually landed, a queued opposing wish is still honored.
++    #[doc(hidden)] pub fn settle_stale(&mut self, actual: bool) {
++        let issued = self.issued.take();
++        self.confirmed = false;
++        self.actual = actual;
++        if issued == Some(actual) {
++            self.schedule_if_idle();
++        } else {
++            self.wanted = actual;
++            self.dispatch = None;
 +        }
 +    }
 +
@@ -272,17 +286,19 @@ diff -ruN a/third_party/rune/crates/rune-host/src/window/chrome/full_screen.rs b
  /// Whether `Win::is_full_screen()` reports full screen for a macOS window. Adopted panels never
 diff -ruN a/third_party/rune/crates/rune-host/src/window/chrome/mac.rs b/third_party/rune/crates/rune-host/src/window/chrome/mac.rs
 --- a/third_party/rune/crates/rune-host/src/window/chrome/mac.rs	2026-12-27 15:40:48
-+++ b/third_party/rune/crates/rune-host/src/window/chrome/mac.rs	2026-12-27 16:36:38
-@@ -9,7 +9,7 @@
++++ b/third_party/rune/crates/rune-host/src/window/chrome/mac.rs	2026-12-27 17:46:32
+@@ -8,8 +8,9 @@
+ use std::ptr::NonNull;
  use std::rc::Rc;
  use std::sync::OnceLock;
++use std::time::{Duration, Instant};
  
 -use rune_objc::app_kit::{NSApplication, NSView, NSWindow, NSWindowButton, NSWindowStyleMask};
 +use rune_objc::app_kit::{NSApplication, NSView, NSWorkspace, NSWindow, NSWindowButton, NSWindowStyleMask};
  use rune_objc::foundation::{NSNotification, NSNotificationCenter, NSThread, NSUserDefaults};
  use rune_objc::{
      AnyObject, BOOL, CGFloat, Class, ClassBuilder, Imp, NSRect, NSString, ObjcObject, RcBlock,
-@@ -19,6 +19,17 @@
+@@ -19,6 +20,17 @@
  use winit::window::Window;
  use crate::platform::macos::{content_view, is_panel, is_panel_object, ns_window};
  
@@ -300,7 +316,7 @@ diff -ruN a/third_party/rune/crates/rune-host/src/window/chrome/mac.rs b/third_p
  fn window_content_layout_rect(win: &NSWindow) -> NSRect {
      // SAFETY: `win` is a live `NSWindow` on the main thread; `contentLayoutRect` returns `NSRect`.
      unsafe { msg_send![win.as_objc_ptr(), contentLayoutRect] }
-@@ -76,25 +87,34 @@
+@@ -76,25 +88,34 @@
      });
  }
  
@@ -343,32 +359,61 @@ diff -ruN a/third_party/rune/crates/rune-host/src/window/chrome/mac.rs b/third_p
  #[doc(hidden)] pub struct KvoCallback {
      thread: std::thread::ThreadId,
      #[doc(hidden)] pub state: Rc<Cell<super::full_screen::State>>,
-@@ -333,8 +353,10 @@
+@@ -320,6 +341,18 @@
+     );
+ }
+ 
++// AppKit on macOS 27 posts `Will*` within ~12 ms of a toggle and the terminal `Did*` / failure
++// callback 0.55–1.65 s later (observed in the 100-cycle soak logs). A healthy transition is
++// therefore far shorter than this generous 6 s stale limit, checked only on real events
++// (paint/sync, full-screen request, wake or display change) — never a timer. Recovery adopts the
++// live style mask only for Rune's software state; it never resizes, moves or forces the window.
++const TRANSITION_STALE: Duration = Duration::from_secs(6);
++// A toggle AppKit ignores (sheet open, minimized window, another Space) never posts `Will*`.
++// Retry it after 2 s on a real event once the window has remained settled in its actual state.
++const UNCONFIRMED_STALE: Duration = Duration::from_secs(2);
++// A settled FSM that disagrees with the live AppKit style mask for this long missed its callbacks.
++const SETTLED_MISMATCH_STALE: Duration = Duration::from_secs(1);
++
+ /// Tracks a macOS window's native full-screen transition through AppKit's four public
+ /// notifications (`WillEnter`, `DidEnter`, `WillExit`, `DidExit`) in an explicit state
+ /// machine (`super::full_screen`), plus live full-screen menu bar / titlebar reveal via the
+@@ -333,8 +366,13 @@
      #[doc(hidden)] pub titlebar: Rc<RefCell<TitlebarObservers>>,
      #[doc(hidden)] pub _content_layout_kvo: Option<ContentLayoutKvo<NSWindow>>,
      #[doc(hidden)] pub state: Rc<Cell<super::full_screen::State>>,
 +    #[doc(hidden)] pub wish: Rc<Cell<super::full_screen::Wish>>,
      #[doc(hidden)] pub changed: Rc<Cell<bool>>,
      #[doc(hidden)] pub on_redraw: Rc<dyn Fn()>,
++    #[doc(hidden)] pub transition_since: Rc<Cell<Option<Instant>>>,
++    #[doc(hidden)] pub dispatched_at: Rc<Cell<Option<Instant>>>,
++    #[doc(hidden)] pub mismatch_since: Rc<Cell<Option<Instant>>>,
 +    #[doc(hidden)] pub recovery: Vec<(Retained<NSNotificationCenter>, Vec<Retained<AnyObject>>)>,
  }
  
  impl FullScreenWatch {
-@@ -367,6 +389,47 @@
+@@ -367,6 +405,54 @@
                  watch.on_redraw.clone(),
              )
          };
 +        // An AppKit full-screen transition interrupted by display sleep, wake, or a screen
-+        // reconfiguration can lose its terminal Did/Fail callback. Reconcile against the
-+        // window's actual style mask on those system events (never during ordinary animation).
++        // reconfiguration can lose its terminal Did/Fail callback. Real system events trigger
++        // the same generous stale check as paint/request; healthy transitions are far shorter
++        // than the limit and finish through their own Did/Fail callback.
 +        let state = watch.state.clone();
 +        let wish = watch.wish.clone();
 +        let titlebar = watch.titlebar.clone();
 +        let changed = watch.changed.clone();
 +        let on_redraw = watch.on_redraw.clone();
 +        let weak_window = watch.window.clone();
++        let transition_since = watch.transition_since.clone();
++        let dispatched_at = watch.dispatched_at.clone();
++        let mismatch_since = watch.mismatch_since.clone();
 +        let handler: Rc<dyn Fn(&'static str)> = Rc::new(move |reason| {
-+            recover_interrupted_transition(&state, &wish, &weak_window, &titlebar, &changed, &on_redraw, reason);
++            recover_if_stale(
++                &state, &wish, &weak_window, &titlebar, &changed, &on_redraw,
++                &transition_since, &dispatched_at, &mismatch_since, reason, Instant::now(),
++            );
 +        });
 +        if lookup_class(c"NSWorkspace").is_some() {
 +            let center = NSWorkspace::shared_workspace().notification_center();
@@ -402,13 +447,16 @@ diff -ruN a/third_party/rune/crates/rune-host/src/window/chrome/mac.rs b/third_p
          sync_titlebar_observers_for_window(
              &win,
              &watch.titlebar,
-@@ -384,14 +447,17 @@
+@@ -384,14 +470,20 @@
              titlebar: Rc::new(RefCell::new(TitlebarObservers::default())),
              _content_layout_kvo: None,
              state: Rc::new(Cell::new(initial)),
 +            wish: Rc::new(Cell::new(super::full_screen::Wish::from_state(initial))),
              changed: Rc::new(Cell::new(false)),
              on_redraw: Rc::new(|| {}),
++            transition_since: Rc::new(Cell::new(None)),
++            dispatched_at: Rc::new(Cell::new(None)),
++            mismatch_since: Rc::new(Cell::new(None)),
 +            recovery: Vec::new(),
          }
      }
@@ -423,7 +471,7 @@ diff -ruN a/third_party/rune/crates/rune-host/src/window/chrome/mac.rs b/third_p
      #[cfg(any(test, feature = "test-hooks"))]
      #[doc(hidden)] pub unsafe fn observe_object(
          object: &AnyObject,
-@@ -408,9 +474,10 @@
+@@ -408,47 +500,90 @@
          initial: super::full_screen::State,
          on_redraw: Rc<dyn Fn()>,
      ) -> Self {
@@ -434,8 +482,13 @@ diff -ruN a/third_party/rune/crates/rune-host/src/window/chrome/mac.rs b/third_p
 +        let wish = Rc::new(Cell::new(Wish::from_state(initial)));
          let changed = Rc::new(Cell::new(false));
          let titlebar = Rc::new(RefCell::new(TitlebarObservers::default()));
++        let transition_since: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(
++            initial.is_transitioning().then(Instant::now),
++        ));
++        let dispatched_at: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
++        let mismatch_since: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
          let notifications = [
-@@ -418,37 +485,57 @@
+             ("NSWindowWillEnterFullScreenNotification", Event::WillEnter),
              ("NSWindowDidEnterFullScreenNotification", Event::DidEnter),
              ("NSWindowWillExitFullScreenNotification", Event::WillExit),
              ("NSWindowDidExitFullScreenNotification", Event::DidExit),
@@ -454,25 +507,39 @@ diff -ruN a/third_party/rune/crates/rune-host/src/window/chrome/mac.rs b/third_p
              let on_redraw = on_redraw.clone();
              let titlebar = titlebar.clone();
              let window = window.clone();
++            let transition_since = transition_since.clone();
++            let dispatched_at = dispatched_at.clone();
++            let mismatch_since = mismatch_since.clone();
              add_notification_observer(name, object, move || {
                  let mut current = state.get();
 +                let previous = current;
                  let effects = step(&mut current, event);
++                let accepted = !effects.is_empty();
                  state.set(current);
 -                if current == State::FullScreen {
 -                    if let Some(win) = window.as_ref().and_then(Weak::load) {
++                let now = Instant::now();
 +                let mut next_wish = wish.get();
 +                let previous_wish = next_wish;
-+                match event {
-+                    Event::WillEnter => next_wish.transition_started(true),
-+                    Event::WillExit => next_wish.transition_started(false),
-+                    Event::DidEnter | Event::FailExit => next_wish.settled(true),
-+                    Event::DidExit | Event::FailEnter => next_wish.settled(false),
-+                    Event::Sync { .. } => {}
++                if accepted {
++                    match event {
++                        Event::WillEnter => next_wish.transition_started(true),
++                        Event::WillExit => next_wish.transition_started(false),
++                        Event::DidEnter | Event::FailExit => next_wish.settled(true),
++                        Event::DidExit | Event::FailEnter => next_wish.settled(false),
++                        Event::Sync { .. } => {}
++                    }
++                    if current.is_transitioning() {
++                        transition_since.set(Some(now));
++                    } else {
++                        transition_since.set(None);
++                    }
++                    dispatched_at.set(None);
++                    mismatch_since.set(None);
 +                }
 +                wish.set(next_wish);
 +                debug_log(format_args!(
-+                    "cb {event:?} state {previous:?}->{current:?} wish wanted={} issued={:?} confirmed={} actual={} dispatch={}",
++                    "cb {event:?} accepted={accepted} state {previous:?}->{current:?} wish wanted={} issued={:?} confirmed={} actual={} dispatch={}",
 +                    next_wish.wanted(), next_wish.issued(), next_wish.issued_confirmed(), next_wish.actual(), next_wish.has_dispatch(),
 +                ));
 +                if let Some(win) = window.as_ref().and_then(Weak::load) {
@@ -492,7 +559,7 @@ diff -ruN a/third_party/rune/crates/rune-host/src/window/chrome/mac.rs b/third_p
 -                            on_redraw();
 -                        }
 -                    }
-+                let redraw = !effects.is_empty() || next_wish != previous_wish;
++                let redraw = accepted || next_wish != previous_wish;
 +                if redraw {
 +                    changed.set(true);
 +                    on_redraw();
@@ -500,32 +567,47 @@ diff -ruN a/third_party/rune/crates/rune-host/src/window/chrome/mac.rs b/third_p
              })
          }).collect();
 -        Self { observers, window, titlebar, _content_layout_kvo: None, state, changed, on_redraw }
-+        Self { observers, window, titlebar, _content_layout_kvo: None, state, wish, changed, on_redraw, recovery: Vec::new() }
++        Self {
++            observers, window, titlebar, _content_layout_kvo: None, state, wish, changed, on_redraw,
++            transition_since, dispatched_at, mismatch_since, recovery: Vec::new(),
++        }
      }
  
      /// Attaches detached-titlebar notification observers to arbitrary test objects.
-@@ -472,18 +559,73 @@
-     /// detached full-screen titlebar observers attached while in `State::FullScreen`.
+@@ -468,22 +603,82 @@
+         self.state.get().is_full_screen()
+     }
+ 
+-    /// Reconciles the state machine against live winit and AppKit full-screen flags, and keeps
+-    /// detached full-screen titlebar observers attached while in `State::FullScreen`.
++    /// Logs live winit/AppKit flags and refreshes the settled observation only while no request
++    /// is issued. Live flags never change the transition state or settle an in-flight request.
++    /// Also runs the generous stale check on this real paint event.
      #[doc(hidden)] pub fn sync(&self, winit_full_screen: bool, style_mask_full_screen: bool) {
-         let mut current = self.state.get();
+-        let mut current = self.state.get();
 -        let _ = super::full_screen::step(
-+        let previous = current;
-+        let effects = super::full_screen::step(
-             &mut current,
-             super::full_screen::Event::Sync { winit_full_screen, style_mask_full_screen },
+-            &mut current,
+-            super::full_screen::Event::Sync { winit_full_screen, style_mask_full_screen },
++        let now = Instant::now();
++        recover_if_stale(
++            &self.state, &self.wish, &self.window, &self.titlebar, &self.changed, &self.on_redraw,
++            &self.transition_since, &self.dispatched_at, &self.mismatch_since, "sync", now,
          );
-         self.state.set(current);
+-        self.state.set(current);
++        let current = self.state.get();
 +        let mut next_wish = self.wish.get();
 +        let previous_wish = next_wish;
 +        let settled_actual = (current.is_settled() && winit_full_screen == style_mask_full_screen)
 +            .then_some(style_mask_full_screen);
 +        next_wish.observe_live(settled_actual);
 +        self.wish.set(next_wish);
-+        if current != previous || next_wish != previous_wish {
++        if next_wish != previous_wish {
 +            debug_log(format_args!(
-+                "sync flags winit={winit_full_screen} style={style_mask_full_screen} state {previous:?}->{current:?} wish wanted={} issued={:?} confirmed={} actual={} dispatch={}",
++                "sync flags winit={winit_full_screen} style={style_mask_full_screen} state {current:?} wish wanted={} issued={:?} confirmed={} actual={} dispatch={}",
 +                next_wish.wanted(), next_wish.issued(), next_wish.issued_confirmed(), next_wish.actual(), next_wish.has_dispatch(),
 +            ));
++            self.changed.set(true);
++            (self.on_redraw)();
 +        }
          if let Some(win) = self.window.as_ref().and_then(Weak::load) {
 -            sync_titlebar_observers_for_window(&win, &self.titlebar, &self.state, &self.changed, &self.on_redraw);
@@ -537,15 +619,16 @@ diff -ruN a/third_party/rune/crates/rune-host/src/window/chrome/mac.rs b/third_p
          } else if current != super::full_screen::State::FullScreen {
              clear_titlebar_observers(&self.titlebar);
          }
-+        if !effects.is_empty() || next_wish != previous_wish {
-+            self.changed.set(true);
-+            (self.on_redraw)();
-+        }
      }
  
-+    /// Records a serialized full-screen request; the host dispatches `take_dispatch` on a
-+    /// settled transition.
++    /// Records a serialized full-screen request; the host dispatches `take_dispatch` only when
++    /// the window is settled or after the previous matching transition's callback settles.
 +    #[doc(hidden)] pub fn request(&self, request: super::full_screen::Request) {
++        let now = Instant::now();
++        recover_if_stale(
++            &self.state, &self.wish, &self.window, &self.titlebar, &self.changed, &self.on_redraw,
++            &self.transition_since, &self.dispatched_at, &self.mismatch_since, "request", now,
++        );
 +        let previous = self.wish.get();
 +        let mut next = previous;
 +        next.request(request);
@@ -566,6 +649,8 @@ diff -ruN a/third_party/rune/crates/rune-host/src/window/chrome/mac.rs b/third_p
 +        let target = next.take_dispatch();
 +        self.wish.set(next);
 +        if let Some(target) = target {
++            self.dispatched_at.set(Some(Instant::now()));
++            self.mismatch_since.set(None);
 +            debug_log(format_args!(
 +                "dispatch {} state {:?} wanted={} issued={:?} confirmed={} actual={}",
 +                if target { "enter" } else { "exit" }, self.state.get(), next.wanted(), next.issued(), next.issued_confirmed(), next.actual(),
@@ -580,7 +665,7 @@ diff -ruN a/third_party/rune/crates/rune-host/src/window/chrome/mac.rs b/third_p
      /// Whether a full-screen transition or menu bar reveal notification requested a redraw since
      /// the last call.
      #[doc(hidden)] pub fn take(&self) -> bool {
-@@ -494,8 +636,44 @@
+@@ -494,8 +689,155 @@
  impl Drop for FullScreenWatch {
      fn drop(&mut self) {
          remove_notification_observers(&self.observers);
@@ -591,43 +676,154 @@ diff -ruN a/third_party/rune/crates/rune-host/src/window/chrome/mac.rs b/third_p
      }
 +}
 +
-+fn recover_interrupted_transition(
++#[allow(clippy::too_many_arguments)]
++fn recover_if_stale(
 +    state: &Rc<Cell<super::full_screen::State>>,
 +    wish: &Rc<Cell<super::full_screen::Wish>>,
 +    window: &Option<Weak<NSWindow>>,
 +    titlebar: &Rc<RefCell<TitlebarObservers>>,
 +    changed: &Rc<Cell<bool>>,
 +    on_redraw: &Rc<dyn Fn()>,
++    transition_since: &Rc<Cell<Option<Instant>>>,
++    dispatched_at: &Rc<Cell<Option<Instant>>>,
++    mismatch_since: &Rc<Cell<Option<Instant>>>,
 +    reason: &'static str,
++    now: Instant,
 +) {
 +    if !NSThread::is_main_thread() { return; }
-+    let current = state.get();
-+    if !current.is_transitioning() { return; }
 +    let Some(win) = window.as_ref().and_then(Weak::load) else { return };
-+    let actual = win.style_mask().contains(NSWindowStyleMask::FullScreen);
-+    let next = if actual { super::full_screen::State::FullScreen } else { super::full_screen::State::Windowed };
-+    if next == current { return; }
-+    state.set(next);
++    let style_full = win.style_mask().contains(NSWindowStyleMask::FullScreen);
++    let current = state.get();
 +    let mut next_wish = wish.get();
-+    next_wish.settled(actual);
-+    wish.set(next_wish);
-+    if next == super::full_screen::State::FullScreen {
-+        sync_titlebar_observers_for_window(&win, titlebar, state, changed, on_redraw);
-+    } else {
-+        clear_titlebar_observers(titlebar);
++    if current.is_transitioning() {
++        let Some(since) = transition_since.get() else {
++            transition_since.set(Some(now));
++            mismatch_since.set(None);
++            return;
++        };
++        if now.duration_since(since) < TRANSITION_STALE {
++            mismatch_since.set(None);
++            return;
++        }
++        let next = if style_full { super::full_screen::State::FullScreen } else { super::full_screen::State::Windowed };
++        state.set(next);
++        let before = next_wish;
++        next_wish.settle_stale(style_full);
++        wish.set(next_wish);
++        transition_since.set(None);
++        dispatched_at.set(None);
++        mismatch_since.set(None);
++        if next == super::full_screen::State::FullScreen {
++            sync_titlebar_observers_for_window(&win, titlebar, state, changed, on_redraw);
++        } else {
++            clear_titlebar_observers(titlebar);
++        }
++        debug_log(format_args!(
++            "recover stale {reason} state {current:?}->{next:?} actual={style_full} wish {before:?}->{next_wish:?}",
++        ));
++        changed.set(true);
++        on_redraw();
++        return;
 +    }
-+    debug_log(format_args!(
-+        "recover {reason} state {current:?}->{next:?} actual={actual} wish wanted={} issued={:?} confirmed={}",
-+        next_wish.wanted(), next_wish.issued(), next_wish.issued_confirmed(),
-+    ));
-+    changed.set(true);
-+    on_redraw();
++
++    // Settled FSM with a dispatched request whose Will callback never came (AppKit ignored it,
++    // or its flag changed without any callback). Wait a short grace — Will arrives in ~10 ms —
++    // then either adopt an observed live style change or cancel/resend once the window is still
++    // in its settled actual state.
++    if current.is_settled()
++        && next_wish.issued().is_some()
++        && !next_wish.issued_confirmed()
++        && !next_wish.has_dispatch()
++    {
++        let Some(at) = dispatched_at.get() else {
++            dispatched_at.set(Some(now));
++            mismatch_since.set(None);
++            return;
++        };
++        if now.duration_since(at) < UNCONFIRMED_STALE {
++            mismatch_since.set(None);
++            return;
++        }
++        let issued = next_wish.issued().unwrap_or(style_full);
++        if style_full == issued && style_full != current.is_full_screen() {
++            let next = if style_full { super::full_screen::State::FullScreen } else { super::full_screen::State::Windowed };
++            state.set(next);
++            let before = next_wish;
++            next_wish.settle_stale(style_full);
++            wish.set(next_wish);
++            transition_since.set(None);
++            dispatched_at.set(None);
++            mismatch_since.set(None);
++            if next == super::full_screen::State::FullScreen {
++                sync_titlebar_observers_for_window(&win, titlebar, state, changed, on_redraw);
++            } else {
++                clear_titlebar_observers(titlebar);
++            }
++            debug_log(format_args!(
++                "recover unconfirmed {reason} observed style state {current:?}->{next:?} actual={style_full} wish {before:?}->{next_wish:?}",
++            ));
++            changed.set(true);
++            on_redraw();
++            return;
++        }
++        if style_full == current.is_full_screen() {
++            let outcome = next_wish.retry_unconfirmed();
++            wish.set(next_wish);
++            dispatched_at.set(None);
++            mismatch_since.set(None);
++            if let Some(retried) = outcome {
++                debug_log(format_args!(
++                    "recover ignored {reason} state {current:?} requested={issued} retried={retried} wish expected={} issued={:?} confirmed={} actual={} dispatch={}",
++                    next_wish.wanted(), next_wish.issued(), next_wish.issued_confirmed(), next_wish.actual(), next_wish.has_dispatch(),
++                ));
++                if retried {
++                    changed.set(true);
++                    on_redraw();
++                }
++            }
++            return;
++        }
++    }
++
++    // Settled FSM whose live style mask disagrees for a persistent interval while no request is
++    // in flight: a missed callback. Adopt the live style mask after a short debounce.
++    if current.is_settled()
++        && next_wish.issued().is_none()
++        && !next_wish.has_dispatch()
++        && style_full != current.is_full_screen()
++    {
++        let Some(since) = mismatch_since.get() else {
++            mismatch_since.set(Some(now));
++            return;
++        };
++        if now.duration_since(since) < SETTLED_MISMATCH_STALE { return; }
++        let next = if style_full { super::full_screen::State::FullScreen } else { super::full_screen::State::Windowed };
++        state.set(next);
++        next_wish.observe_live(Some(style_full));
++        wish.set(next_wish);
++        transition_since.set(None);
++        dispatched_at.set(None);
++        mismatch_since.set(None);
++        if next == super::full_screen::State::FullScreen {
++            sync_titlebar_observers_for_window(&win, titlebar, state, changed, on_redraw);
++        } else {
++            clear_titlebar_observers(titlebar);
++        }
++        debug_log(format_args!(
++            "recover mismatch {reason} state {current:?}->{next:?} actual={style_full} wish wanted={} issued={:?} confirmed={} actual={} dispatch={}",
++            next_wish.wanted(), next_wish.issued(), next_wish.issued_confirmed(), next_wish.actual(), next_wish.has_dispatch(),
++        ));
++        changed.set(true);
++        on_redraw();
++        return;
++    }
++    mismatch_since.set(None);
  }
  
  /// Height in window points that AppKit's revealed full-screen menu bar and titlebar currently
 diff -ruN a/third_party/rune/crates/rune-host/src/window/host/events/paint.rs b/third_party/rune/crates/rune-host/src/window/host/events/paint.rs
 --- a/third_party/rune/crates/rune-host/src/window/host/events/paint.rs	2026-12-27 15:40:48
-+++ b/third_party/rune/crates/rune-host/src/window/host/events/paint.rs	2026-12-27 16:36:38
++++ b/third_party/rune/crates/rune-host/src/window/host/events/paint.rs	2026-12-27 17:46:32
 @@ -25,6 +25,10 @@
                  l.loop_frame.touched();
                  sync_chrome_core(self.app.rt_mut(), l, self.chrome, self.titlebar);
@@ -639,50 +835,9 @@ diff -ruN a/third_party/rune/crates/rune-host/src/window/host/events/paint.rs b/
              self.record_live_window_state();
          }
      }
-diff -ruN a/third_party/rune/crates/rune-host/src/window/host/events/window/geometry.rs b/third_party/rune/crates/rune-host/src/window/host/events/window/geometry.rs
---- a/third_party/rune/crates/rune-host/src/window/host/events/window/geometry.rs	2026-12-27 15:40:48
-+++ b/third_party/rune/crates/rune-host/src/window/host/events/window/geometry.rs	2026-12-27 16:36:38
-@@ -123,6 +123,8 @@
-     pub minimized: bool,
-     /// Whether Rune's own `FrameMove::Moving` spring animation is actively stepping the window frame.
-     pub frame_moving: bool,
-+    /// Whether AppKit is animating a native full-screen transition.
-+    pub full_screen_transition: bool,
-     /// Effective [`crate::ResizeSync`] policy for this window (after `RUNE_RESIZE_SYNC` override).
-     pub resize_sync: crate::ResizeSync,
- }
-@@ -139,6 +141,7 @@
-         || !inputs.shown
-         || !inputs.uncovered
-         || inputs.minimized
-+        || inputs.full_screen_transition
-     {
-         return MacResizeDraw::RequestRedraw;
-     }
-@@ -236,10 +239,10 @@
-         minimized: bool,
-         cancel_moving_on_live_resize: bool,
-     ) -> bool {
--        let Some(in_live_resize) = self
-+        let Some((in_live_resize, full_screen_transition)) = self
-             .win
-             .as_ref()
--            .map(|l| crate::platform::macos::in_live_resize(&l.window))
-+            .map(|l| (crate::platform::macos::in_live_resize(&l.window), l.full_screen_state().is_transitioning()))
-         else {
-             return false;
-         };
-@@ -251,6 +254,7 @@
-             uncovered: self.life.uncovered(),
-             minimized,
-             frame_moving: FrameMove::moving(&self.frame_move),
-+            full_screen_transition,
-             resize_sync: self.resize_sync.effective(),
-         }) {
-             MacResizeDraw::LiveResize => {
 diff -ruN a/third_party/rune/crates/rune-host/src/window/host/lifecycle.rs b/third_party/rune/crates/rune-host/src/window/host/lifecycle.rs
 --- a/third_party/rune/crates/rune-host/src/window/host/lifecycle.rs	2026-12-27 15:40:48
-+++ b/third_party/rune/crates/rune-host/src/window/host/lifecycle.rs	2026-12-27 16:36:38
++++ b/third_party/rune/crates/rune-host/src/window/host/lifecycle.rs	2026-12-27 17:46:32
 @@ -471,12 +471,13 @@
              self.placement_watch.mark_dirty();
          }
@@ -703,31 +858,8 @@ diff -ruN a/third_party/rune/crates/rune-host/src/window/host/lifecycle.rs b/thi
              let rt = self.app.rt();
 diff -ruN a/third_party/rune/crates/rune-host/src/window/surface/win.rs b/third_party/rune/crates/rune-host/src/window/surface/win.rs
 --- a/third_party/rune/crates/rune-host/src/window/surface/win.rs	2026-12-27 15:40:48
-+++ b/third_party/rune/crates/rune-host/src/window/surface/win.rs	2026-12-27 16:36:38
-@@ -511,6 +511,22 @@
-         let (Some(surface), Some(gpu)) = (&self.surface, gpu) else {
-             return true;
-         };
-+        // AppKit's native full-screen transition resizes the window on the main thread while the
-+        // animation runs. A full `Surface::configure` drains in-flight Metal command buffers via
-+        // an unbounded `waitUntilCompleted`; a dimensions-only resize needs only the layer's new
-+        // drawable size (format, colour space and drawable count are unchanged), so keep the
-+        // layer at the new size without the drain and let the ordinary async redraw show it.
-+        #[cfg(target_os = "macos")]
-+        if self.full_screen_state().is_transitioning()
-+            && self.alpha.is_none()
-+            && crate::platform::macos::resize_drawable_without_drain(surface, width, height)
-+        {
-+            self.bump_swap_generation();
-+            if let Some(shadow) = &self.native.shadow {
-+                shadow.redraw();
-+            }
-+            return true;
-+        }
-         let configured = super::configure(surface, gpu, &self.config);
-         // DX12 `configure` calls `ResizeBuffers` on the same swap chain, preserving its waitable
-         // semaphore and count; only a failed configure drops the swap chain.
-@@ -738,12 +754,52 @@
++++ b/third_party/rune/crates/rune-host/src/window/surface/win.rs	2026-12-27 17:46:32
+@@ -738,12 +738,52 @@
          }
      }
  
@@ -780,7 +912,7 @@ diff -ruN a/third_party/rune/crates/rune-host/src/window/surface/win.rs b/third_
          #[cfg(target_os = "windows")]
          let changing = full_screen != self.is_full_screen();
          #[cfg(target_os = "windows")]
-@@ -754,6 +810,7 @@
+@@ -754,6 +794,7 @@
                  .cloak
                  .hold_transition(&self.window, crate::time::now() + READY_FALLBACK);
          }
@@ -788,7 +920,7 @@ diff -ruN a/third_party/rune/crates/rune-host/src/window/surface/win.rs b/third_
          crate::window::chrome::set_full_screen(&self.window, full_screen);
          #[cfg(target_os = "windows")]
          if changing {
-@@ -765,12 +822,7 @@
+@@ -765,12 +806,7 @@
      #[doc(hidden)] pub fn toggle_full_screen(&self) {
          #[cfg(target_os = "macos")]
          {
@@ -803,9 +935,99 @@ diff -ruN a/third_party/rune/crates/rune-host/src/window/surface/win.rs b/third_
          #[cfg(not(target_os = "macos"))]
          {
 diff -ruN a/third_party/rune/crates/rune-window/src/macos/fullscreen.rs b/third_party/rune/crates/rune-window/src/macos/fullscreen.rs
---- a/third_party/rune/crates/rune-window/src/macos/fullscreen.rs	2026-12-27 16:36:37
-+++ b/third_party/rune/crates/rune-window/src/macos/fullscreen.rs	2026-12-27 16:36:38
-@@ -634,6 +634,21 @@
+--- a/third_party/rune/crates/rune-window/src/macos/fullscreen.rs	2026-12-27 17:46:32
++++ b/third_party/rune/crates/rune-window/src/macos/fullscreen.rs	2026-12-27 17:46:32
+@@ -3,6 +3,7 @@
+ #![allow(unsafe_code)]
+ 
+ use std::ptr;
++use std::time::{Duration, Instant};
+ 
+ use rune_objc::app_kit::{
+     NSAppearance, NSAppearanceNameAqua, NSApplication, NSApplicationPresentationOptions, NSScreen,
+@@ -34,6 +35,12 @@
+ pub(crate) const DEFAULT_STANDARD_FRAME: NSRect =
+     NSRect::new(NSPoint::new(50.0, 50.0), NSSize::new(800.0, 600.0));
+ 
++/// If AppKit never posted `Will*` for the last native toggle (it silently ignores toggles for a
++/// sheet, minimized window or another Space), allow a later request to start a fresh toggle
++/// after this grace instead of queueing forever behind the ignored one. Healthy `Will*`
++/// callbacks arrive within ~12 ms on macOS.
++const IGNORED_TOGGLE_STALE: Duration = Duration::from_secs(1);
++
+ pub(crate) fn window_level_to_ns(level: WindowLevel) -> NSWindowLevel {
+     match level {
+         WindowLevel::AlwaysOnTop => kCGFloatingWindowLevel as NSWindowLevel,
+@@ -350,7 +357,7 @@
+             if let Some(fs) = self.state().pending_fullscreen.take() {
+                 self.set_fullscreen_inner(Some(fs), false);
+             } else {
+-                self.window().toggle_full_screen(None);
++                self.toggle_full_screen_native(true);
+             }
+         }
+     }
+@@ -381,7 +388,7 @@
+                     self.set_fullscreen(None);
+                 } else {
+                     self.window().set_level(window_level_to_ns(self.state().window_level.get()));
+-                    self.window().toggle_full_screen(None);
++                    self.toggle_full_screen_native(false);
+                 }
+             }
+         }
+@@ -595,6 +602,26 @@
+             .or_else(|| self.state().pending_fullscreen.borrow().clone())
+     }
+ 
++    /// Starts the native toggle for a requested full-screen target. Marks the transition active
++    /// immediately (before AppKit's `Will*` callback) so any request arriving in the gap is
++    /// stored in `target_fullscreen` instead of overwriting the cached state or toggling again.
++    fn toggle_full_screen_native(&self, target_fullscreen: bool) {
++        let state = self.state();
++        state.in_fullscreen_transition.set(true);
++        state.fullscreen_transition_confirmed.set(false);
++        state.fullscreen_transition_expected.set(Some(target_fullscreen));
++        state.fullscreen_toggle_at.set(Some(Instant::now()));
++        self.window().toggle_full_screen(None);
++    }
++
++    pub(crate) fn clear_fullscreen_transition(&self) {
++        let state = self.state();
++        state.in_fullscreen_transition.set(false);
++        state.fullscreen_transition_confirmed.set(false);
++        state.fullscreen_transition_expected.set(None);
++        state.fullscreen_toggle_at.set(None);
++    }
++
+     pub(crate) fn set_fullscreen(&self, fullscreen: Option<Fullscreen>) {
+         self.set_fullscreen_inner(fullscreen, false);
+     }
+@@ -612,8 +639,21 @@
+             return;
+         }
+         if self.state().in_fullscreen_transition.get() {
+-            self.state().target_fullscreen.replace(Some(fullscreen));
+-            return;
++            let ignored_stale = !self.state().fullscreen_transition_confirmed.get()
++                && self.state()
++                    .fullscreen_toggle_at
++                    .get()
++                    .is_some_and(|at| at.elapsed() >= IGNORED_TOGGLE_STALE);
++            if ignored_stale {
++                // The previous toggle was ignored by AppKit (no Will* in the grace window).
++                // Let this request become the fresh native toggle.
++                self.clear_fullscreen_transition();
++            } else {
++                // Preserve the latest target while AppKit's transition/deferred completion is in
++                // progress; never overwrite the cached fullscreen state or drop the wish.
++                self.state().target_fullscreen.replace(Some(fullscreen));
++                return;
++            }
+         }
+         if !allow_while_hidden
+             && !self.window().is_visible()
+@@ -634,6 +674,21 @@
  
          let old_fullscreen = self.state().fullscreen.borrow().clone();
          if fullscreen == old_fullscreen {
@@ -819,7 +1041,7 @@ diff -ruN a/third_party/rune/crates/rune-window/src/macos/fullscreen.rs b/third_
 +            if actual_fullscreen != want_fullscreen {
 +                match (old_fullscreen.as_ref(), fullscreen.as_ref()) {
 +                    (None, None) | (Some(Fullscreen::Borderless(_)), Some(Fullscreen::Borderless(_))) => {
-+                        self.window().toggle_full_screen(None);
++                        self.toggle_full_screen_native(want_fullscreen);
 +                    }
 +                    _ => {}
 +                }
@@ -827,10 +1049,38 @@ diff -ruN a/third_party/rune/crates/rune-window/src/macos/fullscreen.rs b/third_
              return;
          }
  
+@@ -711,16 +766,16 @@
+                     );
+                 }
+                 self.window().set_level(target_level);
+-                self.window().toggle_full_screen(None);
++                self.toggle_full_screen_native(true);
+             }
+             (Some(Fullscreen::Borderless(_)), None) => {
+                 self.window().set_level(target_level);
+-                self.window().toggle_full_screen(None);
++                self.toggle_full_screen_native(false);
+             }
+             (Some(Fullscreen::Exclusive(mode)), None) => {
+                 restore_and_release_display(&mode.monitor());
+                 self.window().set_level(target_level);
+-                self.window().toggle_full_screen(None);
++                self.toggle_full_screen_native(false);
+             }
+             (Some(Fullscreen::Borderless(_)), Some(Fullscreen::Exclusive(_))) => {
+                 self.state().save_presentation_opts.set(Some(app.presentation_options()));
 diff -ruN a/third_party/rune/crates/rune-window/src/macos/window_delegate.rs b/third_party/rune/crates/rune-window/src/macos/window_delegate.rs
---- a/third_party/rune/crates/rune-window/src/macos/window_delegate.rs	2026-12-27 16:36:37
-+++ b/third_party/rune/crates/rune-window/src/macos/window_delegate.rs	2026-12-27 16:36:38
-@@ -14,7 +14,7 @@
+--- a/third_party/rune/crates/rune-window/src/macos/window_delegate.rs	2026-12-27 17:46:32
++++ b/third_party/rune/crates/rune-window/src/macos/window_delegate.rs	2026-12-27 17:46:32
+@@ -6,6 +6,7 @@
+ use std::ffi::c_void;
+ use std::ptr;
+ use std::sync::{Arc, Mutex, OnceLock};
++use std::time::Instant;
+ 
+ use rune_objc::app_kit::{
+     NSAppearance, NSApplication, NSApplicationPresentationOptions, NSRequestUserAttentionType,
+@@ -14,7 +15,7 @@
  };
  use rune_objc::foundation::{
      NSDictionary, NSKeyValueChangeNewKey, NSKeyValueChangeOldKey, NSKeyValueObservingOptions,
@@ -839,7 +1089,31 @@ diff -ruN a/third_party/rune/crates/rune-window/src/macos/window_delegate.rs b/t
  };
  use rune_objc::{
      AnyObject, BOOL, CGFloat, Class, NO, NSPoint, NSRect, NSSize, NSString, Retained, Sel,
-@@ -219,16 +219,31 @@
+@@ -70,6 +71,14 @@
+     pub(crate) pending_fullscreen: RefCell<Option<Fullscreen>>,
+     pub(crate) target_fullscreen: RefCell<Option<Option<Fullscreen>>>,
+     pub(crate) in_fullscreen_transition: Cell<bool>,
++    /// Whether AppKit posted WillEnter/WillExit for the current transition.
++    pub(crate) fullscreen_transition_confirmed: Cell<bool>,
++    /// Direction of the transition we started: Some(true) = enter, Some(false) = exit.
++    pub(crate) fullscreen_transition_expected: Cell<Option<bool>>,
++    /// When the native toggle for the current transition was sent (for ignored-request recovery).
++    pub(crate) fullscreen_toggle_at: Cell<Option<Instant>>,
++    /// Whether a deferred apply-pending-fullscreen callback is already scheduled.
++    pub(crate) fullscreen_apply_scheduled: Cell<bool>,
+     pub(crate) fullscreen_hide: Cell<FullscreenHideState>,
+     pub(crate) standard_frame: Cell<Option<NSRect>>,
+     pub(crate) is_simple_fullscreen: Cell<bool>,
+@@ -202,6 +211,8 @@
+     let d = unsafe { del_ref(this) };
+     if let Some(d) = d {
+         d.ivars().in_fullscreen_transition.set(true);
++        d.ivars().fullscreen_transition_confirmed.set(true);
++        d.ivars().fullscreen_transition_expected.set(Some(false));
+         let action = d.step_fullscreen_hide(FullscreenHideEvent::WillExitFullScreen);
+         d.apply_fullscreen_hide_action(action);
+     }
+@@ -219,16 +230,31 @@
      if let Some(d) = d { d.on_did_exit_fullscreen(); }
  }
  
@@ -873,7 +1147,102 @@ diff -ruN a/third_party/rune/crates/rune-window/src/macos/window_delegate.rs b/t
  }
  
  
-@@ -417,19 +432,37 @@
+@@ -255,6 +281,13 @@
+     }
+ }
+ 
++unsafe extern "C-unwind" fn imp_apply_pending_fs(this: *mut AnyObject, _cmd: Sel, _token: *const AnyObject) {
++    // SAFETY: Valid `RuneWindowDelegate` receiver; the selector carries no useful object.
++    if let Some(d) = unsafe { del_ref(this) } {
++        d.apply_pending_fullscreen_after_transition();
++    }
++}
++
+ unsafe extern "C-unwind" fn imp_observe_value(
+     this: *mut AnyObject,
+     _cmd: Sel,
+@@ -329,6 +362,7 @@
+                     super::occlusion::register(b);
+                     add_m!(b, sel!(windowDidChangeScreen:), imp_did_change_screen, FnNotif, ENC_VOID_1);
+                     add_m!(b, sel!(retryInitialFullScreen:), imp_retry_initial_fs, unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *const AnyObject), ENC_VOID_1);
++                    add_m!(b, sel!(applyPendingFullscreen:), imp_apply_pending_fs, unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *const AnyObject), ENC_VOID_1);
+                     add_m!(b, sel!(observeValueForKeyPath:ofObject:change:context:), imp_observe_value, unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *const AnyObject, *const AnyObject, *const NSDictionary, *mut c_void), ENC_VOID_4_KVO);
+                     add_m!(b, sel!(dealloc), imp_dealloc, unsafe extern "C-unwind" fn(*mut AnyObject, Sel), ENC_VOID_0);
+                 }
+@@ -383,53 +417,105 @@
+             *self.ivars().fullscreen.borrow_mut() = Some(Fullscreen::Borderless(monitor));
+         }
+         self.ivars().in_fullscreen_transition.set(true);
++        self.ivars().fullscreen_transition_confirmed.set(true);
++        self.ivars().fullscreen_transition_expected.set(Some(true));
+         let action = self.step_fullscreen_hide(FullscreenHideEvent::WillEnterFullScreen);
+         self.apply_fullscreen_hide_action(action);
+     }
+ 
+     fn on_did_enter_fullscreen(&self) {
++        // Ignore a stale completion of an older exit when a new enter is in progress.
++        if self.ivars().fullscreen_transition_expected.get() == Some(false) {
++            return;
++        }
+         self.ivars().initial_fullscreen.set(false);
+         self.invalidate_fullscreen_retry();
+-        self.ivars().in_fullscreen_transition.set(false);
+         self.reassert_exclusive_fullscreen_level();
+         let action = self.step_fullscreen_hide(FullscreenHideEvent::DidEnterFullScreen);
+         if action != FullscreenHideAction::None {
++            self.clear_fullscreen_transition();
+             self.ivars().target_fullscreen.replace(None);
+             self.apply_fullscreen_hide_action(action);
+             return;
+         }
+-        if let Some(target) = self.ivars().target_fullscreen.take() {
+-            self.set_fullscreen(target);
+-        }
++        // Keep `in_fullscreen_transition` set until the deferred apply runs. A request arriving
++        // after this callback but before AppKit's notification finishes is stored in
++        // `target_fullscreen` and applied once the callback has returned, instead of being
++        // overwritten or lost to a re-entrant toggle.
++        self.schedule_apply_pending_fullscreen();
+     }
+ 
+     fn on_did_exit_fullscreen(&self) {
++        // Ignore a stale completion of an older enter when a new exit is in progress.
++        if self.ivars().fullscreen_transition_expected.get() == Some(true) {
++            return;
++        }
+         self.restore_state_from_fullscreen();
+-        self.ivars().in_fullscreen_transition.set(false);
+         let action = self.step_fullscreen_hide(FullscreenHideEvent::DidExitFullScreen);
+         if action != FullscreenHideAction::None {
++            self.clear_fullscreen_transition();
+             self.ivars().target_fullscreen.replace(None);
+             self.apply_fullscreen_hide_action(action);
+             return;
+         }
++        self.schedule_apply_pending_fullscreen();
++    }
++
++    fn schedule_apply_pending_fullscreen(&self) {
++        if self.ivars().fullscreen_apply_scheduled.get() {
++            return;
++        }
++        self.ivars().fullscreen_apply_scheduled.set(true);
++        // SAFETY: `self` is a live delegate on the main thread; the selector is registered on
++        // its class and takes one ignored object argument.
++        unsafe {
++            self.perform_selector_with_object_after_delay(
++                sel!(applyPendingFullscreen:),
++                None,
++                0.0,
++            );
++        }
++    }
++
++    pub(crate) fn apply_pending_fullscreen_after_transition(&self) {
++        self.ivars().fullscreen_apply_scheduled.set(false);
++        self.clear_fullscreen_transition();
+         if let Some(target) = self.ivars().target_fullscreen.take() {
+             self.set_fullscreen(target);
          }
      }
  
@@ -888,13 +1257,14 @@ diff -ruN a/third_party/rune/crates/rune-window/src/macos/window_delegate.rs b/t
 +    }
 +
      fn on_did_fail_enter_fullscreen(&self) {
-         self.ivars().in_fullscreen_transition.set(false);
+-        self.ivars().in_fullscreen_transition.set(false);
 -        self.ivars().target_fullscreen.replace(None);
-+        let target = self.ivars().target_fullscreen.take();
++        let target = self.ivars().target_fullscreen.borrow().clone();
          let action = self.step_fullscreen_hide(FullscreenHideEvent::DidFailToEnterFullScreen);
          if action != FullscreenHideAction::None {
              self.ivars().initial_fullscreen.set(false);
              self.invalidate_fullscreen_retry();
++            self.clear_fullscreen_transition();
 +            self.ivars().target_fullscreen.replace(None);
              self.restore_state_from_fullscreen();
              self.apply_fullscreen_hide_action(action);
@@ -902,38 +1272,53 @@ diff -ruN a/third_party/rune/crates/rune-window/src/macos/window_delegate.rs b/t
          }
          let retry_fs = self.ivars().fullscreen.borrow().clone();
          self.restore_state_from_fullscreen();
-+        // Keep the latest wish requested while the enter was in flight. Applying it after the
-+        // failure compares against the restored windowed state, so an opposing queued wish (or
-+        // an explicit re-request) is honoured once without retrying a failed enter in a loop.
-+        if let Some(target) = target {
-+            self.set_fullscreen(target);
++        // Keep a wish requested while the enter was in flight. It is applied after this delegate
++        // callback returns (through the deferred apply) against the restored windowed state.
++        if target.is_some() {
++            self.schedule_apply_pending_fullscreen();
 +            return;
 +        }
++        self.clear_fullscreen_transition();
          if self.ivars().initial_fullscreen.get()
              && !self.ivars().closing.get()
              && self.window().is_visible()
-@@ -451,7 +484,7 @@
+@@ -450,8 +536,7 @@
+     }
  
      fn on_did_fail_exit_fullscreen(&self) {
-         self.ivars().in_fullscreen_transition.set(false);
+-        self.ivars().in_fullscreen_transition.set(false);
 -        self.ivars().target_fullscreen.replace(None);
-+        let target = self.ivars().target_fullscreen.take();
++        let target = self.ivars().target_fullscreen.borrow().clone();
          if self.window().style_mask().contains(NSWindowStyleMask::FullScreen)
              && self.ivars().fullscreen.borrow().is_none()
          {
-@@ -459,7 +492,14 @@
+@@ -459,7 +544,17 @@
              *self.ivars().fullscreen.borrow_mut() = Some(Fullscreen::Borderless(monitor));
          }
          let action = self.step_fullscreen_hide(FullscreenHideEvent::DidFailToExitFullScreen);
 -        self.apply_fullscreen_hide_action(action);
 +        if action != FullscreenHideAction::None {
++            self.clear_fullscreen_transition();
 +            self.ivars().target_fullscreen.replace(None);
 +            self.apply_fullscreen_hide_action(action);
 +            return;
 +        }
-+        if let Some(target) = target {
-+            self.set_fullscreen(target);
++        if target.is_some() {
++            self.schedule_apply_pending_fullscreen();
++        } else {
++            self.clear_fullscreen_transition();
 +        }
      }
  
      fn on_appearance_change(&self, change: &NSDictionary) {
+@@ -538,6 +633,10 @@
+             pending_fullscreen: RefCell::new(None),
+             target_fullscreen: RefCell::new(None),
+             in_fullscreen_transition: Cell::new(false),
++            fullscreen_transition_confirmed: Cell::new(false),
++            fullscreen_transition_expected: Cell::new(None),
++            fullscreen_toggle_at: Cell::new(None),
++            fullscreen_apply_scheduled: Cell::new(false),
+             fullscreen_hide: Cell::new(FullscreenHideState::Windowed),
+             standard_frame: Cell::new(None),
+             is_simple_fullscreen: Cell::new(false),

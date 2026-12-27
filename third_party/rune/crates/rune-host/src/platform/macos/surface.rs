@@ -402,25 +402,6 @@ pub(crate) fn restore_hidden_drawable(
     set_drawable_size(surface, width, height);
 }
 
-/// Resizes the `CAMetalLayer` drawable to `(width, height)` without a full `Surface::configure`
-/// or its in-flight GPU drain. Returns `false` when the surface is not Rune's native Metal
-/// layer path (callers then fall back to `configure`).
-///
-/// Used only for dimensions-only resizes during an AppKit full-screen transition, where the
-/// layer format, colour space and drawable count are unchanged and the main thread must not
-/// block in `configure_direct`'s unbounded `waitUntilCompleted` drain.
-#[doc(hidden)] pub fn resize_drawable_without_drain(
-    surface: &rune_gpu::Surface<'_>,
-    width: u32,
-    height: u32,
-) -> bool {
-    let size = CGSize::new(f64::from(width.max(1)), f64::from(height.max(1)));
-    crate::gpu::with_layer(surface, |layer| {
-        // SAFETY: `layer` is a live `CAMetalLayer` on the main thread under wgpu's lock.
-        unsafe { let (): () = msg_send![layer, setDrawableSize: size]; }
-    }).is_some()
-}
-
 /// Sets `CAMetalLayer.drawableSize` to `(width, height)` (clamped to at least 1×1) on either
 /// Rune's native Metal backend or wgpu's Metal backend.
 ///

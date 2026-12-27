@@ -511,22 +511,6 @@ impl Win {
         let (Some(surface), Some(gpu)) = (&self.surface, gpu) else {
             return true;
         };
-        // AppKit's native full-screen transition resizes the window on the main thread while the
-        // animation runs. A full `Surface::configure` drains in-flight Metal command buffers via
-        // an unbounded `waitUntilCompleted`; a dimensions-only resize needs only the layer's new
-        // drawable size (format, colour space and drawable count are unchanged), so keep the
-        // layer at the new size without the drain and let the ordinary async redraw show it.
-        #[cfg(target_os = "macos")]
-        if self.full_screen_state().is_transitioning()
-            && self.alpha.is_none()
-            && crate::platform::macos::resize_drawable_without_drain(surface, width, height)
-        {
-            self.bump_swap_generation();
-            if let Some(shadow) = &self.native.shadow {
-                shadow.redraw();
-            }
-            return true;
-        }
         let configured = super::configure(surface, gpu, &self.config);
         // DX12 `configure` calls `ResizeBuffers` on the same swap chain, preserving its waitable
         // semaphore and count; only a failed configure drops the swap chain.

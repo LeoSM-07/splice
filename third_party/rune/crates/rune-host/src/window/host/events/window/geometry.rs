@@ -123,8 +123,6 @@ pub(crate) const fn macos_cover_backoff_event(
     pub minimized: bool,
     /// Whether Rune's own `FrameMove::Moving` spring animation is actively stepping the window frame.
     pub frame_moving: bool,
-    /// Whether AppKit is animating a native full-screen transition.
-    pub full_screen_transition: bool,
     /// Effective [`crate::ResizeSync`] policy for this window (after `RUNE_RESIZE_SYNC` override).
     pub resize_sync: crate::ResizeSync,
 }
@@ -141,7 +139,6 @@ pub(crate) const fn macos_cover_backoff_event(
         || !inputs.shown
         || !inputs.uncovered
         || inputs.minimized
-        || inputs.full_screen_transition
     {
         return MacResizeDraw::RequestRedraw;
     }
@@ -239,10 +236,10 @@ impl Host {
         minimized: bool,
         cancel_moving_on_live_resize: bool,
     ) -> bool {
-        let Some((in_live_resize, full_screen_transition)) = self
+        let Some(in_live_resize) = self
             .win
             .as_ref()
-            .map(|l| (crate::platform::macos::in_live_resize(&l.window), l.full_screen_state().is_transitioning()))
+            .map(|l| crate::platform::macos::in_live_resize(&l.window))
         else {
             return false;
         };
@@ -254,7 +251,6 @@ impl Host {
             uncovered: self.life.uncovered(),
             minimized,
             frame_moving: FrameMove::moving(&self.frame_move),
-            full_screen_transition,
             resize_sync: self.resize_sync.effective(),
         }) {
             MacResizeDraw::LiveResize => {
