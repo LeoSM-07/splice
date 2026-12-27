@@ -289,6 +289,32 @@ impl Win {
         self.apply_cursor_core_unchecked(rt, focused);
     }
 
+    /// Re-applies the cursor from live OS pointer/focus state after the system gives the window
+    /// back the pointer (Space switch, app activation, uncover, display wake). Leaves the cached
+    /// `OsCursor` state as the source of truth, but forces a re-apply when this window is
+    /// focused and actually under the pointer, because macOS may have reset the cursor while away.
+    #[cfg(target_os = "macos")]
+    #[doc(hidden)] pub fn apply_cursor_core_resynced(
+        &mut self,
+        rt: &RuntimeCore,
+        focused: bool,
+        pointer_here: bool,
+    ) {
+        let in_live_resize = crate::platform::macos::in_live_resize(&self.window);
+        if self.native.cursor_sync.on_sync(in_live_resize) == CursorSyncAction::Defer {
+            return;
+        }
+        let want = crate::window::pointer_lock::resolve_cursor(rt.cursor(), rt.hides_cursor(), focused);
+        let grabbed = focused
+            && (rt.pointer_locked() || rt.pointer_mode().grab != crate::PointerGrab::None);
+        let active = pointer_here || grabbed;
+        if focused && active {
+            self.cursor.apply_reentry(&self.window, want, true);
+        } else {
+            self.cursor.apply(&self.window, want, active);
+        }
+    }
+
     /// Flushes a macOS cursor sync deferred during live resize once `-[NSWindow inLiveResize]`
     /// clears, even when the window is idle and receives no redraw or pointer motion.
     #[cfg(target_os = "macos")]

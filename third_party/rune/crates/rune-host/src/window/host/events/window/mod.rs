@@ -349,6 +349,8 @@ impl Host {
                 let was_covered = self.life.covered();
                 let rest_before = self.rest;
                 self.set_cover(Cover::System, occluded);
+                #[cfg(target_os = "macos")]
+                self.resync_macos_cursor_in_turn();
                 if cover_transition_uncovered(was_covered, self.life.covered())
                     && let Some(w) = self.win.as_mut()
                 {
@@ -442,6 +444,14 @@ impl Host {
                 );
             }
         }
+        #[cfg(target_os = "macos")]
+        let geometry_reentry = matches!(
+            &event,
+            WindowEvent::Moved(_)
+                | WindowEvent::Resized(_)
+                | WindowEvent::ScaleFactorChanged { .. }
+                | WindowEvent::ScreenChanged
+        );
         match event {
             WindowEvent::Moved(_) => self.on_moved(event_loop, display_changed),
             WindowEvent::Resized(size) => self.on_resized(event_loop, size, display_changed),
@@ -462,6 +472,8 @@ impl Host {
             WindowEvent::RotationGesture { delta, phase, .. } => self.on_rotation(delta, phase),
             WindowEvent::DoubleTapGesture { .. } => self.on_double_tap(),
             WindowEvent::CursorEntered { .. } => {
+                #[cfg(target_os = "macos")]
+                self.resync_macos_cursor_in_turn();
                 #[cfg(all(
                     unix,
                     not(target_os = "macos"),
@@ -497,6 +509,10 @@ impl Host {
                 self.on_mouse_other(state, button, event_loop)
             }
             _ => {}
+        }
+        #[cfg(target_os = "macos")]
+        if geometry_reentry {
+            self.resync_macos_cursor_in_turn();
         }
     }
 

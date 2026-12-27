@@ -1,0 +1,575 @@
+diff -ruN a/third_party/rune/crates/rune-host/src/input/cursor/os.rs b/third_party/rune/crates/rune-host/src/input/cursor/os.rs
+--- a/third_party/rune/crates/rune-host/src/input/cursor/os.rs	2026-12-27 15:39:41
++++ b/third_party/rune/crates/rune-host/src/input/cursor/os.rs	2026-12-27 15:39:41
+@@ -42,12 +42,28 @@
+     /// area), and the arrow once when it stops being active. Because Win32 applies `SetCursor`
+     /// immediately, an inactive host must leave the cursor to whichever window has the pointer.
+     #[doc(hidden)] pub fn apply(&mut self, window: &Arc<Window>, want: Cursor, active: bool) {
++        self.apply_with(window, want, active, false);
++    }
++
++    /// Applies `want` even when it matches what was last applied, and on macOS also sets the
++    /// `NSCursor` directly: after a Space switch, app activation or display wake the system may
++    /// have put the arrow back while the window was away, and the cached cursor is then stale.
++    #[doc(hidden)] pub fn apply_reentry(&mut self, window: &Arc<Window>, want: Cursor, active: bool) {
++        self.apply_with(window, want, active, true);
++    }
++
++    fn apply_with(&mut self, window: &Arc<Window>, want: Cursor, active: bool, force: bool) {
+         let scale = image_scale(window);
+         let rescaled =
+             active && os_image(want).is_some() && std::mem::replace(&mut self.scale, scale) != scale;
+-        let Some(next) = next(&mut self.applied, want, active).or(rescaled.then_some(want)) else {
+-            self.reassert();
+-            return;
++        let changed = next(&mut self.applied, want, active).or(rescaled.then_some(want));
++        let next = match changed {
++            Some(next) => next,
++            None if force && active => self.applied.1,
++            None => {
++                self.reassert();
++                return;
++            }
+         };
+         #[cfg(target_os = "macos")]
+         let Some(next) = crate::platform::macos::cursor::window_cursor(window, next) else { return };
+@@ -76,6 +92,10 @@
+                 }
+                 window.set_cursor(icon(other));
+             }
++        }
++        #[cfg(target_os = "macos")]
++        if force && active && !crate::platform::macos::cursor::pointer_over_resize_border(window) {
++            crate::platform::macos::cursor::set_ns_cursor(next);
+         }
+     }
+ 
+diff -ruN a/third_party/rune/crates/rune-host/src/platform/macos/cursor.rs b/third_party/rune/crates/rune-host/src/platform/macos/cursor.rs
+--- a/third_party/rune/crates/rune-host/src/platform/macos/cursor.rs	2026-12-27 15:39:41
++++ b/third_party/rune/crates/rune-host/src/platform/macos/cursor.rs	2026-12-27 15:39:41
+@@ -9,7 +9,8 @@
+ use std::cell::RefCell;
+ 
+ use rune_objc::app_kit::{
+-    NSBitmapFormat, NSBitmapImageRep, NSColorSpace, NSCursor, NSDeviceRGBColorSpace, NSImage,
++    NSApplication, NSBitmapFormat, NSBitmapImageRep, NSColorSpace, NSCursor, NSDeviceRGBColorSpace,
++    NSEvent, NSImage, NSWindowStyleMask,
+ };
+ use rune_objc::foundation::NSThread;
+ use rune_objc::{
+@@ -144,6 +145,83 @@
+         other => winit::platform::macos::ns_cursor_for_icon(crate::cursor::os::icon(other)),
+     };
+     Some(resolved)
++}
++
++/// Live AppKit state for re-applying a window's cursor after the system changes which window
++/// owns the pointer (Space switch, app activation, display wake).
++#[doc(hidden)]
++pub struct CursorReentry {
++    /// The app is active and this window is its key window.
++    pub focused: bool,
++    /// The pointer's top-down logical content-view point, only while this window is visible on
++    /// the active Space and is the frontmost OS window under the pointer.
++    pub pointer: Option<(f64, f64)>,
++}
++
++/// Reads whether `window` is focused and is the OS window currently under the pointer.
++#[doc(hidden)]
++pub fn system_cursor_state(window: &winit::window::Window) -> CursorReentry {
++    let none = CursorReentry { focused: false, pointer: None };
++    if !NSThread::is_main_thread() {
++        return none;
++    }
++    let Some(ns_window) = super::geometry::rune_ns_window(window) else {
++        return none;
++    };
++    // SAFETY: on the AppKit main thread; `shared_application` is the process singleton.
++    let active = unsafe { NSApplication::shared_application().is_active() };
++    let focused = active && ns_window.is_key_window() && !ns_window.is_miniaturized();
++    if !active || !ns_window.is_visible() || ns_window.is_miniaturized() {
++        return CursorReentry { focused, pointer: None };
++    }
++    // SAFETY: `ns_window` is a live `NSWindow` on the main thread; returns `BOOL`.
++    let on_active_space: BOOL = unsafe { msg_send![&*ns_window, isOnActiveSpace] };
++    if !from_objc_bool(on_active_space) {
++        return CursorReentry { focused, pointer: None };
++    }
++    let Some(local) = super::lookup::pointer_in_window(window) else {
++        return CursorReentry { focused, pointer: None };
++    };
++    let here = match crate::platform::macos::top_window_at_local_point(window, local) {
++        crate::window::app_drag::OsTopWindow::Window(number) => {
++            crate::platform::macos::window_number(window) == Some(number)
++        }
++        _ => false,
++    };
++    CursorReentry { focused, pointer: here.then_some(local) }
++}
++
++/// Whether the pointer is on a titled resizable window's outer resize border, where AppKit owns
++/// the resize cursor and Rune must not put its own cursor over it.
++#[doc(hidden)]
++pub fn pointer_over_resize_border(window: &winit::window::Window) -> bool {
++    if !NSThread::is_main_thread() {
++        return false;
++    }
++    let Some(ns_window) = super::geometry::rune_ns_window(window) else {
++        return false;
++    };
++    let mask = ns_window.style_mask();
++    if !mask.contains(NSWindowStyleMask::Titled)
++        || !mask.contains(NSWindowStyleMask::Resizable)
++        || mask.contains(NSWindowStyleMask::FullScreen)
++    {
++        return false;
++    }
++    let frame = ns_window.frame();
++    let pointer = NSEvent::mouse_location();
++    let inside = pointer.x >= frame.origin.x
++        && pointer.x <= frame.origin.x + frame.size.width
++        && pointer.y >= frame.origin.y
++        && pointer.y <= frame.origin.y + frame.size.height;
++    if !inside {
++        return false;
++    }
++    let inset = 4.0;
++    pointer.x - frame.origin.x < inset
++        || frame.origin.x + frame.size.width - pointer.x < inset
++        || pointer.y - frame.origin.y < inset
++        || frame.origin.y + frame.size.height - pointer.y < inset
+ }
+ 
+ /// `[NSCursor set]` for `cursor`. Main thread.
+diff -ruN a/third_party/rune/crates/rune-host/src/window/app_events.rs b/third_party/rune/crates/rune-host/src/window/app_events.rs
+--- a/third_party/rune/crates/rune-host/src/window/app_events.rs	2026-12-27 15:39:41
++++ b/third_party/rune/crates/rune-host/src/window/app_events.rs	2026-12-27 15:39:41
+@@ -410,6 +410,16 @@
+         }
+     }
+ 
++    /// Delivers a macOS activation/display-wake cursor re-sync request to every live host.
++    #[doc(hidden)] pub fn cursor_resync(&mut self, event_loop: &ActiveEventLoop) {
++        self.active_space_watch.clear_queued();
++        for host in self.hosts.iter_mut().flatten() {
++            if !host.finished() {
++                host.cursor_resync(event_loop);
++            }
++        }
++    }
++
+     /// Delivers a system wall-clock, time-zone, or sleep/wake notification to every live host.
+     #[doc(hidden)] pub fn clock_change(
+         &mut self,
+diff -ruN a/third_party/rune/crates/rune-host/src/window/chrome/platform_sync.rs b/third_party/rune/crates/rune-host/src/window/chrome/platform_sync.rs
+--- a/third_party/rune/crates/rune-host/src/window/chrome/platform_sync.rs	2026-12-27 15:39:41
++++ b/third_party/rune/crates/rune-host/src/window/chrome/platform_sync.rs	2026-12-27 15:39:41
+@@ -289,6 +289,32 @@
+         self.apply_cursor_core_unchecked(rt, focused);
+     }
+ 
++    /// Re-applies the cursor from live OS pointer/focus state after the system gives the window
++    /// back the pointer (Space switch, app activation, uncover, display wake). Leaves the cached
++    /// `OsCursor` state as the source of truth, but forces a re-apply when this window is
++    /// focused and actually under the pointer, because macOS may have reset the cursor while away.
++    #[cfg(target_os = "macos")]
++    #[doc(hidden)] pub fn apply_cursor_core_resynced(
++        &mut self,
++        rt: &RuntimeCore,
++        focused: bool,
++        pointer_here: bool,
++    ) {
++        let in_live_resize = crate::platform::macos::in_live_resize(&self.window);
++        if self.native.cursor_sync.on_sync(in_live_resize) == CursorSyncAction::Defer {
++            return;
++        }
++        let want = crate::window::pointer_lock::resolve_cursor(rt.cursor(), rt.hides_cursor(), focused);
++        let grabbed = focused
++            && (rt.pointer_locked() || rt.pointer_mode().grab != crate::PointerGrab::None);
++        let active = pointer_here || grabbed;
++        if focused && active {
++            self.cursor.apply_reentry(&self.window, want, true);
++        } else {
++            self.cursor.apply(&self.window, want, active);
++        }
++    }
++
+     /// Flushes a macOS cursor sync deferred during live resize once `-[NSWindow inLiveResize]`
+     /// clears, even when the window is idle and receives no redraw or pointer motion.
+     #[cfg(target_os = "macos")]
+diff -ruN a/third_party/rune/crates/rune-host/src/window/displays/macos.rs b/third_party/rune/crates/rune-host/src/window/displays/macos.rs
+--- a/third_party/rune/crates/rune-host/src/window/displays/macos.rs	2026-12-27 15:39:41
++++ b/third_party/rune/crates/rune-host/src/window/displays/macos.rs	2026-12-27 15:39:41
+@@ -56,56 +56,125 @@
+     }
+ }
+ 
+-/// Registered `NSWorkspace.sharedWorkspace.notificationCenter` observer token for active Space
+-/// changes (`NSWorkspaceActiveSpaceDidChangeNotification`), including fullscreen Space transitions.
++/// Registered `NSWorkspace.sharedWorkspace.notificationCenter` observers for active Space
++/// changes, app activation and display sleep/wake transitions. Space changes drive
++/// `App::on_active_space` and cursor re-sync; activation and display wake drive cursor re-sync.
+ #[doc(hidden)] pub struct MacActiveSpaceWatch {
+-    center: Retained<NSNotificationCenter>,
+-    token: Retained<AnyObject>,
++    workspace_center: Retained<NSNotificationCenter>,
++    default_center: Retained<NSNotificationCenter>,
++    space_tokens: Vec<Retained<AnyObject>>,
++    cursor_tokens: Vec<Retained<AnyObject>>,
++    default_tokens: Vec<Retained<AnyObject>>,
+     queued: Arc<AtomicBool>,
++    cursor_queued: Arc<AtomicBool>,
+ }
+ 
+ impl MacActiveSpaceWatch {
+-    #[doc(hidden)] pub fn new(wake: Waker) -> Option<Self> {
++    #[doc(hidden)] pub fn new(wake: Waker, cursor_wake: Waker) -> Option<Self> {
+         if !NSThread::is_main_thread() {
+             return None;
+         }
+         autoreleasepool(|| {
+-            let center = lookup_class(c"NSWorkspace")
++            let workspace_center = lookup_class(c"NSWorkspace")
+                 .map(|_| NSWorkspace::shared_workspace().notification_center())?;
+-            Some(Self::from_center(center, wake))
++            let default_center = lookup_class(c"NSNotificationCenter")
++                .map(|_| NSNotificationCenter::default_center())?;
++            Some(Self::from_centers(workspace_center, default_center, wake, cursor_wake))
+         })
+     }
+ 
+-    #[doc(hidden)] pub fn from_center(center: Retained<NSNotificationCenter>, wake: Waker) -> Self {
++    #[doc(hidden)] pub fn from_centers(
++        workspace_center: Retained<NSNotificationCenter>,
++        default_center: Retained<NSNotificationCenter>,
++        wake: Waker,
++        cursor_wake: Waker,
++    ) -> Self {
+         let queued = Arc::new(AtomicBool::new(false));
+-        let queued_cb = queued.clone();
+-        let block = RcBlock::new(move |_: NonNull<NSNotification>| {
+-            if !queued_cb.swap(true, Ordering::AcqRel)
+-                && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wake())).is_err()
+-            {
+-                eprintln!("rune: active space notification callback panicked");
+-            }
+-        });
+-        let name = NSString::from_str("NSWorkspaceActiveSpaceDidChangeNotification");
+-        let token = autoreleasepool(|| {
+-            // SAFETY: `center` is a live `NSNotificationCenter`; `block` captures only
+-            // `'static + Send + Sync` state (`Arc<AtomicBool>` and `Waker`) and catches panics
+-            // before unwinding across the Objective-C ABI boundary. `add_observer_for_name` copies
+-            // `block` and retains the returned opaque observer token removed in `Drop`.
+-            unsafe { center.add_observer_for_name(Some(&name), None, None, &block) }
+-        });
+-        Self { center, token, queued }
++        let cursor_queued = Arc::new(AtomicBool::new(false));
++        let mut watch = Self {
++            workspace_center,
++            default_center,
++            space_tokens: Vec::new(),
++            cursor_tokens: Vec::new(),
++            default_tokens: Vec::new(),
++            queued,
++            cursor_queued,
++        };
++        watch.space_tokens.push(add_observer(
++            &watch.workspace_center,
++            "NSWorkspaceActiveSpaceDidChangeNotification",
++            &watch.queued,
++            wake,
++            "active space notification callback panicked",
++        ));
++        for name in [
++            "NSWorkspaceScreensDidSleepNotification",
++            "NSWorkspaceScreensDidWakeNotification",
++            "NSWorkspaceWillSleepNotification",
++            "NSWorkspaceDidWakeNotification",
++            "NSWorkspaceSessionDidBecomeActiveNotification",
++        ] {
++            watch.cursor_tokens.push(add_observer(
++                &watch.workspace_center,
++                name,
++                &watch.cursor_queued,
++                cursor_wake.clone(),
++                "cursor wake notification callback panicked",
++            ));
++        }
++        watch.default_tokens.push(add_observer(
++            &watch.default_center,
++            "NSApplicationDidBecomeActiveNotification",
++            &watch.cursor_queued,
++            cursor_wake,
++            "app activation notification callback panicked",
++        ));
++        watch
+     }
+ 
+     #[doc(hidden)] pub fn clear_queued(&self) {
+         self.queued.store(false, Ordering::Release);
++        self.cursor_queued.store(false, Ordering::Release);
+     }
+ }
+ 
++fn add_observer(
++    center: &NSNotificationCenter,
++    name: &str,
++    queued: &Arc<AtomicBool>,
++    wake: Waker,
++    panic_message: &'static str,
++) -> Retained<AnyObject> {
++    let queued_cb = queued.clone();
++    let block = RcBlock::new(move |_: NonNull<NSNotification>| {
++        if !queued_cb.swap(true, Ordering::AcqRel)
++            && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wake())).is_err()
++        {
++            eprintln!("rune: {panic_message}");
++        }
++    });
++    let name = NSString::from_str(name);
++    autoreleasepool(|| {
++        // SAFETY: `center` is a live `NSNotificationCenter`; `block` captures only
++        // `'static + Send + Sync` state (`Arc<AtomicBool>` and `Waker`) and catches panics
++        // before unwinding across the Objective-C ABI boundary. `add_observer_for_name` copies
++        // `block` and retains the returned opaque observer token removed in `Drop`.
++        unsafe { center.add_observer_for_name(Some(&name), None, None, &block) }
++    })
++}
++
+ impl Drop for MacActiveSpaceWatch {
+     fn drop(&mut self) {
+         autoreleasepool(|| {
+-            self.center.remove_observer(&self.token);
++            for token in self.space_tokens.drain(..) {
++                self.workspace_center.remove_observer(&token);
++            }
++            for token in self.cursor_tokens.drain(..) {
++                self.workspace_center.remove_observer(&token);
++            }
++            for token in self.default_tokens.drain(..) {
++                self.default_center.remove_observer(&token);
++            }
+         });
+     }
+ }
+diff -ruN a/third_party/rune/crates/rune-host/src/window/displays/watch.rs b/third_party/rune/crates/rune-host/src/window/displays/watch.rs
+--- a/third_party/rune/crates/rune-host/src/window/displays/watch.rs	2026-12-27 15:39:41
++++ b/third_party/rune/crates/rune-host/src/window/displays/watch.rs	2026-12-27 15:39:41
+@@ -561,8 +561,8 @@
+ }
+ 
+ /// Lazy zero-polling macOS observer for `NSWorkspaceActiveSpaceDidChangeNotification`, driving
+-/// `App::on_active_space`, `WindowSpec::on_active_space`, and `OverlaySpec::on_active_space`.
+-/// No-op on other platforms.
++/// `App::on_active_space`, `WindowSpec::on_active_space`, and `OverlaySpec::on_active_space`,
++/// plus activation/display-wake notifications that re-sync the window cursor. No-op elsewhere.
+ #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+ #[derive(Default)]
+ #[doc(hidden)] pub struct ActiveSpaceWatch {
+@@ -607,7 +607,11 @@
+             let wake = std::sync::Arc::new(move || {
+                 wake_proxy.send_event(crate::window::WakeEvent::ActiveSpaceChanged).ok();
+             });
+-            if let Some(watch) = macos::MacActiveSpaceWatch::new(wake) {
++            let cursor_proxy = proxy.clone();
++            let cursor_wake = std::sync::Arc::new(move || {
++                cursor_proxy.send_event(crate::window::WakeEvent::CursorResync).ok();
++            });
++            if let Some(watch) = macos::MacActiveSpaceWatch::new(wake, cursor_wake) {
+                 self.platform = Some(watch);
+                 true
+             } else {
+diff -ruN a/third_party/rune/crates/rune-host/src/window/handler.rs b/third_party/rune/crates/rune-host/src/window/handler.rs
+--- a/third_party/rune/crates/rune-host/src/window/handler.rs	2026-12-27 15:39:41
++++ b/third_party/rune/crates/rune-host/src/window/handler.rs	2026-12-27 15:39:41
+@@ -322,6 +322,11 @@
+                     this.cleanup(event_loop);
+                     return;
+                 }
++                WakeEvent::CursorResync => {
++                    this.cursor_resync(event_loop);
++                    this.cleanup(event_loop);
++                    return;
++                }
+                 WakeEvent::Power(power_event) => {
+                     this.power(event_loop, *power_event);
+                     this.cleanup(event_loop);
+diff -ruN a/third_party/rune/crates/rune-host/src/window/host/any_host/turn.rs b/third_party/rune/crates/rune-host/src/window/host/any_host/turn.rs
+--- a/third_party/rune/crates/rune-host/src/window/host/any_host/turn.rs	2026-12-27 15:39:41
++++ b/third_party/rune/crates/rune-host/src/window/host/any_host/turn.rs	2026-12-27 15:39:41
+@@ -257,6 +257,30 @@
+         self.publish();
+     }
+ 
++    /// Re-reads the real pointer and this window's active-Space/key/frontmost state and re-applies
++    /// the wanted cursor without requesting a redraw or waking timers. Used on macOS Space,
++    /// activation, uncover and display-wake re-entry, when no mouse-move event may arrive.
++    #[cfg(target_os = "macos")]
++    #[doc(hidden)] pub fn resync_macos_cursor_in_turn(&mut self) {
++        if !self.started || self.life.finished() || self.poll_gpu_loss() { return; }
++        let Some(w) = self.win.as_ref() else { return; };
++        let state = crate::platform::macos::cursor::system_cursor_state(&w.window);
++        let pointer = if self.life.shown() {
++            state
++                .pointer
++                .and_then(|(x, y)| self.app.map_window_point(x as f32, y as f32))
++        } else {
++            None
++        };
++        let pointer_here = pointer.is_some();
++        if let Some((x, y)) = pointer {
++            self.app.rt_mut().sync_pointer_position_quiet(x, y);
++        }
++        if let Some(w) = self.win.as_mut() {
++            w.apply_cursor_core_resynced(self.app.rt(), state.focused, pointer_here);
++        }
++    }
++
+     #[doc(hidden)] pub fn apply_pending_in_turn(&mut self, event_loop: &ActiveEventLoop) {
+         if !self.started || self.life.finished() || (!self.shared.asks_window() && !self.app.has_updates()) { return; }
+         self.drain(event_loop, false);
+diff -ruN a/third_party/rune/crates/rune-host/src/window/host/any_host.rs b/third_party/rune/crates/rune-host/src/window/host/any_host.rs
+--- a/third_party/rune/crates/rune-host/src/window/host/any_host.rs	2026-12-27 15:39:41
++++ b/third_party/rune/crates/rune-host/src/window/host/any_host.rs	2026-12-27 15:39:41
+@@ -314,8 +314,20 @@
+         #[cfg(not(target_os = "macos"))]
+         { false }
+     }
+-    fn wants_active_space_watch(&self) -> bool { !self.life.finished() && self.app.has_active_space() }
+-    fn active_space_changed(&mut self, event_loop: &ActiveEventLoop) { self.in_turn(|h| h.run_app_hook_in_turn(event_loop, |a| a.queue_on_active_space())) }
++    fn wants_active_space_watch(&self) -> bool {
++        !self.life.finished() && (self.app.has_active_space() || cfg!(target_os = "macos"))
++    }
++    fn active_space_changed(&mut self, event_loop: &ActiveEventLoop) {
++        self.in_turn(|h| {
++            #[cfg(target_os = "macos")]
++            h.resync_macos_cursor_in_turn();
++            h.run_app_hook_in_turn(event_loop, |a| a.queue_on_active_space());
++        });
++    }
++    fn cursor_resync(&mut self, _event_loop: &ActiveEventLoop) {
++        #[cfg(target_os = "macos")]
++        self.in_turn(|h| h.resync_macos_cursor_in_turn());
++    }
+     fn memory_warning(&mut self, event_loop: &ActiveEventLoop) { self.in_turn(|h| h.memory_warning_in_turn(event_loop)) }
+     fn wants_network_watch(&self) -> bool { !self.life.finished() && self.app.rt().wants_network_watch() }
+     fn network_status_changed(&mut self, event_loop: &ActiveEventLoop, status: crate::NetworkStatus, watch_gen: u64) { self.in_turn(|h| h.network_status_changed_in_turn(event_loop, status, watch_gen)) }
+diff -ruN a/third_party/rune/crates/rune-host/src/window/host/events/user.rs b/third_party/rune/crates/rune-host/src/window/host/events/user.rs
+--- a/third_party/rune/crates/rune-host/src/window/host/events/user.rs	2026-12-27 15:39:41
++++ b/third_party/rune/crates/rune-host/src/window/host/events/user.rs	2026-12-27 15:39:41
+@@ -377,6 +377,7 @@
+             | WakeEvent::AppColorScheme
+             | WakeEvent::DisplaysChanged
+             | WakeEvent::ActiveSpaceChanged
++            | WakeEvent::CursorResync
+             | WakeEvent::Power(_)
+             | WakeEvent::ClipboardChange
+             | WakeEvent::DesktopPointer
+diff -ruN a/third_party/rune/crates/rune-host/src/window/host/events/window/keys.rs b/third_party/rune/crates/rune-host/src/window/host/events/window/keys.rs
+--- a/third_party/rune/crates/rune-host/src/window/host/events/window/keys.rs	2026-12-27 15:39:41
++++ b/third_party/rune/crates/rune-host/src/window/host/events/window/keys.rs	2026-12-27 15:39:41
+@@ -245,6 +245,8 @@
+         }
+         #[cfg(target_os = "windows")]
+         self.sync_windows_input_pane_focus();
++        #[cfg(target_os = "macos")]
++        self.resync_macos_cursor_in_turn();
+     }
+ 
+     #[doc(hidden)] pub fn on_keyboard_input(&mut self, event_loop: &ActiveEventLoop, event: winit::event::KeyEvent) {
+diff -ruN a/third_party/rune/crates/rune-host/src/window/host/events/window/mod.rs b/third_party/rune/crates/rune-host/src/window/host/events/window/mod.rs
+--- a/third_party/rune/crates/rune-host/src/window/host/events/window/mod.rs	2026-12-27 15:39:41
++++ b/third_party/rune/crates/rune-host/src/window/host/events/window/mod.rs	2026-12-27 15:39:41
+@@ -349,6 +349,8 @@
+                 let was_covered = self.life.covered();
+                 let rest_before = self.rest;
+                 self.set_cover(Cover::System, occluded);
++                #[cfg(target_os = "macos")]
++                self.resync_macos_cursor_in_turn();
+                 if cover_transition_uncovered(was_covered, self.life.covered())
+                     && let Some(w) = self.win.as_mut()
+                 {
+@@ -442,6 +444,14 @@
+                 );
+             }
+         }
++        #[cfg(target_os = "macos")]
++        let geometry_reentry = matches!(
++            &event,
++            WindowEvent::Moved(_)
++                | WindowEvent::Resized(_)
++                | WindowEvent::ScaleFactorChanged { .. }
++                | WindowEvent::ScreenChanged
++        );
+         match event {
+             WindowEvent::Moved(_) => self.on_moved(event_loop, display_changed),
+             WindowEvent::Resized(size) => self.on_resized(event_loop, size, display_changed),
+@@ -462,6 +472,8 @@
+             WindowEvent::RotationGesture { delta, phase, .. } => self.on_rotation(delta, phase),
+             WindowEvent::DoubleTapGesture { .. } => self.on_double_tap(),
+             WindowEvent::CursorEntered { .. } => {
++                #[cfg(target_os = "macos")]
++                self.resync_macos_cursor_in_turn();
+                 #[cfg(all(
+                     unix,
+                     not(target_os = "macos"),
+@@ -497,6 +509,10 @@
+                 self.on_mouse_other(state, button, event_loop)
+             }
+             _ => {}
++        }
++        #[cfg(target_os = "macos")]
++        if geometry_reentry {
++            self.resync_macos_cursor_in_turn();
+         }
+     }
+ 
+diff -ruN a/third_party/rune/crates/rune-host/src/window/wake.rs b/third_party/rune/crates/rune-host/src/window/wake.rs
+--- a/third_party/rune/crates/rune-host/src/window/wake.rs	2026-12-27 15:39:41
++++ b/third_party/rune/crates/rune-host/src/window/wake.rs	2026-12-27 15:39:41
+@@ -96,10 +96,15 @@
+     #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
+     DisplaysChanged,
+     /// macOS: the active Space changed (`NSWorkspaceActiveSpaceDidChangeNotification`); delivered
+-    /// to every live host's `on_active_space` hook.
++    /// to every live host's `on_active_space` hook and cursor re-sync.
+     #[cfg(not(target_arch = "wasm32"))]
+     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+     ActiveSpaceChanged,
++    /// macOS: the app became active or the display/system woke; live hosts re-read the real
++    /// pointer/focus state and re-apply the cursor without requesting a redraw.
++    #[cfg(not(target_arch = "wasm32"))]
++    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
++    CursorResync,
+     /// macOS: coalesced screen-parameter or window-screen notification; re-check EDR headroom.
+     #[cfg(not(target_arch = "wasm32"))]
+     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+@@ -341,6 +346,8 @@
+     fn wants_active_space_watch(&self) -> bool { false }
+     /// Delivers a macOS active-Space change notification to this host.
+     fn active_space_changed(&mut self, _event_loop: &ActiveEventLoop) {}
++    /// Delivers a macOS activation/display-wake cursor re-sync request to this host.
++    fn cursor_resync(&mut self, _event_loop: &ActiveEventLoop) {}
+     /// Applies what was asked of it through its handle since the last wake, now rather than
+     /// when that wake arrives.
+     fn apply_pending(&mut self, _event_loop: &ActiveEventLoop) {}
+diff -ruN a/third_party/rune/crates/rune-runtime/src/runtime/input/pointer/cursor.rs b/third_party/rune/crates/rune-runtime/src/runtime/input/pointer/cursor.rs
+--- a/third_party/rune/crates/rune-runtime/src/runtime/input/pointer/cursor.rs	2026-12-27 15:39:41
++++ b/third_party/rune/crates/rune-runtime/src/runtime/input/pointer/cursor.rs	2026-12-27 15:39:41
+@@ -50,6 +50,16 @@
+         self.observe_pointer_move(x, y, |rt| rt.move_pointer(app, x, y, true, true));
+     }
+ 
++    /// Sets the pointer's view position from the OS without dispatching a pointer move, touching
++    /// hover, or marking the frame dirty. A window host uses it to re-resolve the cursor after a
++    /// macOS Space, activation or display re-entry when no mouse-move event arrived.
++    #[doc(hidden)] pub fn sync_pointer_position_quiet(&mut self, x: f32, y: f32) {
++        if self.pointer_position_locked() || !x.is_finite() || !y.is_finite() {
++            return;
++        }
++        self.pointer.pos = Some((x, y));
++    }
++
+     /// Queues `Action::PointerMove` for every allowed ancestor of `top` (including `top`) whose
+     /// hit rect contains `(x, y)` and carries `El::on_pointer_move`, in ascending paint order.
+     #[doc(hidden)] pub fn queue_pointer_move_hits(&mut self, x: f32, y: f32, top: usize) {
