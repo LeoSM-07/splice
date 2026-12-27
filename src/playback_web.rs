@@ -504,13 +504,26 @@ static INSTANCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 
 /// Plays `item_id` from `resume` seconds.
 pub fn play(s: &mut State, item_id: String, title: String, subtitle: String, resume: f64) {
-    start(s, item_id, title, subtitle, resume, None, None, None, None, None, crate::sleep_timer::Timer::default());
+    start(s, item_id, title, subtitle, resume, None, None, None, crate::series_prefs::ChoiceHint::Unknown, None, crate::sleep_timer::Timer::default());
 }
 
-/// [`play`], with the episode's series when the caller already knows it so the show's
-/// remembered choices are loaded before the stream starts.
-pub fn play_in_series(s: &mut State, item_id: String, title: String, subtitle: String, resume: f64, series: Option<String>) {
-    start(s, item_id, title, subtitle, resume, None, None, None, series, None, crate::sleep_timer::Timer::default());
+/// [`play`], with what the caller already knows about the item's series or movie bucket so
+/// remembered choices can be loaded before the stream starts.
+pub fn play_with_hint(s: &mut State, item_id: String, title: String, subtitle: String, resume: f64, hint: crate::series_prefs::ChoiceHint) {
+    start(s, item_id, title, subtitle, resume, None, None, None, hint, None, crate::sleep_timer::Timer::default());
+}
+
+/// The bucket a queue entry can be hinted into without guessing: movies resolve to their own
+/// item, episodes with a known series to that show, and an unknown episode's series waits for
+/// its metadata. Only the automatic show queue may inherit the currently playing series.
+fn queue_hint(ep: &QueueEp, current_series: Option<&str>, custom_queue: bool) -> crate::series_prefs::ChoiceHint {
+    use crate::series_prefs::ChoiceHint;
+    if !ep.is_episode { return ChoiceHint::Item; }
+    if let Some(series) = &ep.series_id { return ChoiceHint::Series(series.clone()); }
+    if !custom_queue && let Some(series) = current_series {
+        return ChoiceHint::Series(series.to_string());
+    }
+    ChoiceHint::Unknown
 }
 
 /// One item in a multi-item play/shuffle/queue action.
@@ -536,8 +549,8 @@ pub fn play_many(s: &mut State, mut entries: Vec<PlayEntry>, shuffle: bool) {
     }
     let first = entries[0].clone();
     let queue: Vec<QueueEp> = entries.iter().map(|e| e.queue.clone()).collect();
-    let series = first.queue.series_id.clone();
-    start(s, first.id.clone(), first.title.clone(), first.subtitle.clone(), first.resume, None, None, None, series, None, crate::sleep_timer::Timer::default());
+    let hint = queue_hint(&first.queue, None, true);
+    start(s, first.id.clone(), first.title.clone(), first.subtitle.clone(), first.resume, None, None, None, hint, None, crate::sleep_timer::Timer::default());
     if let Some(p) = s.playing.as_mut() {
         p.queue = queue;
         p.queue_custom = true;
@@ -577,7 +590,7 @@ fn start(
     audio: Option<i64>,
     sub: Option<i64>,
     source: Option<String>,
-    series: Option<String>,
+    hint: crate::series_prefs::ChoiceHint,
     seed: Option<Vec<seg::Segment>>,
     mut sleep: crate::sleep_timer::Timer,
 ) {
@@ -593,9 +606,7 @@ fn start(
     let skip = seed.map(seg::Skip::seeded).unwrap_or_default();
     let choices = prefs().remember_choices();
     let mut prefs = crate::series_prefs::Session::new(choices, &session, &item_id, &title);
-    if let Some(series) = series {
-        prefs.resolve(Some(series));
-    }
+    prefs.apply_hint(hint);
     let watch = crate::watch_stats::Recorder::begin(crate::watch_stats::enabled(s), &session, &item_id);
     s.playing = Some(Playing {
         instance, item_id: item_id.clone(), title, subtitle, resume, surface: NativeSurface::new(), player: None,
@@ -956,17 +967,18 @@ pub fn jump(s: &mut State, id: &str) {
         if p.item_id == id { return; }
         let Some(ep) = p.queue.iter().find(|e| e.id == id).cloned() else { return };
         let seed = if lab { p.skip.take_prefetched(&ep.id) } else { None };
-        let series = ep.series_id.clone().or_else(|| p.prefs.series_id().map(str::to_string));
-        Some((ep, p.queue.clone(), p.queue_custom, p.queue_open, p.full_screen, p.title.clone(), series, seed, p.sleep))
+        let series = p.prefs.series_id().map(str::to_string);
+        let hint = queue_hint(&ep, series.as_deref(), p.queue_custom);
+        Some((ep, p.queue.clone(), p.queue_custom, p.queue_open, p.full_screen, p.title.clone(), hint, seed, p.sleep))
     };
-    let Some((ep, queue, custom, open, full, title, series, seed, sleep)) = found else { return };
+    let Some((ep, queue, custom, open, full, title, hint, seed, sleep)) = found else { return };
     let resume = if ep.played { 0.0 } else { ep.resume };
     let (new_title, new_sub) = if let Some(sub) = &ep.subtitle {
         (ep.parent.clone().unwrap_or_else(|| ep.title.clone()), sub.clone())
     } else {
         (title, ep.title.clone())
     };
-    start(s, ep.id.clone(), new_title, new_sub, resume, None, None, None, series, seed, sleep);
+    start(s, ep.id.clone(), new_title, new_sub, resume, None, None, None, hint, seed, sleep);
     if let Some(n) = s.playing.as_mut() {
         n.queue = queue;
         n.queue_custom = custom;
@@ -1474,7 +1486,7 @@ fn restart_with_notice(s: &mut State, audio: Option<i64>, sub: Option<i64>, noti
     let mode_notice = p.mode_notice.clone();
     let choices = p.prefs.clone();
     let sleep = p.sleep;
-    start(s, item_id, title, subtitle, at, audio, sub, source, None, None, sleep);
+    start(s, item_id, title, subtitle, at, audio, sub, source, crate::series_prefs::ChoiceHint::Unknown, None, sleep);
     if let Some(n) = s.playing.as_mut() {
         n.queue = queue;
         n.queue_custom = custom;

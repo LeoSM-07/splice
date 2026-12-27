@@ -52,6 +52,10 @@ pub struct QueueEp {
     pub parent: Option<String>,
     #[serde(skip)]
     pub subtitle: Option<String>,
+    /// Whether this queue entry is an episode (as opposed to a movie or other item that
+    /// remembers under its own item id).
+    #[serde(skip)]
+    pub is_episode: bool,
     /// The episode's series, when known without asking the server again, so the show's
     /// remembered choices can be resolved as the file opens.
     #[serde(skip)]
@@ -106,6 +110,7 @@ pub fn series_episodes(s: &Session, series: &str) -> Result<Vec<QueueEp>, String
             id,
             parent: None,
             subtitle: None,
+            is_episode: true,
             series_id: Some(series.to_string()),
         }
     }).collect())
