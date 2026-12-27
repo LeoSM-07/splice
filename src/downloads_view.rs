@@ -346,8 +346,9 @@ fn entry_row(s: &State, ui: &Ui, e: &Entry) -> El {
         Status::Done => {
             let (id, title, sub, resume) = (e.id.clone(), if episode { e.series.clone() } else { e.title.clone() },
                 if episode { e.title.clone() } else { e.year.clone() }, e.resume);
+            let hint = crate::series_prefs::ChoiceHint::for_item(&e.kind, e.series_id.clone());
             actions = actions.child(action(ui, format!("downloads/{}/play", e.id), &icons::PLAY, "Play")
-                .on_press(move |s: &mut State| crate::playback::play(s, id.clone(), title.clone(), sub.clone(), resume)));
+                .on_press(move |s: &mut State| crate::playback::play_with_hint(s, id.clone(), title.clone(), sub.clone(), resume, hint.clone())));
         }
         Status::Queued | Status::Downloading => {
             let id = id.clone();
@@ -375,7 +376,7 @@ fn entry_row(s: &State, ui: &Ui, e: &Entry) -> El {
 fn open(s: &mut State, e: &Entry, tx: &mut rune::Tx) {
     if e.status == Status::Done {
         let (title, sub) = if e.kind == "Episode" { (e.series.clone(), e.title.clone()) } else { (e.title.clone(), e.year.clone()) };
-        crate::playback::play(s, e.id.clone(), title, sub, e.resume);
+        crate::playback::play_with_hint(s, e.id.clone(), title, sub, e.resume, crate::series_prefs::ChoiceHint::for_item(&e.kind, e.series_id.clone()));
         return;
     }
     let item = if e.kind == "Episode" {

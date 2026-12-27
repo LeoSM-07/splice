@@ -99,6 +99,20 @@ impl Target {
         }
     }
 
+    /// The bucket playback can resolve before metadata: an episode's known series, or the
+    /// item's own bucket for a movie/other non-episode. An episode without a known series stays
+    /// unknown rather than borrowing another playback's show.
+    pub fn choice_hint(&self) -> crate::series_prefs::ChoiceHint {
+        use crate::series_prefs::ChoiceHint;
+        if self.kind != "Episode" { return ChoiceHint::Item; }
+        let series = self.series.as_ref().map(|(info, _, _)| info.id.clone())
+            .or_else(|| self.item.as_ref().and_then(|i| i.series_id.clone()));
+        match series {
+            Some(series) => ChoiceHint::Series(series),
+            None => ChoiceHint::Unknown,
+        }
+    }
+
     /// The display name, for the delete dialog.
     pub fn name(&self) -> String {
         if self.kind == "Episode" && !self.sub.is_empty() { self.sub.clone() } else { self.title.clone() }
@@ -294,8 +308,8 @@ pub fn pick(s: &mut State, t: &Target, id: &str, tx: &mut Tx) {
         return;
     }
     match id {
-        "play" => crate::playback::play(s, t.id.clone(), t.title.clone(), t.sub.clone(), if t.played { 0.0 } else { t.position }),
-        "restart" => crate::playback::play(s, t.id.clone(), t.title.clone(), t.sub.clone(), 0.0),
+        "play" => crate::playback::play_with_hint(s, t.id.clone(), t.title.clone(), t.sub.clone(), if t.played { 0.0 } else { t.position }, t.choice_hint()),
+        "restart" => crate::playback::play_with_hint(s, t.id.clone(), t.title.clone(), t.sub.clone(), 0.0, t.choice_hint()),
         "show" => if let Some(it) = &t.item {
             // The series itself, at its first season (as its card would open).
             let series = Item {
