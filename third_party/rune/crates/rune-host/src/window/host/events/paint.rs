@@ -25,6 +25,12 @@ impl Host {
                 l.loop_frame.touched();
                 sync_chrome_core(self.app.rt_mut(), l, self.chrome, self.titlebar);
             }
+            // A settled transition deferred its surface resize and synchronous draw while AppKit
+            // animated; catch the window up before dispatching any wish queued during it.
+            self.finish_macos_full_screen_geometry();
+            if let Some(l) = self.win.as_ref() {
+                l.apply_pending_full_screen();
+            }
             self.record_live_window_state();
         }
     }

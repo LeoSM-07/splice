@@ -93,6 +93,7 @@ rune-devtools = { path = "third_party/rune/crates/rune-devtools" }
 rune-render-core = { path = "third_party/rune/crates/rune-render-core" }
 rune-media-surface = { path = "third_party/rune/crates/rune-media-surface" }
 rune-runtime = { path = "third_party/rune/crates/rune-runtime" }
+rune-window = { path = "third_party/rune/crates/rune-window" }
 
 # Rune's pinned rev no longer ships vendored third-party crate patches (`wgpu-hal`, `naga`,
 # `winit`, `sctk-adwaita`, `parley_engine`); its GPU, window, text and a11y backends are
@@ -207,7 +208,7 @@ rune-wgsl = { git = "https://github.com/anomalyco/rune", rev = "2d290c880c392249
 rune-wgsl-gpu = { git = "https://github.com/anomalyco/rune", rev = "2d290c880c392249b4452c8865fdda2c8ea63514", default-features = false }
 rune-win-com = { git = "https://github.com/anomalyco/rune", rev = "2d290c880c392249b4452c8865fdda2c8ea63514" }
 rune-win32 = { git = "https://github.com/anomalyco/rune", rev = "2d290c880c392249b4452c8865fdda2c8ea63514" }
-rune-window = { git = "https://github.com/anomalyco/rune", rev = "2d290c880c392249b4452c8865fdda2c8ea63514", default-features = false }
+rune-window = { path = "third_party/rune/crates/rune-window", default-features = false }
 rune-x11 = { git = "https://github.com/anomalyco/rune", rev = "2d290c880c392249b4452c8865fdda2c8ea63514" }
 rune-xkb = { git = "https://github.com/anomalyco/rune", rev = "2d290c880c392249b4452c8865fdda2c8ea63514" }
 rune-zstd = { git = "https://github.com/anomalyco/rune", rev = "2d290c880c392249b4452c8865fdda2c8ea63514" }

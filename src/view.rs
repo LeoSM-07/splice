@@ -276,6 +276,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     // `APPEARANCE` forces dark for now (see `main::forced_dark`); everything below still has
     // both palettes, so returning `None` here restores system matching.
     let dark = crate::forced_dark().unwrap_or_else(|| cx.system_dark());
+    let full_screen = cx.is_full_screen();
+    s.sync_full_screen(full_screen);
     let (w, h) = cx.window_size();
     crate::images::set_viewport(w, h);
     if crate::set_scale(cx.env().scale) { s.scale_changed(); }
@@ -319,7 +321,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     if let Some(p) = &s.playing
         && player_visible
     {
-        root = root.child(crate::player_view::player(s, p, lead, &ui).transition(pop_transition(&ui)));
+        root = root.child(crate::player_view::player(s, p, lead, full_screen, &ui).transition(pop_transition(&ui)));
     }
     // Picture in Picture's ⌘K palette over the player (only the PiP command is offered
     // there), drawn above the player like the palette is above the page on the other screens.

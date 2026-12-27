@@ -123,6 +123,8 @@ pub(crate) const fn macos_cover_backoff_event(
     pub minimized: bool,
     /// Whether Rune's own `FrameMove::Moving` spring animation is actively stepping the window frame.
     pub frame_moving: bool,
+    /// Whether AppKit is animating a native full-screen transition.
+    pub full_screen_transition: bool,
     /// Effective [`crate::ResizeSync`] policy for this window (after `RUNE_RESIZE_SYNC` override).
     pub resize_sync: crate::ResizeSync,
 }
@@ -139,6 +141,7 @@ pub(crate) const fn macos_cover_backoff_event(
         || !inputs.shown
         || !inputs.uncovered
         || inputs.minimized
+        || inputs.full_screen_transition
     {
         return MacResizeDraw::RequestRedraw;
     }
@@ -236,10 +239,10 @@ impl Host {
         minimized: bool,
         cancel_moving_on_live_resize: bool,
     ) -> bool {
-        let Some(in_live_resize) = self
+        let Some((in_live_resize, full_screen_transition)) = self
             .win
             .as_ref()
-            .map(|l| crate::platform::macos::in_live_resize(&l.window))
+            .map(|l| (crate::platform::macos::in_live_resize(&l.window), l.full_screen_state().is_transitioning()))
         else {
             return false;
         };
@@ -251,6 +254,7 @@ impl Host {
             uncovered: self.life.uncovered(),
             minimized,
             frame_moving: FrameMove::moving(&self.frame_move),
+            full_screen_transition,
             resize_sync: self.resize_sync.effective(),
         }) {
             MacResizeDraw::LiveResize => {
@@ -321,6 +325,11 @@ impl Host {
         // current Core Animation transaction when a drag crosses displays so the new
         // `contentsScale` and new-scale drawable land together with no flash.
         if scale_changed {
+            #[cfg(target_os = "macos")]
+            if l.full_screen_state().is_transitioning() {
+                // Deferred with the transition's other geometry until AppKit settles.
+                return;
+            }
             l.damage.reset();
             let size = l.window.inner_size();
             if size.width > 0 && size.height > 0 {
@@ -501,6 +510,14 @@ impl Host {
         #[cfg(target_os = "windows")]
         let resize_sync_enabled = self.resize_sync_enabled();
         let Some(l) = self.win.as_mut() else { return };
+        // AppKit animates a native full-screen transition on its own snapshot; reconfiguring the
+        // Metal surface here drains in-flight GPU work and synchronously drawing inside the
+        // animation stalls the main thread and fights AppKit's transition. The settled geometry
+        // is picked up when the transition finishes (`finish_macos_full_screen_geometry`).
+        #[cfg(target_os = "macos")]
+        if l.full_screen_state().is_transitioning() {
+            return;
+        }
         #[cfg(target_os = "windows")]
         let defer_configure = !l.native.mode.cpu_draws()
             && (!resize_sync_enabled || !l.native.resize_sync.is_dragging());
@@ -585,6 +602,10 @@ impl Host {
         #[cfg(target_os = "macos")]
         let mut surface_resized = false;
         let Some(l) = self.win.as_mut() else { return };
+        #[cfg(target_os = "macos")]
+        if l.full_screen_state().is_transitioning() {
+            return;
+        }
         let gpu = self.gpu.as_ref().map(|(gpu, _)| &**gpu);
         let app = &mut *self.app;
         let (chrome, titlebar) = (self.chrome, self.titlebar);
@@ -677,6 +698,37 @@ impl Host {
             l.request_redraw();
         }
         self.note_edr_screen_change();
+    }
+
+    /// After a macOS native full-screen transition settles, matches the Metal surface and
+    /// runtime viewport to the window's real size and requests a frame. While AppKit animated
+    /// the transition `on_resized` deferred surface reconfiguration and synchronous drawing so
+    /// the main thread never blocked inside the animation.
+    #[cfg(target_os = "macos")]
+    #[doc(hidden)] pub fn finish_macos_full_screen_geometry(&mut self) {
+        let Some(l) = self.win.as_mut() else { return };
+        if l.full_screen_state().is_transitioning() { return; }
+        let size = l.window.inner_size();
+        if size.width == 0 || size.height == 0 { return; }
+        let gpu = self.gpu.as_ref().map(|(gpu, _)| &**gpu);
+        let (resized, (target_w, target_h)) = l.resize_or_stage_surface(gpu, size, true, &mut self.meter);
+        let scale = l.window.scale_factor() as f32;
+        if (scale - self.app.rt().window_scale()).abs() > f32::EPSILON {
+            if let Some(surface) = &l.surface {
+                crate::platform::macos::sync_contents_scale(surface, scale);
+            } else if let Some(cpu) = l.native.mode.cpu() {
+                cpu.frames.set_scale(f64::from(scale));
+            }
+        }
+        let viewport = (target_w as f32 / scale, target_h as f32 / scale);
+        let rt = self.app.rt_mut();
+        if !resized && viewport == rt.window_viewport() && scale == rt.window_scale() {
+            return;
+        }
+        rt.set_viewport(viewport, scale);
+        let (chrome, titlebar) = (self.chrome, self.titlebar);
+        sync_chrome_core(rt, l, chrome, titlebar);
+        l.request_redraw();
     }
 }
 

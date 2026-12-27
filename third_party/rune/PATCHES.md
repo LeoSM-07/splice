@@ -1,11 +1,12 @@
 # Local Rune patches for Splice
 
 Splice pins Rune at **`2d290c880c392249b4452c8865fdda2c8ea63514`** (`anomalyco/rune`). This directory
-holds local, **not-upstreamed** patches to five Rune crates (split out of the older `rune`,
+holds local, **not-upstreamed** patches to six Rune crates (split out of the older `rune`,
 `rune-render` and `rune-media` crates upstream): HDR (EDR) video output on macOS keeps the
 display's real EDR headroom instead of tone-mapping everything to 1.0, and keeps that EDR output
 when the wide-color window blends in gamma-encoded sRGB (`WideColorBlend::Srgb`) instead of linear
-light. The others cover image uploads, accessibility probes, frame pacing, grid motion and macOS cursor re-entry.
+light. The others cover image uploads, accessibility probes, frame pacing, grid motion, macOS cursor
+re-entry and serialized native full-screen transitions.
 
 Upstream now provides `Renderer::set_edr_headroom` and forwards the window's headroom in its main
 window render path (`rune-host/src/window/host/render/prepare.rs`, added in Rune's commit
@@ -35,19 +36,22 @@ extended sRGB transfer curve in `native_surface/video.wgsl`, so HDR stays EDR on
   `ExtendedSrgb` wide-color surface.
 - `crates/rune-runtime/` — springs a virtual grid's cells to their new places when its keys are
   replaced (`runtime/motion/cell_moves.rs`, patch `0007`).
+- `crates/rune-window/` — posts internal failure notifications from AppKit's
+  `windowDidFailToEnterFullScreen:` / `windowDidFailToExitFullScreen:` delegate callbacks and keeps
+  a full-screen wish requested during a transition instead of dropping it on failure (patch `0009`).
 
 Because Rune's manifests refer to workspace path dependencies, this tree also contains:
 
 - `Cargo.toml` — a minimal workspace manifest (edition/license/lints and the pinned
   `workspace.dependencies`, mirrored from Rune's `2d290c88` root manifest), with every unmodified
-  Rune crate still pointing at the pinned git rev and only the five vendored crates pointing at the
+  Rune crate still pointing at the pinned git rev and only the six vendored crates pointing at the
   local `crates/` copies.
 - `LICENSE` — Rune's MIT licence, copied from the checkout root.
 
 `Cargo.toml` at the Splice repository root applies Cargo's `[patch."https://github.com/anomalyco/rune"]`
-for just `rune-host`, `rune-devtools`, `rune-render-core`, `rune-media-surface` and
-`rune-runtime`; Cargo.lock records those five as path sources, while every other Rune crate still resolves from the git REV
-`2d290c88`. Rune no longer ships vendored `wgpu-hal`, `naga`, `winit`, `sctk-adwaita` or
+for just `rune-host`, `rune-devtools`, `rune-render-core`, `rune-media-surface`,
+`rune-runtime` and `rune-window`; Cargo.lock records those six as path sources, while every other
+Rune crate still resolves from the git REV `2d290c88`. Rune no longer ships vendored `wgpu-hal`, `naga`, `winit`, `sctk-adwaita` or
 `parley_engine` patches, so the root manifest no longer has `[patch.crates-io]` entries.
 
 ## 0001-edr-headroom.patch
@@ -266,11 +270,48 @@ installed `on_active_space`, and no host re-synced focus/pointer/uncover/display
   inactive/default cursor only to its own window and never touches the system cursor, so other
   Spaces, apps and displays keep their visible normal cursor.
 
+## 0009-fullscreen-transitions.patch
+
+Generated from the 0001–0008-patched tree with `diff -ruN` (`rune-host` and the newly vendored
+`rune-window`, both compared against their 0001–0008/pristine state; applies after 0008).
+
+**Symptom.** A Splice player could get stuck in a "hybrid" full screen: the window was windowed
+with visible traffic lights overlapping player chrome (titlebar inset 0), the controls hidden, and
+the app unresponsive to Escape until quit. Splice also kept its own optimistic `Playing.full_screen`
+flag that diverged from the real window on failed/external transitions.
+
+**Cause and change.**
+
+- **Rune host full-screen watch (`rune-host/window/chrome/full_screen.rs`, `mac.rs`).** Add
+  `FailEnter`/`FailExit` events and conservative `Sync` recovery. AppKit has no public
+  notification names for its failed-transition delegate methods, so `rune-window` posts internal
+  `RuneWindowDidFailToEnterFullScreenNotification` /
+  `RuneWindowDidFailToExitFullScreenNotification` notifications after calling its delegate update.
+  A failed exit now returns the state machine to `FullScreen` instead of leaving it stuck in
+  `Exiting` (where `Cx::is_full_screen` was false while the window stayed full screen, and a
+  `Sync` of full-screen flags was a no-op).
+- **One serialized wish (`full_screen.rs`, `mac.rs`, `surface/win.rs`, `host/lifecycle.rs`).**
+  `Wish` records the latest requested state. While a request is in flight (including before
+  AppKit posts `Will*`), later requests only update the wish; it is dispatched after
+  `Did*` reaches its target. A failed/abandoned transition folds the wish back to the real window
+  state (never retrying a failed enter in a loop), while a queued opposing wish is dispatched once
+  after the transition settles.
+- **No chrome/z-order mutations or blocking during the AppKit animation
+  (`traffic_lights.rs`, `window/chrome.rs`, `host/events/window/geometry.rs`, `events/paint.rs`).**
+  Suspend traffic-light placement/visibility mutations for the window while `Entering`/`Exiting`
+  (including AppKit's `-layout` hook, since `NSWindowStyleMask::FullScreen` can clear before the
+  exit animation ends). Defer Metal surface reconfiguration and synchronous `presentsWithTransaction`
+  resize draws while transitioning; pick up the settled size/viewport in
+  `finish_macos_full_screen_geometry` after `Did*`/`Fail*`.
+- **rune-window (`macos/window_delegate.rs`).** Preserve `target_fullscreen` across
+  `on_did_fail_enter_fullscreen` / `on_did_fail_exit_fullscreen` and apply it against the restored
+  window state after the failure, instead of clearing the latest wish.
+
 ## Refreshing when bumping Rune
 
 1. Update the git rev in `Cargo.toml` (root, `crates/splice-core/Cargo.toml`), the
    `[patch]` URLs stay the same.
-2. Re-copy the pristine crates from the Cargo checkout into `crates/` (the five crates above),
+2. Re-copy the pristine crates from the Cargo checkout into `crates/` (the six crates above),
    then re-apply the patches from the repository root:
    `patch -p1 < third_party/rune/patches/0001-edr-headroom.patch` and
    `patch -p1 < third_party/rune/patches/0002-video-edr-srgb-blend.patch` and
@@ -279,7 +320,8 @@ installed `on_active_space`, and no host re-synced focus/pointer/uncover/display
    `patch -p1 < third_party/rune/patches/0005-secondary-display-pacing.patch` and
    `patch -p1 < third_party/rune/patches/0006-frame-work-interval.patch` and
    `patch -p1 < third_party/rune/patches/0007-virtual-grid-moves.patch` and
-   `patch -p1 < third_party/rune/patches/0008-cursor-reentry.patch`
+   `patch -p1 < third_party/rune/patches/0008-cursor-reentry.patch` and
+   `patch -p1 < third_party/rune/patches/0009-fullscreen-transitions.patch`
 3. Regenerate `third_party/rune/Cargo.toml` (and the mirrored `[workspace.dependencies]` in the
    root `Cargo.toml`) from Rune's root `[workspace.dependencies]` and lints, replacing unmodified
    `path = "crates/..."` entries with the pinned git rev.

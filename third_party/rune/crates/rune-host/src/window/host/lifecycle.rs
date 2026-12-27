@@ -471,12 +471,13 @@ impl Host {
             self.placement_watch.mark_dirty();
         }
         if let Some(req) = self.app.rt_mut().take_full_screen_request() && let Some(w) = self.shown_win() {
-            match req {
-                crate::el::FullScreenRequest::Toggle => w.toggle_full_screen(),
-                crate::el::FullScreenRequest::Set(on) => w.set_full_screen(on),
-            }
+            w.request_full_screen(req);
             #[cfg(target_os = "windows")] { crate::platform::win32::apply_window_styles(&w.window, &self.windows_window); self.reapply_win32_opacity(); }
             self.placement_watch.mark_dirty();
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(w) = self.win.as_ref() {
+            w.apply_pending_full_screen();
         }
         if let Some(menu) = self.app.rt_mut().take_window_menu() && native_dialogs && self.life.shown() && let Some(w) = &mut self.win {
             let rt = self.app.rt();

@@ -44,7 +44,12 @@ fn place_chrome_for(window: &Window, chrome: Chrome, state: full_screen::State) 
     if state.is_full_screen() {
         return 0.0;
     }
-    if let Some(p) = chrome.traffic_lights {
+    // Never move the traffic lights or their titlebar container while AppKit animates a native
+    // full-screen transition: its exit can clear `NSWindowStyleMask::FullScreen` before the
+    // animation finishes, and frame mutations mid-transition fight AppKit's own layout.
+    if state == full_screen::State::Windowed
+        && let Some(p) = chrome.traffic_lights
+    {
         crate::platform::macos::traffic_lights::place(window, p);
     }
     mac::titlebar_inset(window, state)
@@ -88,7 +93,9 @@ fn place_chrome_for(window: &Window, chrome: Chrome, state: full_screen::State) 
     let full_screen = w.is_full_screen();
     let resolved = titlebar.map(|t| rt.titlebar_set().over(t));
     #[cfg(target_os = "macos")]
-    if let Some(t) = resolved && (!full_screen || !t.has_controls()) {
+    let fs_state = w.full_screen_state();
+    #[cfg(target_os = "macos")]
+    if let Some(t) = resolved && fs_state.is_settled() && (!full_screen || !t.has_controls()) {
         crate::platform::macos::traffic_lights::set_hidden(&w.window, !t.has_controls());
     }
     let frame = frame_chrome(chrome, titlebar, rt.titlebar_set());

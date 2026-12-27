@@ -37,7 +37,6 @@ pub struct Playing {
     pub keyboard_focus: bool,
     /// A single click waiting out the double-click window before it pauses (None if cancelled).
     pending_click: Option<Instant>,
-    pub full_screen: bool,
     /// Picture in Picture is showing the system PiP window; the player screen is hidden
     /// and the library underneath is usable.
     pub pip: bool,
@@ -656,7 +655,7 @@ fn start(
         snap: Snapshot { paused: false, speed: 1.0, volume: gp.volume, muted: gp.muted, ..Default::default() },
         seek_target: None,
         watch_preview: None,
-        error: None, scrub: None, vol_scrub: None, active: Instant::now(), keyboard_focus: false, pending_click: None, full_screen: false, pip: false,
+        error: None, scrub: None, vol_scrub: None, active: Instant::now(), keyboard_focus: false, pending_click: None, pip: false,
         meta: None, favorite: false, queue: Vec::new(), queue_custom: false, queue_open: false, chapters_open: false, hover: None, drag: None,
         speed_notice: None, sub_notice: None, mode_notice: None,
         transcode_state: TranscodeState::default(), info: PlaybackInfoState::default(), audio_af: String::new(),
@@ -727,7 +726,7 @@ pub fn set_quality(s: &mut State, bits: u32) {
     if p.local || s.offline { return; }
     let (item_id, title, subtitle) = (p.item_id.clone(), p.title.clone(), p.subtitle.clone());
     let at = if p.snap.loaded { p.snap.time } else { p.resume };
-    let (queue, custom, open, full) = (p.queue.clone(), p.queue_custom, p.queue_open, p.full_screen);
+    let (queue, custom, open) = (p.queue.clone(), p.queue_custom, p.queue_open);
     let (audio, sub) = picks(p);
     let source = p.pb.as_ref().map(|pb| pb.media_source_id.clone());
     let choices = p.prefs.clone();
@@ -738,7 +737,6 @@ pub fn set_quality(s: &mut State, bits: u32) {
         n.queue = queue;
         n.queue_custom = custom;
         n.queue_open = open;
-        n.full_screen = full;
         n.prefs = choices;
         n.prefs.restarted(true);
     }
@@ -1584,9 +1582,9 @@ pub fn jump(s: &mut State, id: &str) {
         if p.item_id == id { return; }
         let Some(ep) = p.queue.iter().find(|e| e.id == id).cloned() else { return };
         let seed = if lab { p.skip.take_prefetched(&ep.id) } else { None };
-        Some((ep, p.queue.clone(), p.queue_custom, p.queue_open, p.full_screen, p.title.clone(), seed, p.sleep))
+        Some((ep, p.queue.clone(), p.queue_custom, p.queue_open, p.title.clone(), seed, p.sleep))
     };
-    let Some((ep, queue, custom, open, full, title, seed, sleep)) = found else { return };
+    let Some((ep, queue, custom, open, title, seed, sleep)) = found else { return };
     let resume = if ep.played { 0.0 } else { ep.resume };
     let (new_title, new_sub) = if let Some(sub) = &ep.subtitle {
         (ep.parent.clone().unwrap_or_else(|| ep.title.clone()), sub.clone())
@@ -1598,7 +1596,6 @@ pub fn jump(s: &mut State, id: &str) {
         n.queue = queue;
         n.queue_custom = custom;
         n.queue_open = open;
-        n.full_screen = full;
     }
     crate::now_playing::sync(s);
 }
@@ -1809,7 +1806,13 @@ pub fn stop(s: &mut State, tx: Option<&mut Tx>) {
     let watch = std::mem::take(&mut p.watch);
     watch.finish(p.meta.as_ref(), &p.title, &p.subtitle);
     for u in p.sheets.drain(..) { s.forget_image(&u); }
-    if p.full_screen && let Some(tx) = tx { tx.set_full_screen(false); }
+    // Leaving the player always asks for a windowed window (no-op when already windowed); the
+    // host serializes this behind any in-flight enter so a close during the animation still ends
+    // windowed. Never flip a local copy: the real window state is the only source of truth.
+    if let Some(tx) = tx {
+        crate::fs_debug(format_args!("close player request exit (full_screen={})", s.full_screen()));
+        tx.set_full_screen(false);
+    }
     let (session, player) = (s.session.clone(), p.player.take());
     // A transcoded stream leaves an HLS job on the server: stop it, best-effort.
     let encoding = p.pb.as_ref().filter(|pb| pb.transcode).map(|pb| pb.play_session_id.clone());
@@ -2512,7 +2515,10 @@ pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
 }
 
 pub fn toggle_full_screen(s: &mut State, tx: &mut Tx) {
-    with(s, |p| { p.full_screen = !p.full_screen; tx.set_full_screen(p.full_screen) })
+    if s.playing.is_none() { return; }
+    crate::fs_debug(format_args!("request toggle full_screen (real={})", s.full_screen()));
+    with(s, |p| p.active = Instant::now());
+    tx.toggle_full_screen();
 }
 
 // ── Labs: skip segments ──────────────────────────────────────────────────────────────
@@ -2669,7 +2675,14 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             if tx.focused() == Some("player/recap-cancel") { tx.focus_when_shown("player/skip", false); }
         }
         Key::Escape => {
-            if s.playing.as_ref().is_some_and(|p| p.full_screen) { toggle_full_screen(s, tx); } else { stop(s, Some(tx)); }
+            if s.full_screen() {
+                crate::fs_debug(format_args!("key Escape full_screen=true -> exit full screen"));
+                with(s, |p| p.active = Instant::now());
+                tx.set_full_screen(false);
+            } else {
+                crate::fs_debug(format_args!("key Escape full_screen=false -> close player"));
+                stop(s, Some(tx));
+            }
         }
         Key::Enter if seg::enabled(s) && crate::player_view::return_owns_player(tx) && activate_prompt(s) => {}
         Key::Text(t) => match t.to_lowercase().as_str() {

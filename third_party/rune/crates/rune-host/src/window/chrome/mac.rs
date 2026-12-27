@@ -19,6 +19,16 @@ use winit::platform::macos::WindowExtMacOS;
 use winit::window::Window;
 use crate::platform::macos::{content_view, is_panel, is_panel_object, ns_window};
 
+/// Timestamped, private full-screen diagnostics under `SPLICE_DEBUG` (never titles/URLs).
+#[doc(hidden)]
+pub(crate) fn debug_log(args: std::fmt::Arguments<'_>) {
+    if std::env::var_os("SPLICE_DEBUG").is_none() { return; }
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0u128, |d| d.as_millis());
+    eprintln!("splice: fs {}.{:03} {args}", ms / 1000, ms % 1000);
+}
+
 fn window_content_layout_rect(win: &NSWindow) -> NSRect {
     // SAFETY: `win` is a live `NSWindow` on the main thread; `contentLayoutRect` returns `NSRect`.
     unsafe { msg_send![win.as_objc_ptr(), contentLayoutRect] }
@@ -333,6 +343,7 @@ fn sync_titlebar_observers_for_window(
     #[doc(hidden)] pub titlebar: Rc<RefCell<TitlebarObservers>>,
     #[doc(hidden)] pub _content_layout_kvo: Option<ContentLayoutKvo<NSWindow>>,
     #[doc(hidden)] pub state: Rc<Cell<super::full_screen::State>>,
+    #[doc(hidden)] pub wish: Rc<Cell<super::full_screen::Wish>>,
     #[doc(hidden)] pub changed: Rc<Cell<bool>>,
     #[doc(hidden)] pub on_redraw: Rc<dyn Fn()>,
 }
@@ -367,6 +378,7 @@ impl FullScreenWatch {
                 watch.on_redraw.clone(),
             )
         };
+        crate::platform::macos::traffic_lights::set_suspended(&win, initial.is_transitioning());
         sync_titlebar_observers_for_window(
             &win,
             &watch.titlebar,
@@ -384,6 +396,7 @@ impl FullScreenWatch {
             titlebar: Rc::new(RefCell::new(TitlebarObservers::default())),
             _content_layout_kvo: None,
             state: Rc::new(Cell::new(initial)),
+            wish: Rc::new(Cell::new(super::full_screen::Wish::from_state(initial))),
             changed: Rc::new(Cell::new(false)),
             on_redraw: Rc::new(|| {}),
         }
@@ -408,9 +421,10 @@ impl FullScreenWatch {
         initial: super::full_screen::State,
         on_redraw: Rc<dyn Fn()>,
     ) -> Self {
-        use super::full_screen::{Effect, Event, State, step};
+        use super::full_screen::{Event, State, Wish, step};
 
         let state = Rc::new(Cell::new(initial));
+        let wish = Rc::new(Cell::new(Wish::from_state(initial)));
         let changed = Rc::new(Cell::new(false));
         let titlebar = Rc::new(RefCell::new(TitlebarObservers::default()));
         let notifications = [
@@ -418,37 +432,58 @@ impl FullScreenWatch {
             ("NSWindowDidEnterFullScreenNotification", Event::DidEnter),
             ("NSWindowWillExitFullScreenNotification", Event::WillExit),
             ("NSWindowDidExitFullScreenNotification", Event::DidExit),
+            // Posted by rune-window's NSWindowDelegate for AppKit's failure callbacks
+            // (`windowDidFailToEnterFullScreen:` / `windowDidFailToExitFullScreen:`), which have
+            // no public NSNotification names.
+            ("RuneWindowDidFailToEnterFullScreenNotification", Event::FailEnter),
+            ("RuneWindowDidFailToExitFullScreenNotification", Event::FailExit),
         ];
         // SAFETY: main thread; each block is retained by the notification center until `Drop`
         // removes its observer token.
         let observers = notifications.into_iter().filter_map(|(name, event)| unsafe {
             let state = state.clone();
+            let wish = wish.clone();
             let changed = changed.clone();
             let on_redraw = on_redraw.clone();
             let titlebar = titlebar.clone();
             let window = window.clone();
             add_notification_observer(name, object, move || {
                 let mut current = state.get();
+                let previous = current;
                 let effects = step(&mut current, event);
                 state.set(current);
-                if current == State::FullScreen {
-                    if let Some(win) = window.as_ref().and_then(Weak::load) {
+                let mut next_wish = wish.get();
+                let previous_wish = next_wish;
+                match event {
+                    Event::WillEnter => next_wish.transition_started(true),
+                    Event::WillExit => next_wish.transition_started(false),
+                    Event::DidEnter | Event::FailExit => next_wish.settled(true),
+                    Event::DidExit | Event::FailEnter => next_wish.settled(false),
+                    Event::Sync { .. } => {}
+                }
+                wish.set(next_wish);
+                debug_log(format_args!(
+                    "cb {event:?} state {previous:?}->{current:?} wish wanted={} issued={:?} actual={} dispatch={}",
+                    next_wish.wanted(), next_wish.issued(), next_wish.actual(), next_wish.has_dispatch(),
+                ));
+                if let Some(win) = window.as_ref().and_then(Weak::load) {
+                    crate::platform::macos::traffic_lights::set_suspended(&win, current.is_transitioning());
+                    if current == State::FullScreen {
                         sync_titlebar_observers_for_window(&win, &titlebar, &state, &changed, &on_redraw);
+                    } else {
+                        clear_titlebar_observers(&titlebar);
                     }
-                } else {
+                } else if current != State::FullScreen {
                     clear_titlebar_observers(&titlebar);
                 }
-                for effect in effects {
-                    match effect {
-                        Effect::Redraw => {
-                            changed.set(true);
-                            on_redraw();
-                        }
-                    }
+                let redraw = !effects.is_empty() || next_wish != previous_wish;
+                if redraw {
+                    changed.set(true);
+                    on_redraw();
                 }
             })
         }).collect();
-        Self { observers, window, titlebar, _content_layout_kvo: None, state, changed, on_redraw }
+        Self { observers, window, titlebar, _content_layout_kvo: None, state, wish, changed, on_redraw }
     }
 
     /// Attaches detached-titlebar notification observers to arbitrary test objects.
@@ -472,17 +507,73 @@ impl FullScreenWatch {
     /// detached full-screen titlebar observers attached while in `State::FullScreen`.
     #[doc(hidden)] pub fn sync(&self, winit_full_screen: bool, style_mask_full_screen: bool) {
         let mut current = self.state.get();
-        let _ = super::full_screen::step(
+        let previous = current;
+        let effects = super::full_screen::step(
             &mut current,
             super::full_screen::Event::Sync { winit_full_screen, style_mask_full_screen },
         );
         self.state.set(current);
+        let mut next_wish = self.wish.get();
+        let previous_wish = next_wish;
+        let settled_actual = (current.is_settled() && winit_full_screen == style_mask_full_screen)
+            .then_some(style_mask_full_screen);
+        next_wish.observe_live(settled_actual);
+        self.wish.set(next_wish);
+        if current != previous || next_wish != previous_wish {
+            debug_log(format_args!(
+                "sync flags winit={winit_full_screen} style={style_mask_full_screen} state {previous:?}->{current:?} wish wanted={} issued={:?} actual={} dispatch={}",
+                next_wish.wanted(), next_wish.issued(), next_wish.actual(), next_wish.has_dispatch(),
+            ));
+        }
         if let Some(win) = self.window.as_ref().and_then(Weak::load) {
-            sync_titlebar_observers_for_window(&win, &self.titlebar, &self.state, &self.changed, &self.on_redraw);
+            crate::platform::macos::traffic_lights::set_suspended(&win, current.is_transitioning());
+            if current == super::full_screen::State::FullScreen {
+                sync_titlebar_observers_for_window(&win, &self.titlebar, &self.state, &self.changed, &self.on_redraw);
+            } else {
+                clear_titlebar_observers(&self.titlebar);
+            }
         } else if current != super::full_screen::State::FullScreen {
             clear_titlebar_observers(&self.titlebar);
         }
+        if !effects.is_empty() || next_wish != previous_wish {
+            self.changed.set(true);
+            (self.on_redraw)();
+        }
     }
+
+    /// Records a serialized full-screen request; the host dispatches `take_dispatch` on a
+    /// settled transition.
+    #[doc(hidden)] pub fn request(&self, request: super::full_screen::Request) {
+        let previous = self.wish.get();
+        let mut next = previous;
+        next.request(request);
+        self.wish.set(next);
+        debug_log(format_args!(
+            "request {request:?} state {:?} wish wanted={} issued={:?} actual={} dispatch={}",
+            self.state.get(), next.wanted(), next.issued(), next.actual(), next.has_dispatch(),
+        ));
+        if next != previous {
+            self.changed.set(true);
+            (self.on_redraw)();
+        }
+    }
+
+    /// Takes the platform target to hand to rune-window, if the wish awaits dispatch.
+    #[doc(hidden)] pub fn take_dispatch(&self) -> Option<bool> {
+        let mut next = self.wish.get();
+        let target = next.take_dispatch();
+        self.wish.set(next);
+        if let Some(target) = target {
+            debug_log(format_args!(
+                "dispatch {} state {:?} wanted={} issued={:?} actual={}",
+                if target { "enter" } else { "exit" }, self.state.get(), next.wanted(), next.issued(), next.actual(),
+            ));
+        }
+        target
+    }
+
+    /// Current serialized full-screen wish.
+    #[doc(hidden)] pub fn wish(&self) -> super::full_screen::Wish { self.wish.get() }
 
     /// Whether a full-screen transition or menu bar reveal notification requested a redraw since
     /// the last call.
@@ -495,6 +586,9 @@ impl Drop for FullScreenWatch {
     fn drop(&mut self) {
         remove_notification_observers(&self.observers);
         clear_titlebar_observers(&self.titlebar);
+        if let Some(win) = self.window.as_ref().and_then(Weak::load) {
+            crate::platform::macos::traffic_lights::set_suspended(&win, false);
+        }
     }
 }
 

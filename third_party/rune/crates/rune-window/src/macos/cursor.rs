@@ -1,0 +1,361 @@
+//! macOS `NSCursor` mapping for all [`CursorIcon`] variants plus RGBA [`CustomCursorSource`].
+//!
+//! Single authoritative AppKit cursor table shared by `rune-window` and `rune` overlays, using
+//! thread-local caching (zero `unsafe impl Send/Sync` wrappers, and zero repeated HIServices PDF
+//! disk reads when the opt-in `apple-private-apis` feature is enabled).
+
+#![allow(unsafe_code)]
+
+use std::cell::OnceCell;
+use std::ffi::c_uchar;
+use std::ptr;
+use std::slice;
+
+use rune_objc::app_kit::{
+    NSApplication, NSBitmapImageRep, NSCursor, NSCursorFrameResizeDirections,
+    NSCursorFrameResizePosition, NSDeviceRGBColorSpace, NSImage,
+};
+use rune_objc::core_graphics::{
+    CGError, CGWarpMouseCursorPosition, associate_mouse_and_cursor,
+};
+#[cfg(feature = "apple-private-apis")]
+use rune_objc::foundation::{NSDictionary, NSNumber};
+use rune_objc::foundation::{NSData, NSThread};
+#[cfg(feature = "apple-private-apis")]
+use rune_objc::{NSString, Sel};
+use rune_objc::{CGFloat, CGPoint, NSPoint, NSSize, Retained, class, msg_send, sel};
+
+#[cfg(feature = "apple-private-apis")]
+use super::objc::down_ref;
+use super::objc::{class_responds_to, retain_static_str};
+use super::window_delegate::RuneWindowDelegate;
+use crate::cursor::{Cursor, CursorIcon, CustomCursorSource};
+use crate::dpi::Position;
+use crate::event_loop::{ExternalError, NotSupportedError, OsError};
+use crate::window::CursorGrabMode;
+
+pub(crate) fn default_cursor() -> Retained<NSCursor> {
+    NSCursor::arrow_cursor()
+}
+
+pub(crate) fn cursor_from_custom(source: &CustomCursorSource) -> Retained<NSCursor> {
+    let width = source.width();
+    let height = source.height();
+    let rgba = source.rgba();
+    // SAFETY: `NSDeviceRGBColorSpace` is an immutable AppKit `NSString *` constant.
+    let color_space = unsafe { retain_static_str(NSDeviceRGBColorSpace) };
+
+    // SAFETY: `NSBitmapImageRep` allocates its own backing plane when passed a null planes pointer
+    // with valid positive `width`, `height`, 8-bit 4-channel RGBA layout.
+    let bitmap = unsafe {
+        NSBitmapImageRep::with_bitmap_data_planes(
+            ptr::null_mut::<*mut c_uchar>(),
+            width as isize,
+            height as isize,
+            8,
+            4,
+            true,
+            false,
+            &color_space,
+            width as isize * 4,
+            32,
+        )
+    };
+    let Some(bitmap) = bitmap else {
+        return default_cursor();
+    };
+
+    let data_ptr = bitmap.bitmap_data();
+    if data_ptr.is_null() {
+        return default_cursor();
+    }
+    // SAFETY: `bitmap_data` points to `width * height * 4 == rgba.len()` writable bytes owned by
+    // `bitmap`.
+    let bitmap_data = unsafe { slice::from_raw_parts_mut(data_ptr, rgba.len()) };
+    bitmap_data.copy_from_slice(rgba);
+
+    let image = NSImage::with_size(NSSize::new(f64::from(width), f64::from(height)));
+    image.add_representation(&bitmap);
+    let hotspot = NSPoint::new(f64::from(source.hotspot_x()), f64::from(source.hotspot_y()));
+    NSCursor::with_image_hot_spot(&image, hotspot)
+}
+
+pub(crate) fn invisible_cursor() -> Retained<NSCursor> {
+    assert!(NSThread::is_main_thread(), "invisible_cursor must be called on the main thread");
+    // Minimal 16x16 transparent GIF used when hiding the cursor inside a cursor rect.
+    const CURSOR_BYTES: &[u8] = &[
+        0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x10, 0x00, 0x10, 0x00, 0xf0, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x21, 0xf9, 0x04, 0x01, 0x00, 0x00, 0x00, 0x00, 0x2c, 0x00, 0x00,
+        0x00, 0x00, 0x10, 0x00, 0x10, 0x00, 0x00, 0x02, 0x0e, 0x84, 0x8f, 0xa9, 0xcb, 0xed, 0x0f,
+        0xa3, 0x9c, 0xb4, 0xda, 0x8b, 0xb3, 0x3e, 0x05, 0x00, 0x3b,
+    ];
+
+    thread_local! {
+        static CURSOR: OnceCell<Retained<NSCursor>> = const { OnceCell::new() };
+    }
+    CURSOR.with(|cell| {
+        cell.get_or_init(|| {
+            let data = NSData::with_bytes(CURSOR_BYTES);
+            NSImage::with_data(&data)
+                .map(|image| NSCursor::with_image_hot_spot(&image, NSPoint::new(0.0, 0.0)))
+                .unwrap_or_else(default_cursor)
+        })
+        .clone()
+    })
+}
+
+/// macOS 15's public `+[NSCursor frameResizeCursorFromPosition:inDirections:]`, or `None` on
+/// older macOS releases lacking that selector (checked via `respondsToSelector:` in `rune-objc`).
+fn frame_resize_cursor(
+    position: NSCursorFrameResizePosition,
+    directions: NSCursorFrameResizeDirections,
+) -> Option<Retained<NSCursor>> {
+    NSCursor::frame_resize_cursor(position, directions)
+}
+
+#[cfg(feature = "apple-private-apis")]
+fn try_cursor_from_selector(selector: Sel) -> Retained<NSCursor> {
+    let cls = class!(NSCursor);
+    if class_responds_to(cls, selector) {
+        // SAFETY: `class_responds_to` verified the zero-argument class selector exists and returns
+        // an autoreleased `NSCursor *` (or null).
+        let raw: *mut NSCursor = unsafe { msg_send![cls, performSelector: selector] };
+        // SAFETY: Retains the `+0` cursor pointer if non-null.
+        let cursor = unsafe { Retained::retain_raw(raw) };
+        if let Some(cursor) = cursor {
+            return cursor;
+        }
+    }
+    default_cursor()
+}
+
+#[cfg(feature = "apple-private-apis")]
+fn load_hiservices_cursor(name: &str) -> Retained<NSCursor> {
+    const ROOT: &str = "/System/Library/Frameworks/ApplicationServices.framework/Versions/A/\
+                        Frameworks/HIServices.framework/Versions/A/Resources/cursors";
+    let pdf_path = NSString::from_str(&format!("{ROOT}/{name}/cursor.pdf"));
+    let Some(image) = NSImage::by_referencing_file(&pdf_path) else {
+        return default_cursor();
+    };
+
+    let info_path = NSString::from_str(&format!("{ROOT}/{name}/info.plist"));
+    // SAFETY: `+[NSDictionary dictionaryWithContentsOfFile:]` returns null if the file is absent
+    // or unreadable, or a `+0` autoreleased `NSDictionary *`.
+    let raw_info: *mut NSDictionary = unsafe {
+        msg_send![class!(NSDictionary), dictionaryWithContentsOfFile: info_path.as_objc_ptr()]
+    };
+    // SAFETY: Retains the `+0` dictionary pointer if non-null.
+    let info = unsafe { Retained::retain_raw(raw_info) };
+    let size = image.size();
+    let (mut x, mut y) = (size.width / 2.0, size.height / 2.0);
+    if let Some(info) = info {
+        let number_cls = class!(NSNumber);
+        if let Some(v) = info.object_for_str_key(&NSString::from_str("hotx"))
+            && let Some(n) = down_ref::<NSNumber>(&v, number_cls)
+        {
+            x = n.cgfloat_value();
+        }
+        if let Some(v) = info.object_for_str_key(&NSString::from_str("hoty"))
+            && let Some(n) = down_ref::<NSNumber>(&v, number_cls)
+        {
+            y = n.cgfloat_value();
+        }
+    }
+    NSCursor::with_image_hot_spot(&image, NSPoint::new(x, y))
+}
+
+#[cfg(feature = "apple-private-apis")]
+fn cached_hiservices_move() -> Retained<NSCursor> {
+    thread_local! {
+        static MOVE: OnceCell<Retained<NSCursor>> = const { OnceCell::new() };
+    }
+    MOVE.with(|cell| cell.get_or_init(|| load_hiservices_cursor("move")).clone())
+}
+
+#[cfg(feature = "apple-private-apis")]
+fn cached_hiservices_cell() -> Retained<NSCursor> {
+    thread_local! {
+        static CELL: OnceCell<Retained<NSCursor>> = const { OnceCell::new() };
+    }
+    CELL.with(|cell| cell.get_or_init(|| load_hiservices_cursor("cell")).clone())
+}
+
+pub(crate) fn cursor_from_icon(icon: CursorIcon) -> Retained<NSCursor> {
+    use NSCursorFrameResizeDirections as Dir;
+    use NSCursorFrameResizePosition as Pos;
+    assert!(NSThread::is_main_thread(), "cursor_from_icon must be called on the main thread");
+    let cls = class!(NSCursor);
+    match icon {
+        CursorIcon::Default => default_cursor(),
+        CursorIcon::Pointer => NSCursor::pointing_hand_cursor(),
+        CursorIcon::Grab => NSCursor::open_hand_cursor(),
+        CursorIcon::Grabbing => NSCursor::closed_hand_cursor(),
+        CursorIcon::Text => NSCursor::i_beam_cursor(),
+        CursorIcon::VerticalText => NSCursor::i_beam_cursor_for_vertical_layout(),
+        CursorIcon::Copy => NSCursor::drag_copy_cursor(),
+        CursorIcon::Alias => NSCursor::drag_link_cursor(),
+        CursorIcon::NotAllowed | CursorIcon::NoDrop => NSCursor::operation_not_allowed_cursor(),
+        CursorIcon::ContextMenu => NSCursor::contextual_menu_cursor(),
+        CursorIcon::Crosshair => NSCursor::crosshair_cursor(),
+        CursorIcon::EResize => NSCursor::resize_right_cursor(),
+        CursorIcon::NResize => NSCursor::resize_up_cursor(),
+        CursorIcon::WResize => NSCursor::resize_left_cursor(),
+        CursorIcon::SResize => NSCursor::resize_down_cursor(),
+        CursorIcon::ColResize if class_responds_to(cls, sel!(columnResizeCursor)) => {
+            NSCursor::column_resize_cursor().unwrap_or_else(NSCursor::resize_left_right_cursor)
+        }
+        CursorIcon::ColResize => NSCursor::resize_left_right_cursor(),
+        CursorIcon::RowResize if class_responds_to(cls, sel!(rowResizeCursor)) => {
+            NSCursor::row_resize_cursor().unwrap_or_else(NSCursor::resize_up_down_cursor)
+        }
+        CursorIcon::RowResize => NSCursor::resize_up_down_cursor(),
+        CursorIcon::EwResize => frame_resize_cursor(Pos::Left, Dir::All)
+            .unwrap_or_else(NSCursor::resize_left_right_cursor),
+        CursorIcon::NsResize => {
+            frame_resize_cursor(Pos::Top, Dir::All).unwrap_or_else(NSCursor::resize_up_down_cursor)
+        }
+        #[cfg(feature = "apple-private-apis")]
+        CursorIcon::NwseResize => frame_resize_cursor(Pos::TopLeft, Dir::All).unwrap_or_else(|| {
+            try_cursor_from_selector(sel!(_windowResizeNorthWestSouthEastCursor))
+        }),
+        #[cfg(not(feature = "apple-private-apis"))]
+        CursorIcon::NwseResize => {
+            frame_resize_cursor(Pos::TopLeft, Dir::All).unwrap_or_else(NSCursor::crosshair_cursor)
+        }
+        #[cfg(feature = "apple-private-apis")]
+        CursorIcon::NeswResize => frame_resize_cursor(Pos::TopRight, Dir::All).unwrap_or_else(|| {
+            try_cursor_from_selector(sel!(_windowResizeNorthEastSouthWestCursor))
+        }),
+        #[cfg(not(feature = "apple-private-apis"))]
+        CursorIcon::NeswResize => {
+            frame_resize_cursor(Pos::TopRight, Dir::All).unwrap_or_else(NSCursor::crosshair_cursor)
+        }
+        #[cfg(feature = "apple-private-apis")]
+        CursorIcon::NeResize => try_cursor_from_selector(sel!(_windowResizeNorthEastCursor)),
+        #[cfg(not(feature = "apple-private-apis"))]
+        CursorIcon::NeResize => frame_resize_cursor(Pos::TopRight, Dir::Outward)
+            .unwrap_or_else(NSCursor::crosshair_cursor),
+        #[cfg(feature = "apple-private-apis")]
+        CursorIcon::NwResize => try_cursor_from_selector(sel!(_windowResizeNorthWestCursor)),
+        #[cfg(not(feature = "apple-private-apis"))]
+        CursorIcon::NwResize => frame_resize_cursor(Pos::TopLeft, Dir::Outward)
+            .unwrap_or_else(NSCursor::crosshair_cursor),
+        #[cfg(feature = "apple-private-apis")]
+        CursorIcon::SeResize => try_cursor_from_selector(sel!(_windowResizeSouthEastCursor)),
+        #[cfg(not(feature = "apple-private-apis"))]
+        CursorIcon::SeResize => frame_resize_cursor(Pos::BottomRight, Dir::Outward)
+            .unwrap_or_else(NSCursor::crosshair_cursor),
+        #[cfg(feature = "apple-private-apis")]
+        CursorIcon::SwResize => try_cursor_from_selector(sel!(_windowResizeSouthWestCursor)),
+        #[cfg(not(feature = "apple-private-apis"))]
+        CursorIcon::SwResize => frame_resize_cursor(Pos::BottomLeft, Dir::Outward)
+            .unwrap_or_else(NSCursor::crosshair_cursor),
+        #[cfg(feature = "apple-private-apis")]
+        CursorIcon::Help => try_cursor_from_selector(sel!(_helpCursor)),
+        #[cfg(not(feature = "apple-private-apis"))]
+        CursorIcon::Help => default_cursor(),
+        #[cfg(feature = "apple-private-apis")]
+        CursorIcon::ZoomIn => NSCursor::zoom_in_cursor()
+            .unwrap_or_else(|| try_cursor_from_selector(sel!(_zoomInCursor))),
+        #[cfg(not(feature = "apple-private-apis"))]
+        CursorIcon::ZoomIn => NSCursor::zoom_in_cursor().unwrap_or_else(default_cursor),
+        #[cfg(feature = "apple-private-apis")]
+        CursorIcon::ZoomOut => NSCursor::zoom_out_cursor()
+            .unwrap_or_else(|| try_cursor_from_selector(sel!(_zoomOutCursor))),
+        #[cfg(not(feature = "apple-private-apis"))]
+        CursorIcon::ZoomOut => NSCursor::zoom_out_cursor().unwrap_or_else(default_cursor),
+        #[cfg(feature = "apple-private-apis")]
+        CursorIcon::Wait | CursorIcon::Progress => {
+            try_cursor_from_selector(sel!(busyButClickableCursor))
+        }
+        #[cfg(not(feature = "apple-private-apis"))]
+        CursorIcon::Wait | CursorIcon::Progress => default_cursor(),
+        #[cfg(feature = "apple-private-apis")]
+        CursorIcon::Move | CursorIcon::AllScroll => cached_hiservices_move(),
+        #[cfg(not(feature = "apple-private-apis"))]
+        CursorIcon::Move | CursorIcon::AllScroll => NSCursor::open_hand_cursor(),
+        #[cfg(feature = "apple-private-apis")]
+        CursorIcon::Cell => cached_hiservices_cell(),
+        #[cfg(not(feature = "apple-private-apis"))]
+        CursorIcon::Cell => NSCursor::crosshair_cursor(),
+    }
+}
+
+impl RuneWindowDelegate {
+    pub(crate) fn set_cursor(&self, cursor: Cursor) {
+        let view = self.view();
+        let ns_cursor = match cursor {
+            Cursor::Icon(icon) => cursor_from_icon(icon),
+            Cursor::Custom(custom) => cursor_from_custom(custom.source()),
+        };
+        if view.cursor_icon().is_equal(Some(ns_cursor.as_any_object())) {
+            return;
+        }
+        view.set_cursor_icon(ns_cursor);
+        let win = self.effective_window();
+        // SAFETY: Both `win` and `view` are live AppKit objects on the main thread.
+        unsafe {
+            let (): () = msg_send![&*win, invalidateCursorRectsForView: view.as_ptr()];
+        }
+    }
+
+    pub(crate) fn set_cursor_visible(&self, visible: bool) {
+        let view = self.view();
+        if view.set_cursor_visible(visible) {
+            let win = self.effective_window();
+            // SAFETY: Both `win` and `view` are live AppKit objects on the main thread.
+            unsafe {
+                let (): () = msg_send![&*win, invalidateCursorRectsForView: view.as_ptr()];
+            }
+        }
+    }
+
+    pub(crate) fn set_cursor_grab(&self, mode: CursorGrabMode) -> Result<(), ExternalError> {
+        let associate = match mode {
+            CursorGrabMode::Locked => false,
+            CursorGrabMode::None => true,
+            CursorGrabMode::Confined => {
+                return Err(ExternalError::NotSupported(NotSupportedError::new()));
+            }
+        };
+        let status = associate_mouse_and_cursor(associate);
+        if status == CGError::Success {
+            Ok(())
+        } else {
+            Err(ExternalError::Os(OsError::new(format!("CGError({status:?})"))))
+        }
+    }
+
+    pub(crate) fn set_cursor_position(&self, position: Position) -> Result<(), ExternalError> {
+        let win_pos = self.inner_position()?.to_logical::<CGFloat>(self.scale_factor());
+        let cursor_pos = position.to_logical::<CGFloat>(self.scale_factor());
+        let pt = CGPoint { x: cursor_pos.x + win_pos.x, y: cursor_pos.y + win_pos.y };
+        // SAFETY: `CGWarpMouseCursorPosition` takes a scalar `CGPoint` on macOS.
+        let s1 = unsafe { CGWarpMouseCursorPosition(pt) };
+        if s1 != CGError::Success {
+            return Err(ExternalError::Os(OsError::new(format!("CGError({s1:?})"))));
+        }
+        let s2 = associate_mouse_and_cursor(true);
+        if s2 != CGError::Success {
+            return Err(ExternalError::Os(OsError::new(format!("CGError({s2:?})"))));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn drag_window(&self) -> Result<(), ExternalError> {
+        // SAFETY: `RuneWindowDelegate` methods run exclusively on the AppKit main thread.
+        let app = unsafe { NSApplication::shared_application() };
+        let event = app.current_event().ok_or(ExternalError::Ignored)?;
+        let win = self.geometry_window();
+        // SAFETY: `win` and `event` are live AppKit objects on the main thread.
+        unsafe {
+            let (): () = msg_send![&*win, performWindowDragWithEvent: event.as_ptr()];
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_cursor_hittest(&self, hittest: bool) -> Result<(), ExternalError> {
+        self.geometry_window().set_ignores_mouse_events(!hittest);
+        Ok(())
+    }
+}

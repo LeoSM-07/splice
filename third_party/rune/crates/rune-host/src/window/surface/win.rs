@@ -738,10 +738,50 @@ impl Win {
         }
     }
 
+    /// Records a full-screen request. On macOS requests are serialized through the window's
+    /// full-screen wish: a request during an AppKit transition is kept and dispatched once the
+    /// real transition finishes or fails. Elsewhere it applies immediately.
+    #[doc(hidden)] pub fn request_full_screen(&self, request: crate::el::FullScreenRequest) {
+        if self.is_panel() {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let request = match request {
+                crate::el::FullScreenRequest::Toggle => crate::window::chrome::full_screen::Request::Toggle,
+                crate::el::FullScreenRequest::Set(on) => crate::window::chrome::full_screen::Request::Set(on),
+            };
+            self.native.full_screen.request(request);
+            self.apply_pending_full_screen();
+        }
+        #[cfg(not(target_os = "macos"))]
+        match request {
+            crate::el::FullScreenRequest::Toggle => self.set_full_screen(!self.is_full_screen()),
+            crate::el::FullScreenRequest::Set(on) => self.set_full_screen(on),
+        }
+    }
+
+    /// Dispatches the latest serialized macOS full-screen wish to rune-window when no transition
+    /// is in flight. Returns whether a platform request was made.
+    #[cfg(target_os = "macos")]
+    #[doc(hidden)] pub fn apply_pending_full_screen(&self) -> bool {
+        if self.is_panel() {
+            return false;
+        }
+        let Some(target) = self.native.full_screen.take_dispatch() else { return false; };
+        crate::window::chrome::set_full_screen(&self.window, target);
+        true
+    }
+
     /// Sets this window's full-screen state (`true` to enter, `false` to exit). Adopted macOS
     /// panels ignore it.
     #[doc(hidden)] pub fn set_full_screen(&self, full_screen: bool) {
         if self.is_panel() {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.request_full_screen(crate::el::FullScreenRequest::Set(full_screen));
             return;
         }
         #[cfg(target_os = "windows")]
@@ -754,6 +794,7 @@ impl Win {
                 .cloak
                 .hold_transition(&self.window, crate::time::now() + READY_FALLBACK);
         }
+        #[cfg(not(target_os = "macos"))]
         crate::window::chrome::set_full_screen(&self.window, full_screen);
         #[cfg(target_os = "windows")]
         if changing {
@@ -765,12 +806,7 @@ impl Win {
     #[doc(hidden)] pub fn toggle_full_screen(&self) {
         #[cfg(target_os = "macos")]
         {
-            if let Some(target) = crate::window::chrome::full_screen::toggle_target(
-                self.native.full_screen.state(),
-                self.is_panel(),
-            ) {
-                self.set_full_screen(target);
-            }
+            self.request_full_screen(crate::el::FullScreenRequest::Toggle);
         }
         #[cfg(not(target_os = "macos"))]
         {
