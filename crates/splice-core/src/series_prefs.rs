@@ -486,16 +486,28 @@ pub fn forget_all(session: &ApiSession) -> bool {
     existed
 }
 
+/// Resolves the "Remember choices per show" setting from `player.json`'s saved value. The
+/// one-time migration in `remember_choices_migrated` turns it on for every pre-existing file,
+/// even one that saved `false` before the setting was on by default; after that, a saved
+/// `false` is a deliberate choice and sticks.
+pub fn resolve_remember_choices(saved: Option<bool>, migrated: bool) -> bool {
+    if migrated { saved.unwrap_or(true) } else { true }
+}
+
 /// Whether per-show choices are enabled, read from `player.json` for editions that don't keep
-/// the desktop/web preference cache in memory (iOS). Falls back to the old lab flag.
+/// the desktop/web preference cache in memory (iOS and FFI defaults).
 #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
 pub fn remembered_choices_from_disk() -> bool {
-    #[derive(Deserialize)]
-    struct Saved { remember_choices: Option<bool> }
-    crate::store::read("player.json")
+    #[derive(Deserialize, Default)]
+    #[serde(default)]
+    struct Saved {
+        remember_choices: Option<bool>,
+        remember_choices_migrated: bool,
+    }
+    let saved = crate::store::read("player.json")
         .and_then(|b| serde_json::from_slice::<Saved>(&b).ok())
-        .and_then(|s| s.remember_choices)
-        .unwrap_or_else(|| crate::labs::legacy_on("series-choices"))
+        .unwrap_or_default();
+    resolve_remember_choices(saved.remember_choices, saved.remember_choices_migrated)
 }
 
 fn load_pref(profile: &str, key: &str) -> Option<Pref> {
@@ -567,8 +579,13 @@ pub struct Session {
     series_id: Option<String>,
     key: Option<String>,
     pref: Option<Pref>,
-    tracks_applied: bool,
+    audio_applied: bool,
+    subtitle_applied: bool,
     speed_applied: bool,
+    /// Choices made before the series key resolved; merged over the saved pref on resolve.
+    pending_audio: Option<AudioPref>,
+    pending_subtitle: Option<SubPref>,
+    pending_speed: Option<f64>,
     /// A recap choice made before the series key resolved; applied on resolve.
     pending_recap_auto: Option<bool>,
 }
@@ -579,7 +596,9 @@ impl Session {
             enabled, profile: profile_key(session), item_id: item_id.to_string(),
             title: title.to_string(), kind: None,
             resolved: false, series_id: None, key: None, pref: None,
-            tracks_applied: false, speed_applied: false, pending_recap_auto: None,
+            audio_applied: false, subtitle_applied: false, speed_applied: false,
+            pending_audio: None, pending_subtitle: None, pending_speed: None,
+            pending_recap_auto: None,
         }
     }
 
@@ -597,39 +616,93 @@ impl Session {
         self.series_id = series_id;
         let key = self.series_id.clone().unwrap_or_else(|| self.item_id.clone());
         self.key = Some(key.clone());
-        let pref = load_pref(&self.profile, &key).filter(Pref::has_any);
-        // With nothing remembered there is nothing to apply automatically: mark both sides
+        let speed_locked = self.speed_applied;
+        let mut pref = load_pref(&self.profile, &key).filter(Pref::has_any);
+        // A choice made before metadata arrived is newer than anything saved from an earlier
+        // episode: merge it on top and persist it as soon as the show is known.
+        let mut changed = false;
+        if let Some(a) = self.pending_audio.take() {
+            pref.get_or_insert_with(Pref::default).audio = Some(a);
+            changed = true;
+        }
+        if let Some(s) = self.pending_subtitle.take() {
+            pref.get_or_insert_with(Pref::default).subtitle = Some(s);
+            changed = true;
+        }
+        if let Some(v) = self.pending_speed.take() {
+            pref.get_or_insert_with(Pref::default).speed = Some(v);
+            changed = true;
+        }
+        if let Some(auto) = self.pending_recap_auto.take() {
+            pref.get_or_insert_with(Pref::default).auto_skip_recaps = Some(auto);
+            changed = true;
+        }
+        if changed {
+            if let Some(p) = &mut pref {
+                let title = self.title.trim();
+                if !title.is_empty() { p.title = Some(title.to_string()); }
+                if let Some(kind) = &self.kind { p.kind = Some(kind.clone()); }
+            }
+            if let Some(p) = &pref && p.has_any() {
+                store_pref(&self.profile, &key, p.clone());
+                if std::env::var_os("SPLICE_DEBUG").is_some() {
+                    eprintln!("splice: remember {key}: {}", summary(p));
+                }
+            }
+        }
+        self.pref = pref.filter(Pref::has_any);
+        // With nothing remembered there is nothing to apply automatically: mark each side
         // settled so choices the person makes later in this playback are only recorded, never
         // re-applied as if they had been remembered from an earlier episode.
-        self.tracks_applied = pref.as_ref().is_none_or(|p| p.audio.is_none() && p.subtitle.is_none());
-        self.speed_applied = pref.as_ref().is_none_or(|p| p.speed.is_none());
-        self.pref = pref;
-        if let Some(auto) = self.pending_recap_auto.take() {
-            self.write_recap_auto(auto);
-        }
+        self.audio_applied = self.pref.as_ref().is_none_or(|p| p.audio.is_none());
+        self.subtitle_applied = self.pref.as_ref().is_none_or(|p| p.subtitle.is_none());
+        self.speed_applied = speed_locked || self.pref.as_ref().is_none_or(|p| p.speed.is_none());
         self.pref.is_some()
     }
 
     pub fn pref_snapshot(&self) -> Option<&Pref> { self.pref.as_ref() }
 
-    pub fn needs_tracks(&self) -> bool {
-        self.enabled && self.resolved && !self.tracks_applied
-            && self.pref.as_ref().is_some_and(|p| p.audio.is_some() || p.subtitle.is_some())
+    pub fn needs_audio(&self) -> bool {
+        self.enabled && self.resolved && !self.audio_applied
+            && self.pref.as_ref().is_some_and(|p| p.audio.is_some())
     }
+
+    pub fn needs_subtitle(&self) -> bool {
+        self.enabled && self.resolved && !self.subtitle_applied
+            && self.pref.as_ref().is_some_and(|p| p.subtitle.is_some())
+    }
+
+    pub fn needs_tracks(&self) -> bool { self.needs_audio() || self.needs_subtitle() }
 
     pub fn needs_speed(&self) -> bool {
         self.enabled && self.resolved && !self.speed_applied
             && self.pref.as_ref().is_some_and(|p| p.speed.is_some())
     }
 
-    pub fn mark_tracks(&mut self) { self.tracks_applied = true; }
+    /// The speed the decoder should start at: a choice made before metadata arrived, else a
+    /// remembered one not yet applied.
+    pub fn startup_speed(&self) -> Option<f64> {
+        if !self.enabled { return None; }
+        if let Some(v) = self.pending_speed { return Some(v); }
+        if self.resolved && !self.speed_applied {
+            return self.pref.as_ref().and_then(|p| p.speed);
+        }
+        None
+    }
+
+    pub fn mark_audio(&mut self) { self.audio_applied = true; }
+    pub fn mark_subtitle(&mut self) { self.subtitle_applied = true; }
+    pub fn mark_tracks(&mut self) { self.audio_applied = true; self.subtitle_applied = true; }
     pub fn mark_speed(&mut self) { self.speed_applied = true; }
 
     /// A restart (quality/track change) gets a fresh decoder: apply the remembered speed again,
     /// and the tracks when the decoder lost its selection (mpv).
     pub fn restarted(&mut self, tracks: bool) {
         self.speed_applied = false;
-        if tracks { self.tracks_applied = false; }
+        if tracks {
+            self.audio_applied = false;
+            self.subtitle_applied = false;
+        }
     }
 
     pub fn can_forget(&self) -> bool {
@@ -646,8 +719,12 @@ impl Session {
             eprintln!("splice: forgot settings for {key}");
         }
         self.pref = None;
+        self.pending_audio = None;
+        self.pending_subtitle = None;
+        self.pending_speed = None;
         self.pending_recap_auto = None;
-        self.tracks_applied = true;
+        self.audio_applied = true;
+        self.subtitle_applied = true;
         self.speed_applied = true;
         existed
     }
@@ -679,6 +756,7 @@ impl Session {
             self.pending_recap_auto = Some(auto);
             return;
         }
+        // Independent of the per-show audio/subtitle "Remember choices" setting.
         let Some(key) = self.key.clone() else { return };
         let mut pref = self.pref.clone().unwrap_or_default();
         pref.auto_skip_recaps = Some(auto);
@@ -701,16 +779,24 @@ impl Session {
     }
 
     pub fn record_speed(&mut self, v: f64) {
+        if !self.enabled { return; }
         let v = (v * 100.0).round() / 100.0;
+        if !self.resolved { self.pending_speed = Some(v); return; }
         self.mutate(|p| p.speed = Some(v));
+        // If the decoder hasn't started yet, start it at this speed; if it is already running,
+        // applying the same speed again on the next snapshot is harmless.
+        self.speed_applied = false;
     }
 
     pub fn record_audio(&mut self, pref: AudioPref) {
-        if pref.lang.is_none() && pref.title.is_none() { return; }
+        if !self.enabled || (pref.lang.is_none() && pref.title.is_none()) { return; }
+        if !self.resolved { self.pending_audio = Some(pref); return; }
         self.mutate(|p| p.audio = Some(pref));
     }
 
     pub fn record_subtitle(&mut self, pref: SubPref) {
+        if !self.enabled { return; }
+        if !self.resolved { self.pending_subtitle = Some(pref); return; }
         self.mutate(|p| p.subtitle = Some(pref));
     }
 

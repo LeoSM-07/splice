@@ -52,6 +52,10 @@ pub struct QueueEp {
     pub parent: Option<String>,
     #[serde(skip)]
     pub subtitle: Option<String>,
+    /// The episode's series, when known without asking the server again, so the show's
+    /// remembered choices can be resolved as the file opens.
+    #[serde(skip)]
+    pub series_id: Option<String>,
 }
 
 #[allow(dead_code)]
@@ -102,6 +106,7 @@ pub fn series_episodes(s: &Session, series: &str) -> Result<Vec<QueueEp>, String
             id,
             parent: None,
             subtitle: None,
+            series_id: Some(series.to_string()),
         }
     }).collect())
 }

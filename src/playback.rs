@@ -204,7 +204,14 @@ impl Playing {
                     m.set("secondary-sub-visibility", "no");
                     m.set("sub-visibility", "yes");
                 }
-                if pending.requested_show { papi::remember_subtitle(&item_id, id); }
+                if pending.requested_show {
+                    papi::remember_subtitle(&item_id, id);
+                    let stream = pending.downloaded.as_ref().map(|d| d.stream.clone())
+                        .or_else(|| self.pb.as_ref().and_then(|pb| pb.streams.iter()
+                            .find(|s| s.index == pending.stream_index && s.kind.eq_ignore_ascii_case("Subtitle"))
+                            .cloned()));
+                    if let Some(s) = stream { self.prefs.record_sub_stream(&s); }
+                }
                 if pending.announce || pending.requested_show {
                     self.sub_notice = Some(Notice::new(format!("Subtitles: {}", pending.label)));
                 }
@@ -228,10 +235,16 @@ impl Playing {
                     hide_subtitles(self);
                     self.sub_notice = Some(Notice::new("No subtitles".into()));
                 }
-                papi::SubtitleToggle::Off { .. } => hide_subtitles(self),
+                papi::SubtitleToggle::Off { .. } => {
+                    hide_subtitles(self);
+                    self.prefs.record_subtitle(crate::series_prefs::SubPref::Off);
+                }
                 papi::SubtitleToggle::On { id, label } => {
                     show_subtitle_track(self, id);
                     papi::remember_subtitle(&item_id, id);
+                    if let Some(t) = self.snap.tracks.iter().find(|t| t.kind == "sub" && t.id == id).cloned() {
+                        self.prefs.record_sub_track(&t);
+                    }
                     self.sub_notice = Some(Notice::new(format!("Subtitles: {label}")));
                 }
             }
@@ -344,10 +357,13 @@ pub struct Prefs {
     /// Show chapter marks on the timeline and the chapters list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chapter_marks: Option<bool>,
-    /// Remember audio, subtitle and speed choices per show. `None` falls back to the old
-    /// series-choices lab flag.
+    /// Remember audio, subtitle and speed choices per show. On by default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remember_choices: Option<bool>,
+    /// Marks the one-time migration that turned `remember_choices` on for files saved before it
+    /// was on by default; a later `false` is the person's own choice and sticks.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remember_choices_migrated: bool,
     /// Show the Up Next card when an episode reaches its credits. On by default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub up_next_card: Option<bool>,
@@ -371,6 +387,7 @@ impl Default for Prefs {
             dialogue_boost: false, night_mode: false,
             auto_skip_intro: false, recap_mode: None, play_next_on_credits: true,
             scrub_previews: None, chapter_marks: None, remember_choices: None,
+            remember_choices_migrated: false,
             up_next_card: None, watch_stats: None,
             sleep_timer: true, volume: 100.0, muted: false,
         }
@@ -380,7 +397,9 @@ impl Default for Prefs {
 impl Prefs {
     pub fn show_scrub_previews(&self) -> bool { self.scrub_previews.unwrap_or(false) }
     pub fn show_chapter_marks(&self) -> bool { self.chapter_marks.unwrap_or(false) }
-    pub fn remember_choices(&self) -> bool { self.remember_choices.unwrap_or(false) }
+    pub fn remember_choices(&self) -> bool {
+        crate::series_prefs::resolve_remember_choices(self.remember_choices, self.remember_choices_migrated)
+    }
     pub fn show_up_next_card(&self) -> bool { self.up_next_card.unwrap_or(true) }
     pub fn watch_stats_enabled(&self) -> bool { self.watch_stats.unwrap_or(false) }
     pub fn recap_mode(&self) -> seg::RecapMode { self.recap_mode.unwrap_or(seg::RecapMode::Button) }
@@ -398,8 +417,11 @@ fn resolve_legacy(p: &mut Prefs) {
         if p.scrub_previews.is_none() { p.scrub_previews = Some(on); }
         if p.chapter_marks.is_none() { p.chapter_marks = Some(on); }
     }
-    if p.remember_choices.is_none() {
-        p.remember_choices = Some(crate::labs::legacy_on("series-choices"));
+    if !p.remember_choices_migrated {
+        p.remember_choices = Some(true);
+        p.remember_choices_migrated = true;
+    } else if p.remember_choices.is_none() {
+        p.remember_choices = Some(true);
     }
     if p.up_next_card.is_none() {
         // Up Next is a normal setting now and on by default; an old enabled lab stays on.
@@ -458,7 +480,8 @@ fn prefs_path() -> std::path::PathBuf { api::support_dir().join("player.json") }
 pub fn prefs() -> Prefs {
     *PREFS.get_or_init(|| {
         let mut p: Prefs = std::fs::read(prefs_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        let migrate = p.recap_mode.is_none() || p.up_next_card.is_none() || p.watch_stats.is_none();
+        let migrate = p.recap_mode.is_none() || p.up_next_card.is_none() || p.watch_stats.is_none()
+            || !p.remember_choices_migrated || p.remember_choices.is_none();
         resolve_legacy(&mut p);
         if migrate { save_prefs(&p); }
         std::sync::Mutex::new(p)
@@ -549,7 +572,13 @@ static INSTANCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 
 /// Plays `item_id` from `resume` seconds: from its download when there is one.
 pub fn play(s: &mut State, item_id: String, title: String, subtitle: String, resume: f64) {
-    start(s, item_id, title, subtitle, resume, None, None, None, None, crate::sleep_timer::Timer::default());
+    start(s, item_id, title, subtitle, resume, None, None, None, None, None, crate::sleep_timer::Timer::default());
+}
+
+/// [`play`], with the episode's series when the caller already knows it so the show's
+/// remembered choices are loaded before the file opens.
+pub fn play_in_series(s: &mut State, item_id: String, title: String, subtitle: String, resume: f64, series: Option<String>) {
+    start(s, item_id, title, subtitle, resume, None, None, None, series, None, crate::sleep_timer::Timer::default());
 }
 
 /// One item in a multi-item play/shuffle/queue action.
@@ -577,7 +606,8 @@ pub fn play_many(s: &mut State, mut entries: Vec<PlayEntry>, shuffle: bool) {
     }
     let first = entries[0].clone();
     let queue: Vec<QueueEp> = entries.iter().map(|e| e.queue.clone()).collect();
-    start(s, first.id.clone(), first.title.clone(), first.subtitle.clone(), first.resume, None, None, None, None, crate::sleep_timer::Timer::default());
+    let series = first.queue.series_id.clone();
+    start(s, first.id.clone(), first.title.clone(), first.subtitle.clone(), first.resume, None, None, None, series, None, crate::sleep_timer::Timer::default());
     if let Some(p) = s.playing.as_mut() {
         p.queue = queue;
         p.queue_custom = true;
@@ -610,7 +640,7 @@ pub fn has_queue(s: &State) -> bool { s.playing.is_some() }
 
 /// [`play`], asking for a particular subtitle stream up front (headless tests).
 pub fn play_sub(s: &mut State, item_id: String, title: String, subtitle: String, resume: f64, sub: i64) {
-    start(s, item_id, title, subtitle, resume, None, Some(sub), None, None, crate::sleep_timer::Timer::default());
+    start(s, item_id, title, subtitle, resume, None, Some(sub), None, None, None, crate::sleep_timer::Timer::default());
 }
 
 /// [`play`], carrying what the player already knew — the selected audio/subtitle stream indices
@@ -625,6 +655,7 @@ fn start(
     audio: Option<i64>,
     sub: Option<i64>,
     source: Option<String>,
+    series: Option<String>,
     seed: Option<Vec<seg::Segment>>,
     mut sleep: crate::sleep_timer::Timer,
 ) {
@@ -649,7 +680,10 @@ fn start(
     let seeded = seed.is_some();
     let skip = seed.map(seg::Skip::seeded).unwrap_or_default();
     let choices = prefs().remember_choices();
-    let prefs = crate::series_prefs::Session::new(choices, &session, &item_id, &title);
+    let mut prefs = crate::series_prefs::Session::new(choices, &session, &item_id, &title);
+    if let Some(series) = series {
+        prefs.resolve(Some(series));
+    }
     let watch = crate::watch_stats::Recorder::begin(crate::watch_stats::enabled(s), &session, &item_id);
     s.playing = Some(Playing {
         instance, item_id: item_id.clone(), title, subtitle, resume, surface, player: None, pb: None,
@@ -673,11 +707,13 @@ fn start(
     if local_path.is_none() || !offline {
         load_meta(s, instance, item_id.clone(), lab, local_path.clone());
     } else if let Some(entry) = offline_entry {
+        let series = entry.series_id.clone();
         let meta = crate::downloads::offline_meta(&entry);
-        let queue = entry.series_id.as_deref().map(|series| crate::downloads::offline_queue(s, series)).unwrap_or_default();
+        let queue = series.as_deref().map(|series| crate::downloads::offline_queue(s, series)).unwrap_or_default();
         if let Some(p) = s.playing.as_mut() {
             p.meta = Some(meta);
             if !queue.is_empty() && queue.iter().any(|e| e.id == p.item_id) { p.queue = queue; }
+            p.prefs.resolve(series);
         }
     }
     if let Some((path, media_source_id, subs)) = local {
@@ -730,10 +766,11 @@ pub fn set_quality(s: &mut State, bits: u32) {
     let (queue, custom, open, full) = (p.queue.clone(), p.queue_custom, p.queue_open, p.full_screen);
     let (audio, sub) = picks(p);
     let source = p.pb.as_ref().map(|pb| pb.media_source_id.clone());
+    let series = p.prefs.series_id().map(str::to_string);
     let choices = p.prefs.clone();
     let sleep = p.sleep;
     if api::env_os("SPLICE_DEBUG").is_some() { eprintln!("splice: quality {} at {at:.1}s", quality(bits).name); }
-    start(s, item_id, title, subtitle, at, audio, sub, source, None, sleep);
+    start(s, item_id, title, subtitle, at, audio, sub, source, series, None, sleep);
     if let Some(n) = s.playing.as_mut() {
         n.queue = queue;
         n.queue_custom = custom;
@@ -757,29 +794,35 @@ fn apply_show_prefs(p: &mut Playing) {
         if api::env_os("SPLICE_DEBUG").is_some() { eprintln!("splice: applied remembered speed {v}"); }
         p.prefs.mark_speed();
     }
-    if p.prefs.needs_tracks() && p.snap.loaded && !p.snap.tracks.is_empty()
+    if p.snap.loaded && !p.snap.tracks.is_empty()
+        && (p.prefs.needs_audio() || p.prefs.needs_subtitle())
         && let Some(pref) = p.prefs.pref_snapshot().cloned()
     {
-        if let Some(ap) = &pref.audio
-            && let Some(id) = crate::series_prefs::pick_audio(&p.snap.tracks, ap)
-        {
-            if let Some(m) = &p.player { m.set("aid", &id.to_string()); }
-            if api::env_os("SPLICE_DEBUG").is_some() { eprintln!("splice: applied remembered audio track {id}"); }
-        }
-        if let Some(sp) = &pref.subtitle {
-            match crate::series_prefs::pick_sub(&p.snap.tracks, sp) {
-                crate::series_prefs::SubPick::Off => {
-                    hide_subtitles(p);
-                    if api::env_os("SPLICE_DEBUG").is_some() { eprintln!("splice: applied remembered subtitles off"); }
-                }
-                crate::series_prefs::SubPick::Track(id) => {
-                    show_subtitle_track(p, id);
-                    if api::env_os("SPLICE_DEBUG").is_some() { eprintln!("splice: applied remembered subtitle track {id}"); }
-                }
-                crate::series_prefs::SubPick::Unmatched => {}
+        if p.prefs.needs_audio() {
+            if let Some(ap) = &pref.audio
+                && let Some(id) = crate::series_prefs::pick_audio(&p.snap.tracks, ap)
+            {
+                if let Some(m) = &p.player { m.set("aid", &id.to_string()); }
+                if api::env_os("SPLICE_DEBUG").is_some() { eprintln!("splice: applied remembered audio track {id}"); }
             }
+            p.prefs.mark_audio();
         }
-        p.prefs.mark_tracks();
+        if p.prefs.needs_subtitle() {
+            if let Some(sp) = &pref.subtitle {
+                match crate::series_prefs::pick_sub(&p.snap.tracks, sp) {
+                    crate::series_prefs::SubPick::Off => {
+                        hide_subtitles(p);
+                        if api::env_os("SPLICE_DEBUG").is_some() { eprintln!("splice: applied remembered subtitles off"); }
+                    }
+                    crate::series_prefs::SubPick::Track(id) => {
+                        show_subtitle_track(p, id);
+                        if api::env_os("SPLICE_DEBUG").is_some() { eprintln!("splice: applied remembered subtitle track {id}"); }
+                    }
+                    crate::series_prefs::SubPick::Unmatched => {}
+                }
+            }
+            p.prefs.mark_subtitle();
+        }
     }
 }
 
@@ -1309,6 +1352,7 @@ fn apply_startup_subtitles(p: &mut Playing) {
         }
         None => {
             if p.pending_external.is_some() {
+                p.prefs.mark_subtitle();
                 return;
             }
             let plan = startup_subtitles(p, &pb, &[]);
@@ -1324,6 +1368,7 @@ fn apply_startup_subtitles(p: &mut Playing) {
             }
         }
     }
+    p.prefs.mark_subtitle();
 }
 
 fn maybe_apply_subtitles(p: &mut Playing) {
@@ -1391,6 +1436,7 @@ fn begin(s: &mut State, instance: u64, r: Result<Playback, String>, sub_files: V
                 None => local_file.as_deref().map_or(true, |path| mpv::matroska_is_h264(path)),
             };
             let subs = startup_subtitles(p, &pb, &sub_files);
+            let speed = p.prefs.startup_speed();
             let opts = mpv::Options {
                 url: pb.url.clone(),
                 start: p.resume,
@@ -1404,6 +1450,7 @@ fn begin(s: &mut State, instance: u64, r: Result<Playback, String>, sub_files: V
                 sub_files,
                 volume: gp.volume,
                 muted: gp.muted,
+                speed: speed.unwrap_or(1.0),
             };
             let started = mpv::Player::start(opts, p.surface.clone(), move |ev| {
                 h.update(move |s, tx| on_event(s, instance, ev, tx));
@@ -1436,6 +1483,10 @@ fn begin(s: &mut State, instance: u64, r: Result<Playback, String>, sub_files: V
                             if pb.transcode { "transcode" } else { "direct" }, pb.default_subtitle);
                     }
                     p.pb = Some(pb);
+                    if let Some(v) = speed {
+                        p.snap.speed = v;
+                        if p.prefs.is_resolved() { p.prefs.mark_speed(); }
+                    }
                     let prefs = prefs();
                     apply_sub_prefs(p, &prefs);
                     apply_audio_modes(p, &prefs);
@@ -1584,16 +1635,17 @@ pub fn jump(s: &mut State, id: &str) {
         if p.item_id == id { return; }
         let Some(ep) = p.queue.iter().find(|e| e.id == id).cloned() else { return };
         let seed = if lab { p.skip.take_prefetched(&ep.id) } else { None };
-        Some((ep, p.queue.clone(), p.queue_custom, p.queue_open, p.full_screen, p.title.clone(), seed, p.sleep))
+        let series = ep.series_id.clone().or_else(|| p.prefs.series_id().map(str::to_string));
+        Some((ep, p.queue.clone(), p.queue_custom, p.queue_open, p.full_screen, p.title.clone(), series, seed, p.sleep))
     };
-    let Some((ep, queue, custom, open, full, title, seed, sleep)) = found else { return };
+    let Some((ep, queue, custom, open, full, title, series, seed, sleep)) = found else { return };
     let resume = if ep.played { 0.0 } else { ep.resume };
     let (new_title, new_sub) = if let Some(sub) = &ep.subtitle {
         (ep.parent.clone().unwrap_or_else(|| ep.title.clone()), sub.clone())
     } else {
         (title, ep.title.clone())
     };
-    start(s, ep.id.clone(), new_title, new_sub, resume, None, None, None, seed, sleep);
+    start(s, ep.id.clone(), new_title, new_sub, resume, None, None, None, series, seed, sleep);
     if let Some(n) = s.playing.as_mut() {
         n.queue = queue;
         n.queue_custom = custom;
@@ -1881,6 +1933,9 @@ pub fn watch_set_rate(s: &mut State, rate: f64) {
         let r = rate.clamp(0.25, 4.0);
         p.snap.speed = r;
         if let Some(m) = &p.player { m.set("speed", &format!("{r:.4}")); }
+        // Watch Together's rate is the group's, not this profile's choice: keep a remembered
+        // speed from being applied over it, but never record it.
+        p.prefs.mark_speed();
     });
 }
 
@@ -2032,6 +2087,7 @@ pub fn set_speed(s: &mut State, v: f64) {
         p.speed_notice = Some(Notice::new(v));
         if let Some(m) = &p.player { m.set("speed", &format!("{v}")); }
         crate::series_prefs::Session::record_speed(&mut p.prefs, v);
+        if p.player.is_some() { p.prefs.mark_speed(); }
     });
     crate::now_playing::sync(s);
 }
@@ -2142,6 +2198,7 @@ pub fn toggle_subtitles(s: &mut State) {
                 if let Some(pd) = &mut p.pending_external {
                     pd.requested_show = false;
                 }
+                p.prefs.record_subtitle(crate::series_prefs::SubPref::Off);
                 hide_subtitles(p);
                 p.sub_notice = Some(Notice::new("Subtitles off".into()));
                 return;
@@ -2163,11 +2220,15 @@ pub fn toggle_subtitles(s: &mut State) {
         }
         papi::SubtitleToggle::Off { id } => {
             papi::remember_subtitle(&item_id, id);
+            p.prefs.record_subtitle(crate::series_prefs::SubPref::Off);
             hide_subtitles(p);
             p.sub_notice = Some(Notice::new("Subtitles off".into()));
         }
         papi::SubtitleToggle::On { id, label } => {
             papi::remember_subtitle(&item_id, id);
+            if let Some(t) = p.snap.tracks.iter().find(|t| t.kind == "sub" && t.id == id).cloned() {
+                p.prefs.record_sub_track(&t);
+            }
             show_subtitle_track(p, id);
             p.sub_notice = Some(Notice::new(format!("Subtitles: {label}")));
         }

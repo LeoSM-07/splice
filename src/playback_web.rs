@@ -200,13 +200,15 @@ pub struct WebPlayer {
 }
 
 impl WebPlayer {
-    fn start(surface: &NativeSurface, surface_id: &str, url: &str, hls: bool, at: f64, volume: f64, muted: bool) -> Result<Self, String> {
+    fn start(surface: &NativeSurface, surface_id: &str, url: &str, hls: bool, at: f64, volume: f64, muted: bool, speed: f64) -> Result<Self, String> {
         let handle = rune::web::register_surface(surface_id, surface)?;
         let id = video_create(surface_id);
         if id.is_empty() { return Err("The browser couldn't make a video element.".into()); }
-        // Apply the global volume/mute before loading so audio never starts at the browser default.
+        // Apply the global volume/mute and remembered speed before loading so playback starts
+        // right at the saved values.
         let _ = video_command(&id, "volume", &format!("{volume:.0}"));
         let _ = video_command(&id, "mute", if muted { "1" } else { "0" });
+        if (speed - 1.0).abs() > 0.001 { let _ = video_command(&id, "rate", &format!("{speed:.4}")); }
         video_load(&id, url, hls, at);
         Ok(WebPlayer { id, _surface: handle })
     }
@@ -363,9 +365,13 @@ pub struct Prefs {
     /// Show chapter marks on the timeline and the chapters list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chapter_marks: Option<bool>,
-    /// Remember audio, subtitle and speed choices per show (`None` falls back to the old lab).
+    /// Remember audio, subtitle and speed choices per show. On by default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remember_choices: Option<bool>,
+    /// Marks the one-time migration that turned `remember_choices` on for files saved before it
+    /// was on by default; a later `false` is the person's own choice and sticks.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remember_choices_migrated: bool,
     /// Show the Up Next card when an episode reaches its credits. On by default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub up_next_card: Option<bool>,
@@ -389,6 +395,7 @@ impl Default for Prefs {
             dialogue_boost: false, night_mode: false,
             auto_skip_intro: false, recap_mode: None, play_next_on_credits: true,
             scrub_previews: None, chapter_marks: None, remember_choices: None,
+            remember_choices_migrated: false,
             up_next_card: None, watch_stats: None,
             sleep_timer: true, volume: 100.0, muted: false,
         }
@@ -398,7 +405,9 @@ impl Default for Prefs {
 impl Prefs {
     pub fn show_scrub_previews(&self) -> bool { self.scrub_previews.unwrap_or(false) }
     pub fn show_chapter_marks(&self) -> bool { self.chapter_marks.unwrap_or(false) }
-    pub fn remember_choices(&self) -> bool { self.remember_choices.unwrap_or(false) }
+    pub fn remember_choices(&self) -> bool {
+        crate::series_prefs::resolve_remember_choices(self.remember_choices, self.remember_choices_migrated)
+    }
     pub fn show_up_next_card(&self) -> bool { self.up_next_card.unwrap_or(true) }
     pub fn watch_stats_enabled(&self) -> bool { self.watch_stats.unwrap_or(false) }
     pub fn recap_mode(&self) -> seg::RecapMode { self.recap_mode.unwrap_or(seg::RecapMode::Button) }
@@ -413,8 +422,11 @@ fn resolve_legacy(p: &mut Prefs) {
         if p.scrub_previews.is_none() { p.scrub_previews = Some(on); }
         if p.chapter_marks.is_none() { p.chapter_marks = Some(on); }
     }
-    if p.remember_choices.is_none() {
-        p.remember_choices = Some(crate::labs::legacy_on("series-choices"));
+    if !p.remember_choices_migrated {
+        p.remember_choices = Some(true);
+        p.remember_choices_migrated = true;
+    } else if p.remember_choices.is_none() {
+        p.remember_choices = Some(true);
     }
     if p.up_next_card.is_none() {
         // Up Next is a normal setting now and on by default; an old enabled lab stays on.
@@ -464,7 +476,8 @@ pub fn prefs() -> Prefs {
         let mut p: Prefs = crate::store::read("player.json")
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
-        let migrate = p.recap_mode.is_none() || p.up_next_card.is_none() || p.watch_stats.is_none();
+        let migrate = p.recap_mode.is_none() || p.up_next_card.is_none() || p.watch_stats.is_none()
+            || !p.remember_choices_migrated || p.remember_choices.is_none();
         resolve_legacy(&mut p);
         if migrate { save_prefs(&p); }
         Mutex::new(p)
@@ -491,7 +504,13 @@ static INSTANCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 
 /// Plays `item_id` from `resume` seconds.
 pub fn play(s: &mut State, item_id: String, title: String, subtitle: String, resume: f64) {
-    start(s, item_id, title, subtitle, resume, None, None, None, None, crate::sleep_timer::Timer::default());
+    start(s, item_id, title, subtitle, resume, None, None, None, None, None, crate::sleep_timer::Timer::default());
+}
+
+/// [`play`], with the episode's series when the caller already knows it so the show's
+/// remembered choices are loaded before the stream starts.
+pub fn play_in_series(s: &mut State, item_id: String, title: String, subtitle: String, resume: f64, series: Option<String>) {
+    start(s, item_id, title, subtitle, resume, None, None, None, series, None, crate::sleep_timer::Timer::default());
 }
 
 /// One item in a multi-item play/shuffle/queue action.
@@ -517,7 +536,8 @@ pub fn play_many(s: &mut State, mut entries: Vec<PlayEntry>, shuffle: bool) {
     }
     let first = entries[0].clone();
     let queue: Vec<QueueEp> = entries.iter().map(|e| e.queue.clone()).collect();
-    start(s, first.id.clone(), first.title.clone(), first.subtitle.clone(), first.resume, None, None, None, None, crate::sleep_timer::Timer::default());
+    let series = first.queue.series_id.clone();
+    start(s, first.id.clone(), first.title.clone(), first.subtitle.clone(), first.resume, None, None, None, series, None, crate::sleep_timer::Timer::default());
     if let Some(p) = s.playing.as_mut() {
         p.queue = queue;
         p.queue_custom = true;
@@ -557,6 +577,7 @@ fn start(
     audio: Option<i64>,
     sub: Option<i64>,
     source: Option<String>,
+    series: Option<String>,
     seed: Option<Vec<seg::Segment>>,
     mut sleep: crate::sleep_timer::Timer,
 ) {
@@ -571,7 +592,10 @@ fn start(
     let seeded = seed.is_some();
     let skip = seed.map(seg::Skip::seeded).unwrap_or_default();
     let choices = prefs().remember_choices();
-    let prefs = crate::series_prefs::Session::new(choices, &session, &item_id, &title);
+    let mut prefs = crate::series_prefs::Session::new(choices, &session, &item_id, &title);
+    if let Some(series) = series {
+        prefs.resolve(Some(series));
+    }
     let watch = crate::watch_stats::Recorder::begin(crate::watch_stats::enabled(s), &session, &item_id);
     s.playing = Some(Playing {
         instance, item_id: item_id.clone(), title, subtitle, resume, surface: NativeSurface::new(), player: None,
@@ -802,12 +826,17 @@ fn begin(s: &mut State, instance: u64, r: Result<Playback, String>) {
                 if restart_to.is_none() {
                     let surface_id = format!("splice-player-{instance}");
                     let gp = prefs();
-                    match WebPlayer::start(&p.surface, &surface_id, &pb.url, pb.transcode, p.resume, gp.volume, gp.muted) {
+                    let speed = p.prefs.startup_speed();
+                    match WebPlayer::start(&p.surface, &surface_id, &pb.url, pb.transcode, p.resume, gp.volume, gp.muted, speed.unwrap_or(1.0)) {
                         Ok(player) => {
                             p.player = Some(player);
                             p.transcode = pb.transcode;
                             p.snap.tracks = tracks_from(&pb, p.audio, p.sub);
                             p.pb = Some(pb);
+                            if let Some(v) = speed {
+                                p.snap.speed = v;
+                                if p.prefs.is_resolved() { p.prefs.mark_speed(); }
+                            }
                             apply_audio_modes(p);
                             if p.prefs.enabled() { apply_speed_pref(p); }
                             started = true;
@@ -927,16 +956,17 @@ pub fn jump(s: &mut State, id: &str) {
         if p.item_id == id { return; }
         let Some(ep) = p.queue.iter().find(|e| e.id == id).cloned() else { return };
         let seed = if lab { p.skip.take_prefetched(&ep.id) } else { None };
-        Some((ep, p.queue.clone(), p.queue_custom, p.queue_open, p.full_screen, p.title.clone(), seed, p.sleep))
+        let series = ep.series_id.clone().or_else(|| p.prefs.series_id().map(str::to_string));
+        Some((ep, p.queue.clone(), p.queue_custom, p.queue_open, p.full_screen, p.title.clone(), series, seed, p.sleep))
     };
-    let Some((ep, queue, custom, open, full, title, seed, sleep)) = found else { return };
+    let Some((ep, queue, custom, open, full, title, series, seed, sleep)) = found else { return };
     let resume = if ep.played { 0.0 } else { ep.resume };
     let (new_title, new_sub) = if let Some(sub) = &ep.subtitle {
         (ep.parent.clone().unwrap_or_else(|| ep.title.clone()), sub.clone())
     } else {
         (title, ep.title.clone())
     };
-    start(s, ep.id.clone(), new_title, new_sub, resume, None, None, None, seed, sleep);
+    start(s, ep.id.clone(), new_title, new_sub, resume, None, None, None, series, seed, sleep);
     if let Some(n) = s.playing.as_mut() {
         n.queue = queue;
         n.queue_custom = custom;
@@ -1108,6 +1138,9 @@ pub fn watch_set_rate(s: &mut State, rate: f64) {
         let r = rate.clamp(0.25, 4.0);
         p.snap.speed = r;
         p.cmd("rate", &format!("{r:.4}"));
+        // Watch Together's rate is the group's, not this profile's choice: keep a remembered
+        // speed from being applied over it, but never record it.
+        p.prefs.mark_speed();
     });
 }
 
@@ -1276,6 +1309,7 @@ pub fn set_speed(s: &mut State, v: f64) {
         p.speed_notice = Some(Notice::new(v));
         p.cmd("rate", &format!("{v}"));
         p.prefs.record_speed(v);
+        if p.player.is_some() { p.prefs.mark_speed(); }
     });
     crate::now_playing::sync(s);
 }
@@ -1398,6 +1432,7 @@ pub fn toggle_subtitles(s: &mut State) {
             let audio = p.audio;
             if let Some(p) = s.playing.as_mut() {
                 p.active = Instant::now();
+                p.prefs.record_subtitle(crate::series_prefs::SubPref::Off);
                 for t in &mut p.snap.tracks { if t.kind == "sub" { t.selected = false; } }
             }
             restart_with_notice(s, audio, None, Some(Notice::new("Subtitles off".into())));
@@ -1407,6 +1442,15 @@ pub fn toggle_subtitles(s: &mut State) {
             let audio = p.audio;
             if let Some(p) = s.playing.as_mut() {
                 p.active = Instant::now();
+                if let Some(st) = p.pb.as_ref().and_then(|pb| pb.streams.iter()
+                    .find(|st| st.kind == "Subtitle" && st.index == id).cloned())
+                {
+                    p.prefs.record_sub_stream(&st);
+                } else if let Some(t) = p.snap.tracks.iter()
+                    .find(|t| t.kind == "sub" && t.id == id).cloned()
+                {
+                    p.prefs.record_sub_track(&t);
+                }
                 for t in &mut p.snap.tracks { if t.kind == "sub" { t.selected = t.id == id; } }
             }
             restart_with_notice(s, audio, Some(id), Some(Notice::new(format!("Subtitles: {label}"))));
@@ -1430,7 +1474,7 @@ fn restart_with_notice(s: &mut State, audio: Option<i64>, sub: Option<i64>, noti
     let mode_notice = p.mode_notice.clone();
     let choices = p.prefs.clone();
     let sleep = p.sleep;
-    start(s, item_id, title, subtitle, at, audio, sub, source, None, sleep);
+    start(s, item_id, title, subtitle, at, audio, sub, source, None, None, sleep);
     if let Some(n) = s.playing.as_mut() {
         n.queue = queue;
         n.queue_custom = custom;

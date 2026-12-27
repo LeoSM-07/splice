@@ -89,6 +89,9 @@ pub struct Options {
     pub volume: f64,
     /// Initial muted state, set before mpv starts audio.
     pub muted: bool,
+    /// Initial playback speed, set before the file opens so the first frame and audio are
+    /// already at the remembered rate.
+    pub speed: f64,
 }
 
 fn cstr(s: &str) -> CString { CString::new(s).unwrap_or_default() }
@@ -254,6 +257,9 @@ impl Player {
         set("target-colorspace-hint", "no");
         set("volume", &format!("{:.0}", opts.volume));
         set("mute", if opts.muted { "yes" } else { "no" });
+        if opts.speed > 0.0 && (opts.speed - 1.0).abs() > 0.001 {
+            set("speed", &format!("{:.4}", opts.speed));
+        }
         if opts.silent {
             set("ao", "null");
             set("mute", "yes");
