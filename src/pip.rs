@@ -17,31 +17,32 @@ use rune::Tx;
 /// Whether Picture in Picture is supported on this platform.
 pub fn supported() -> bool { cfg!(any(target_os = "macos", target_arch = "wasm32")) }
 
-/// Playback snapshot the system PiP controller's delegates and timebase work from.
+/// What the system PiP controller's delegates report. The clock doesn't use it: the player's
+/// snapshots are too old for that, so it follows mpv directly (see `pip_macos`).
+#[cfg(target_os = "macos")]
 #[derive(Clone, Copy, Debug, Default)]
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) struct Info {
+    /// Position when PiP opens; not kept current afterwards.
     pub time: f64,
     pub duration: f64,
     pub paused: bool,
-    pub speed: f64,
+    /// Where a seek in progress is heading.
+    pub seek: Option<f64>,
     pub loaded: bool,
-    pub buffering: bool,
     /// Video display dimensions, used to size the PiP host layer.
     pub width: u32,
     pub height: u32,
 }
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg(target_os = "macos")]
 fn info(s: &State) -> Option<Info> {
     let p = s.playing.as_ref()?;
     Some(Info {
         time: p.snap.time.max(0.0),
         duration: p.snap.duration.max(0.0),
         paused: p.snap.paused,
-        speed: if p.snap.speed.is_finite() && p.snap.speed > 0.0 { p.snap.speed } else { 1.0 },
+        seek: p.seeking(),
         loaded: p.snap.loaded && p.player.is_some(),
-        buffering: p.snap.buffering,
         width: 0,
         height: 0,
     })
@@ -121,8 +122,8 @@ pub fn toggle(s: &mut State, tx: &mut Tx) {
     { let _ = tx; }
 }
 
-/// Pushes the current player state to the platform PiP backend (timebase, paused flag, time
-/// range). Called from the player's tick and event handling; cheap and harmless if PiP is off.
+/// Pushes the current player state to the platform PiP backend (paused flag, duration, seek
+/// target). Called from the player's tick and event handling; cheap and harmless if PiP is off.
 pub fn state_changed(s: &State) {
     #[cfg(target_os = "macos")]
     if let Some(i) = info(s) {
@@ -224,12 +225,12 @@ pub(crate) fn on_set_playing(playing: bool) {
     });
 }
 
-/// The PiP skip buttons were pressed: seek to the absolute position the delegate computed.
+/// The PiP skip buttons were pressed. A relative seek, so that quick presses add up.
 #[cfg(target_os = "macos")]
-pub(crate) fn on_seek_to(target: f64) {
+pub(crate) fn on_skip(secs: f64) {
     with_state(move |s, tx| {
         if s.playing.is_none() { return; }
-        crate::playback::seek_to(s, target);
+        crate::playback::seek_by(s, secs);
         state_changed(s);
         tx.animated();
     });

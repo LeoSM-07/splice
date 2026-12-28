@@ -1,7 +1,7 @@
 //! macOS system Picture in Picture (AVKit + AVSampleBufferDisplayLayer, macOS 12+).
 //!
 //! The mpv render thread produces SDR IOSurface-backed `CVPixelBuffer`s (32BGRA). Each frame is
-//! wrapped in a `CMSampleBuffer` with its media presentation time and enqueued into an
+//! wrapped in a `CMSampleBuffer` timed for the moment mpv wants it on screen and enqueued into an
 //! `AVSampleBufferDisplayLayer`. The layer lives in an offscreen borderless `NSWindow` sized to
 //! the video: AVKit sizes the PiP video renderer from the layer's visible bounds, so a tiny or
 //! clipped host would produce a 0-pixel PiP render target. An `AVPictureInPictureController`
@@ -21,11 +21,10 @@ use objc2::runtime::{AnyClass, AnyObject};
 use objc2::runtime::Bool;
 use objc2::{ClassType, MainThreadMarker, define_class, msg_send, sel};
 use objc2_core_foundation::CFRetained;
-use objc2_core_foundation::kCFBooleanTrue;
 use objc2_core_media::{
     CMClock, CMSampleBuffer, CMSampleTimingInfo, CMTime, CMTimeRange,
     CMTimebase, CMVideoDimensions, CMVideoFormatDescription,
-    kCMTimeInvalid, kCMTimePositiveInfinity, kCMSampleAttachmentKey_DisplayImmediately,
+    kCMTimeInvalid, kCMTimePositiveInfinity,
 };
 use objc2_core_video::{CVImageBuffer, CVPixelBufferGetHeight, CVPixelBufferGetWidth};
 use objc2_foundation::{NSObject, NSRect, NSSize, NSString};
@@ -66,14 +65,13 @@ unsafe extern "C" {
     static _dispatch_main_q: c_void;
     fn objc_getProtocol(name: *const c_char) -> *mut c_void;
     fn class_addProtocol(cls: *mut c_void, protocol: *mut c_void) -> bool;
-    fn CMSetAttachment(target: *mut c_void, key: *const c_void, value: *const c_void, mode: u32);
     fn object_getClassName(obj: *mut AnyObject) -> *const c_char;
 }
 
 // ── Shared state between the UI thread, AVKit's delegates and the mpv render thread ────
 
 static INFO: Mutex<Info> = Mutex::new(Info {
-    time: 0.0, duration: 0.0, paused: false, speed: 1.0, loaded: false, buffering: false,
+    time: 0.0, duration: 0.0, paused: false, seek: None, loaded: false,
     width: 0, height: 0,
 });
 
@@ -90,6 +88,41 @@ static RESTORE_REQUESTED: AtomicBool = AtomicBool::new(false);
 /// How many times the pending start retried waiting for `isPictureInPicturePossible`.
 static START_ATTEMPTS: AtomicU32 = AtomicU32::new(0);
 
+/// Timestamps are in microseconds.
+const SCALE: i32 = 1_000_000;
+
+fn cm(secs: f64) -> CMTime { unsafe { CMTime::new((secs * SCALE as f64).round() as i64, SCALE) } }
+
+/// How far the clock may sit from mpv's position before it is set again. While playing, the
+/// clock advances on its own and frames are placed by their display time, so an offset below
+/// this (mpv's audio buffer catching up with a new speed) only shows as a slightly early or
+/// late scrubber.
+const MAX_DRIFT: f64 = 0.25;
+
+/// How long after its due time each frame is shown. mpv only hands a frame over once the one
+/// before it is due, which at high frame rates leaves less time than rendering takes. A fixed
+/// delay keeps the frames evenly spaced, and is too short to notice against the sound.
+const DISPLAY_DELAY: f64 = 0.025;
+
+/// What mpv knows about a frame at the moment it is rendered.
+pub struct FrameTiming {
+    /// mpv's position, up to one frame away from the rendered one.
+    pub position: Option<f64>,
+    /// When mpv wants the frame on screen, in host clock seconds; `None` for a redraw.
+    pub display_at: Option<f64>,
+    /// Playback is advancing: not paused, seeking, buffering or ended.
+    pub running: bool,
+    pub speed: f64,
+}
+
+/// The host clock (`mach_absolute_time`), in seconds.
+pub fn host_now() -> f64 { unsafe { CMClock::host_time_clock().time().seconds() } }
+
+/// The layer, and the clock its frames and the PiP controls run on.
+///
+/// While playing, the timebase runs freely at the playback speed. A frame's timestamp is the
+/// time the clock will show when that frame is due, so CoreMedia presents it at exactly that
+/// moment. The clock is only set when playback starts, stops, changes speed or seeks.
 struct Feed {
     /// Retained by the session in `OBJECTS`; only touched while `FEED` is locked and the
     /// session is alive.
@@ -98,10 +131,102 @@ struct Feed {
     format: Option<CFRetained<CMVideoFormatDescription>>,
     width: usize,
     height: usize,
-    last_time: f64,
-    enqueued: bool,
+    /// The clock shows `anchor.0` at host time `anchor.1` and advances at `rate` (0 when stopped).
+    anchor: (f64, f64),
+    rate: f64,
+    /// Target of a seek in progress. The clock waits there, and frames show as they arrive.
+    seek: Option<f64>,
+    /// Timestamp of the newest frame in the layer's queue.
+    last: Option<f64>,
+    last_display_at: f64,
 }
 
+impl Feed {
+    fn time_at(&self, host: f64) -> f64 { self.anchor.0 + (host - self.anchor.1) * self.rate }
+
+    fn set_clock(&mut self, rate: f64, time: f64, host: f64) {
+        self.anchor = (time, host);
+        self.rate = rate;
+        unsafe { let _ = self.timebase.set_rate_and_anchor_time(rate, cm(time), cm(host)); }
+    }
+
+    /// Stops the clock at `time`, unless it already waits there.
+    fn stop_at(&mut self, time: f64) {
+        if self.rate == 0.0 && (self.anchor.0 - time).abs() < 0.001 { return; }
+        self.set_clock(0.0, time, host_now());
+        refresh_controls();
+    }
+
+    /// Discards queued frames; the one on screen stays.
+    fn flush(&mut self) {
+        self.last = None;
+        unsafe { let _: () = msg_send![self.layer as *mut AnyObject, flush]; }
+    }
+
+    /// Follows mpv starting, stopping or changing speed. A stopped clock starts with the next
+    /// frame, whose display time is known.
+    fn transport(&mut self, running: bool, speed: f64) {
+        if self.rate == 0.0 { return; }
+        let now = host_now();
+        if !running {
+            // mpv has already moved on to the last frame it rendered: stop there.
+            let time = self.time_at(now);
+            self.stop_at(self.last.map_or(time, |last| last.max(time)));
+        } else if speed != self.rate {
+            // Watch Together's small corrections don't change what the controls show.
+            let visible = (speed - self.rate).abs() > 0.02;
+            self.set_clock(speed, self.time_at(now), now);
+            if visible { refresh_controls(); }
+        }
+    }
+
+    /// Picks the frame's timestamp, setting the clock first when it has to be.
+    fn timestamp(&mut self, frame: &FrameTiming) -> f64 {
+        self.transport(frame.running, frame.speed);
+        let now = host_now();
+        if frame.running && self.seek.is_none() {
+            if let Some(at) = frame.display_at.map(|at| at + DISPLAY_DELAY) {
+                let time = self.time_at(at);
+                let position = frame.position.unwrap_or(time);
+                let interval = (at - self.last_display_at).max(0.0) * self.rate;
+                self.last_display_at = at;
+                if self.rate == 0.0 || (time - position).abs() > MAX_DRIFT + interval {
+                    self.set_clock(frame.speed, position, at);
+                    refresh_controls();
+                    return position;
+                }
+                return time;
+            }
+            // The current frame again (new subtitles, PiP just opened): replaces its queued copy.
+            if self.rate != 0.0 {
+                let time = self.time_at(now);
+                return self.last.map_or(time, |last| last.max(time));
+            }
+        }
+        let time = self.seek.or(frame.position).unwrap_or_else(|| self.time_at(now));
+        self.stop_at(time);
+        time
+    }
+}
+
+/// Tells AVKit, on the main thread, that what the PiP controls show has changed.
+fn refresh_controls() {
+    static PENDING: AtomicBool = AtomicBool::new(false);
+    extern "C" fn refresh(_: *mut c_void) {
+        PENDING.store(false, Ordering::SeqCst);
+        invalidate_controller();
+    }
+    if !PENDING.swap(true, Ordering::SeqCst) {
+        unsafe { dispatch_async_f(&raw const _dispatch_main_q, ptr::null_mut(), refresh); }
+    }
+}
+
+/// Called on mpv's event thread when playback starts, stops or changes speed.
+pub fn transport(running: bool, speed: f64) {
+    if let Some(feed) = FEED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        feed.transport(running, speed);
+    }
+}
 static FEED: Mutex<Option<Feed>> = Mutex::new(None);
 
 struct Objects {
@@ -287,12 +412,6 @@ fn configure_pip_window() -> bool {
 
 extern "C" fn configure_on_main(_: *mut c_void) { configure_pip_window(); }
 
-fn with_timebase(f: impl FnOnce(&CMTimebase)) {
-    OBJECTS.with(|o| {
-        if let Some(obj) = o.borrow().as_ref() { f(&obj.timebase); }
-    });
-}
-
 fn invalidate_controller() {
     OBJECTS.with(|o| {
         if let Some(obj) = o.borrow().as_ref() {
@@ -392,21 +511,7 @@ define_class!(
         #[unsafe(method(pictureInPictureController:setPlaying:))]
         fn set_playing(&self, _controller: &AnyObject, playing: Bool) {
             let playing = playing.as_bool();
-            let info = *INFO.lock().unwrap_or_else(|e| e.into_inner());
-            let mut now = info.time;
-            with_timebase(|tb| unsafe {
-                let t = tb.time().seconds();
-                if t.is_finite() && t >= 0.0 { now = t; }
-            });
-            {
-                let mut i = INFO.lock().unwrap_or_else(|e| e.into_inner());
-                i.paused = !playing;
-                i.time = now;
-            }
-            with_timebase(|tb| unsafe {
-                let _ = tb.set_time(CMTime::with_seconds(now, 600));
-                let _ = tb.set_rate(if playing { info.speed } else { 0.0 });
-            });
+            INFO.lock().unwrap_or_else(|e| e.into_inner()).paused = !playing;
             invalidate_controller();
             crate::pip::on_set_playing(playing);
         }
@@ -415,13 +520,12 @@ define_class!(
         fn time_range(&self, _controller: &AnyObject) -> CMTimeRange {
             let info = *INFO.lock().unwrap_or_else(|e| e.into_inner());
             let tb_now = OBJECTS.with(|o| {
-                o.borrow().as_ref().map(|x| unsafe { x.timebase.time().seconds() }).unwrap_or(info.time)
+                o.borrow().as_ref().map(|x| unsafe { x.timebase.time().seconds() }).unwrap_or(0.0)
             });
             let start = unsafe { CMTime::new(0, 600) };
             if info.duration > 0.0 && info.duration.is_finite() {
                 let mut end = info.duration;
                 if tb_now.is_finite() { end = end.max(tb_now + 0.05); }
-                end = end.max(info.time + 0.05);
                 unsafe { CMTimeRange::new(start, CMTime::with_seconds(end, 600)) }
             } else {
                 let dur = unsafe { kCMTimePositiveInfinity };
@@ -443,25 +547,7 @@ define_class!(
         #[unsafe(method(pictureInPictureController:skipByInterval:completionHandler:))]
         fn skip(&self, _controller: &AnyObject, interval: CMTime, completion: &DynBlock<dyn Fn()>) {
             let secs = unsafe { interval.seconds() };
-            let info = *INFO.lock().unwrap_or_else(|e| e.into_inner());
-            let max = if info.duration > 0.0 { info.duration } else { f64::MAX };
-            let target = (info.time + if secs.is_finite() { secs } else { 0.0 }).clamp(0.0, max);
-            {
-                let mut i = INFO.lock().unwrap_or_else(|e| e.into_inner());
-                i.time = target;
-            }
-            with_timebase(|tb| unsafe {
-                let _ = tb.set_time(CMTime::with_seconds(target, 600));
-            });
-            OBJECTS.with(|o| {
-                if let Some(obj) = o.borrow().as_ref() {
-                    unsafe {
-                        let _: () = msg_send![as_ptr(&obj.layer), flush];
-                        let _: () = msg_send![as_ptr(&obj.controller), invalidatePlaybackState];
-                    }
-                }
-            });
-            crate::pip::on_seek_to(target);
+            if secs.is_finite() { crate::pip::on_skip(secs); }
             completion.call(());
         }
     }
@@ -510,7 +596,7 @@ pub fn start(info: Info) -> Result<(), String> {
     *INFO.lock().unwrap_or_else(|e| e.into_inner()) = info;
 
     // Timebase: the media clock the sample-buffer layer and PiP scrubber interpret timestamps
-    // against. It runs at the playback rate while playing and stops when paused.
+    // against. It waits at the current position until the first frame starts it.
     let timebase = unsafe {
         let clock = CMClock::host_time_clock();
         let mut raw: *mut CMTimebase = ptr::null_mut();
@@ -519,9 +605,7 @@ pub fn start(info: Info) -> Result<(), String> {
             return Err(format!("Could not create the PiP clock (OSStatus {rc})."));
         }
         let tb = CFRetained::from_raw(NonNull::new(raw).unwrap());
-        let rate = if info.paused || !info.loaded || info.buffering { 0.0 } else { info.speed };
-        let _ = tb.set_time(CMTime::with_seconds(info.time, 600));
-        let _ = tb.set_rate(rate);
+        let _ = tb.set_time(cm(info.time));
         tb
     };
 
@@ -648,8 +732,11 @@ pub fn start(info: Info) -> Result<(), String> {
         format: None,
         width: 0,
         height: 0,
-        last_time: info.time,
-        enqueued: false,
+        anchor: (info.time, host_now()),
+        rate: 0.0,
+        seek: None,
+        last: None,
+        last_display_at: 0.0,
     });
     Ok(())
 }
@@ -713,7 +800,7 @@ extern "C" fn start_on_main(_: *mut c_void) {
 /// Called on the mpv render thread for each rendered SDR frame. Wraps the IOSurface-backed
 /// pixel buffer in a timed CMSampleBuffer and enqueues it; the layer retains the buffer until
 /// displayed, so the pool only recycles it afterwards.
-pub fn submit(pb: *mut c_void, time_hint: Option<f64>) {
+pub fn submit(pb: *mut c_void, frame: &FrameTiming) {
     if pb.is_null() { return; }
     let mut guard = FEED.lock().unwrap_or_else(|e| e.into_inner());
     let Some(feed) = guard.as_mut() else { return; };
@@ -738,37 +825,16 @@ pub fn submit(pb: *mut c_void, time_hint: Option<f64>) {
         feed.width = width;
         feed.height = height;
     }
-    let Some(format) = feed.format.as_ref() else { return; };
     let layer = feed.layer as *mut AnyObject;
+    let status: i64 = unsafe { msg_send![layer, status] };
+    if status == 2 { feed.flush(); }
 
-    unsafe {
-        let status: i64 = msg_send![layer, status];
-        if status == 2 {
-            let _: () = msg_send![layer, flush];
-        }
-        let ready: Bool = msg_send![layer, isReadyForMoreMediaData];
-        // The first frame is always accepted; once buffering starts, drop frames while the
-        // layer is full rather than building an unbounded queue.
-        if !ready.as_bool() && feed.enqueued { return; }
-    }
-
-    let mut time = time_hint.unwrap_or(feed.last_time);
-    if !time.is_finite() { time = feed.last_time; }
-    time = time.max(0.0);
-
-    // A jump in presentation time (seek or restart): move the control timebase there and drop
-    // frames queued for the old position.
-    let tb_now = unsafe { feed.timebase.time().seconds() };
-    if tb_now.is_finite() && (time - tb_now).abs() > 0.75 {
-        unsafe {
-            let _ = feed.timebase.set_time(CMTime::with_seconds(time, 600));
-            let _: () = msg_send![layer, flush];
-        }
-    }
-
+    let time = feed.timestamp(frame);
+    let Some(format) = feed.format.as_ref() else { return; };
     let mut timing = CMSampleTimingInfo {
-        duration: unsafe { CMTime::new(1, 30) },
-        presentationTimeStamp: unsafe { CMTime::with_seconds(time, 600) },
+        // Unknown: the source's frame rate may vary, and each frame stays up until the next.
+        duration: unsafe { kCMTimeInvalid },
+        presentationTimeStamp: cm(time),
         decodeTimeStamp: unsafe { kCMTimeInvalid },
     };
     let mut sb: *mut CMSampleBuffer = ptr::null_mut();
@@ -785,20 +851,13 @@ pub fn submit(pb: *mut c_void, time_hint: Option<f64>) {
     let sb = unsafe {
         CFRetained::<CMSampleBuffer>::from_raw(NonNull::new(sb).unwrap())
     };
-    unsafe {
-        // mpv already paces frames as they render; show each sample as soon as it is enqueued
-        // (also lets a paused first frame display) while the control timebase still drives PiP's
-        // timeline and play/pause state.
-        let key = kCMSampleAttachmentKey_DisplayImmediately as *const _ as *const c_void;
-        let value = kCFBooleanTrue
-            .map_or(ptr::null(), |v| v as *const _ as *const c_void);
-        if !value.is_null() {
-            CMSetAttachment(CFRetained::as_ptr(&sb).as_ptr().cast(), key, value, 1);
-        }
-        let _: () = msg_send![layer, enqueueSampleBuffer: CFRetained::as_ptr(&sb).as_ptr()];
-    }
-    feed.last_time = time;
-    feed.enqueued = true;
+    // Queued frames from here on are from before a seek or a slower speed, or this frame's
+    // earlier copy: this one replaces them.
+    if feed.last.is_some_and(|last| last >= time) { feed.flush(); }
+    // mpv hands frames over only as they fall due, so the queue stays short without asking the
+    // layer whether it wants more.
+    unsafe { let _: () = msg_send![layer, enqueueSampleBuffer: CFRetained::as_ptr(&sb).as_ptr()]; }
+    feed.last = Some(time);
 
     if START_PENDING.swap(false, Ordering::SeqCst) {
         unsafe {
@@ -809,56 +868,28 @@ pub fn submit(pb: *mut c_void, time_hint: Option<f64>) {
 
 // ── State sync (UI thread) ──────────────────────────────────────────────────────────────
 
-/// Updates the shared playback snapshot and keeps the layer's control timebase in step with
-/// the player (play/pause, speed, seeks and duration changes), telling AVKit to refresh its UI.
+/// Takes over what the PiP controls show from the player and holds the clock at the target of a
+/// seek in progress. Play, pause, speed and position come from mpv itself (`transport`, `submit`).
 pub fn sync(info: Info) {
-    let size = FEED.lock().unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .filter(|f| f.width > 0 && f.height > 0)
-        .map(|f| (f.width, f.height));
+    if OBJECTS.with(|o| o.borrow().is_none()) { return; }
+    let mut size = None;
+    let mut seek_moved = false;
+    if let Some(feed) = FEED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        if feed.width > 0 && feed.height > 0 { size = Some((feed.width, feed.height)); }
+        if feed.seek != info.seek {
+            feed.seek = info.seek;
+            if let Some(target) = info.seek {
+                feed.flush();
+                feed.stop_at(target);
+                seek_moved = true;
+            }
+        }
+    }
     if !configure_pip_window() {
         if let Some((w, h)) = size { resize_on_main(w, h); }
     }
-    let prev = {
-        let mut i = INFO.lock().unwrap_or_else(|e| e.into_inner());
-        let prev = *i;
-        *i = info;
-        prev
-    };
-    let timebase = OBJECTS.with(|o| o.borrow().as_ref().map(|x| x.timebase.clone()));
-    let Some(tb) = timebase else { return; };
-    let now = unsafe { tb.time().seconds() };
-    let want_rate = if info.paused || !info.loaded || info.buffering { 0.0 } else { info.speed };
-    let state_changed = prev.paused != info.paused
-        || prev.loaded != info.loaded
-        || prev.buffering != info.buffering
-        || prev.speed != info.speed;
-    let drift = if now.is_finite() { (now - info.time).abs() } else { 0.0 };
-    let seeked = drift > 0.5;
-    let resync = drift > 0.15;
-    let duration_changed = prev.duration != info.duration;
-
-    if want_rate == 0.0 {
-        if state_changed || resync {
-            unsafe {
-                let _ = tb.set_time(CMTime::with_seconds(info.time.max(0.0), 600));
-                let _ = tb.set_rate(0.0);
-            }
-        }
-    } else if state_changed || resync {
-        unsafe {
-            let _ = tb.set_time(CMTime::with_seconds(info.time.max(0.0), 600));
-            let _ = tb.set_rate(want_rate);
-        }
-    }
-    if seeked {
-        OBJECTS.with(|o| {
-            if let Some(obj) = o.borrow().as_ref() {
-                unsafe { let _: () = msg_send![as_ptr(&obj.layer), flush]; }
-            }
-        });
-    }
-    if state_changed || seeked || resync || duration_changed {
+    let prev = std::mem::replace(&mut *INFO.lock().unwrap_or_else(|e| e.into_inner()), info);
+    if seek_moved || prev.paused != info.paused || prev.loaded != info.loaded || prev.duration != info.duration {
         invalidate_controller();
     }
 }

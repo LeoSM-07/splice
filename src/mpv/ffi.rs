@@ -87,12 +87,22 @@ pub const MPV_RENDER_PARAM_OPENGL_INIT_PARAMS: c_int = 2;
 pub const MPV_RENDER_PARAM_OPENGL_FBO: c_int = 3;
 pub const MPV_RENDER_PARAM_FLIP_Y: c_int = 4;
 pub const MPV_RENDER_PARAM_ADVANCED_CONTROL: c_int = 10;
+pub const MPV_RENDER_PARAM_NEXT_FRAME_INFO: c_int = 11;
+pub const MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME: c_int = 12;
 pub const MPV_RENDER_UPDATE_FRAME: u64 = 1;
 
 #[repr(C)]
 pub struct mpv_render_param {
     pub type_: c_int,
     pub data: *mut c_void,
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub struct mpv_render_frame_info {
+    pub flags: u64,
+    /// On mpv's clock; 0 for redraws. Documented as microseconds, but mpv returns nanoseconds.
+    pub target_time: i64,
 }
 
 #[repr(C)]
@@ -126,6 +136,7 @@ unsafe extern "C" {
     pub fn mpv_observe_property(ctx: *mut mpv_handle, reply_userdata: u64, name: *const c_char, format: c_int) -> c_int;
     pub fn mpv_wait_event(ctx: *mut mpv_handle, timeout: c_double) -> *mut mpv_event;
     pub fn mpv_wakeup(ctx: *mut mpv_handle);
+    pub fn mpv_get_time_ns(ctx: *mut mpv_handle) -> i64;
     pub fn mpv_error_string(error: c_int) -> *const c_char;
 
     pub fn mpv_render_context_create(res: *mut *mut mpv_render_context, mpv: *mut mpv_handle, params: *mut mpv_render_param) -> c_int;
@@ -134,6 +145,7 @@ unsafe extern "C" {
         callback: Option<unsafe extern "C" fn(cb_ctx: *mut c_void)>,
         callback_ctx: *mut c_void,
     );
+    pub fn mpv_render_context_get_info(ctx: *mut mpv_render_context, param: mpv_render_param) -> c_int;
     pub fn mpv_render_context_update(ctx: *mut mpv_render_context) -> u64;
     pub fn mpv_render_context_render(ctx: *mut mpv_render_context, params: *mut mpv_render_param) -> c_int;
     pub fn mpv_render_context_report_swap(ctx: *mut mpv_render_context);
