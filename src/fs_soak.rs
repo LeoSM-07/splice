@@ -25,6 +25,10 @@ static SOAK: OnceLock<Mutex<Soak>> = OnceLock::new();
 static PENDING: AtomicBool = AtomicBool::new(false);
 static FINISHED: AtomicBool = AtomicBool::new(false);
 
+const SCENARIOS: usize = 8;
+/// How long the exit of a play-through keeps being watched: the reported freeze lasted 9–32 s and
+/// began right after `DidExit`.
+const WATCH: Duration = Duration::from_secs(6);
 const ITEM: &str = "s1-1-1";
 const DELAYS_MS: [u64; 6] = [0, 20, 100, 350, 800, 1500];
 const RAPID_GRACE: Duration = Duration::from_millis(500);
@@ -52,8 +56,8 @@ pub fn init(handle: AppHandle<State>) {
         play_requested: false,
         error_reported: false,
         dirty: false,
-        runs: [0; 6],
-        fails: [0; 6],
+        runs: [0; SCENARIOS],
+        fails: [0; SCENARIOS],
         fail_kinds: BTreeMap::new(),
     };
     soak.log.line(format_args!(
@@ -86,12 +90,14 @@ pub fn init(handle: AppHandle<State>) {
 }
 
 fn scenario_for(cycle: usize) -> Scenario {
-    const PATTERN: [Scenario; 8] = [
+    const PATTERN: [Scenario; 10] = [
+        Scenario::PlayThrough,
         Scenario::Normal,
         Scenario::RapidEnterCancel,
         Scenario::RapidExitCancel,
         Scenario::StopDuringExit,
         Scenario::NextDuringExit,
+        Scenario::PlayThroughInactive,
         Scenario::Roundtrip,
         Scenario::RapidEnterCancel,
         Scenario::RapidExitCancel,
@@ -100,7 +106,7 @@ fn scenario_for(cycle: usize) -> Scenario {
 }
 
 fn delay_for(cycle: usize) -> Duration {
-    let i = (cycle / 8 + cycle) % DELAYS_MS.len();
+    let i = (cycle / 10 + cycle) % DELAYS_MS.len();
     Duration::from_millis(DELAYS_MS[i])
 }
 
@@ -112,16 +118,22 @@ enum Scenario {
     StopDuringExit,
     NextDuringExit,
     Roundtrip,
+    /// The reported steps: F, then F, on a playing H.264 video at 1.5x, watched for seconds after.
+    PlayThrough,
+    /// The same, with another app made active right after the exit.
+    PlayThroughInactive,
 }
 
 impl Scenario {
-    const ALL: [Scenario; 6] = [
+    const ALL: [Scenario; SCENARIOS] = [
         Self::Normal,
         Self::RapidEnterCancel,
         Self::RapidExitCancel,
         Self::StopDuringExit,
         Self::NextDuringExit,
         Self::Roundtrip,
+        Self::PlayThrough,
+        Self::PlayThroughInactive,
     ];
     fn index(self) -> usize {
         match self {
@@ -131,6 +143,8 @@ impl Scenario {
             Self::StopDuringExit => 3,
             Self::NextDuringExit => 4,
             Self::Roundtrip => 5,
+            Self::PlayThrough => 6,
+            Self::PlayThroughInactive => 7,
         }
     }
     fn label(self) -> &'static str {
@@ -141,8 +155,12 @@ impl Scenario {
             Self::StopDuringExit => "stop-during-exit",
             Self::NextDuringExit => "next-during-exit",
             Self::Roundtrip => "exit-enter-roundtrip",
+            Self::PlayThrough => "play-through",
+            Self::PlayThroughInactive => "play-through-inactive",
         }
     }
+    /// Plays at 1.5x and keeps watching the picture after the exit.
+    fn watches(self) -> bool { matches!(self, Self::PlayThrough | Self::PlayThroughInactive) }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -169,6 +187,7 @@ enum Phase {
     RoundtripWait { since: Instant, second_at: Instant, second_sent: bool, second_sent_at: Option<Instant>, second_base_seq: u64 },
     RoundtripFinalExit { since: Instant, base_seq: u64 },
     SettleWindowed { until: Instant, check: WindowedCheck },
+    Watch { until: Instant, activated: bool },
     Hold { until: Instant },
     Done,
 }
@@ -193,8 +212,8 @@ struct Soak {
     play_requested: bool,
     error_reported: bool,
     dirty: bool,
-    runs: [usize; 6],
-    fails: [usize; 6],
+    runs: [usize; SCENARIOS],
+    fails: [usize; SCENARIOS],
     fail_kinds: BTreeMap<&'static str, usize>,
 }
 
@@ -310,6 +329,7 @@ impl Soak {
             Phase::RoundtripWait { .. } => "roundtrip-wait",
             Phase::RoundtripFinalExit { .. } => "roundtrip-final-exit",
             Phase::SettleWindowed { .. } => "settle-windowed",
+            Phase::Watch { .. } => "watch",
             Phase::Hold { .. } => "hold-stuck",
             Phase::Done => "done",
         }
@@ -506,6 +526,15 @@ impl Soak {
         for err in take_proto_errors() {
             self.fail_kind("protocol", err);
         }
+        for note in monitor::take() {
+            match note {
+                monitor::Note::Fail(kind, msg) => self.fail_kind(kind, msg),
+                monitor::Note::Info(msg) => self.log.line(format_args!("cycle={} {msg}", self.cycle)),
+            }
+        }
+        monitor::set_playing(s.playing.as_ref().is_some_and(|p| {
+            p.player.is_some() && p.snap.loaded && !p.snap.paused && !p.snap.buffering && p.snap.time > 0.0
+        }));
         let tag = self.phase_label();
         let playing_id = s.playing.as_ref().map_or("none", |p| p.item_id.as_str()).to_string();
         self.heartbeat(now, tag, &playing_id);
@@ -525,14 +554,8 @@ impl Soak {
                     }
                     return self.dirty;
                 }
-                unsafe {
-                    let app_cls = AnyClass::get(c"NSApplication").unwrap_or_else(|| unreachable!());
-                    let app: *mut AnyObject = msg_send![app_cls, sharedApplication];
-                    if !app.is_null() {
-                        let _: () = msg_send![app, activateIgnoringOtherApps: Bool::YES];
-                    }
-                    let _: () = msg_send![win, makeKeyAndOrderFront: ptr::null_mut::<AnyObject>()];
-                }
+                activate_self();
+                monitor::start();
                 self.dirty = true;
                 crate::scene_session(s);
                 s.sync = false;
@@ -565,6 +588,9 @@ impl Soak {
                     return self.dirty;
                 }
                 if !self.ensure_player(s, tx, since, now) { return self.dirty; }
+                if self.scenario.watches() {
+                    crate::playback::set_speed(s, 1.5);
+                }
                 let delay_ms = self.delay.as_millis();
                 self.log.line(format_args!(
                     "cycle={} scenario={} delay_ms={delay_ms} request enter",
@@ -623,7 +649,8 @@ impl Soak {
                 self.verify_window(true, "settle-full");
                 let (_, _, seq, _) = proto_snapshot_window();
                 match self.scenario {
-                    Scenario::Normal | Scenario::StopDuringExit | Scenario::NextDuringExit => {
+                    Scenario::Normal | Scenario::StopDuringExit | Scenario::NextDuringExit
+                    | Scenario::PlayThrough | Scenario::PlayThroughInactive => {
                         self.prev_item = s.playing.as_ref().map(|p| p.item_id.clone());
                         self.log.line(format_args!(
                             "cycle={} scenario={} request exit",
@@ -632,7 +659,7 @@ impl Soak {
                         self.dirty = true;
                         log_hook_toggle(self.cycle, s, "normal-or-stop-exit");
                         crate::playback::toggle_full_screen(s, tx);
-                        let triggered = self.scenario == Scenario::Normal;
+                        let triggered = self.scenario == Scenario::Normal || self.scenario.watches();
                         self.phase = Phase::Exiting { since: now, base_seq: seq, triggered };
                     }
                     Scenario::RapidExitCancel => {
@@ -700,7 +727,15 @@ impl Soak {
                         _ => {}
                     }
                 }
-                if triggered {
+                if triggered && self.scenario.watches() {
+                    let (pending, known, seq, _) = proto_snapshot_window();
+                    if pending.is_none() && !known && seq > base_seq {
+                        if self.scenario == Scenario::PlayThroughInactive { activate_other_app(); }
+                        self.phase = Phase::Watch { until: now + WATCH, activated: false };
+                    } else if now.duration_since(since) > self.timeout {
+                        self.stuck("exit timeout (no settled DidExit)");
+                    }
+                } else if triggered {
                     let (pending, known, seq, _) = proto_snapshot_window();
                     if pending.is_none() && !known && seq > base_seq {
                         let check = match self.scenario {
@@ -943,6 +978,16 @@ impl Soak {
                 }
                 self.finish_cycle(tx);
             }
+            Phase::Watch { until, activated } => {
+                if now < until { return self.dirty; }
+                if !activated && self.scenario == Scenario::PlayThroughInactive {
+                    activate_self();
+                    self.phase = Phase::Watch { until: now + self.settle, activated: true };
+                    return self.dirty;
+                }
+                crate::playback::set_speed(s, 1.0);
+                self.phase = Phase::SettleWindowed { until: now, check: WindowedCheck::Normal };
+            }
             Phase::Hold { until } => {
                 if now >= until {
                     self.log.line(format_args!("hold expired, quitting"));
@@ -993,6 +1038,197 @@ fn main_window() -> *mut AnyObject {
     }
 }
 
+fn activate_self() {
+    let win = main_window();
+    if win.is_null() { return; }
+    unsafe {
+        if let Some(cls) = AnyClass::get(c"NSApplication") {
+            let app: *mut AnyObject = msg_send![cls, sharedApplication];
+            if !app.is_null() { let _: () = msg_send![app, activateIgnoringOtherApps: Bool::YES]; }
+        }
+        let _: () = msg_send![win, makeKeyAndOrderFront: ptr::null_mut::<AnyObject>()];
+    }
+}
+
+/// Makes Finder the active app, as a user who switches away right after leaving full screen.
+fn activate_other_app() {
+    unsafe {
+        let (Some(cls), Some(strings)) = (AnyClass::get(c"NSRunningApplication"), AnyClass::get(c"NSString")) else { return };
+        let id: *mut AnyObject = msg_send![strings, stringWithUTF8String: c"com.apple.finder".as_ptr()];
+        let apps: *mut AnyObject = msg_send![cls, runningApplicationsWithBundleIdentifier: id];
+        if apps.is_null() { return; }
+        let app: *mut AnyObject = msg_send![apps, firstObject];
+        if !app.is_null() { let _: Bool = msg_send![app, activateWithOptions: 0usize]; }
+    }
+}
+
+/// The main window's content size in pixels.
+fn content_pixels() -> Option<(u32, u32)> {
+    let win = main_window();
+    if win.is_null() { return None; }
+    unsafe {
+        let view: *mut AnyObject = msg_send![win, contentView];
+        if view.is_null() { return None; }
+        let b: NSRect = msg_send![view, bounds];
+        let px: NSRect = msg_send![view, convertRectToBacking: b];
+        Some((px.size.width.round() as u32, px.size.height.round() as u32))
+    }
+}
+
+/// Checks made from a thread of their own, so a blocked main thread can't hide them:
+/// - the main queue answers within 100 ms during a transition;
+/// - after `DidEnter`/`DidExit` a frame of the window's size is on the display within 500 ms;
+/// - while a video plays in a settled window, no gap between shown frames reaches 500 ms.
+///
+/// "Shown" is the drawable's `presentedTime`. On a Mac with a locked screen nothing reaches the
+/// display and every `presentedTime` is 0; `SPLICE_FS_SOAK_OFFSCREEN=1` then counts the drawables
+/// Metal retired instead, which proves that frames of the right size keep being presented but
+/// not that anyone could have seen them.
+mod monitor {
+    use super::{content_pixels, proto_snapshot};
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Duration;
+
+    const STALL: f64 = 0.100;
+    const FRAME: f64 = 0.500;
+
+    pub enum Note { Fail(&'static str, String), Info(String) }
+
+    /// The transition or settled stretch being watched.
+    #[derive(Clone, Copy, Default)]
+    struct Span {
+        /// The last callback and when it ran.
+        kind: &'static str,
+        at: f64,
+        size: Option<(u32, u32)>,
+        checked: bool,
+        /// A frozen stretch is reported once.
+        frozen: bool,
+    }
+
+    static NOTES: Mutex<Vec<Note>> = Mutex::new(Vec::new());
+    static SPAN: Mutex<Span> = Mutex::new(Span { kind: "", at: 0.0, size: None, checked: true, frozen: true });
+    static PLAYING_SINCE: AtomicU64 = AtomicU64::new(0);
+    static ANSWERED: AtomicBool = AtomicBool::new(true);
+
+    #[link(name = "QuartzCore", kind = "framework")]
+    unsafe extern "C" { fn CACurrentMediaTime() -> f64; }
+    unsafe extern "C" {
+        static _dispatch_main_q: c_void;
+        fn dispatch_async_f(queue: *const c_void, context: *mut c_void, work: extern "C" fn(*mut c_void));
+    }
+    extern "C" fn answer(_: *mut c_void) { ANSWERED.store(true, Ordering::Release); }
+
+    fn now() -> f64 { unsafe { CACurrentMediaTime() } }
+    fn note(n: Note) { NOTES.lock().unwrap_or_else(|e| e.into_inner()).push(n); }
+    pub fn take() -> Vec<Note> { std::mem::take(&mut *NOTES.lock().unwrap_or_else(|e| e.into_inner())) }
+
+    fn offscreen() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("SPLICE_FS_SOAK_OFFSCREEN").is_some_and(|v| v == "1"))
+    }
+
+    /// Whether a video is playing, told from the app's update loop.
+    pub fn set_playing(on: bool) {
+        if !on {
+            PLAYING_SINCE.store(0, Ordering::Release);
+        } else if PLAYING_SINCE.load(Ordering::Acquire) == 0 {
+            PLAYING_SINCE.store(now().to_bits(), Ordering::Release);
+        }
+    }
+
+    /// An AppKit full-screen callback, on the main thread.
+    pub fn transition(kind: &'static str) {
+        let settled = kind.starts_with("Did") || kind.starts_with("Fail");
+        let mut span = SPAN.lock().unwrap_or_else(|e| e.into_inner());
+        *span = Span {
+            kind,
+            at: now(),
+            size: settled.then(content_pixels).flatten(),
+            checked: !settled,
+            frozen: !settled,
+        };
+    }
+
+    pub fn start() {
+        rune_host::fs_probe::enable();
+        std::thread::Builder::new().name("splice-fs-monitor".into()).spawn(run).ok();
+    }
+
+    fn run() {
+        let mut asked = now();
+        let mut worst = 0.0f64;
+        let mut in_transition = false;
+        let mut during = false;
+        let mut began = "";
+        loop {
+            std::thread::sleep(Duration::from_millis(5));
+            let t = now();
+            let (pending, _, _) = proto_snapshot();
+            let moving = pending.is_some();
+            if moving && !in_transition { worst = 0.0; began = pending.unwrap_or(""); }
+            during |= moving;
+            if ANSWERED.load(Ordering::Acquire) {
+                if during { worst = worst.max(t - asked); }
+                during = moving;
+                ANSWERED.store(false, Ordering::Release);
+                asked = t;
+                unsafe { dispatch_async_f(&raw const _dispatch_main_q, std::ptr::null_mut(), answer); }
+            } else if during {
+                worst = worst.max(t - asked);
+            }
+            if in_transition && !moving {
+                let ms = worst * 1000.0;
+                if worst > STALL {
+                    note(Note::Fail("main-stall", format!("{began}: main thread blocked {ms:.0} ms during the transition")));
+                } else {
+                    note(Note::Info(format!("{began}: longest main-thread wait {ms:.0} ms")));
+                }
+            }
+            in_transition = moving;
+            frames(t);
+        }
+    }
+
+    fn frames(t: f64) {
+        let span = *SPAN.lock().unwrap_or_else(|e| e.into_inner());
+        if span.at == 0.0 || (span.checked && span.frozen) { return; }
+        let shown: Vec<_> = rune_host::fs_probe::since(span.at - 3.0)
+            .into_iter()
+            .filter_map(|s| {
+                let at = if offscreen() { s.handled } else { s.at };
+                (at > 0.0).then_some((at, s.size))
+            })
+            .collect();
+        let last = shown.iter().copied().max_by(|a, b| a.0.total_cmp(&b.0));
+        let playing = f64::from_bits(PLAYING_SINCE.load(Ordering::Acquire));
+        let mut span = span;
+        if !span.checked {
+            // A playing video must show a new frame after the callback; a still picture may have
+            // shown its right-sized frame while the transition ran.
+            let after = if playing > 0.0 && playing < span.at { span.at } else { 0.0 };
+            let good = shown.iter().filter(|s| s.0 >= after && Some(s.1) == span.size).map(|s| s.0).min_by(f64::total_cmp);
+            if let Some(at) = good && last.map(|l| l.1) == span.size {
+                span.checked = true;
+                note(Note::Info(format!("{}: right-sized frame {:.0} ms after the callback", span.kind, (at - span.at) * 1000.0)));
+            } else if t - span.at > FRAME {
+                span.checked = true;
+                note(Note::Fail("no-frame", format!("{}: no frame of {:?} shown within 500 ms, last {:?}", span.kind, span.size, last.map(|l| l.1))));
+            }
+        } else if !span.frozen && playing > 0.0 {
+            let since = last.map_or(span.at, |l| l.0).max(span.at).max(playing);
+            if t - since > FRAME {
+                span.frozen = true;
+                note(Note::Fail("frozen", format!("{}: no new frame for {:.0} ms while playing, {:.1} s after the callback", span.kind, (t - since) * 1000.0, t - span.at)));
+            }
+        }
+        let mut live = SPAN.lock().unwrap_or_else(|e| e.into_inner());
+        if live.at == span.at { *live = span; }
+    }
+}
+
 fn app_full_screen() -> bool {
     let win = main_window();
     if win.is_null() { return false; }
@@ -1040,6 +1276,7 @@ fn take_proto_errors() -> Vec<String> {
 }
 
 fn proto_notify(kind: &'static str) {
+    monitor::transition(kind);
     let mut p = proto().lock().unwrap_or_else(|e| e.into_inner());
     if !p.installed { return; }
     p.last_event_at = Some(Instant::now());
