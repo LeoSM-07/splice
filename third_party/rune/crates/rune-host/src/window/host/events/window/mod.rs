@@ -47,18 +47,67 @@ pub(crate) fn should_probe_macos_stale_system_cover(event: &WindowEvent) -> bool
     was_covered && !now_covered
 }
 
-#[cfg(target_os = "macos")]
-fn log_window_input(event: &WindowEvent) {
+/// Input diagnostics exist only in dev builds and turn on only while the full-screen soak
+/// test is running. `SPLICE_DEBUG` alone must never enable key/mouse logging.
+#[cfg(all(target_os = "macos", splice_dev))]
+fn soak_input_logging() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("SPLICE_FS_SOAK")
+            .is_some_and(|v| !v.is_empty() && v != std::ffi::OsStr::new("0"))
+    })
+}
+
+/// Privacy-safe name for the few keys relevant to full-screen diagnosis. Ordinary keys are
+/// always reported as "other key" — never their character, physical/logical identity or code.
+#[cfg(all(target_os = "macos", splice_dev))]
+fn input_key_name(
+    event: &winit::event::KeyEvent,
+    mods: winit::keyboard::ModifiersState,
+) -> &'static str {
+    use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
+    let is_escape = matches!(event.logical_key, Key::Named(NamedKey::Escape))
+        || matches!(event.physical_key, PhysicalKey::Code(KeyCode::Escape));
+    let is_space = matches!(event.logical_key, Key::Named(NamedKey::Space))
+        || matches!(event.physical_key, PhysicalKey::Code(KeyCode::Space));
+    let is_f = matches!(event.physical_key, PhysicalKey::Code(KeyCode::KeyF))
+        || matches!(&event.logical_key, Key::Character(s) if s.eq_ignore_ascii_case("f"));
+    if is_escape {
+        "Escape"
+    } else if is_f && mods.super_key() && mods.control_key() {
+        "Ctrl-Cmd-F"
+    } else if is_f {
+        "F"
+    } else if is_space {
+        "Space"
+    } else {
+        "other key"
+    }
+}
+
+#[cfg(all(target_os = "macos", splice_dev))]
+fn log_window_input(event: &WindowEvent, mods: winit::keyboard::ModifiersState) {
+    if !soak_input_logging() {
+        return;
+    }
     match event {
         WindowEvent::KeyboardInput { event, is_synthetic, .. } => {
             crate::window::chrome::mac::debug_log(format_args!(
-                "input key physical={:?} logical={:?} state={:?} repeat={} synthetic={is_synthetic}",
-                event.physical_key, event.logical_key, event.state, event.repeat
+                "input key={} state={:?} repeat={} synthetic={is_synthetic}",
+                input_key_name(event, mods), event.state, event.repeat
             ));
         }
         WindowEvent::MouseInput { state, button, .. } => {
+            let button = match button {
+                MouseButton::Left => "Left",
+                MouseButton::Right => "Right",
+                MouseButton::Middle => "Middle",
+                MouseButton::Back => "Back",
+                MouseButton::Forward => "Forward",
+                MouseButton::Other(_) => "other mouse",
+            };
             crate::window::chrome::mac::debug_log(format_args!(
-                "input mouse button={button:?} state={state:?}"
+                "input mouse button={button} state={state:?}"
             ));
         }
         _ => {}
@@ -75,8 +124,8 @@ impl Host {
         if self.win.as_ref().is_none_or(|w| w.window.id() != id) {
             return;
         }
-        #[cfg(target_os = "macos")]
-        log_window_input(&event);
+        #[cfg(all(target_os = "macos", splice_dev))]
+        log_window_input(&event, self.mods);
         if matches!(event, WindowEvent::Destroyed) {
             #[cfg(all(
                 unix,

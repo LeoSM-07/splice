@@ -332,9 +332,13 @@ diverged from the real window on failed/external transitions.
   `debug_log` call; full-screen logs include callback acceptance, wish state, ignored/stale
   retries and recovery events. Every full-screen request is tagged with its source
   (`player-button`, `player-double-click`, `key`, `escape`, `stop`, `hook` from Splice;
-  `native-control`, `retry`, `recovery`, `deferred-target` from the Rune host/rune-window),
-  and the Rune host window-event path logs real key presses/releases and mouse-button events
-  reaching the test window. The soak script keeps every `splice: fs` line in its report.
+  `native-control`, `retry`, `recovery`, `deferred-target` from the Rune host/rune-window).
+  The new `rune-host/build.rs` emits a `splice_dev` cfg only when `SPLICE_EDITION=dev`, and the
+  Rune host window-event path logs key/mouse events **only in those dev builds while
+  `SPLICE_FS_SOAK` is set** (read once; `SPLICE_DEBUG` alone never enables input logging).
+  Key names are limited to Escape, F, Ctrl-Cmd-F and Space; every other key is `other key` with
+  no character, logical/physical code or scancode; mouse buttons are named Left/Right/Middle/
+  Back/Forward/other mouse. The soak script keeps every `splice: fs` line in its report.
 
 ## Refreshing when bumping Rune
 

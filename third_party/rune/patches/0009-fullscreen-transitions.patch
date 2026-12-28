@@ -1,6 +1,17 @@
+diff -ruN a/third_party/rune/crates/rune-host/build.rs b/third_party/rune/crates/rune-host/build.rs
+--- a/third_party/rune/crates/rune-host/build.rs	1969-12-31 19:00:00
++++ b/third_party/rune/crates/rune-host/build.rs	2026-12-27 22:42:45
+@@ -0,0 +1,7 @@
++fn main() {
++    println!("cargo:rustc-check-cfg=cfg(splice_dev)");
++    println!("cargo:rerun-if-env-changed=SPLICE_EDITION");
++    if std::env::var("SPLICE_EDITION").as_deref() == Ok("dev") {
++        println!("cargo:rustc-cfg=splice_dev");
++    }
++}
 diff -ruN a/third_party/rune/crates/rune-host/src/platform/macos/traffic_lights.rs b/third_party/rune/crates/rune-host/src/platform/macos/traffic_lights.rs
 --- a/third_party/rune/crates/rune-host/src/platform/macos/traffic_lights.rs	2026-12-27 15:40:48
-+++ b/third_party/rune/crates/rune-host/src/platform/macos/traffic_lights.rs	2026-12-27 22:28:07
++++ b/third_party/rune/crates/rune-host/src/platform/macos/traffic_lights.rs	2026-12-27 22:42:45
 @@ -71,7 +71,9 @@
          return;
      }
@@ -25,7 +36,7 @@ diff -ruN a/third_party/rune/crates/rune-host/src/platform/macos/traffic_lights.
      // SAFETY: live views on the main thread.
 diff -ruN a/third_party/rune/crates/rune-host/src/window/chrome/full_screen.rs b/third_party/rune/crates/rune-host/src/window/chrome/full_screen.rs
 --- a/third_party/rune/crates/rune-host/src/window/chrome/full_screen.rs	2026-12-27 15:40:48
-+++ b/third_party/rune/crates/rune-host/src/window/chrome/full_screen.rs	2026-12-27 22:28:08
++++ b/third_party/rune/crates/rune-host/src/window/chrome/full_screen.rs	2026-12-27 22:42:45
 @@ -5,8 +5,9 @@
  //! `NSWindowWillExitFullScreenNotification`, and `NSWindowDidExitFullScreenNotification`.
  //! Following Chromium's `NativeWidgetMac::IsFullscreen()` (`target_fullscreen_state_`), Rune
@@ -286,7 +297,7 @@ diff -ruN a/third_party/rune/crates/rune-host/src/window/chrome/full_screen.rs b
  /// Whether `Win::is_full_screen()` reports full screen for a macOS window. Adopted panels never
 diff -ruN a/third_party/rune/crates/rune-host/src/window/chrome/mac.rs b/third_party/rune/crates/rune-host/src/window/chrome/mac.rs
 --- a/third_party/rune/crates/rune-host/src/window/chrome/mac.rs	2026-12-27 15:40:48
-+++ b/third_party/rune/crates/rune-host/src/window/chrome/mac.rs	2026-12-27 22:28:08
++++ b/third_party/rune/crates/rune-host/src/window/chrome/mac.rs	2026-12-27 22:42:45
 @@ -8,8 +8,9 @@
  use std::ptr::NonNull;
  use std::rc::Rc;
@@ -835,7 +846,7 @@ diff -ruN a/third_party/rune/crates/rune-host/src/window/chrome/mac.rs b/third_p
  /// Height in window points that AppKit's revealed full-screen menu bar and titlebar currently
 diff -ruN a/third_party/rune/crates/rune-host/src/window/host/events/paint.rs b/third_party/rune/crates/rune-host/src/window/host/events/paint.rs
 --- a/third_party/rune/crates/rune-host/src/window/host/events/paint.rs	2026-12-27 15:40:48
-+++ b/third_party/rune/crates/rune-host/src/window/host/events/paint.rs	2026-12-27 22:28:08
++++ b/third_party/rune/crates/rune-host/src/window/host/events/paint.rs	2026-12-27 22:42:45
 @@ -25,6 +25,10 @@
                  l.loop_frame.touched();
                  sync_chrome_core(self.app.rt_mut(), l, self.chrome, self.titlebar);
@@ -849,23 +860,72 @@ diff -ruN a/third_party/rune/crates/rune-host/src/window/host/events/paint.rs b/
      }
 diff -ruN a/third_party/rune/crates/rune-host/src/window/host/events/window/mod.rs b/third_party/rune/crates/rune-host/src/window/host/events/window/mod.rs
 --- a/third_party/rune/crates/rune-host/src/window/host/events/window/mod.rs	2026-12-27 15:40:48
-+++ b/third_party/rune/crates/rune-host/src/window/host/events/window/mod.rs	2026-12-27 22:28:08
-@@ -47,6 +47,24 @@
++++ b/third_party/rune/crates/rune-host/src/window/host/events/window/mod.rs	2026-12-27 22:42:45
+@@ -47,6 +47,73 @@
      was_covered && !now_covered
  }
  
-+#[cfg(target_os = "macos")]
-+fn log_window_input(event: &WindowEvent) {
++/// Input diagnostics exist only in dev builds and turn on only while the full-screen soak
++/// test is running. `SPLICE_DEBUG` alone must never enable key/mouse logging.
++#[cfg(all(target_os = "macos", splice_dev))]
++fn soak_input_logging() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        std::env::var_os("SPLICE_FS_SOAK")
++            .is_some_and(|v| !v.is_empty() && v != std::ffi::OsStr::new("0"))
++    })
++}
++
++/// Privacy-safe name for the few keys relevant to full-screen diagnosis. Ordinary keys are
++/// always reported as "other key" — never their character, physical/logical identity or code.
++#[cfg(all(target_os = "macos", splice_dev))]
++fn input_key_name(
++    event: &winit::event::KeyEvent,
++    mods: winit::keyboard::ModifiersState,
++) -> &'static str {
++    use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
++    let is_escape = matches!(event.logical_key, Key::Named(NamedKey::Escape))
++        || matches!(event.physical_key, PhysicalKey::Code(KeyCode::Escape));
++    let is_space = matches!(event.logical_key, Key::Named(NamedKey::Space))
++        || matches!(event.physical_key, PhysicalKey::Code(KeyCode::Space));
++    let is_f = matches!(event.physical_key, PhysicalKey::Code(KeyCode::KeyF))
++        || matches!(&event.logical_key, Key::Character(s) if s.eq_ignore_ascii_case("f"));
++    if is_escape {
++        "Escape"
++    } else if is_f && mods.super_key() && mods.control_key() {
++        "Ctrl-Cmd-F"
++    } else if is_f {
++        "F"
++    } else if is_space {
++        "Space"
++    } else {
++        "other key"
++    }
++}
++
++#[cfg(all(target_os = "macos", splice_dev))]
++fn log_window_input(event: &WindowEvent, mods: winit::keyboard::ModifiersState) {
++    if !soak_input_logging() {
++        return;
++    }
 +    match event {
 +        WindowEvent::KeyboardInput { event, is_synthetic, .. } => {
 +            crate::window::chrome::mac::debug_log(format_args!(
-+                "input key physical={:?} logical={:?} state={:?} repeat={} synthetic={is_synthetic}",
-+                event.physical_key, event.logical_key, event.state, event.repeat
++                "input key={} state={:?} repeat={} synthetic={is_synthetic}",
++                input_key_name(event, mods), event.state, event.repeat
 +            ));
 +        }
 +        WindowEvent::MouseInput { state, button, .. } => {
++            let button = match button {
++                MouseButton::Left => "Left",
++                MouseButton::Right => "Right",
++                MouseButton::Middle => "Middle",
++                MouseButton::Back => "Back",
++                MouseButton::Forward => "Forward",
++                MouseButton::Other(_) => "other mouse",
++            };
 +            crate::window::chrome::mac::debug_log(format_args!(
-+                "input mouse button={button:?} state={state:?}"
++                "input mouse button={button} state={state:?}"
 +            ));
 +        }
 +        _ => {}
@@ -875,18 +935,18 @@ diff -ruN a/third_party/rune/crates/rune-host/src/window/host/events/window/mod.
  impl Host {
      #[doc(hidden)] pub fn handle_window_event(
          &mut self,
-@@ -57,6 +75,8 @@
+@@ -57,6 +124,8 @@
          if self.win.as_ref().is_none_or(|w| w.window.id() != id) {
              return;
          }
-+        #[cfg(target_os = "macos")]
-+        log_window_input(&event);
++        #[cfg(all(target_os = "macos", splice_dev))]
++        log_window_input(&event, self.mods);
          if matches!(event, WindowEvent::Destroyed) {
              #[cfg(all(
                  unix,
 diff -ruN a/third_party/rune/crates/rune-host/src/window/host/lifecycle.rs b/third_party/rune/crates/rune-host/src/window/host/lifecycle.rs
 --- a/third_party/rune/crates/rune-host/src/window/host/lifecycle.rs	2026-12-27 15:40:48
-+++ b/third_party/rune/crates/rune-host/src/window/host/lifecycle.rs	2026-12-27 22:28:08
++++ b/third_party/rune/crates/rune-host/src/window/host/lifecycle.rs	2026-12-27 22:42:45
 @@ -471,12 +471,13 @@
              self.placement_watch.mark_dirty();
          }
@@ -907,7 +967,7 @@ diff -ruN a/third_party/rune/crates/rune-host/src/window/host/lifecycle.rs b/thi
              let rt = self.app.rt();
 diff -ruN a/third_party/rune/crates/rune-host/src/window/surface/win.rs b/third_party/rune/crates/rune-host/src/window/surface/win.rs
 --- a/third_party/rune/crates/rune-host/src/window/surface/win.rs	2026-12-27 15:40:48
-+++ b/third_party/rune/crates/rune-host/src/window/surface/win.rs	2026-12-27 22:28:08
++++ b/third_party/rune/crates/rune-host/src/window/surface/win.rs	2026-12-27 22:42:45
 @@ -738,12 +738,52 @@
          }
      }
@@ -984,8 +1044,8 @@ diff -ruN a/third_party/rune/crates/rune-host/src/window/surface/win.rs b/third_
          #[cfg(not(target_os = "macos"))]
          {
 diff -ruN a/third_party/rune/crates/rune-window/src/macos/fullscreen.rs b/third_party/rune/crates/rune-window/src/macos/fullscreen.rs
---- a/third_party/rune/crates/rune-window/src/macos/fullscreen.rs	2026-12-27 22:28:07
-+++ b/third_party/rune/crates/rune-window/src/macos/fullscreen.rs	2026-12-27 22:28:08
+--- a/third_party/rune/crates/rune-window/src/macos/fullscreen.rs	2026-12-27 22:42:45
++++ b/third_party/rune/crates/rune-window/src/macos/fullscreen.rs	2026-12-27 22:42:45
 @@ -3,6 +3,7 @@
  #![allow(unsafe_code)]
  
@@ -1160,8 +1220,8 @@ diff -ruN a/third_party/rune/crates/rune-window/src/macos/fullscreen.rs b/third_
              (Some(Fullscreen::Borderless(_)), Some(Fullscreen::Exclusive(_))) => {
                  self.state().save_presentation_opts.set(Some(app.presentation_options()));
 diff -ruN a/third_party/rune/crates/rune-window/src/macos/window_delegate.rs b/third_party/rune/crates/rune-window/src/macos/window_delegate.rs
---- a/third_party/rune/crates/rune-window/src/macos/window_delegate.rs	2026-12-27 22:28:07
-+++ b/third_party/rune/crates/rune-window/src/macos/window_delegate.rs	2026-12-27 22:28:08
+--- a/third_party/rune/crates/rune-window/src/macos/window_delegate.rs	2026-12-27 22:42:45
++++ b/third_party/rune/crates/rune-window/src/macos/window_delegate.rs	2026-12-27 22:42:45
 @@ -6,6 +6,7 @@
  use std::ffi::c_void;
  use std::ptr;

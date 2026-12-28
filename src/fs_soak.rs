@@ -343,7 +343,7 @@ impl Soak {
                 if let Some(e) = &p.error {
                     if !self.error_reported {
                         self.error_reported = true;
-                        self.fail_kind("player-error", format!("player error: {e}"));
+                        self.fail_kind("player-error", format!("player error (details omitted, {} bytes)", e.len()));
                     }
                     return false;
                 }
