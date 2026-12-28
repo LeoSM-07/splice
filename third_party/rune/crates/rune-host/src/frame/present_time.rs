@@ -603,6 +603,12 @@ impl std::fmt::Display for Summary {
                 original_class(cls)
             }
         };
+        #[cfg(splice_dev)]
+        {
+            // SAFETY: `this` is a live CAMetalLayer.
+            let max: usize = unsafe { msg_send![this, maximumDrawableCount] };
+            if !crate::fs_probe::model_gives(max) { return ptr::null_mut(); }
+        }
         // SAFETY: `base` is the layer's original CAMetalLayer class; the result is +0.
         let drawable: *mut AnyObject = unsafe { msg_send_super![this, ptr::from_ref(base), nextDrawable] };
         if let (Some((_, log)), Some(raw)) = (hooked, NonNull::new(drawable)) {
@@ -627,9 +633,16 @@ impl std::fmt::Display for Summary {
                     // SAFETY: Metal passes the presented drawable for the handler's duration.
                     let at = unsafe { d.as_ref() }.presented_time();
                     #[cfg(splice_dev)]
-                    if let Some(size) = size {
-                        crate::fs_probe::record(crate::fs_probe::Shown { size, at, handled: media_clock().1 });
+                    {
+                        let log = log.clone();
+                        crate::fs_probe::land(Box::new(move || {
+                            if let Some(size) = size {
+                                crate::fs_probe::record(crate::fs_probe::Shown { size, at, handled: media_clock().1 });
+                            }
+                            if log.record_presented(seq, at) { wake_main(); }
+                        }));
                     }
+                    #[cfg(not(splice_dev))]
                     if log.record_presented(seq, at) { wake_main(); }
                 });
             // SAFETY: nextDrawable returns a CAMetalDrawable, which conforms to MTLDrawable;

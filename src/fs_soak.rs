@@ -555,6 +555,7 @@ impl Soak {
                     return self.dirty;
                 }
                 activate_self();
+                if std::env::var_os("SPLICE_FS_SOAK_MODEL").is_some_and(|v| v == "1") { model::install(win); }
                 monitor::start();
                 self.dirty = true;
                 crate::scene_session(s);
@@ -1072,6 +1073,107 @@ fn content_pixels() -> Option<(u32, u32)> {
         let b: NSRect = msg_send![view, bounds];
         let px: NSRect = msg_send![view, convertRectToBacking: b];
         Some((px.size.width.round() as u32, px.size.height.round() as u32))
+    }
+}
+
+/// `SPLICE_FS_SOAK_MODEL=1`: a stand-in for AppKit's transition on a Mac with a locked screen,
+/// where AppKit refuses the real one. `toggleFullScreen:` posts AppKit's notifications and
+/// resizes the window in the order and at the times recorded from a real one, the window reads
+/// visible throughout, and `rune_host::fs_probe` holds its drawables while it is "out".
+mod model {
+    use objc2::ffi::{class_replaceMethod, object_getClass};
+    use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Sel};
+    use objc2::{msg_send, sel};
+    use objc2_foundation::NSRect;
+    use std::ffi::{CStr, c_void};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static FULL: AtomicBool = AtomicBool::new(false);
+    static MOVING: AtomicBool = AtomicBool::new(false);
+    static WINDOWED: Mutex<Option<NSRect>> = Mutex::new(None);
+    const FULL_MASK: usize = 1 << 14;
+
+    unsafe extern "C" {
+        static _dispatch_main_q: c_void;
+        fn dispatch_time(when: u64, delta: i64) -> u64;
+        fn dispatch_after_f(when: u64, queue: *const c_void, context: *mut c_void, work: extern "C" fn(*mut c_void));
+    }
+    fn after(ms: i64, win: *mut AnyObject, work: extern "C" fn(*mut c_void)) {
+        unsafe { dispatch_after_f(dispatch_time(0, ms * 1_000_000), &raw const _dispatch_main_q, win.cast(), work) }
+    }
+    fn post(win: *mut AnyObject, name: &CStr) {
+        unsafe {
+            let (Some(center), Some(strings)) = (AnyClass::get(c"NSNotificationCenter"), AnyClass::get(c"NSString")) else { return };
+            let center: *mut AnyObject = msg_send![center, defaultCenter];
+            let name: *mut AnyObject = msg_send![strings, stringWithUTF8String: name.as_ptr()];
+            let _: () = msg_send![center, postNotificationName: name, object: win];
+        }
+    }
+    unsafe extern "C-unwind" fn visible(_: *mut AnyObject, _: Sel) -> usize { 1 << 1 }
+    unsafe extern "C-unwind" fn yes(_: *mut AnyObject, _: Sel) -> Bool { Bool::YES }
+    unsafe extern "C-unwind" fn style(this: *mut AnyObject, _: Sel) -> usize {
+        let own = unsafe {
+            let Some(cls) = AnyClass::get(c"NSWindow") else { return 0 };
+            let Some(method) = cls.instance_method(sel!(styleMask)) else { return 0 };
+            let f: unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> usize = std::mem::transmute(method.implementation());
+            f(this, sel!(styleMask))
+        };
+        if FULL.load(Ordering::Acquire) { own | FULL_MASK } else { own }
+    }
+    unsafe extern "C-unwind" fn toggle(win: *mut AnyObject, _: Sel, _: *mut AnyObject) {
+        if MOVING.swap(true, Ordering::AcqRel) { return; }
+        after(6, win, will);
+    }
+    extern "C" fn will(win: *mut c_void) {
+        let win = win.cast();
+        post(win, if FULL.load(Ordering::Acquire) { c"NSWindowWillExitFullScreenNotification" } else { c"NSWindowWillEnterFullScreenNotification" });
+        after(9, win, out);
+    }
+    extern "C" fn out(win: *mut c_void) {
+        let win: *mut AnyObject = win.cast();
+        rune_host::fs_probe::model_out(true);
+        let full = !FULL.load(Ordering::Acquire);
+        FULL.store(full, Ordering::Release);
+        unsafe {
+            let frame: NSRect = msg_send![win, frame];
+            let mut windowed = WINDOWED.lock().unwrap_or_else(|e| e.into_inner());
+            let to = if full {
+                *windowed = Some(frame);
+                let screen: *mut AnyObject = msg_send![win, screen];
+                if screen.is_null() { frame } else { msg_send![screen, frame] }
+            } else {
+                windowed.unwrap_or(frame)
+            };
+            drop(windowed);
+            let _: () = msg_send![win, setFrame: to, display: Bool::YES];
+        }
+        after(450, win, back);
+    }
+    extern "C" fn back(win: *mut c_void) {
+        rune_host::fs_probe::model_out(false);
+        after(30, win.cast(), did);
+    }
+    extern "C" fn did(win: *mut c_void) {
+        MOVING.store(false, Ordering::Release);
+        post(win.cast(), if FULL.load(Ordering::Acquire) { c"NSWindowDidEnterFullScreenNotification" } else { c"NSWindowDidExitFullScreenNotification" });
+    }
+
+    pub fn install(win: *mut AnyObject) {
+        rune_host::fs_probe::model();
+        unsafe {
+            let cls = object_getClass(win).cast_mut();
+            let put = |sel: Sel, imp: Imp, types: &CStr| { class_replaceMethod(cls, sel, imp, types.as_ptr()); };
+            type Get = unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> usize;
+            type Is = unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> Bool;
+            type Do = unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject);
+            put(sel!(occlusionState), std::mem::transmute::<Get, Imp>(visible), c"Q@:");
+            put(sel!(styleMask), std::mem::transmute::<Get, Imp>(style), c"Q@:");
+            put(sel!(isKeyWindow), std::mem::transmute::<Is, Imp>(yes), c"B@:");
+            put(sel!(isOnActiveSpace), std::mem::transmute::<Is, Imp>(yes), c"B@:");
+            put(sel!(toggleFullScreen:), std::mem::transmute::<Do, Imp>(toggle), c"v@:@");
+        }
+        post(win, c"NSWindowDidChangeOcclusionStateNotification");
     }
 }
 
