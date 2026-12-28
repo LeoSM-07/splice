@@ -1,0 +1,603 @@
+diff -ruN a/third_party/rune/crates/rune-host/src/frame/present_time.rs b/third_party/rune/crates/rune-host/src/frame/present_time.rs
+--- a/third_party/rune/crates/rune-host/src/frame/present_time.rs	2026-12-28 10:47:46
++++ b/third_party/rune/crates/rune-host/src/frame/present_time.rs	2026-12-28 15:45:29
+@@ -603,15 +603,46 @@
+                 original_class(cls)
+             }
+         };
++        #[cfg(splice_dev)]
++        {
++            // SAFETY: `this` is a live CAMetalLayer.
++            let max: usize = unsafe { msg_send![this, maximumDrawableCount] };
++            if !crate::fs_probe::model_gives(max) { return ptr::null_mut(); }
++        }
+         // SAFETY: `base` is the layer's original CAMetalLayer class; the result is +0.
+         let drawable: *mut AnyObject = unsafe { msg_send_super![this, ptr::from_ref(base), nextDrawable] };
+         if let (Some((_, log)), Some(raw)) = (hooked, NonNull::new(drawable)) {
+             let seq = log.claim_drawable();
+-            // Captures only `Arc<Log>` (align 8) and `u64` (align 8), so closure align <= 16.
++            #[cfg(splice_dev)]
++            let size = if crate::fs_probe::enabled() {
++                // SAFETY: `raw` is the live CAMetalDrawable `nextDrawable` just returned; its
++                // texture is a live MTLTexture for the drawable's life.
++                let texture: *mut AnyObject = unsafe { msg_send![raw.as_ref(), texture] };
++                let texture = unsafe { texture.as_ref() };
++                texture.map(|t| {
++                    let (w, h): (usize, usize) = unsafe { (msg_send![t, width], msg_send![t, height]) };
++                    (w as u32, h as u32)
++                })
++            } else {
++                None
++            };
++            // Captures only `Arc<Log>` (align 8) and `u64` (align 8) (and, in dev builds, a pair of
++            // `u32`), so closure align <= 16.
+             let handler: RcBlock<dyn Fn(NonNull<MTLDrawable>)> =
+                 RcBlock::new(move |d: NonNull<MTLDrawable>| {
+                     // SAFETY: Metal passes the presented drawable for the handler's duration.
+                     let at = unsafe { d.as_ref() }.presented_time();
++                    #[cfg(splice_dev)]
++                    {
++                        let log = log.clone();
++                        crate::fs_probe::land(Box::new(move || {
++                            if let Some(size) = size {
++                                crate::fs_probe::record(crate::fs_probe::Shown { size, at, handled: media_clock().1 });
++                            }
++                            if log.record_presented(seq, at) { wake_main(); }
++                        }));
++                    }
++                    #[cfg(not(splice_dev))]
+                     if log.record_presented(seq, at) { wake_main(); }
+                 });
+             // SAFETY: nextDrawable returns a CAMetalDrawable, which conforms to MTLDrawable;
+diff -ruN a/third_party/rune/crates/rune-host/src/fs_probe.rs b/third_party/rune/crates/rune-host/src/fs_probe.rs
+--- a/third_party/rune/crates/rune-host/src/fs_probe.rs	1969-12-31 19:00:00
++++ b/third_party/rune/crates/rune-host/src/fs_probe.rs	2026-12-28 15:45:29
+@@ -0,0 +1,93 @@
++//! Dev-only record of the frames a window's Metal layer really showed (`SPLICE_EDITION=dev`).
++//!
++//! Splice's full-screen soak test reads it to prove that a correctly sized frame reached the
++//! display after a transition: the drawable's own `presentedTime`, not a count of frames drawn.
++//! Compiled out of release editions.
++
++use std::collections::VecDeque;
++use std::sync::Mutex;
++use std::sync::atomic::{AtomicBool, Ordering};
++
++/// One drawable whose Metal presented handler ran.
++#[derive(Clone, Copy, Debug)]
++pub struct Shown {
++    /// The drawable's size in pixels.
++    pub size: (u32, u32),
++    /// `MTLDrawable.presentedTime` in `CACurrentMediaTime` seconds; 0 when it was dropped
++    /// without reaching the display.
++    pub at: f64,
++    /// When the handler ran, in the same clock.
++    pub handled: f64,
++}
++
++const KEEP: usize = 512;
++
++/// A model of WindowServer keeping the drawables of a window AppKit ordered out, for a Mac whose
++/// screen is locked: nothing is composited there and AppKit refuses every transition. While
++/// "out", presented handlers wait, and `nextDrawable` waits up to its documented second for a
++/// drawable that can't come back. It checks Rune's side only, not the system's behaviour.
++#[derive(Default)]
++struct Model {
++    on: bool,
++    out: bool,
++    held: Vec<Box<dyn FnOnce() + Send>>,
++}
++
++static MODEL: Mutex<Model> = Mutex::new(Model { on: false, out: false, held: Vec::new() });
++static BACK: std::sync::Condvar = std::sync::Condvar::new();
++
++/// Turns the model on.
++pub fn model() { MODEL.lock().unwrap_or_else(|e| e.into_inner()).on = true; }
++
++/// The modelled window left the screen, or came back and gives its drawables back.
++pub fn model_out(out: bool) {
++    let held = {
++        let mut m = MODEL.lock().unwrap_or_else(|e| e.into_inner());
++        m.out = out;
++        if out { Vec::new() } else { std::mem::take(&mut m.held) }
++    };
++    BACK.notify_all();
++    for land in held { land(); }
++}
++
++/// Runs a presented handler's work now, or once the modelled window is back.
++pub(crate) fn land(work: Box<dyn FnOnce() + Send>) {
++    {
++        let mut m = MODEL.lock().unwrap_or_else(|e| e.into_inner());
++        if m.on && m.out {
++            m.held.push(work);
++            return;
++        }
++    }
++    work();
++}
++
++/// Whether `nextDrawable` gets one of `max` drawables, after the wait it would take.
++pub(crate) fn model_gives(max: usize) -> bool {
++    let m = MODEL.lock().unwrap_or_else(|e| e.into_inner());
++    if !m.on { return true; }
++    let (m, _) = BACK
++        .wait_timeout_while(m, std::time::Duration::from_secs(1), |m| m.out && m.held.len() + 1 >= max)
++        .unwrap_or_else(|e| e.into_inner());
++    !(m.out && m.held.len() + 1 >= max)
++}
++
++static ON: AtomicBool = AtomicBool::new(false);
++static SHOWN: Mutex<VecDeque<Shown>> = Mutex::new(VecDeque::new());
++
++/// Starts recording. Off until the soak test asks.
++pub fn enable() { ON.store(true, Ordering::Release); }
++
++pub(crate) fn enabled() -> bool { ON.load(Ordering::Acquire) }
++
++pub(crate) fn record(shown: Shown) {
++    let mut all = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
++    if all.len() >= KEEP { all.pop_front(); }
++    all.push_back(shown);
++}
++
++/// The recorded drawables whose handler ran at or after `since`, oldest first.
++pub fn since(since: f64) -> Vec<Shown> {
++    let all = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
++    all.iter().filter(|s| s.handled >= since).copied().collect()
++}
+diff -ruN a/third_party/rune/crates/rune-host/src/lib.rs b/third_party/rune/crates/rune-host/src/lib.rs
+--- a/third_party/rune/crates/rune-host/src/lib.rs	2026-12-28 10:47:46
++++ b/third_party/rune/crates/rune-host/src/lib.rs	2026-12-28 15:45:29
+@@ -64,6 +64,8 @@
+ pub mod compose;
+ pub mod display_link_log;
+ pub mod frame;
++#[cfg(all(target_os = "macos", splice_dev))]
++pub mod fs_probe;
+ #[doc(hidden)]
+ pub mod haptics;
+ pub mod input;
+diff -ruN a/third_party/rune/crates/rune-host/src/platform/macos/surface.rs b/third_party/rune/crates/rune-host/src/platform/macos/surface.rs
+--- a/third_party/rune/crates/rune-host/src/platform/macos/surface.rs	2026-12-28 10:47:46
++++ b/third_party/rune/crates/rune-host/src/platform/macos/surface.rs	2026-12-28 15:45:29
+@@ -29,6 +29,16 @@
+     });
+ }
+ 
++/// `CAMetalLayer.maximumDrawableCount` as set on the layer now (0 without a Metal layer).
++#[doc(hidden)] pub fn maximum_drawable_count(surface: &rune_gpu::Surface) -> u64 {
++    crate::gpu::with_layer(surface, |layer| {
++        // SAFETY: a live CAMetalLayer, on the main thread.
++        let count: usize = unsafe { msg_send![layer, maximumDrawableCount] };
++        count as u64
++    })
++    .unwrap_or(0)
++}
++
+ /// Flushes the current Core Animation transaction immediately after a window's first frame
+ /// presents inside the launch transaction (`presentsWithTransaction = YES`), committing the
+ /// window's order-in and first Metal drawable to WindowServer before deferred startup work
+diff -ruN a/third_party/rune/crates/rune-host/src/window/chrome/full_screen.rs b/third_party/rune/crates/rune-host/src/window/chrome/full_screen.rs
+--- a/third_party/rune/crates/rune-host/src/window/chrome/full_screen.rs	2026-12-28 10:47:46
++++ b/third_party/rune/crates/rune-host/src/window/chrome/full_screen.rs	2026-12-28 15:45:29
+@@ -51,6 +51,29 @@
+     }
+ }
+ 
++/// How the window may present around a full-screen transition.
++///
++/// AppKit orders the real window out while a snapshot animates (public visibility and occlusion
++/// still read visible), and WindowServer returns no drawable of an ordered-out window. A
++/// `nextDrawable` then blocks the main thread for its whole one-second timeout once every
++/// drawable is queued. So the window stops presenting before AppKit is asked, lets the queue
++/// empty, draws the one frame of the new size, and after that takes only a drawable known free.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++#[doc(hidden)] pub enum Hold {
++    /// Present as usual.
++    None,
++    /// The transition is about to start, or AppKit hasn't resized the window yet: nothing new.
++    All,
++    /// Present only into a drawable known to be free.
++    UntilFree,
++}
++
++/// Whether `nextDrawable` returns at once: of `max` drawables one is on the display and
++/// `pending` were presented and haven't been reported by their presented handler.
++#[doc(hidden)] pub const fn drawable_free(pending: u64, max: u64) -> bool {
++    pending.saturating_add(2) <= max
++}
++
+ /// Events driving the macOS full-screen transition state machine.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ #[doc(hidden)] pub enum Event {
+diff -ruN a/third_party/rune/crates/rune-host/src/window/chrome/mac.rs b/third_party/rune/crates/rune-host/src/window/chrome/mac.rs
+--- a/third_party/rune/crates/rune-host/src/window/chrome/mac.rs	2026-12-28 10:47:46
++++ b/third_party/rune/crates/rune-host/src/window/chrome/mac.rs	2026-12-28 15:45:29
+@@ -353,6 +353,36 @@
+ // A settled FSM that disagrees with the live AppKit style mask for this long missed its callbacks.
+ const SETTLED_MISMATCH_STALE: Duration = Duration::from_secs(1);
+ 
++// AppKit posts `Will*` 5–20 ms after a toggle. A toggle still unanswered this much later is one
++// it ignores, so the window presents again.
++const TOGGLE_ANSWER: Duration = Duration::from_millis(100);
++// Frames presented before a toggle reach the display within a few refreshes. Checked on display
++// ticks, never a timer: a queue that takes longer doesn't keep the user's request waiting.
++const DRAIN_LIMIT: Duration = Duration::from_millis(100);
++// How long after a transition the window still takes only drawables known free, while the first
++// frames after the window's return give theirs back. Then it presents as usual, whatever the
++// count says, so a wrong count can't stop it.
++const LANDING: Duration = Duration::from_millis(250);
++
++/// What presenting needs to know of the transition, beside its phase (`full_screen::Hold`).
++#[derive(Default)]
++#[doc(hidden)] pub struct PresentHold {
++    /// When a request began to wait for the frames already presented to land.
++    draining: Cell<Option<Instant>>,
++    /// AppKit has given the window its new size in this transition.
++    resized: Cell<bool>,
++    /// A frame was held back and is owed.
++    owed: Cell<bool>,
++    /// The phase the host last acted on.
++    seen: Cell<super::full_screen::State>,
++    /// When the host resumed after a transition.
++    landed_at: Cell<Option<Instant>>,
++}
++
++impl PresentHold {
++    #[doc(hidden)] pub fn owed_drawn(&self) { self.owed.set(false); }
++}
++
+ /// Tracks a macOS window's native full-screen transition through AppKit's four public
+ /// notifications (`WillEnter`, `DidEnter`, `WillExit`, `DidExit`) in an explicit state
+ /// machine (`super::full_screen`), plus live full-screen menu bar / titlebar reveal via the
+@@ -373,6 +403,7 @@
+     #[doc(hidden)] pub dispatched_at: Rc<Cell<Option<Instant>>>,
+     #[doc(hidden)] pub mismatch_since: Rc<Cell<Option<Instant>>>,
+     #[doc(hidden)] pub recovery: Vec<(Retained<NSNotificationCenter>, Vec<Retained<AnyObject>>)>,
++    #[doc(hidden)] pub present: PresentHold,
+ }
+ 
+ impl FullScreenWatch {
+@@ -477,6 +508,7 @@
+             dispatched_at: Rc::new(Cell::new(None)),
+             mismatch_since: Rc::new(Cell::new(None)),
+             recovery: Vec::new(),
++            present: PresentHold { seen: Cell::new(initial), ..Default::default() },
+         }
+     }
+ 
+@@ -589,12 +621,16 @@
+                 if redraw {
+                     changed.set(true);
+                     on_redraw();
++                    // The host resumes presenting on its next turn, whatever AppKit does with
++                    // the display request of a window it is still ordering in.
++                    crate::frame::present_time::metal::wake_main();
+                 }
+             })
+         }).collect();
+         Self {
+             observers, window, titlebar, _content_layout_kvo: None, state, wish, changed, on_redraw,
+             transition_since, dispatched_at, mismatch_since, recovery: Vec::new(),
++            present: PresentHold { seen: Cell::new(initial), ..Default::default() },
+         }
+     }
+ 
+@@ -686,6 +722,66 @@
+             ));
+         }
+         target
++    }
++
++    /// Whether a request must still wait for `pending` presented frames to reach the display.
++    /// `ticking` is a running display link, whose ticks ask again.
++    #[doc(hidden)] pub fn drains(&self, pending: u64, ticking: bool) -> bool {
++        let p = &self.present;
++        if !self.wish.get().has_dispatch() || pending == 0 || !ticking {
++            p.draining.set(None);
++            return false;
++        }
++        let now = Instant::now();
++        let since = p.draining.get().unwrap_or(now);
++        let waits = now.duration_since(since) < DRAIN_LIMIT;
++        p.draining.set(waits.then_some(since));
++        waits
++    }
++
++    /// How the window may present now. `ticking` is a running display link.
++    #[doc(hidden)] pub fn hold(&self, ticking: bool) -> super::full_screen::Hold {
++        use super::full_screen::Hold;
++        let p = &self.present;
++        if self.state.get().is_transitioning() {
++            return if p.resized.get() { Hold::UntilFree } else { Hold::All };
++        }
++        let wish = self.wish.get();
++        if p.draining.get().is_some() && wish.has_dispatch() {
++            return Hold::All;
++        }
++        let unanswered = wish.issued().is_some() && !wish.has_dispatch() && !wish.issued_confirmed();
++        if unanswered && self.dispatched_at.get().is_some_and(|at| at.elapsed() < TOGGLE_ANSWER) {
++            return Hold::All;
++        }
++        if ticking && p.landed_at.get().is_some_and(|at| at.elapsed() < LANDING) {
++            return Hold::UntilFree;
++        }
++        Hold::None
++    }
++
++    /// AppKit resized the window. Returns whether that was part of a transition.
++    #[doc(hidden)] pub fn note_resized(&self) -> bool {
++        let moving = self.state.get().is_transitioning();
++        if moving { self.present.resized.set(true); }
++        moving
++    }
++
++    #[doc(hidden)] pub fn owe_frame(&self) { self.present.owed.set(true); }
++    #[doc(hidden)] pub fn owes_frame(&self) -> bool { self.present.owed.get() }
++
++    /// Follows the phase, once per change. Returns `true` when a transition ended.
++    #[doc(hidden)] pub fn take_ended(&self) -> bool {
++        let state = self.state.get();
++        let before = self.present.seen.replace(state);
++        if before == state { return false; }
++        self.present.resized.set(false);
++        let ended = before.is_transitioning() && !state.is_transitioning();
++        if ended {
++            self.present.owed.set(false);
++            self.present.landed_at.set(Some(Instant::now()));
++        }
++        ended
+     }
+ 
+     /// Current serialized full-screen wish.
+diff -ruN a/third_party/rune/crates/rune-host/src/window/host/any_host/turn.rs b/third_party/rune/crates/rune-host/src/window/host/any_host/turn.rs
+--- a/third_party/rune/crates/rune-host/src/window/host/any_host/turn.rs	2026-12-28 10:47:46
++++ b/third_party/rune/crates/rune-host/src/window/host/any_host/turn.rs	2026-12-28 15:45:29
+@@ -301,6 +301,8 @@
+         if self.poll_gpu_loss() { return; }
+         #[cfg(target_os = "macos")]
+         if let Some(shadow) = self.win.as_ref().and_then(|w| w.native.shadow.as_ref()) { shadow.turn(); }
++        #[cfg(target_os = "macos")]
++        self.poll_full_screen_present(event_loop);
+         self.after_presented_new_turn();
+         self.drain_frame_presented();
+         #[cfg(target_os = "macos")]
+diff -ruN a/third_party/rune/crates/rune-host/src/window/host/draw/frame.rs b/third_party/rune/crates/rune-host/src/window/host/draw/frame.rs
+--- a/third_party/rune/crates/rune-host/src/window/host/draw/frame.rs	2026-12-28 10:47:46
++++ b/third_party/rune/crates/rune-host/src/window/host/draw/frame.rs	2026-12-28 15:45:29
+@@ -76,6 +76,16 @@
+         if owed {
+             self.host.app.rt_mut().settle_reveal();
+         }
++        // AppKit is about to move the window to or from its full-screen Space, or is doing it.
++        #[cfg(target_os = "macos")]
++        if !hidden && self.host.holds_for_full_screen(self.resizing) {
++            self.state.frame_scope.end();
++            return Gate::Skip;
++        }
++        #[cfg(target_os = "macos")]
++        let Some(l) = self.host.win.as_ref() else {
++            return Gate::Skip;
++        };
+         // A missed frame's retry, or the timer pacing unpaced motion: input waits for it, and
+         // `new_events` runs due timers meanwhile.
+         let gate_now = crate::time::now();
+diff -ruN a/third_party/rune/crates/rune-host/src/window/host/events/window/geometry.rs b/third_party/rune/crates/rune-host/src/window/host/events/window/geometry.rs
+--- a/third_party/rune/crates/rune-host/src/window/host/events/window/geometry.rs	2026-12-28 10:47:46
++++ b/third_party/rune/crates/rune-host/src/window/host/events/window/geometry.rs	2026-12-28 15:45:29
+@@ -243,6 +243,40 @@
+         else {
+             return false;
+         };
++        // AppKit's full-screen resize happens with the window ordered out, where a drawable that
++        // isn't free only comes back when the window does. With every earlier frame landed, the
++        // new size is drawn in AppKit's own transaction, like a zoom. With one still queued and
++        // a drawable left, it is drawn without a transaction: turning transactions on under a
++        // frame still on its way would tie that frame to a worker thread's transaction, which
++        // nothing commits. With none left, it waits for one.
++        if self.win.as_ref().is_some_and(|l| l.native.full_screen.note_resized()) {
++            let Some(l) = self.win.as_ref() else { return false };
++            let landed = l.pending_presents() == Some(0);
++            crate::window::chrome::mac::debug_log(format_args!(
++                "resize {}x{} in transition pending={:?} draw={}",
++                size.0, size.1, l.pending_presents(),
++                if landed && l.drawable_free() { "transaction" } else if l.drawable_free() { "async" } else { "later" },
++            ));
++            if !l.drawable_free() {
++                l.native.full_screen.owe_frame();
++                return false;
++            }
++            if !landed {
++                let drawable = !(self.in_draw || self.in_sync_resize_draw)
++                    && size.0 > 0
++                    && size.1 > 0
++                    && self.shown
++                    && self.life.shown()
++                    && self.life.uncovered()
++                    && !self.ime_waits
++                    && !minimized;
++                if drawable {
++                    self.draw(true);
++                    self.shell(event_loop);
++                }
++                return drawable;
++            }
++        }
+         match macos_resize_draw_action(MacResizeDrawInputs {
+             size,
+             in_live_resize,
+diff -ruN a/third_party/rune/crates/rune-host/src/window/host/full_screen_present.rs b/third_party/rune/crates/rune-host/src/window/host/full_screen_present.rs
+--- a/third_party/rune/crates/rune-host/src/window/host/full_screen_present.rs	1969-12-31 19:00:00
++++ b/third_party/rune/crates/rune-host/src/window/host/full_screen_present.rs	2026-12-28 15:45:29
+@@ -0,0 +1,114 @@
++//! Presenting around macOS full-screen transitions: what a frame may do while AppKit animates,
++//! and the one resume after it (`chrome::full_screen::Hold` says why).
++
++use super::*;
++use crate::window::DriverBridge;
++use crate::window::chrome::full_screen::Hold;
++use crate::window::state::Cover;
++use crate::window::surface::BackoffEvent;
++use winit::event_loop::ActiveEventLoop;
++
++impl Host {
++    /// Whether this frame must not ask for a drawable now. `resizing` is a frame AppKit's own
++    /// resize draws. A frame held back leaves no cover and no backoff behind: display ticks and
++    /// the presented handlers ask again, and the end of the transition draws in any case.
++    #[doc(hidden)] pub fn holds_for_full_screen(&mut self, resizing: bool) -> bool {
++        let Some(l) = self.win.as_ref() else { return false };
++        let ticking = l.paced();
++        let hold = l.native.full_screen.hold(ticking);
++        // A window that never presented has nothing queued, and must show its first frame.
++        let never_presented = l.native.present.is_some()
++            && l.native.present_log.as_ref().is_some_and(|log| log.last_acquired() == 0);
++        if hold == Hold::None || never_presented { return false; }
++        let moving = l.native.full_screen.state().is_transitioning();
++        let held = match hold {
++            Hold::None => false,
++            Hold::All => !resizing || !l.drawable_free(),
++            Hold::UntilFree => !l.drawable_free() || (moving && l.natively_occluded()),
++        };
++        if !held { return false; }
++        l.native.full_screen.owe_frame();
++        if l.native.shadow.is_none() && let Some(log) = l.native.present_log.as_ref() {
++            log.watch(true);
++        }
++        if moving {
++            // The app still runs what this frame would have run.
++            if let Some(l) = self.win.as_mut() { l.timer_frame.drawn(); }
++            self.app.covered_wake();
++            self.clipboard.flush_core(self.app.rt_mut());
++        }
++        true
++    }
++
++    /// Once per event-loop turn: dispatches a request that waited for its frames to land, draws
++    /// a frame that was held back once a drawable is free, and resumes after a transition.
++    #[doc(hidden)] pub fn poll_full_screen_present(&mut self, event_loop: &ActiveEventLoop) {
++        let Some(l) = self.win.as_ref() else { return };
++        if l.is_panel() { return; }
++        let _ = l.apply_pending_full_screen();
++        if l.native.full_screen.take_ended() {
++            self.resume_after_full_screen(event_loop);
++            return;
++        }
++        let l = self.win.as_ref().expect("checked above");
++        if !l.native.full_screen.owes_frame() { return; }
++        let ready = match l.native.full_screen.hold(l.paced()) {
++            Hold::None => true,
++            Hold::All => false,
++            Hold::UntilFree => l.drawable_free(),
++        };
++        if ready {
++            l.native.full_screen.present.owed_drawn();
++            if l.native.shadow.is_none() && let Some(log) = l.native.present_log.as_ref() {
++                log.watch(false);
++            }
++            l.request_redraw();
++        }
++    }
++
++    /// AppKit finished, refused or lost a transition: the window presents again from a clean
++    /// state, whatever a frame, an occlusion report or the display link was left in meanwhile.
++    fn resume_after_full_screen(&mut self, event_loop: &ActiveEventLoop) {
++        let Some(l) = self.win.as_ref() else { return };
++        if l.native.shadow.is_none() && let Some(log) = l.native.present_log.as_ref() {
++            log.watch(false);
++        }
++        if !self.life.shown() { return; }
++        // An occlusion report older than AppKit's own state goes, with the guess of a refused
++        // drawable. A window really covered or minimized stays covered: AppKit says when it
++        // shows again.
++        if !self.recover_stale_macos_system_cover() {
++            self.life.cover(Cover::Surface, false);
++        }
++        if self.life.uncovered() {
++            self.sync_metal_surface_host_occluded(false);
++            self.app.set_live_visible(true);
++            let Some(l) = self.win.as_mut() else { return };
++            l.backoff_step(BackoffEvent::Uncovered);
++            let _ = l.restore_hidden_drawable_internal();
++            // The window came back on another Space, or another display: a link made for the old
++            // one may never tick again.
++            if !l.native.mode.cpu_draws() {
++                crate::platform::display_link::DisplayLink::rebuild_or_create_slot(
++                    &mut l.native.pacing,
++                    &l.window,
++                    &self.frame_wake,
++                    |p| self.pacing_config.apply(p),
++                );
++            }
++            l.damage.reset();
++            l.presented = None;
++            l.bump_swap_generation();
++            l.timer_frame.no_longer_quiet();
++            l.loop_frame.touched();
++            self.reset_frame_hold();
++        }
++        let Some(l) = self.win.as_ref() else { return };
++        let size = l.window.inner_size();
++        // A resize AppKit made without a report still gets its drawable.
++        if size.width > 0 && size.height > 0 && (l.config.width, l.config.height) != (size.width, size.height) {
++            self.on_resized(event_loop, size, false);
++        }
++        if let Some(l) = self.win.as_ref() { l.request_redraw(); }
++    }
++}
+diff -ruN a/third_party/rune/crates/rune-host/src/window/host.rs b/third_party/rune/crates/rune-host/src/window/host.rs
+--- a/third_party/rune/crates/rune-host/src/window/host.rs	2026-12-28 10:47:46
++++ b/third_party/rune/crates/rune-host/src/window/host.rs	2026-12-28 15:45:29
+@@ -27,6 +27,8 @@
+ #[doc(hidden)] pub mod draw;
+ #[doc(hidden)] pub mod events;
+ #[doc(hidden)] pub mod frame_apply;
++#[cfg(target_os = "macos")]
++#[doc(hidden)] pub mod full_screen_present;
+ #[doc(hidden)] pub mod gpu_loss;
+ #[doc(hidden)] pub mod init;
+ #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test, feature = "test-hooks"))]
+diff -ruN a/third_party/rune/crates/rune-host/src/window/surface/win/presentation.rs b/third_party/rune/crates/rune-host/src/window/surface/win/presentation.rs
+--- a/third_party/rune/crates/rune-host/src/window/surface/win/presentation.rs	2026-12-28 10:47:46
++++ b/third_party/rune/crates/rune-host/src/window/surface/win/presentation.rs	2026-12-28 15:45:29
+@@ -11,6 +11,24 @@
+ use crate::window::surface::{self, BackoffEffect, BackoffEvent, Presented};
+ 
+ impl Win {
++    /// Drawables handed out whose presented handler hasn't run: in flight, queued, or stuck
++    /// with WindowServer. One acquired and dropped counts until a later one lands. `None` when
++    /// nothing reports them.
++    #[cfg(target_os = "macos")]
++    #[doc(hidden)] pub fn pending_presents(&self) -> Option<u64> {
++        self.native.present.as_ref()?;
++        let log = self.native.present_log.as_ref()?;
++        Some(log.last_acquired().saturating_sub(log.landed()))
++    }
++
++    /// Whether `nextDrawable` is known to return without waiting. Unknown reads as no.
++    #[cfg(target_os = "macos")]
++    #[doc(hidden)] pub fn drawable_free(&self) -> bool {
++        let (Some(pending), Some(surface)) = (self.pending_presents(), self.surface.as_ref()) else { return false };
++        let max = crate::platform::macos::surface::maximum_drawable_count(surface);
++        crate::window::chrome::full_screen::drawable_free(pending, max)
++    }
++
+     #[cfg(target_os = "macos")]
+     #[doc(hidden)] pub fn shrink_hidden_drawable(&mut self) {
+         if self.shrink_hidden_drawable_internal(surface::HiddenDrawableEvent::Hide) {
+diff -ruN a/third_party/rune/crates/rune-host/src/window/surface/win.rs b/third_party/rune/crates/rune-host/src/window/surface/win.rs
+--- a/third_party/rune/crates/rune-host/src/window/surface/win.rs	2026-12-28 10:47:46
++++ b/third_party/rune/crates/rune-host/src/window/surface/win.rs	2026-12-28 15:45:29
+@@ -768,6 +768,12 @@
+         if self.is_panel() {
+             return false;
+         }
++        // Frames already presented land first: AppKit orders the window out right after the
++        // toggle, and WindowServer then keeps the drawables still queued.
++        let ticking = self.paced() && !self.natively_occluded();
++        if self.native.full_screen.drains(self.pending_presents().unwrap_or(0), ticking) {
++            return false;
++        }
+         let Some(target) = self.native.full_screen.take_dispatch() else { return false; };
+         crate::window::chrome::set_full_screen(&self.window, target);
+         true

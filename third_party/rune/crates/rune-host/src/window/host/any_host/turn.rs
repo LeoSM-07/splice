@@ -301,6 +301,8 @@ impl Host {
         if self.poll_gpu_loss() { return; }
         #[cfg(target_os = "macos")]
         if let Some(shadow) = self.win.as_ref().and_then(|w| w.native.shadow.as_ref()) { shadow.turn(); }
+        #[cfg(target_os = "macos")]
+        self.poll_full_screen_present(event_loop);
         self.after_presented_new_turn();
         self.drain_frame_presented();
         #[cfg(target_os = "macos")]

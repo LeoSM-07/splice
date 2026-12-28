@@ -51,6 +51,29 @@ impl State {
     }
 }
 
+/// How the window may present around a full-screen transition.
+///
+/// AppKit orders the real window out while a snapshot animates (public visibility and occlusion
+/// still read visible), and WindowServer returns no drawable of an ordered-out window. A
+/// `nextDrawable` then blocks the main thread for its whole one-second timeout once every
+/// drawable is queued. So the window stops presenting before AppKit is asked, lets the queue
+/// empty, draws the one frame of the new size, and after that takes only a drawable known free.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)] pub enum Hold {
+    /// Present as usual.
+    None,
+    /// The transition is about to start, or AppKit hasn't resized the window yet: nothing new.
+    All,
+    /// Present only into a drawable known to be free.
+    UntilFree,
+}
+
+/// Whether `nextDrawable` returns at once: of `max` drawables one is on the display and
+/// `pending` were presented and haven't been reported by their presented handler.
+#[doc(hidden)] pub const fn drawable_free(pending: u64, max: u64) -> bool {
+    pending.saturating_add(2) <= max
+}
+
 /// Events driving the macOS full-screen transition state machine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)] pub enum Event {
