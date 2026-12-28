@@ -18,7 +18,7 @@ blake3 = { version = "1", features = ["pure"] }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 ureq = { version = "2", features = ["json"] }
 base64 = "0.22"
-tungstenite = { version = "0.28", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
+tungstenite = { version = "0.30", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
 libc = "0.2"
 
 # On the web the blocking-looking HTTP layer waits on Rune's JSPI task fiber. `rune-core` is
