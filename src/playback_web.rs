@@ -25,7 +25,7 @@ extern "C" {
     #[wasm_bindgen::prelude::wasm_bindgen(js_name = videoCreate)]
     fn video_create(surface_id: &str) -> String;
     #[wasm_bindgen::prelude::wasm_bindgen(js_name = videoLoad)]
-    fn video_load(id: &str, url: &str, hls: bool, start: f64);
+    fn video_load(id: &str, url: &str, hls: bool, start: f64, speed: f64);
     #[wasm_bindgen::prelude::wasm_bindgen(js_name = videoSnapshot)]
     fn video_snapshot(id: &str) -> JsValue;
     #[wasm_bindgen::prelude::wasm_bindgen(js_name = videoInfo)]
@@ -207,12 +207,11 @@ impl WebPlayer {
         let handle = rune::web::register_surface(surface_id, surface)?;
         let id = video_create(surface_id);
         if id.is_empty() { return Err("The browser couldn't make a video element.".into()); }
-        // Apply the global volume/mute and remembered speed before loading so playback starts
-        // right at the saved values.
+        // Apply the global volume/mute before loading so audio starts at the saved values. The
+        // chosen speed is applied as the video's default rate as well, so load()/retries keep it.
         let _ = video_command(&id, "volume", &format!("{volume:.0}"));
         let _ = video_command(&id, "mute", if muted { "1" } else { "0" });
-        if (speed - 1.0).abs() > 0.001 { let _ = video_command(&id, "rate", &format!("{speed:.4}")); }
-        video_load(&id, url, hls, at);
+        video_load(&id, url, hls, at, speed);
         Ok(WebPlayer { id, _surface: handle })
     }
 
@@ -793,14 +792,33 @@ fn pref_selection(p: &mut Playing, pb: &Playback) -> Option<(Option<i64>, Option
     None
 }
 
+/// Sets the chosen speed on the video: both its current rate and its default rate, so a
+/// later media load/retry keeps it. Returns whether the video's real rate now matches.
+fn apply_base_rate(p: &mut Playing, v: f64) -> bool {
+    let actual = p.player.as_ref().map(|player| {
+        let _ = player.command("base-rate", &format!("{v:.4}"));
+        player.snapshot().0.speed
+    });
+    let Some(rate) = actual else { return false };
+    p.snap.speed = rate;
+    (rate - v).abs() < 0.005
+}
+
+/// Marks a remembered speed applied only once the video reports that rate.
+fn confirm_speed(p: &mut Playing) {
+    if !p.prefs.needs_speed() { return; }
+    let Some(v) = p.prefs.pref_snapshot().and_then(|pr| pr.speed) else { return };
+    if (p.snap.speed - v).abs() < 0.005 {
+        if api::env_os("SPLICE_DEBUG").is_some() { eprintln!("splice: applied remembered speed {v}"); }
+        p.prefs.mark_speed();
+    }
+}
+
 /// Applies a remembered speed to the browser `<video>` (Labs).
 fn apply_speed_pref(p: &mut Playing) {
     if !p.prefs.enabled() || !p.prefs.is_resolved() || !p.prefs.needs_speed() { return; }
     let Some(v) = p.prefs.pref_snapshot().and_then(|pr| pr.speed) else { return };
-    if let Some(player) = &p.player { player.command("rate", &format!("{v}")); }
-    p.snap.speed = v;
-    if api::env_os("SPLICE_DEBUG").is_some() { eprintln!("splice: applied remembered speed {v}"); }
-    p.prefs.mark_speed();
+    if apply_base_rate(p, v) { confirm_speed(p); }
 }
 
 /// Runs after `meta` resolves the series id for a playback that is already running: applies the
@@ -850,10 +868,10 @@ fn begin(s: &mut State, instance: u64, r: Result<Playback, String>) {
                             p.transcode = pb.transcode;
                             p.snap.tracks = tracks_from(&pb, p.audio, p.sub);
                             p.pb = Some(pb);
-                            if let Some(v) = speed {
-                                p.snap.speed = v;
-                                if p.prefs.is_resolved() { p.prefs.mark_speed(); }
+                            if let Some(actual) = p.player.as_ref().map(|pl| pl.snapshot().0.speed) {
+                                p.snap.speed = actual;
                             }
+                            confirm_speed(p);
                             apply_audio_modes(p);
                             if p.prefs.enabled() { apply_speed_pref(p); }
                             started = true;
@@ -1159,10 +1177,14 @@ pub fn watch_seek(s: &mut State, secs: f64) {
 pub fn watch_set_rate(s: &mut State, rate: f64) {
     with(s, |p| {
         let r = rate.clamp(0.25, 4.0);
-        p.snap.speed = r;
-        p.cmd("rate", &format!("{r:.4}"));
-        // Watch Together's rate is the group's, not this profile's choice: keep a remembered
-        // speed from being applied over it, but never record it.
+        let actual = p.player.as_ref().map(|player| {
+            // Watch Together's corrections are current-playback only: "rate" never touches the
+            // video's default rate, and they are never recorded as this profile's choice.
+            let _ = player.command("rate", &format!("{r:.4}"));
+            player.snapshot().0.speed
+        });
+        p.snap.speed = actual.unwrap_or(r);
+        // Keep a remembered speed from being applied over the group's rate.
         p.prefs.mark_speed();
     });
 }
@@ -1328,11 +1350,10 @@ pub fn set_speed(s: &mut State, v: f64) {
     with(s, |p| {
         let v = (v * 100.0).round() / 100.0;
         let v = v.clamp(0.5, 3.0);
-        p.snap.speed = v;
         p.speed_notice = Some(Notice::new(v));
-        p.cmd("rate", &format!("{v}"));
+        let applied = apply_base_rate(p, v);
         p.prefs.record_speed(v);
-        if p.player.is_some() { p.prefs.mark_speed(); }
+        if applied { confirm_speed(p); }
     });
     crate::now_playing::sync(s);
 }
@@ -1517,8 +1538,7 @@ fn restart_with_notice(s: &mut State, audio: Option<i64>, sub: Option<i64>, noti
 pub fn forget_prefs(s: &mut State) {
     with(s, |p| {
         p.prefs.forget();
-        p.snap.speed = 1.0;
-        p.cmd("rate", "1.0");
+        if !apply_base_rate(p, 1.0) && p.player.is_none() { p.snap.speed = 1.0; }
     });
     crate::now_playing::sync(s);
 }
@@ -1655,6 +1675,7 @@ pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
             p.snap = snap;
             changed = true;
         }
+        confirm_speed(p);
         let (wt, paused, started) = (p.snap.time, p.snap.paused, p.started && p.snap.loaded);
         p.watch.observe(wt, paused, started, false);
         if ended && watch_group {
