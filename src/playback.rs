@@ -139,6 +139,10 @@ impl Playing {
 
     fn preview_target(&self) -> Option<f64> { self.active_preview() }
 
+    /// Where a seek in progress is heading.
+    #[cfg(target_os = "macos")]
+    pub fn seeking(&self) -> Option<f64> { self.active_preview().or(self.seek_target) }
+
     /// Time the player is heading for while seeks are queued, otherwise the decoder's time.
     pub fn display_time(&self) -> f64 {
         self.active_preview().or(self.seek_target).unwrap_or(self.snap.time)

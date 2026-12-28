@@ -23,6 +23,15 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+/// Whether playback is advancing and at what speed, kept by the event thread as mpv reports it.
+struct Transport { running: AtomicBool, speed: AtomicU64 }
+
+impl Transport {
+    fn new() -> Transport { Transport { running: AtomicBool::new(false), speed: AtomicU64::new(1f64.to_bits()) } }
+    fn running(&self) -> bool { self.running.load(Ordering::SeqCst) }
+    fn speed(&self) -> f64 { f64::from_bits(self.speed.load(Ordering::SeqCst)) }
+}
+
 /// The mpv client handle. libmpv's client API is thread-safe.
 struct Handle(*mut mpv_handle);
 unsafe impl Send for Handle {}
@@ -274,17 +283,19 @@ impl Player {
             unsafe { mpv_observe_property(raw, 0, cstr(name).as_ptr(), MPV_FORMAT_NONE) };
         }
         unsafe { mpv_observe_property(raw, 0, cstr("seeking").as_ptr(), MPV_FORMAT_FLAG) };
+        unsafe { mpv_observe_property(raw, 0, cstr("core-idle").as_ptr(), MPV_FORMAT_FLAG) };
 
         let quit = Arc::new(AtomicBool::new(false));
         let wake_render = Arc::new((Mutex::new(false), Condvar::new()));
         let output_hdr = Arc::new(AtomicBool::new(false));
         let redraw = Arc::new(AtomicBool::new(false));
+        let transport = Arc::new(Transport::new());
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
         let render = {
-            let (mpv, quit, wake, surface, output_hdr, redraw) =
-                (mpv.clone(), quit.clone(), wake_render.clone(), surface.clone(), output_hdr.clone(), redraw.clone());
+            let (mpv, quit, wake, surface, output_hdr, redraw, transport) =
+                (mpv.clone(), quit.clone(), wake_render.clone(), surface.clone(), output_hdr.clone(), redraw.clone(), transport.clone());
             std::thread::Builder::new().name("mpv-render".into())
-                .spawn(move || render_thread(mpv, quit, wake, surface, output_hdr, redraw, ready_tx)).map_err(|e| e.to_string())?
+                .spawn(move || render_thread(mpv, quit, wake, surface, output_hdr, redraw, transport, ready_tx)).map_err(|e| e.to_string())?
         };
         if let Err(e) = ready_rx.recv().unwrap_or_else(|_| Err("mpv render thread exited".into())) {
             quit.store(true, Ordering::SeqCst);
@@ -296,7 +307,7 @@ impl Player {
         let events = {
             let (mpv, quit, seeks) = (mpv.clone(), quit.clone(), seek_state.clone());
             std::thread::Builder::new().name("mpv-events".into())
-                .spawn(move || event_thread(mpv, quit, seeks, on_event)).map_err(|e| e.to_string())?
+                .spawn(move || event_thread(mpv, quit, seeks, transport, on_event)).map_err(|e| e.to_string())?
         };
         let player = Player { mpv, quit, render: Some(render), events: Some(events), wake_render, output_hdr, redraw, seek_state,
             next_command: AtomicU64::new(0), surface };
@@ -619,7 +630,7 @@ fn snapshot(mpv: &Handle) -> Snapshot {
     }
 }
 
-fn event_thread(mpv: Arc<Handle>, quit: Arc<AtomicBool>, seek_state: Arc<Mutex<SeekState>>, on_event: impl Fn(Event)) {
+fn event_thread(mpv: Arc<Handle>, quit: Arc<AtomicBool>, seek_state: Arc<Mutex<SeekState>>, transport: Arc<Transport>, on_event: impl Fn(Event)) {
     let mut last_sent = Instant::now() - Duration::from_secs(1);
     let mut dirty = false;
     while !quit.load(Ordering::SeqCst) {
@@ -645,14 +656,21 @@ fn event_thread(mpv: Arc<Handle>, quit: Arc<AtomicBool>, seek_state: Arc<Mutex<S
         match ev.event_id {
             MPV_EVENT_SHUTDOWN => break,
             MPV_EVENT_PROPERTY_CHANGE => {
-                dirty = true;
                 let p = unsafe { &*(ev.data as *const mpv_event_property) };
-                if !p.name.is_null()
-                    && unsafe { CStr::from_ptr(p.name) }.to_bytes() == b"seeking"
-                    && p.format == MPV_FORMAT_FLAG
-                    && !p.data.is_null()
-                {
-                    let seeking = unsafe { *(p.data as *const std::ffi::c_int) } != 0;
+                let name = if p.name.is_null() { &b""[..] } else { unsafe { CStr::from_ptr(p.name) }.to_bytes() };
+                let flag = (p.format == MPV_FORMAT_FLAG && !p.data.is_null())
+                    .then(|| unsafe { *(p.data as *const std::ffi::c_int) } != 0);
+                // Not part of the snapshot, so it doesn't ask for a new one.
+                dirty |= name != b"core-idle";
+                if matches!(name, b"core-idle" | b"speed") {
+                    if let Some(idle) = flag { transport.running.store(!idle, Ordering::SeqCst); }
+                    if name == b"speed" && let Some(v) = get(&mpv, "speed").and_then(|v| v.parse::<f64>().ok()).filter(|v| *v > 0.0) {
+                        transport.speed.store(v.to_bits(), Ordering::SeqCst);
+                    }
+                    #[cfg(target_os = "macos")]
+                    crate::pip_macos::transport(transport.running(), transport.speed());
+                }
+                if name == b"seeking" && let Some(seeking) = flag {
                     let mut st = seek_state.lock().unwrap();
                     if let SeekPhase::Seeking { seen_seeking, accepted, .. } = &mut st.phase {
                         if seeking {
@@ -809,6 +827,26 @@ unsafe extern "C" fn on_update(ctx: *mut c_void) {
     wake.1.notify_one();
 }
 
+/// Seconds between mpv's clock and the host clock. Both tick at the same rate, so it is read once:
+/// from the closest of a few pairs, in case the thread is interrupted between two reads.
+#[cfg(target_os = "macos")]
+fn host_clock_offset(mpv: &Handle) -> f64 {
+    (0..5).map(|_| {
+        let before = crate::pip_macos::host_now();
+        let time = unsafe { mpv_get_time_ns(mpv.0) } as f64 / 1e9;
+        let after = crate::pip_macos::host_now();
+        (after - before, (before + after) / 2.0 - time)
+    }).min_by(|a, b| a.0.total_cmp(&b.0)).map_or(0.0, |(_, offset)| offset)
+}
+
+/// A frame's target time in seconds on mpv's clock. mpv documents microseconds but returns
+/// nanoseconds (as of 0.42); should that be corrected, only the right unit lands close to `now`.
+#[cfg(target_os = "macos")]
+fn frame_seconds(target: i64, now_ns: i64) -> f64 {
+    let (now, ns, us) = (now_ns as f64 / 1e9, target as f64 / 1e9, target as f64 / 1e6);
+    if (ns - now).abs() <= (us - now).abs() { ns } else { us }
+}
+
 struct Target { tex: u32, fbo: u32 }
 
 struct Pool { pool: CVPixelBufferPoolRef, w: i32, h: i32, hdr: bool, targets: HashMap<u32, Target> }
@@ -883,6 +921,7 @@ fn render_thread(
     surface: NativeSurface,
     output_hdr: Arc<AtomicBool>,
     redraw: Arc<AtomicBool>,
+    transport: Arc<Transport>,
     ready: std::sync::mpsc::Sender<Result<(), String>>,
 ) {
     output_hdr.store(false, Ordering::Relaxed);
@@ -921,6 +960,10 @@ fn render_thread(
         let mut pool: Option<Pool> = None;
         let mut target_mode: Option<OutputTarget> = None;
         let mut frame_id: u64 = 0;
+        #[cfg(target_os = "macos")]
+        let mut clock_offset: Option<f64> = None;
+        #[cfg(not(target_os = "macos"))]
+        let _ = &transport;
         loop {
             {
                 let (lock, cv) = &*wake;
@@ -1003,9 +1046,29 @@ fn render_thread(
             let mut fbo = mpv_opengl_fbo { fbo: target.fbo as i32, w, h, internal_format: internal_format as i32 };
             // Drawing into an FBO, mpv's rows already land top-down as Rune reads the IOSurface.
             let mut flip: i32 = 0;
+            // mpv hands each frame over a little early. Normal playback waits here until the frame
+            // is due; the PiP layer gets it right away with that time, and does the waiting.
+            #[cfg(target_os = "macos")]
+            let pip_frame = pip_on.then(|| {
+                let mut info = mpv_render_frame_info::default();
+                mpv_render_context_get_info(rctx, mpv_render_param {
+                    type_: MPV_RENDER_PARAM_NEXT_FRAME_INFO, data: (&mut info as *mut mpv_render_frame_info).cast(),
+                });
+                crate::pip_macos::FrameTiming {
+                    position: get(&mpv, "time-pos").and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite()),
+                    display_at: (info.target_time != 0).then(|| {
+                        frame_seconds(info.target_time, mpv_get_time_ns(mpv.0))
+                            + *clock_offset.get_or_insert_with(|| host_clock_offset(&mpv))
+                    }),
+                    running: transport.running(),
+                    speed: transport.speed(),
+                }
+            });
+            let mut block: i32 = !pip_on as i32;
             let mut rp = [
                 mpv_render_param { type_: MPV_RENDER_PARAM_OPENGL_FBO, data: (&mut fbo as *mut _ as *mut c_void) },
                 mpv_render_param { type_: MPV_RENDER_PARAM_FLIP_Y, data: (&mut flip as *mut i32).cast() },
+                mpv_render_param { type_: MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME, data: (&mut block as *mut i32).cast() },
                 mpv_render_param { type_: MPV_RENDER_PARAM_INVALID, data: std::ptr::null_mut() },
             ];
             mpv_render_context_render(rctx, rp.as_mut_ptr());
@@ -1029,14 +1092,7 @@ fn render_thread(
                 let _ = surface.push(buf, frame_id);
             }
             #[cfg(target_os = "macos")]
-            if pip_on && !hdr_mode {
-                let time = if crate::pip_macos::active() {
-                    get(&mpv, "time-pos").and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite())
-                } else {
-                    None
-                };
-                crate::pip_macos::submit(pb, time);
-            }
+            if let Some(frame) = &pip_frame { crate::pip_macos::submit(pb, frame); }
             CVPixelBufferRelease(pb);
             mpv_render_context_report_swap(rctx);
         }
