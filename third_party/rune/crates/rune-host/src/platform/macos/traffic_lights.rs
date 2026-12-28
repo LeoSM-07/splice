@@ -71,7 +71,9 @@ impl Drop for Spot {
         return;
     }
     for button in [NSWindowButton::CloseButton, NSWindowButton::MiniaturizeButton, NSWindowButton::ZoomButton] {
-        if let Some(view) = win.standard_window_button(button) {
+        if let Some(view) = win.standard_window_button(button)
+            && view.window().is_some_and(|w| std::ptr::eq(w.as_ptr(), win.as_ptr()))
+        {
             view.set_hidden(hidden);
         }
     }
@@ -93,6 +95,10 @@ fn place_in(win: &NSWindow, (x, y): (f64, f64)) {
     let buttons = [NSWindowButton::CloseButton, NSWindowButton::MiniaturizeButton, NSWindowButton::ZoomButton]
         .map(|b| win.standard_window_button(b));
     let [Some(close), Some(mini), Some(zoom)] = buttons else { return };
+    // During AppKit's full-screen exit the controls can still live in the detached full-screen
+    // titlebar window. Never reposition those; once they return to `win`, its layout hook or the
+    // normal chrome sync places them in the same pass.
+    if !close.window().is_some_and(|w| std::ptr::eq(w.as_ptr(), win.as_ptr())) { return; }
     let Some(parent) = close.superview() else { return };
     let Some(container) = parent.superview() else { return };
     // SAFETY: live views on the main thread.

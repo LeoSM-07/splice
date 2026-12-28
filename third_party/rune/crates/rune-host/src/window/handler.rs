@@ -322,6 +322,11 @@ impl ApplicationHandler<WakeEvent> for Windows {
                     this.cleanup(event_loop);
                     return;
                 }
+                WakeEvent::CursorResync => {
+                    this.cursor_resync(event_loop);
+                    this.cleanup(event_loop);
+                    return;
+                }
                 WakeEvent::Power(power_event) => {
                     this.power(event_loop, *power_event);
                     this.cleanup(event_loop);

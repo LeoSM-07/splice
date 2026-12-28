@@ -9,7 +9,8 @@ use std::cell::Cell;
 use std::cell::RefCell;
 
 use rune_objc::app_kit::{
-    NSBitmapFormat, NSBitmapImageRep, NSColorSpace, NSCursor, NSDeviceRGBColorSpace, NSImage,
+    NSApplication, NSBitmapFormat, NSBitmapImageRep, NSColorSpace, NSCursor, NSDeviceRGBColorSpace,
+    NSEvent, NSImage, NSWindowStyleMask,
 };
 use rune_objc::foundation::NSThread;
 use rune_objc::{
@@ -144,6 +145,83 @@ fn build_ns_cursor(d: &Decoded) -> Result<Retained<NSCursor>, String> {
         other => winit::platform::macos::ns_cursor_for_icon(crate::cursor::os::icon(other)),
     };
     Some(resolved)
+}
+
+/// Live AppKit state for re-applying a window's cursor after the system changes which window
+/// owns the pointer (Space switch, app activation, display wake).
+#[doc(hidden)]
+pub struct CursorReentry {
+    /// The app is active and this window is its key window.
+    pub focused: bool,
+    /// The pointer's top-down logical content-view point, only while this window is visible on
+    /// the active Space and is the frontmost OS window under the pointer.
+    pub pointer: Option<(f64, f64)>,
+}
+
+/// Reads whether `window` is focused and is the OS window currently under the pointer.
+#[doc(hidden)]
+pub fn system_cursor_state(window: &winit::window::Window) -> CursorReentry {
+    let none = CursorReentry { focused: false, pointer: None };
+    if !NSThread::is_main_thread() {
+        return none;
+    }
+    let Some(ns_window) = super::geometry::rune_ns_window(window) else {
+        return none;
+    };
+    // SAFETY: on the AppKit main thread; `shared_application` is the process singleton.
+    let active = unsafe { NSApplication::shared_application().is_active() };
+    let focused = active && ns_window.is_key_window() && !ns_window.is_miniaturized();
+    if !active || !ns_window.is_visible() || ns_window.is_miniaturized() {
+        return CursorReentry { focused, pointer: None };
+    }
+    // SAFETY: `ns_window` is a live `NSWindow` on the main thread; returns `BOOL`.
+    let on_active_space: BOOL = unsafe { msg_send![&*ns_window, isOnActiveSpace] };
+    if !from_objc_bool(on_active_space) {
+        return CursorReentry { focused, pointer: None };
+    }
+    let Some(local) = super::lookup::pointer_in_window(window) else {
+        return CursorReentry { focused, pointer: None };
+    };
+    let here = match crate::platform::macos::top_window_at_local_point(window, local) {
+        crate::window::app_drag::OsTopWindow::Window(number) => {
+            crate::platform::macos::window_number(window) == Some(number)
+        }
+        _ => false,
+    };
+    CursorReentry { focused, pointer: here.then_some(local) }
+}
+
+/// Whether the pointer is on a titled resizable window's outer resize border, where AppKit owns
+/// the resize cursor and Rune must not put its own cursor over it.
+#[doc(hidden)]
+pub fn pointer_over_resize_border(window: &winit::window::Window) -> bool {
+    if !NSThread::is_main_thread() {
+        return false;
+    }
+    let Some(ns_window) = super::geometry::rune_ns_window(window) else {
+        return false;
+    };
+    let mask = ns_window.style_mask();
+    if !mask.contains(NSWindowStyleMask::Titled)
+        || !mask.contains(NSWindowStyleMask::Resizable)
+        || mask.contains(NSWindowStyleMask::FullScreen)
+    {
+        return false;
+    }
+    let frame = ns_window.frame();
+    let pointer = NSEvent::mouse_location();
+    let inside = pointer.x >= frame.origin.x
+        && pointer.x <= frame.origin.x + frame.size.width
+        && pointer.y >= frame.origin.y
+        && pointer.y <= frame.origin.y + frame.size.height;
+    if !inside {
+        return false;
+    }
+    let inset = 4.0;
+    pointer.x - frame.origin.x < inset
+        || frame.origin.x + frame.size.width - pointer.x < inset
+        || pointer.y - frame.origin.y < inset
+        || frame.origin.y + frame.size.height - pointer.y < inset
 }
 
 /// `[NSCursor set]` for `cursor`. Main thread.

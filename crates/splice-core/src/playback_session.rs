@@ -62,7 +62,7 @@ impl Default for PlaybackOptions {
             up_next: false,
             auto_play: true,
             countdown_blocked: false,
-            remember_choices: false,
+            remember_choices: true,
             watch_stats: false,
             max_bitrate: 0,
             max_height: None,

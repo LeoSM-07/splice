@@ -619,6 +619,8 @@ pub fn offline_queue(s: &State, series: &str) -> Vec<crate::player_api::QueueEp>
         runtime: runtime_seconds(e.runtime.as_deref()),
         parent: Some(if e.series.is_empty() { e.title.clone() } else { e.series.clone() }),
         subtitle: Some(e.title.clone()),
+        is_episode: true,
+        series_id: Some(series.to_string()),
     }).collect()
 }
 

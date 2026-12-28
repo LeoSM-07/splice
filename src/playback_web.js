@@ -232,6 +232,21 @@ function clearHls(p) {
     p.hls = null;
 }
 
+function clampRate(value) {
+    const rate = Number(value);
+    if (!Number.isFinite(rate)) return null;
+    return Math.min(4, Math.max(0.25, rate));
+}
+
+// The chosen playback speed is both the default rate and the current rate, so loading or
+// retrying the media (video.load(), HLS recovery, a source reset) keeps it instead of falling
+// back to 1x. Transient corrections (Watch Together) change only playbackRate via 'rate'.
+function applyBaseRate(p) {
+    const v = p.video;
+    v.defaultPlaybackRate = p.baseRate;
+    v.playbackRate = p.baseRate;
+}
+
 export function videoCreate(surfaceId) {
     const id = 'splice-video-' + nextId++;
     const video = document.createElement('video');
@@ -244,7 +259,7 @@ export function videoCreate(surfaceId) {
     video.setAttribute('playsinline', '');
     const p = {
         id, surfaceId, video, hls: null, error: '', start: 0, appliedStart: false,
-        disposed: false, rvfc: 0, pumping: false, mediaRecovered: false,
+        disposed: false, rvfc: 0, pumping: false, mediaRecovered: false, baseRate: 1,
     };
     video.addEventListener('loadedmetadata', () => applyStart(p));
     video.addEventListener('loadeddata', () => pushFrame(p));
@@ -277,16 +292,20 @@ export function videoCreate(surfaceId) {
     return id;
 }
 
-export function videoLoad(id, url, hls, start) {
+export function videoLoad(id, url, hls, start, baseRate) {
     const p = players.get(id);
     if (!p) return;
     p.url = url;
     p.start = Number(start) || 0;
     p.error = '';
     p.appliedStart = false;
+    const rate = clampRate(baseRate);
+    if (rate !== null) p.baseRate = rate;
+    applyBaseRate(p);
     if (!hls) {
         p.video.src = url;
         p.video.load();
+        applyBaseRate(p);
         begin(p);
         return;
     }
@@ -294,6 +313,7 @@ export function videoLoad(id, url, hls, start) {
     if (native) {
         p.video.src = url;
         p.video.load();
+        applyBaseRate(p);
         begin(p);
         return;
     }
@@ -305,7 +325,7 @@ export function videoLoad(id, url, hls, start) {
         }
         const h = new Hls({ enableWorker: true, lowLatencyMode: false, backBufferLength: 30 });
         p.hls = h;
-        h.on(Hls.Events.MANIFEST_PARSED, () => { if (!p.disposed) begin(p); });
+        h.on(Hls.Events.MANIFEST_PARSED, () => { if (!p.disposed) { applyBaseRate(p); begin(p); } });
         h.on(Hls.Events.ERROR, (_event, data) => {
             if (p.disposed || !data || !data.fatal) return;
             if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
@@ -450,9 +470,19 @@ export function videoCommand(id, name, value) {
                 if (Number.isFinite(at)) v.currentTime = Math.max(0, at);
                 break;
             }
+            case 'base-rate': {
+                const rate = clampRate(value);
+                if (rate !== null) {
+                    p.baseRate = rate;
+                    v.defaultPlaybackRate = rate;
+                    v.playbackRate = rate;
+                }
+                break;
+            }
             case 'rate': {
-                const rate = Number(value);
-                if (Number.isFinite(rate)) v.playbackRate = Math.min(4, Math.max(0.25, rate));
+                // Current-playback only (Watch Together corrections): never touch defaultPlaybackRate.
+                const rate = clampRate(value);
+                if (rate !== null) v.playbackRate = rate;
                 break;
             }
             case 'volume': {

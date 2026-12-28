@@ -276,6 +276,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     // `APPEARANCE` forces dark for now (see `main::forced_dark`); everything below still has
     // both palettes, so returning `None` here restores system matching.
     let dark = crate::forced_dark().unwrap_or_else(|| cx.system_dark());
+    let full_screen = cx.is_full_screen();
+    s.sync_full_screen(full_screen);
     let (w, h) = cx.window_size();
     crate::images::set_viewport(w, h);
     if crate::set_scale(cx.env().scale) { s.scale_changed(); }
@@ -319,7 +321,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     if let Some(p) = &s.playing
         && player_visible
     {
-        root = root.child(crate::player_view::player(s, p, lead, &ui).transition(pop_transition(&ui)));
+        root = root.child(crate::player_view::player(s, p, lead, full_screen, &ui).transition(pop_transition(&ui)));
     }
     // Picture in Picture's ⌘K palette over the player (only the PiP command is offered
     // there), drawn above the player like the palette is above the page on the other screens.
@@ -1968,9 +1970,14 @@ fn play_button(_s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
         .w(PLAY_W).h(PLAY_H).center().radius(8.0)
         .fill(if enabled { t.text } else { t.text.alpha(0.35) })
         .child(words);
+    let hint = match info.kind.as_str() {
+        "Series" => crate::series_prefs::ChoiceHint::Series(info.id.clone()),
+        "Episode" => crate::series_prefs::ChoiceHint::Unknown,
+        _ => crate::series_prefs::ChoiceHint::Item,
+    };
     match target.filter(|_| enabled) {
         Some((id, title, sub, resume, _, _)) => b.hover_fill(t.text.alpha(0.85)).cursor(rune::Cursor::Pointer)
-            .on_press(move |s: &mut State| crate::playback::play(s, id.clone(), title.clone(), sub.clone(), resume)),
+            .on_press(move |s: &mut State| crate::playback::play_with_hint(s, id.clone(), title.clone(), sub.clone(), resume, hint.clone())),
         None => b,
     }
 }
@@ -2203,6 +2210,7 @@ fn episode(s: &State, ui: &Ui, e: &Episode, info: &Info, season_id: Option<Strin
     if e.played { meta = if meta.is_empty() { "Watched".into() } else { format!("{meta} · Watched") }; }
     else if let Some(p) = e.progress { meta = format!("{meta} · {}% watched", (p * 100.0).round()); }
     let (id, series, name, resume) = (e.id.clone(), series.to_string(), e.title.clone(), if e.played { 0.0 } else { e.resume });
+    let series_id = info.id.clone();
     let target = crate::card_menu::Target::episode(e, info, season_id.clone());
     let (scope_plain, id_plain) = (sel_scope.clone(), e.id.clone());
     let (scope_toggle, id_toggle) = (sel_scope.clone(), e.id.clone());
@@ -2218,7 +2226,7 @@ fn episode(s: &State, ui: &Ui, e: &Episode, info: &Info, season_id: Option<Strin
         .cursor(rune::Cursor::Pointer)
         .on_press(move |s: &mut State, tx: &mut Tx| {
             if crate::selection::click_plain(s, &scope_plain, &id_plain, tx) { return; }
-            crate::playback::play(s, id.clone(), series.clone(), name.clone(), resume)
+            crate::playback::play_with_hint(s, id.clone(), series.clone(), name.clone(), resume, crate::series_prefs::ChoiceHint::Series(series_id.clone()))
         })
         .on_press_with(rune::Mods::CMD, move |s: &mut State, tx: &mut Tx| crate::selection::click_modified(s, &scope_toggle, &id_toggle, crate::selection::Modifier::Toggle, tx))
         .on_press_with(rune::Mods::SHIFT, move |s: &mut State, tx: &mut Tx| crate::selection::click_modified(s, &scope_range, &id_range, crate::selection::Modifier::Range, tx))

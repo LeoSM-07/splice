@@ -5,8 +5,9 @@
 //! `NSWindowWillExitFullScreenNotification`, and `NSWindowDidExitFullScreenNotification`.
 //! Following Chromium's `NativeWidgetMac::IsFullscreen()` (`target_fullscreen_state_`), Rune
 //! flips `Cx::is_full_screen()` at the `Will*` notifications so custom titlebars adapt before
-//! AppKit's Space animation starts, and reconciles on `Did*` and OS state sync when a
-//! transition settles or fails.
+//! AppKit's Space animation starts. While AppKit animates a transition, only its matching
+//! `Did*` / failure callback settles the transition and releases the serialized request queue;
+//! live flags never settle an in-flight transition.
 #![cfg_attr(not(any(test, feature = "test-hooks", target_os = "macos")), allow(dead_code))]
 
 use crate::machine::Effects;
@@ -38,6 +39,16 @@ impl State {
     #[doc(hidden)] pub const fn is_full_screen(self) -> bool {
         matches!(self, Self::Entering | Self::FullScreen)
     }
+
+    /// Whether AppKit is animating into or out of full screen.
+    #[doc(hidden)] pub const fn is_transitioning(self) -> bool {
+        matches!(self, Self::Entering | Self::Exiting)
+    }
+
+    /// Whether the transition (if any) has settled into a stable windowed or full-screen state.
+    #[doc(hidden)] pub const fn is_settled(self) -> bool {
+        matches!(self, Self::Windowed | Self::FullScreen)
+    }
 }
 
 /// Events driving the macOS full-screen transition state machine.
@@ -51,10 +62,15 @@ impl State {
     WillExit,
     /// `NSWindowDidExitFullScreenNotification`.
     DidExit,
+    /// AppKit delegate `windowDidFailToEnterFullScreen:` (delivered by rune-window as an
+    /// internal notification; AppKit has no public notification name for it).
+    FailEnter,
+    /// AppKit delegate `windowDidFailToExitFullScreen:` (an aborted or refused exit).
+    FailExit,
     /// Observed OS window state from `sync_chrome_core`: winit's `window.fullscreen().is_some()`
-    /// and AppKit's `NSWindowStyleMask::FullScreen`. Reconciles missed notifications and failed
-    /// enter transitions where winit's `windowDidFailToEnterFullScreen:` clears `fullscreen`
-    /// without a `DidExit` notification.
+    /// and AppKit's `NSWindowStyleMask::FullScreen`. Live flags are diagnostic only: they never
+    /// change state or settle an in-flight transition. Stale recovery lives in the host watch and
+    /// is gated on a generous elapsed-time limit checked on real events.
     Sync { winit_full_screen: bool, style_mask_full_screen: bool },
 }
 
@@ -68,31 +84,198 @@ impl State {
 }
 
 /// Advances the macOS full-screen transition state machine.
+///
+/// `Will*` changes the visible phase and direction. A `Did*` or failure callback only settles a
+/// transition of the matching direction: an out-of-order old `DidExit` after a new `WillEnter`
+/// (or `DidEnter` after `WillExit`) is ignored rather than resetting the new transition. Live
+/// `Sync` observations never change state.
 #[doc(hidden)] pub fn step(state: &mut State, event: Event) -> Effects<Effect> {
     let next = match (*state, event) {
         (State::Windowed | State::Exiting, Event::WillEnter) => State::Entering,
         (State::Entering | State::FullScreen, Event::WillEnter) => return Effects::none(),
 
-        (State::Windowed | State::Entering | State::Exiting, Event::DidEnter) => State::FullScreen,
-        (State::FullScreen, Event::DidEnter) => return Effects::none(),
+        (State::Entering, Event::DidEnter) => State::FullScreen,
+        (State::Windowed | State::FullScreen | State::Exiting, Event::DidEnter) => return Effects::none(),
 
         (State::FullScreen | State::Entering, Event::WillExit) => State::Exiting,
         (State::Windowed | State::Exiting, Event::WillExit) => return Effects::none(),
 
-        (State::Entering | State::FullScreen | State::Exiting, Event::DidExit) => State::Windowed,
-        (State::Windowed, Event::DidExit) => return Effects::none(),
+        (State::Exiting, Event::DidExit) => State::Windowed,
+        (State::Windowed | State::Entering | State::FullScreen, Event::DidExit) => return Effects::none(),
 
-        (State::Windowed, Event::Sync { style_mask_full_screen: true, .. }) => State::FullScreen,
-        (State::Windowed, Event::Sync { style_mask_full_screen: false, .. }) => return Effects::none(),
+        // AppKit's delegate failure callbacks settle only the matching in-flight transition:
+        // a failed enter leaves the window windowed; a refused/abandoned exit leaves it in full
+        // screen. Both must redraw so the chrome flags stop reflecting the in-flight state.
+        (State::Entering, Event::FailEnter) => State::Windowed,
+        (State::Windowed | State::FullScreen | State::Exiting, Event::FailEnter) => return Effects::none(),
+        (State::Exiting, Event::FailExit) => State::FullScreen,
+        (State::Windowed | State::FullScreen | State::Entering, Event::FailExit) => return Effects::none(),
 
-        (
-            State::Entering | State::FullScreen | State::Exiting,
-            Event::Sync { winit_full_screen: false, style_mask_full_screen: false },
-        ) => State::Windowed,
-        (State::Entering | State::FullScreen | State::Exiting, Event::Sync { .. }) => return Effects::none(),
+        // Live window flags are logged and used only by the host's stale recovery, never to
+        // settle a transition or release its queued request.
+        (_, Event::Sync { .. }) => return Effects::none(),
     };
     *state = next;
     Effects::one(Effect::Redraw)
+}
+
+/// A full-screen request from `Tx::toggle_full_screen` / `Tx::set_full_screen`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)] pub enum Request {
+    Set(bool),
+    Toggle,
+}
+
+/// Serialized full-screen wish for a macOS window.
+///
+/// AppKit runs one full-screen Space transition at a time. A dispatched request stays issued
+/// until AppKit's own `Will*` / `Did*` / failure callback (or the host's generous stale-timeout
+/// recovery) settles it; live window flags never clear it. Later requests update only the latest
+/// wish while a request is in flight and are dispatched once the transition settles. A failed or
+/// aborted transition folds the wish back to the window's real state, except when a newer
+/// request queued during the transition asks for the other state (then it is dispatched after
+/// the failure, provided it differs from where the window actually landed).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)] pub struct Wish {
+    actual: bool,
+    wanted: bool,
+    issued: Option<bool>,
+    /// Whether AppKit reported `WillEnter` / `WillExit` for `issued`. A dispatched request
+    /// that AppKit silently ignores (sheet open, minimized, another Space) stays unconfirmed.
+    confirmed: bool,
+    dispatch: Option<bool>,
+}
+
+impl Wish {
+    /// A settled window whose real full-screen state is `actual`.
+    #[doc(hidden)] pub const fn new(actual: bool) -> Self {
+        Self { actual, wanted: actual, issued: None, confirmed: false, dispatch: None }
+    }
+
+    /// Initial wish matching a window's observed transition phase.
+    #[doc(hidden)] pub const fn from_state(state: State) -> Self {
+        match state {
+            State::Windowed => Self::new(false),
+            State::FullScreen => Self::new(true),
+            State::Entering => Self { actual: false, wanted: true, issued: Some(true), confirmed: true, dispatch: None },
+            State::Exiting => Self { actual: true, wanted: false, issued: Some(false), confirmed: true, dispatch: None },
+        }
+    }
+
+    /// The last settled real state.
+    #[doc(hidden)] pub const fn actual(self) -> bool { self.actual }
+    /// The latest desired state (queued or in flight).
+    #[doc(hidden)] pub const fn wanted(self) -> bool { self.wanted }
+    /// The target of the transition currently in flight or awaiting dispatch.
+    #[doc(hidden)] pub const fn issued(self) -> Option<bool> { self.issued }
+    /// Whether a platform call is waiting to be dispatched by the host.
+    #[doc(hidden)] pub const fn has_dispatch(self) -> bool { self.dispatch.is_some() }
+    /// Whether AppKit confirmed the in-flight target with a `Will*` callback.
+    #[doc(hidden)] pub const fn issued_confirmed(self) -> bool { self.confirmed }
+
+    fn schedule_if_idle(&mut self) {
+        if self.issued.is_none() && self.wanted != self.actual {
+            self.issued = Some(self.wanted);
+            self.confirmed = false;
+            self.dispatch = Some(self.wanted);
+        }
+    }
+
+    /// Records a user/app request. A later request never clears or re-dispatches an already
+    /// issued request: it only updates the latest wish (cancelling an unsent platform call when
+    /// the wish returns to the settled state). The host retries an ignored unconfirmed request
+    /// after its stale timeout, once the window is still settled in its actual state.
+    #[doc(hidden)] pub fn request(&mut self, request: Request) {
+        self.wanted = match request {
+            Request::Set(on) => on,
+            Request::Toggle => !self.wanted,
+        };
+        if self.issued.is_none() {
+            self.schedule_if_idle();
+        } else if self.dispatch.is_some() && self.wanted == self.actual {
+            self.dispatch = None;
+        }
+    }
+
+    /// AppKit reported `WillEnter` / `WillExit` with the given target. An externally started
+    /// transition (green button, Window menu, Split View) becomes the in-flight target; our own
+    /// already-issued target keeps any wish queued meanwhile.
+    #[doc(hidden)] pub fn transition_started(&mut self, target: bool) {
+        if self.issued != Some(target) {
+            let had_issued = self.issued.is_some();
+            self.issued = Some(target);
+            if !had_issued {
+                self.wanted = target;
+            }
+            self.dispatch = None;
+        }
+        self.confirmed = true;
+    }
+
+    /// AppKit reported a matching settled state (`DidEnter`/`DidExit` or a failure callback). If
+    /// the in-flight target was reached, a queued opposing wish is scheduled; otherwise (failure
+    /// or abandoned transition) the wish collapses to where the window actually landed.
+    #[doc(hidden)] pub fn settled(&mut self, actual: bool) {
+        let issued = self.issued.take();
+        self.confirmed = false;
+        self.actual = actual;
+        if issued == Some(actual) {
+            self.schedule_if_idle();
+        } else {
+            self.wanted = actual;
+            self.dispatch = None;
+        }
+    }
+
+    /// Refreshes the observed settled state from live flags only while no request is issued or
+    /// waiting to dispatch. It never clears or settles an issued request.
+    #[doc(hidden)] pub fn observe_live(&mut self, settled_actual: Option<bool>) {
+        if self.dispatch.is_some() || self.issued.is_some() {
+            return;
+        }
+        if let Some(actual) = settled_actual {
+            self.actual = actual;
+            self.wanted = actual;
+        }
+    }
+
+    /// Recovery for a dispatched request whose confirm callback never arrived: `None` if there
+    /// is nothing stale to retry, `Some(false)` if the wish returned to `actual` and was
+    /// cleared, or `Some(true)` when the desired target is queued to be sent again.
+    #[doc(hidden)] pub fn retry_unconfirmed(&mut self) -> Option<bool> {
+        if self.confirmed || self.issued.is_none() || self.issued == Some(self.actual) {
+            return None;
+        }
+        if self.wanted == self.actual {
+            self.issued = None;
+            self.dispatch = None;
+            return Some(false);
+        }
+        self.issued = Some(self.wanted);
+        self.confirmed = false;
+        self.dispatch = Some(self.wanted);
+        Some(true)
+    }
+
+    /// Settles a transition whose completion callback never arrived, after the host's generous
+    /// stale timeout, using the real window state read from AppKit. Never resizes the window.
+    /// If the in-flight target actually landed, a queued opposing wish is still honored.
+    #[doc(hidden)] pub fn settle_stale(&mut self, actual: bool) {
+        let issued = self.issued.take();
+        self.confirmed = false;
+        self.actual = actual;
+        if issued == Some(actual) {
+            self.schedule_if_idle();
+        } else {
+            self.wanted = actual;
+            self.dispatch = None;
+        }
+    }
+
+    /// Takes the platform target to hand to rune-window, if any is waiting.
+    #[doc(hidden)] pub fn take_dispatch(&mut self) -> Option<bool> {
+        self.dispatch.take()
+    }
 }
 
 /// Whether `Win::is_full_screen()` reports full screen for a macOS window. Adopted panels never

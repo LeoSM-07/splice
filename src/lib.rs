@@ -7,6 +7,8 @@ mod card_menu;
 mod changelog;
 mod dialog_modal;
 mod edition;
+#[cfg(all(splice_dev, target_os = "macos"))]
+mod fs_soak;
 mod filters;
 mod hubs;
 // Downloads (files on disk, offline playback, the Downloads page) are the macOS app's. The web
@@ -296,6 +298,16 @@ impl Default for Search {
     fn default() -> Self { Search::new() }
 }
 
+/// Timestamped, private full-screen diagnostics under `SPLICE_DEBUG` (never titles/URLs).
+pub(crate) fn fs_debug(args: std::fmt::Arguments<'_>) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| api::env_os("SPLICE_DEBUG").is_some()) { return; }
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0u128, |d| d.as_millis());
+    eprintln!("splice: fs {}.{:03} {args}", ms / 1000, ms % 1000);
+}
+
 /// Searches start at two characters: one matches half the library.
 pub(crate) const MIN_QUERY: usize = 2;
 
@@ -359,6 +371,9 @@ pub struct State {
     /// no flight to hand back and closes plainly instead of flying in from off screen.
     pub(crate) plaque_onscreen: bool,
     pub playing: Option<playback::Playing>,
+    /// The real window full-screen state Rune reported for the last view (`Cx::is_full_screen`).
+    /// Never set optimistically: every player full-screen UI/key decision reads this.
+    pub(crate) full_screen: std::cell::Cell<bool>,
     /// Developer Tools: show the live playback info overlay over the player (this session).
     pub playback_info: bool,
     /// Developer Tools: show the performance HUD (this session, off by default).
@@ -459,6 +474,18 @@ pub struct State {
 }
 
 impl State {
+    /// The real window full-screen state from the last view.
+    pub fn full_screen(&self) -> bool { self.full_screen.get() }
+
+    /// Records the window's real full-screen state from `Cx::is_full_screen`, logging changes
+    /// under `SPLICE_DEBUG`.
+    pub(crate) fn sync_full_screen(&self, full_screen: bool) {
+        let was = self.full_screen.replace(full_screen);
+        if was != full_screen {
+            fs_debug(format_args!("view state full_screen={full_screen} (was {was})"));
+        }
+    }
+
     /// Whether the player screen is covering the app right now. While Picture in Picture
     /// is showing the library stays usable even though `playing` is still alive.
     pub fn player_visible(&self) -> bool {
@@ -518,6 +545,7 @@ impl State {
             plaque: None,
             plaque_onscreen: false,
             playing: None,
+            full_screen: std::cell::Cell::new(false),
             playback_info: false,
             perf_hud_enabled: false,
             perf_hud,
@@ -3346,6 +3374,8 @@ fn run_desktop() {
     let handle = app.handle();
     now_playing::init(handle.clone());
     pip::init(handle.clone());
+    #[cfg(all(splice_dev, target_os = "macos"))]
+    crate::fs_soak::init(handle.clone());
     let ready = handle.clone();
     let hud_state = perf_hud.clone();
     app.init(move || State::new_with_hud(Some(handle), hud_state))

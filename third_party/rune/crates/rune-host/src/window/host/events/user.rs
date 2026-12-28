@@ -377,6 +377,7 @@ impl Host {
             | WakeEvent::AppColorScheme
             | WakeEvent::DisplaysChanged
             | WakeEvent::ActiveSpaceChanged
+            | WakeEvent::CursorResync
             | WakeEvent::Power(_)
             | WakeEvent::ClipboardChange
             | WakeEvent::DesktopPointer

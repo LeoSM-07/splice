@@ -25,6 +25,10 @@ impl Host {
                 l.loop_frame.touched();
                 sync_chrome_core(self.app.rt_mut(), l, self.chrome, self.titlebar);
             }
+            // Dispatch any full-screen wish queued while AppKit animated the transition.
+            if let Some(l) = self.win.as_ref() {
+                l.apply_pending_full_screen();
+            }
             self.record_live_window_state();
         }
     }

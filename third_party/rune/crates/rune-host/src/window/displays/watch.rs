@@ -561,8 +561,8 @@ impl DisplayWatch {
 }
 
 /// Lazy zero-polling macOS observer for `NSWorkspaceActiveSpaceDidChangeNotification`, driving
-/// `App::on_active_space`, `WindowSpec::on_active_space`, and `OverlaySpec::on_active_space`.
-/// No-op on other platforms.
+/// `App::on_active_space`, `WindowSpec::on_active_space`, and `OverlaySpec::on_active_space`,
+/// plus activation/display-wake notifications that re-sync the window cursor. No-op elsewhere.
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[derive(Default)]
 #[doc(hidden)] pub struct ActiveSpaceWatch {
@@ -607,7 +607,11 @@ impl ActiveSpaceWatch {
             let wake = std::sync::Arc::new(move || {
                 wake_proxy.send_event(crate::window::WakeEvent::ActiveSpaceChanged).ok();
             });
-            if let Some(watch) = macos::MacActiveSpaceWatch::new(wake) {
+            let cursor_proxy = proxy.clone();
+            let cursor_wake = std::sync::Arc::new(move || {
+                cursor_proxy.send_event(crate::window::WakeEvent::CursorResync).ok();
+            });
+            if let Some(watch) = macos::MacActiveSpaceWatch::new(wake, cursor_wake) {
                 self.platform = Some(watch);
                 true
             } else {

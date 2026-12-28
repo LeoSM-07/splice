@@ -105,7 +105,7 @@ fn click_video(s: &mut State, tx: &mut Tx) {
         tx.instant();
         pb::toggle_pause(s);
     } else if pb::take_pending_click(s, tx) {
-        pb::toggle_full_screen(s, tx);
+        pb::toggle_full_screen_from(s, tx, "player-double-click");
     } else {
         pb::click_pause(s, tx);
     }
@@ -122,7 +122,7 @@ fn click_bar(s: &mut State, tx: &mut Tx) {
     }
 }
 
-pub fn player(s: &State, p: &Playing, lead: f32, ui: &Ui) -> El {
+pub fn player(s: &State, p: &Playing, lead: f32, full_screen: bool, ui: &Ui) -> El {
     // A menu holding the subtitle or settings buttons keeps the bar up: its anchor must stay.
     let visible = p.controls_visible() || s.menu.is_some() || s.watch.open || s.watch.scene_chrome;
     let upnext_on = crate::playback::prefs().show_up_next_card();
@@ -153,7 +153,7 @@ pub fn player(s: &State, p: &Playing, lead: f32, ui: &Ui) -> El {
     } else if p.player.is_none() || !p.snap.loaded || p.snap.buffering {
         stage = stage.child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().child(spinner()));
     }
-    if visible { stage = stage.child(top_bar(s, p, lead, ui)).child(bottom_bar(s, p, ui)); }
+    if visible { stage = stage.child(top_bar(s, p, lead, ui)).child(bottom_bar(s, p, full_screen, ui)); }
     // Labs: the Skip Intro / Recap / Credits button and the Next Episode countdown card. With the
     // Up Next lab on, the credits card replaces the old Next Episode card (the old behaviour
     // stays exactly as it was when the lab is off).
@@ -502,7 +502,7 @@ fn transcode_popover(d: &crate::player_api::TranscodeDetails, ui: &Ui) -> El {
     }
 }
 
-fn bottom_bar(s: &State, p: &Playing, ui: &Ui) -> El {
+fn bottom_bar(s: &State, p: &Playing, full_screen: bool, ui: &Ui) -> El {
     let (pos, dur) = (p.position(), p.snap.duration);
     let prefs = pb::prefs();
 
@@ -604,8 +604,8 @@ fn bottom_bar(s: &State, p: &Playing, ui: &Ui) -> El {
     right = right
         .child(crate::watch::toolbar_button(s, ui))
         .child(round("player/settings", &ic::SETTINGS, "Settings", 22.0).has_popup(HasPopup::Menu).expanded(settings_open).on_press(settings_menu))
-        .child(if p.full_screen { round("player/full", &ic::MINIMIZE, "Exit Full Screen", 22.0) } else { round("player/full", &ic::MAXIMIZE, "Full Screen", 22.0) }
-            .on_press(|s: &mut State, tx: &mut Tx| pb::toggle_full_screen(s, tx)));
+        .child(if full_screen { round("player/full", &ic::MINIMIZE, "Exit Full Screen", 22.0) } else { round("player/full", &ic::MAXIMIZE, "Full Screen", 22.0) }
+            .on_press(|s: &mut State, tx: &mut Tx| pb::toggle_full_screen_from(s, tx, "player-button")));
 
     // The bar is an overlay: clicks on its empty space still toggle pause like the video, but a
     // double-click there must not fall through to the video's fullscreen toggle.
