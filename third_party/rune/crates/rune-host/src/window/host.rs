@@ -27,6 +27,8 @@ use crate::windows::WindowOptions;
 #[doc(hidden)] pub mod draw;
 #[doc(hidden)] pub mod events;
 #[doc(hidden)] pub mod frame_apply;
+#[cfg(target_os = "macos")]
+#[doc(hidden)] pub mod full_screen_present;
 #[doc(hidden)] pub mod gpu_loss;
 #[doc(hidden)] pub mod init;
 #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test, feature = "test-hooks"))]

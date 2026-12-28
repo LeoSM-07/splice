@@ -603,15 +603,46 @@ impl std::fmt::Display for Summary {
                 original_class(cls)
             }
         };
+        #[cfg(splice_dev)]
+        {
+            // SAFETY: `this` is a live CAMetalLayer.
+            let max: usize = unsafe { msg_send![this, maximumDrawableCount] };
+            if !crate::fs_probe::model_gives(max) { return ptr::null_mut(); }
+        }
         // SAFETY: `base` is the layer's original CAMetalLayer class; the result is +0.
         let drawable: *mut AnyObject = unsafe { msg_send_super![this, ptr::from_ref(base), nextDrawable] };
         if let (Some((_, log)), Some(raw)) = (hooked, NonNull::new(drawable)) {
             let seq = log.claim_drawable();
-            // Captures only `Arc<Log>` (align 8) and `u64` (align 8), so closure align <= 16.
+            #[cfg(splice_dev)]
+            let size = if crate::fs_probe::enabled() {
+                // SAFETY: `raw` is the live CAMetalDrawable `nextDrawable` just returned; its
+                // texture is a live MTLTexture for the drawable's life.
+                let texture: *mut AnyObject = unsafe { msg_send![raw.as_ref(), texture] };
+                let texture = unsafe { texture.as_ref() };
+                texture.map(|t| {
+                    let (w, h): (usize, usize) = unsafe { (msg_send![t, width], msg_send![t, height]) };
+                    (w as u32, h as u32)
+                })
+            } else {
+                None
+            };
+            // Captures only `Arc<Log>` (align 8) and `u64` (align 8) (and, in dev builds, a pair of
+            // `u32`), so closure align <= 16.
             let handler: RcBlock<dyn Fn(NonNull<MTLDrawable>)> =
                 RcBlock::new(move |d: NonNull<MTLDrawable>| {
                     // SAFETY: Metal passes the presented drawable for the handler's duration.
                     let at = unsafe { d.as_ref() }.presented_time();
+                    #[cfg(splice_dev)]
+                    {
+                        let log = log.clone();
+                        crate::fs_probe::land(Box::new(move || {
+                            if let Some(size) = size {
+                                crate::fs_probe::record(crate::fs_probe::Shown { size, at, handled: media_clock().1 });
+                            }
+                            if log.record_presented(seq, at) { wake_main(); }
+                        }));
+                    }
+                    #[cfg(not(splice_dev))]
                     if log.record_presented(seq, at) { wake_main(); }
                 });
             // SAFETY: nextDrawable returns a CAMetalDrawable, which conforms to MTLDrawable;

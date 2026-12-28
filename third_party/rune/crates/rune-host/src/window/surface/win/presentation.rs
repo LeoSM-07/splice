@@ -11,6 +11,24 @@ use crate::time::Instant;
 use crate::window::surface::{self, BackoffEffect, BackoffEvent, Presented};
 
 impl Win {
+    /// Drawables handed out whose presented handler hasn't run: in flight, queued, or stuck
+    /// with WindowServer. One acquired and dropped counts until a later one lands. `None` when
+    /// nothing reports them.
+    #[cfg(target_os = "macos")]
+    #[doc(hidden)] pub fn pending_presents(&self) -> Option<u64> {
+        self.native.present.as_ref()?;
+        let log = self.native.present_log.as_ref()?;
+        Some(log.last_acquired().saturating_sub(log.landed()))
+    }
+
+    /// Whether `nextDrawable` is known to return without waiting. Unknown reads as no.
+    #[cfg(target_os = "macos")]
+    #[doc(hidden)] pub fn drawable_free(&self) -> bool {
+        let (Some(pending), Some(surface)) = (self.pending_presents(), self.surface.as_ref()) else { return false };
+        let max = crate::platform::macos::surface::maximum_drawable_count(surface);
+        crate::window::chrome::full_screen::drawable_free(pending, max)
+    }
+
     #[cfg(target_os = "macos")]
     #[doc(hidden)] pub fn shrink_hidden_drawable(&mut self) {
         if self.shrink_hidden_drawable_internal(surface::HiddenDrawableEvent::Hide) {

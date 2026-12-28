@@ -64,6 +64,8 @@ pub mod clock;
 pub mod compose;
 pub mod display_link_log;
 pub mod frame;
+#[cfg(all(target_os = "macos", splice_dev))]
+pub mod fs_probe;
 #[doc(hidden)]
 pub mod haptics;
 pub mod input;
