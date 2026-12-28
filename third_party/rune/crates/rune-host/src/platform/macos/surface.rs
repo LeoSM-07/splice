@@ -29,6 +29,16 @@ use rune_objc::{
     });
 }
 
+/// `CAMetalLayer.maximumDrawableCount` as set on the layer now (0 without a Metal layer).
+#[doc(hidden)] pub fn maximum_drawable_count(surface: &rune_gpu::Surface) -> u64 {
+    crate::gpu::with_layer(surface, |layer| {
+        // SAFETY: a live CAMetalLayer, on the main thread.
+        let count: usize = unsafe { msg_send![layer, maximumDrawableCount] };
+        count as u64
+    })
+    .unwrap_or(0)
+}
+
 /// Flushes the current Core Animation transaction immediately after a window's first frame
 /// presents inside the launch transaction (`presentsWithTransaction = YES`), committing the
 /// window's order-in and first Metal drawable to WindowServer before deferred startup work

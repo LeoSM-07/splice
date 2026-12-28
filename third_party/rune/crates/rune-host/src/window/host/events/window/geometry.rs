@@ -243,6 +243,40 @@ impl Host {
         else {
             return false;
         };
+        // AppKit's full-screen resize happens with the window ordered out, where a drawable that
+        // isn't free only comes back when the window does. With every earlier frame landed, the
+        // new size is drawn in AppKit's own transaction, like a zoom. With one still queued and
+        // a drawable left, it is drawn without a transaction: turning transactions on under a
+        // frame still on its way would tie that frame to a worker thread's transaction, which
+        // nothing commits. With none left, it waits for one.
+        if self.win.as_ref().is_some_and(|l| l.native.full_screen.note_resized()) {
+            let Some(l) = self.win.as_ref() else { return false };
+            let landed = l.pending_presents() == Some(0);
+            crate::window::chrome::mac::debug_log(format_args!(
+                "resize {}x{} in transition pending={:?} draw={}",
+                size.0, size.1, l.pending_presents(),
+                if landed && l.drawable_free() { "transaction" } else if l.drawable_free() { "async" } else { "later" },
+            ));
+            if !l.drawable_free() {
+                l.native.full_screen.owe_frame();
+                return false;
+            }
+            if !landed {
+                let drawable = !(self.in_draw || self.in_sync_resize_draw)
+                    && size.0 > 0
+                    && size.1 > 0
+                    && self.shown
+                    && self.life.shown()
+                    && self.life.uncovered()
+                    && !self.ime_waits
+                    && !minimized;
+                if drawable {
+                    self.draw(true);
+                    self.shell(event_loop);
+                }
+                return drawable;
+            }
+        }
         match macos_resize_draw_action(MacResizeDrawInputs {
             size,
             in_live_resize,

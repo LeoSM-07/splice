@@ -768,6 +768,12 @@ impl Win {
         if self.is_panel() {
             return false;
         }
+        // Frames already presented land first: AppKit orders the window out right after the
+        // toggle, and WindowServer then keeps the drawables still queued.
+        let ticking = self.paced() && !self.natively_occluded();
+        if self.native.full_screen.drains(self.pending_presents().unwrap_or(0), ticking) {
+            return false;
+        }
         let Some(target) = self.native.full_screen.take_dispatch() else { return false; };
         crate::window::chrome::set_full_screen(&self.window, target);
         true

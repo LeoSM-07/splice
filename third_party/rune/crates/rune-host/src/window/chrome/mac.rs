@@ -353,6 +353,36 @@ const UNCONFIRMED_STALE: Duration = Duration::from_secs(2);
 // A settled FSM that disagrees with the live AppKit style mask for this long missed its callbacks.
 const SETTLED_MISMATCH_STALE: Duration = Duration::from_secs(1);
 
+// AppKit posts `Will*` 5–20 ms after a toggle. A toggle still unanswered this much later is one
+// it ignores, so the window presents again.
+const TOGGLE_ANSWER: Duration = Duration::from_millis(100);
+// Frames presented before a toggle reach the display within a few refreshes. Checked on display
+// ticks, never a timer: a queue that takes longer doesn't keep the user's request waiting.
+const DRAIN_LIMIT: Duration = Duration::from_millis(100);
+// How long after a transition the window still takes only drawables known free, while the first
+// frames after the window's return give theirs back. Then it presents as usual, whatever the
+// count says, so a wrong count can't stop it.
+const LANDING: Duration = Duration::from_millis(250);
+
+/// What presenting needs to know of the transition, beside its phase (`full_screen::Hold`).
+#[derive(Default)]
+#[doc(hidden)] pub struct PresentHold {
+    /// When a request began to wait for the frames already presented to land.
+    draining: Cell<Option<Instant>>,
+    /// AppKit has given the window its new size in this transition.
+    resized: Cell<bool>,
+    /// A frame was held back and is owed.
+    owed: Cell<bool>,
+    /// The phase the host last acted on.
+    seen: Cell<super::full_screen::State>,
+    /// When the host resumed after a transition.
+    landed_at: Cell<Option<Instant>>,
+}
+
+impl PresentHold {
+    #[doc(hidden)] pub fn owed_drawn(&self) { self.owed.set(false); }
+}
+
 /// Tracks a macOS window's native full-screen transition through AppKit's four public
 /// notifications (`WillEnter`, `DidEnter`, `WillExit`, `DidExit`) in an explicit state
 /// machine (`super::full_screen`), plus live full-screen menu bar / titlebar reveal via the
@@ -373,6 +403,7 @@ const SETTLED_MISMATCH_STALE: Duration = Duration::from_secs(1);
     #[doc(hidden)] pub dispatched_at: Rc<Cell<Option<Instant>>>,
     #[doc(hidden)] pub mismatch_since: Rc<Cell<Option<Instant>>>,
     #[doc(hidden)] pub recovery: Vec<(Retained<NSNotificationCenter>, Vec<Retained<AnyObject>>)>,
+    #[doc(hidden)] pub present: PresentHold,
 }
 
 impl FullScreenWatch {
@@ -477,6 +508,7 @@ impl FullScreenWatch {
             dispatched_at: Rc::new(Cell::new(None)),
             mismatch_since: Rc::new(Cell::new(None)),
             recovery: Vec::new(),
+            present: PresentHold { seen: Cell::new(initial), ..Default::default() },
         }
     }
 
@@ -589,12 +621,16 @@ impl FullScreenWatch {
                 if redraw {
                     changed.set(true);
                     on_redraw();
+                    // The host resumes presenting on its next turn, whatever AppKit does with
+                    // the display request of a window it is still ordering in.
+                    crate::frame::present_time::metal::wake_main();
                 }
             })
         }).collect();
         Self {
             observers, window, titlebar, _content_layout_kvo: None, state, wish, changed, on_redraw,
             transition_since, dispatched_at, mismatch_since, recovery: Vec::new(),
+            present: PresentHold { seen: Cell::new(initial), ..Default::default() },
         }
     }
 
@@ -686,6 +722,66 @@ impl FullScreenWatch {
             ));
         }
         target
+    }
+
+    /// Whether a request must still wait for `pending` presented frames to reach the display.
+    /// `ticking` is a running display link, whose ticks ask again.
+    #[doc(hidden)] pub fn drains(&self, pending: u64, ticking: bool) -> bool {
+        let p = &self.present;
+        if !self.wish.get().has_dispatch() || pending == 0 || !ticking {
+            p.draining.set(None);
+            return false;
+        }
+        let now = Instant::now();
+        let since = p.draining.get().unwrap_or(now);
+        let waits = now.duration_since(since) < DRAIN_LIMIT;
+        p.draining.set(waits.then_some(since));
+        waits
+    }
+
+    /// How the window may present now. `ticking` is a running display link.
+    #[doc(hidden)] pub fn hold(&self, ticking: bool) -> super::full_screen::Hold {
+        use super::full_screen::Hold;
+        let p = &self.present;
+        if self.state.get().is_transitioning() {
+            return if p.resized.get() { Hold::UntilFree } else { Hold::All };
+        }
+        let wish = self.wish.get();
+        if p.draining.get().is_some() && wish.has_dispatch() {
+            return Hold::All;
+        }
+        let unanswered = wish.issued().is_some() && !wish.has_dispatch() && !wish.issued_confirmed();
+        if unanswered && self.dispatched_at.get().is_some_and(|at| at.elapsed() < TOGGLE_ANSWER) {
+            return Hold::All;
+        }
+        if ticking && p.landed_at.get().is_some_and(|at| at.elapsed() < LANDING) {
+            return Hold::UntilFree;
+        }
+        Hold::None
+    }
+
+    /// AppKit resized the window. Returns whether that was part of a transition.
+    #[doc(hidden)] pub fn note_resized(&self) -> bool {
+        let moving = self.state.get().is_transitioning();
+        if moving { self.present.resized.set(true); }
+        moving
+    }
+
+    #[doc(hidden)] pub fn owe_frame(&self) { self.present.owed.set(true); }
+    #[doc(hidden)] pub fn owes_frame(&self) -> bool { self.present.owed.get() }
+
+    /// Follows the phase, once per change. Returns `true` when a transition ended.
+    #[doc(hidden)] pub fn take_ended(&self) -> bool {
+        let state = self.state.get();
+        let before = self.present.seen.replace(state);
+        if before == state { return false; }
+        self.present.resized.set(false);
+        let ended = before.is_transitioning() && !state.is_transitioning();
+        if ended {
+            self.present.owed.set(false);
+            self.present.landed_at.set(Some(Instant::now()));
+        }
+        ended
     }
 
     /// Current serialized full-screen wish.

@@ -76,6 +76,16 @@ impl FrameHost for WindowFrame<'_> {
         if owed {
             self.host.app.rt_mut().settle_reveal();
         }
+        // AppKit is about to move the window to or from its full-screen Space, or is doing it.
+        #[cfg(target_os = "macos")]
+        if !hidden && self.host.holds_for_full_screen(self.resizing) {
+            self.state.frame_scope.end();
+            return Gate::Skip;
+        }
+        #[cfg(target_os = "macos")]
+        let Some(l) = self.host.win.as_ref() else {
+            return Gate::Skip;
+        };
         // A missed frame's retry, or the timer pacing unpaced motion: input waits for it, and
         // `new_events` runs due timers meanwhile.
         let gate_now = crate::time::now();

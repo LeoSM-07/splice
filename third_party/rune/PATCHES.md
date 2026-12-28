@@ -310,9 +310,8 @@ diverged from the real window on failed/external transitions.
   and never resizing or forcing the window. The limits are >3.5× the observed healthy `Did*`
   latency (0.55–1.65 s in the 100-cycle soak logs); a settled FSM/live-style mismatch persisting
   1 s is similarly reconciled.
-- **Transition look/motion stays on 0.8.3's path.** Synchronous resize draws, resize-time surface
-  `configure`, and layer gravity are left exactly as in 0.8.3; the main-thread wait theory was
-  not supported by the soak samples (both stuck runs kept an idle main run loop drawing frames).
+- **Transition look/motion stays on 0.8.3's path** in this patch, including its main-thread stall
+  in the synchronous resize draw, which `0010` fixes.
 - **Traffic lights restored to 0.8.3's timing (`traffic_lights.rs`, `window/chrome.rs`).**
   Placement and visibility mutations are not suspended during transitions. `place_in` and
   `set_hidden` skip buttons whose window is not the main `NSWindow` (during full-screen exit the
@@ -340,6 +339,42 @@ diverged from the real window on failed/external transitions.
   no character, logical/physical code or scancode; mouse buttons are named Left/Right/Middle/
   Back/Forward/other mouse. The soak script keeps every `splice: fs` line in its report.
 
+## 0010-fullscreen-presenting.patch
+
+Applies after 0009.
+
+**Symptom.** Entering or leaving full screen during playback froze the app for about a second, and
+after leaving, the window could keep one frame for 9–32 s. The stall was in 0.8.3 too.
+
+**Cause of the stall.** AppKit orders the real window out while it animates a snapshot, though
+`isVisible` and `occlusionState` still read visible, and WindowServer returns no drawable of an
+ordered-out window. Frames kept being presented until then, so every drawable was queued when
+AppKit resized the window. The synchronous resize draw then sat in `nextDrawable` for its whole
+documented one-second timeout, on the main thread. The long freeze after it is most likely frames
+presented from Metal's worker threads into an implicit `CATransaction` nothing commits (Core
+Animation logged "deleted thread with uncommitted CATransaction" as the picture came back);
+that part was seen in a harness, not proven in the app.
+
+**Change** (`chrome/full_screen.rs` `Hold`, `chrome/mac.rs` `PresentHold`,
+`host/full_screen_present.rs`):
+
+- A request waits for the frames already presented to reach the display (their presented handlers;
+  checked on display ticks, at most 100 ms) before `toggleFullScreen:` is sent. Nothing new is
+  presented from there until AppKit's resize.
+- The resize draws only into a drawable known free (`maximumDrawableCount` less the one on the
+  display less those whose presented handler hasn't run). With all earlier frames landed it draws
+  in AppKit's transaction as before; with one still on its way it draws without a transaction, so
+  `presentsWithTransaction` never turns on under a frame in flight; with none free it waits.
+- Later frames of the transition, and those of the first 250 ms after it, take only free drawables.
+  A frame held back leaves no cover and no backoff.
+- Every end of a transition (`Did*`, failure, stale recovery) runs one resume: stale covers, backoff
+  and a hidden drawable are cleared, the display link is rebuilt for the window's Space, a missed
+  resize is applied, and a full frame is requested.
+- Dev builds only (`splice_dev`): `rune_host::fs_probe` records each drawable's size and
+  `presentedTime` for the soak test, and can model a window whose drawables are held.
+
+Zoom, live edge dragging and other resizes are unchanged.
+
 ## Refreshing when bumping Rune
 
 1. Update the git rev in `Cargo.toml` (root, `crates/splice-core/Cargo.toml`), the
@@ -354,7 +389,8 @@ diverged from the real window on failed/external transitions.
    `patch -p1 < third_party/rune/patches/0006-frame-work-interval.patch` and
    `patch -p1 < third_party/rune/patches/0007-virtual-grid-moves.patch` and
    `patch -p1 < third_party/rune/patches/0008-cursor-reentry.patch` and
-   `patch -p1 < third_party/rune/patches/0009-fullscreen-transitions.patch`
+   `patch -p1 < third_party/rune/patches/0009-fullscreen-transitions.patch` and
+   `patch -p1 < third_party/rune/patches/0010-fullscreen-presenting.patch`
 3. Regenerate `third_party/rune/Cargo.toml` (and the mirrored `[workspace.dependencies]` in the
    root `Cargo.toml`) from Rune's root `[workspace.dependencies]` and lints, replacing unmodified
    `path = "crates/..."` entries with the pinned git rev.
