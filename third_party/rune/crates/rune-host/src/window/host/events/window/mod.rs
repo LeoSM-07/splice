@@ -47,6 +47,24 @@ pub(crate) fn should_probe_macos_stale_system_cover(event: &WindowEvent) -> bool
     was_covered && !now_covered
 }
 
+#[cfg(target_os = "macos")]
+fn log_window_input(event: &WindowEvent) {
+    match event {
+        WindowEvent::KeyboardInput { event, is_synthetic, .. } => {
+            crate::window::chrome::mac::debug_log(format_args!(
+                "input key physical={:?} logical={:?} state={:?} repeat={} synthetic={is_synthetic}",
+                event.physical_key, event.logical_key, event.state, event.repeat
+            ));
+        }
+        WindowEvent::MouseInput { state, button, .. } => {
+            crate::window::chrome::mac::debug_log(format_args!(
+                "input mouse button={button:?} state={state:?}"
+            ));
+        }
+        _ => {}
+    }
+}
+
 impl Host {
     #[doc(hidden)] pub fn handle_window_event(
         &mut self,
@@ -57,6 +75,8 @@ impl Host {
         if self.win.as_ref().is_none_or(|w| w.window.id() != id) {
             return;
         }
+        #[cfg(target_os = "macos")]
+        log_window_input(&event);
         if matches!(event, WindowEvent::Destroyed) {
             #[cfg(all(
                 unix,

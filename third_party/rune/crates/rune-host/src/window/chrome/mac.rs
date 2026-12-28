@@ -543,6 +543,18 @@ impl FullScreenWatch {
                 let now = Instant::now();
                 let mut next_wish = wish.get();
                 let previous_wish = next_wish;
+                let native_control = accepted
+                    && match event {
+                        Event::WillEnter => previous_wish.issued() != Some(true),
+                        Event::WillExit => previous_wish.issued() != Some(false),
+                        _ => false,
+                    };
+                if native_control {
+                    debug_log(format_args!(
+                        "request source=native-control trigger={event:?} state {previous:?}->{current:?} previous_issued={:?}",
+                        previous_wish.issued(),
+                    ));
+                }
                 if accepted {
                     match event {
                         Event::WillEnter => next_wish.transition_started(true),
@@ -651,7 +663,7 @@ impl FullScreenWatch {
         next.request(request);
         self.wish.set(next);
         debug_log(format_args!(
-            "request {request:?} state {:?} wish wanted={} issued={:?} confirmed={} actual={} dispatch={}",
+            "request source=host-wish {request:?} state {:?} wish wanted={} issued={:?} confirmed={} actual={} dispatch={}",
             self.state.get(), next.wanted(), next.issued(), next.issued_confirmed(), next.actual(), next.has_dispatch(),
         ));
         if next != previous {
@@ -669,7 +681,7 @@ impl FullScreenWatch {
             self.dispatched_at.set(Some(Instant::now()));
             self.mismatch_since.set(None);
             debug_log(format_args!(
-                "dispatch {} state {:?} wanted={} issued={:?} confirmed={} actual={}",
+                "dispatch {} source=host-dispatch state {:?} wanted={} issued={:?} confirmed={} actual={}",
                 if target { "enter" } else { "exit" }, self.state.get(), next.wanted(), next.issued(), next.issued_confirmed(), next.actual(),
             ));
         }
@@ -739,7 +751,7 @@ fn recover_if_stale(
             clear_titlebar_observers(titlebar);
         }
         debug_log(format_args!(
-            "recover stale {reason} state {current:?}->{next:?} actual={style_full} wish {before:?}->{next_wish:?}",
+            "recover stale {reason} source=recovery state {current:?}->{next:?} actual={style_full} wish {before:?}->{next_wish:?}",
         ));
         changed.set(true);
         on_redraw();
@@ -780,7 +792,7 @@ fn recover_if_stale(
                 clear_titlebar_observers(titlebar);
             }
             debug_log(format_args!(
-                "recover unconfirmed {reason} observed style state {current:?}->{next:?} actual={style_full} wish {before:?}->{next_wish:?}",
+                "recover unconfirmed {reason} source=recovery observed_style state {current:?}->{next:?} actual={style_full} wish {before:?}->{next_wish:?}",
             ));
             changed.set(true);
             on_redraw();
@@ -793,7 +805,7 @@ fn recover_if_stale(
             mismatch_since.set(None);
             if let Some(retried) = outcome {
                 debug_log(format_args!(
-                    "recover ignored {reason} state {current:?} requested={issued} retried={retried} wish expected={} issued={:?} confirmed={} actual={} dispatch={}",
+                    "recover ignored {reason} source=retry state {current:?} requested={issued} retried={retried} wish expected={} issued={:?} confirmed={} actual={} dispatch={}",
                     next_wish.wanted(), next_wish.issued(), next_wish.issued_confirmed(), next_wish.actual(), next_wish.has_dispatch(),
                 ));
                 if retried {
@@ -830,7 +842,7 @@ fn recover_if_stale(
             clear_titlebar_observers(titlebar);
         }
         debug_log(format_args!(
-            "recover mismatch {reason} state {current:?}->{next:?} actual={style_full} wish wanted={} issued={:?} confirmed={} actual={} dispatch={}",
+            "recover mismatch {reason} source=recovery state {current:?}->{next:?} actual={style_full} wish wanted={} issued={:?} confirmed={} actual={} dispatch={}",
             next_wish.wanted(), next_wish.issued(), next_wish.issued_confirmed(), next_wish.actual(), next_wish.has_dispatch(),
         ));
         changed.set(true);

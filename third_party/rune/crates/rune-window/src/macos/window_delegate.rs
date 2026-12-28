@@ -210,6 +210,7 @@ unsafe extern "C-unwind" fn imp_will_exit_fs(this: *mut AnyObject, _cmd: Sel, _:
     // SAFETY: Valid `RuneWindowDelegate` receiver on the main thread.
     let d = unsafe { del_ref(this) };
     if let Some(d) = d {
+        super::fullscreen::fs_debug(format_args!("will_exit in_transition={}", d.ivars().in_fullscreen_transition.get()));
         d.ivars().in_fullscreen_transition.set(true);
         d.ivars().fullscreen_transition_confirmed.set(true);
         d.ivars().fullscreen_transition_expected.set(Some(false));
@@ -416,6 +417,7 @@ impl RuneWindowDelegate {
             let monitor = self.current_monitor();
             *self.ivars().fullscreen.borrow_mut() = Some(Fullscreen::Borderless(monitor));
         }
+        super::fullscreen::fs_debug(format_args!("will_enter in_transition={}", self.ivars().in_fullscreen_transition.get()));
         self.ivars().in_fullscreen_transition.set(true);
         self.ivars().fullscreen_transition_confirmed.set(true);
         self.ivars().fullscreen_transition_expected.set(Some(true));
@@ -424,8 +426,15 @@ impl RuneWindowDelegate {
     }
 
     fn on_did_enter_fullscreen(&self) {
+        super::fullscreen::fs_debug(format_args!(
+            "did_enter expected={:?} queued_target={:?} cache_is_some={}",
+            self.ivars().fullscreen_transition_expected.get(),
+            self.ivars().target_fullscreen.borrow().as_ref().map(|t| t.is_some()),
+            self.ivars().fullscreen.borrow().is_some(),
+        ));
         // Ignore a stale completion of an older exit when a new enter is in progress.
         if self.ivars().fullscreen_transition_expected.get() == Some(false) {
+            super::fullscreen::fs_debug(format_args!("did_enter ignored stale opposite completion"));
             return;
         }
         self.ivars().initial_fullscreen.set(false);
@@ -446,8 +455,15 @@ impl RuneWindowDelegate {
     }
 
     fn on_did_exit_fullscreen(&self) {
+        super::fullscreen::fs_debug(format_args!(
+            "did_exit expected={:?} queued_target={:?} cache_is_some={}",
+            self.ivars().fullscreen_transition_expected.get(),
+            self.ivars().target_fullscreen.borrow().as_ref().map(|t| t.is_some()),
+            self.ivars().fullscreen.borrow().is_some(),
+        ));
         // Ignore a stale completion of an older enter when a new exit is in progress.
         if self.ivars().fullscreen_transition_expected.get() == Some(true) {
+            super::fullscreen::fs_debug(format_args!("did_exit ignored stale opposite completion"));
             return;
         }
         self.restore_state_from_fullscreen();
@@ -463,9 +479,14 @@ impl RuneWindowDelegate {
 
     fn schedule_apply_pending_fullscreen(&self) {
         if self.ivars().fullscreen_apply_scheduled.get() {
+            super::fullscreen::fs_debug(format_args!("schedule_apply already pending"));
             return;
         }
         self.ivars().fullscreen_apply_scheduled.set(true);
+        super::fullscreen::fs_debug(format_args!(
+            "schedule_apply queued_target={:?}",
+            self.ivars().target_fullscreen.borrow().as_ref().map(|t| t.is_some())
+        ));
         // SAFETY: `self` is a live delegate on the main thread; the selector is registered on
         // its class and takes one ignored object argument.
         unsafe {
@@ -479,6 +500,10 @@ impl RuneWindowDelegate {
 
     pub(crate) fn apply_pending_fullscreen_after_transition(&self) {
         self.ivars().fullscreen_apply_scheduled.set(false);
+        let had_target = self.ivars().target_fullscreen.borrow().is_some();
+        super::fullscreen::fs_debug(format_args!(
+            "apply_deferred queued_target={had_target} source=deferred-target"
+        ));
         self.clear_fullscreen_transition();
         if let Some(target) = self.ivars().target_fullscreen.take() {
             self.set_fullscreen(target);
@@ -497,6 +522,11 @@ impl RuneWindowDelegate {
 
     fn on_did_fail_enter_fullscreen(&self) {
         let target = self.ivars().target_fullscreen.borrow().clone();
+        super::fullscreen::fs_debug(format_args!(
+            "did_fail_enter expected={:?} queued_target={:?}",
+            self.ivars().fullscreen_transition_expected.get(),
+            target.as_ref().map(|t| t.is_some()),
+        ));
         let action = self.step_fullscreen_hide(FullscreenHideEvent::DidFailToEnterFullScreen);
         if action != FullscreenHideAction::None {
             self.ivars().initial_fullscreen.set(false);
@@ -537,6 +567,11 @@ impl RuneWindowDelegate {
 
     fn on_did_fail_exit_fullscreen(&self) {
         let target = self.ivars().target_fullscreen.borrow().clone();
+        super::fullscreen::fs_debug(format_args!(
+            "did_fail_exit expected={:?} queued_target={:?}",
+            self.ivars().fullscreen_transition_expected.get(),
+            target.as_ref().map(|t| t.is_some()),
+        ));
         if self.window().style_mask().contains(NSWindowStyleMask::FullScreen)
             && self.ivars().fullscreen.borrow().is_none()
         {

@@ -105,7 +105,7 @@ fn click_video(s: &mut State, tx: &mut Tx) {
         tx.instant();
         pb::toggle_pause(s);
     } else if pb::take_pending_click(s, tx) {
-        pb::toggle_full_screen(s, tx);
+        pb::toggle_full_screen_from(s, tx, "player-double-click");
     } else {
         pb::click_pause(s, tx);
     }
@@ -605,7 +605,7 @@ fn bottom_bar(s: &State, p: &Playing, full_screen: bool, ui: &Ui) -> El {
         .child(crate::watch::toolbar_button(s, ui))
         .child(round("player/settings", &ic::SETTINGS, "Settings", 22.0).has_popup(HasPopup::Menu).expanded(settings_open).on_press(settings_menu))
         .child(if full_screen { round("player/full", &ic::MINIMIZE, "Exit Full Screen", 22.0) } else { round("player/full", &ic::MAXIMIZE, "Full Screen", 22.0) }
-            .on_press(|s: &mut State, tx: &mut Tx| pb::toggle_full_screen(s, tx)));
+            .on_press(|s: &mut State, tx: &mut Tx| pb::toggle_full_screen_from(s, tx, "player-button")));
 
     // The bar is an overlay: clicks on its empty space still toggle pause like the video, but a
     // double-click there must not fall through to the video's fullscreen toggle.

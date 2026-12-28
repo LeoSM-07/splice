@@ -330,7 +330,11 @@ diverged from the real window on failed/external transitions.
   whose style mask disagrees when no transition is active.
 - **Diagnostics.** `SPLICE_DEBUG` is read once into a `OnceLock` instead of on every
   `debug_log` call; full-screen logs include callback acceptance, wish state, ignored/stale
-  retries and recovery events.
+  retries and recovery events. Every full-screen request is tagged with its source
+  (`player-button`, `player-double-click`, `key`, `escape`, `stop`, `hook` from Splice;
+  `native-control`, `retry`, `recovery`, `deferred-target` from the Rune host/rune-window),
+  and the Rune host window-event path logs real key presses/releases and mouse-button events
+  reaching the test window. The soak script keeps every `splice: fs` line in its report.
 
 ## Refreshing when bumping Rune
 

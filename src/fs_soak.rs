@@ -219,6 +219,25 @@ fn epoch_ms() -> u128 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis())
 }
 
+fn hook_fs_debug(args: std::fmt::Arguments<'_>) {
+    let ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0u128, |d| d.as_millis());
+    eprintln!("splice: fs {}.{:03} hook {args}", ms / 1000, ms % 1000);
+}
+
+fn log_hook_toggle(cycle: usize, _s: &State, detail: &'static str) {
+    hook_fs_debug(format_args!(
+        "request toggle_full_screen source=hook hook_cycle={cycle} detail={detail} window_full={}",
+        app_full_screen()
+    ));
+}
+
+fn log_hook_set(cycle: usize, _s: &State, on: bool, detail: &'static str) {
+    hook_fs_debug(format_args!(
+        "request set_full_screen={on} source=hook hook_cycle={cycle} detail={detail} window_full={}",
+        app_full_screen()
+    ));
+}
+
 impl Soak {
     fn heartbeat(&mut self, now: Instant, tag: &str, playing: &str) {
         if now.duration_since(self.last_hb) < Duration::from_millis(350) { return; }
@@ -437,10 +456,16 @@ impl Soak {
             self.fail_kind("input", "no player for input-event check".into());
             return;
         };
+        hook_fs_debug(format_args!(
+            "synthetic input check source=hook key=space phase=press hook_cycle={}", self.cycle
+        ));
         let ev = rune::KeyEvent { key: rune::Key::Text(" ".into()), mods: rune::Mods::NONE };
         let handled = crate::on_key(s, &ev, tx);
         let after = s.playing.as_ref().map(|p| p.snap.paused);
         if handled && after == Some(!before) {
+            hook_fs_debug(format_args!(
+                "synthetic input check source=hook key=space phase=restore hook_cycle={}", self.cycle
+            ));
             let ev2 = rune::KeyEvent { key: rune::Key::Text(" ".into()), mods: rune::Mods::NONE };
             let _ = crate::on_key(s, &ev2, tx);
             self.log.line(format_args!(
@@ -547,6 +572,7 @@ impl Soak {
                 ));
                 let base_seq = seq;
                 self.dirty = true;
+                log_hook_toggle(self.cycle, s, "prepare-enter");
                 crate::playback::toggle_full_screen(s, tx);
                 match self.scenario {
                     Scenario::RapidEnterCancel => {
@@ -567,6 +593,7 @@ impl Soak {
                 if !started {
                     self.log.line(format_args!("cycle={} cleanup dispatch exit", self.cycle));
                     self.dirty = true;
+                    log_hook_set(self.cycle, s, false, "cleanup-exit");
                     tx.set_full_screen(false);
                     self.phase = Phase::CleanupExit { since, started: true, base_seq };
                     return self.dirty;
@@ -603,6 +630,7 @@ impl Soak {
                             self.cycle, self.scenario.label()
                         ));
                         self.dirty = true;
+                        log_hook_toggle(self.cycle, s, "normal-or-stop-exit");
                         crate::playback::toggle_full_screen(s, tx);
                         let triggered = self.scenario == Scenario::Normal;
                         self.phase = Phase::Exiting { since: now, base_seq: seq, triggered };
@@ -613,6 +641,7 @@ impl Soak {
                             self.cycle, self.scenario.label()
                         ));
                         self.dirty = true;
+                        log_hook_toggle(self.cycle, s, "rapid-exit-first");
                         crate::playback::toggle_full_screen(s, tx);
                         self.phase = Phase::RapidExitWait {
                             since: now,
@@ -628,6 +657,7 @@ impl Soak {
                             self.cycle, self.scenario.label()
                         ));
                         self.dirty = true;
+                        log_hook_toggle(self.cycle, s, "roundtrip-first-exit");
                         crate::playback::toggle_full_screen(s, tx);
                         self.phase = Phase::RoundtripWait {
                             since: now,
@@ -695,6 +725,7 @@ impl Soak {
                             self.cycle, self.scenario.label()
                         ));
                         self.dirty = true;
+                        log_hook_toggle(self.cycle, s, "rapid-enter-cancel-second-exit");
                         crate::playback::toggle_full_screen(s, tx);
                         self.phase = Phase::RapidEnterWait {
                             since,
@@ -736,6 +767,7 @@ impl Soak {
                             self.cycle, self.scenario.label()
                         ));
                         self.dirty = true;
+                        log_hook_toggle(self.cycle, s, "rapid-exit-cancel-second-enter");
                         crate::playback::toggle_full_screen(s, tx);
                         self.phase = Phase::RapidExitWait {
                             since,
@@ -762,6 +794,7 @@ impl Soak {
                     ));
                     let base_seq = seq;
                     self.dirty = true;
+                    log_hook_set(self.cycle, s, false, "rapid-exit-cleanup");
                     tx.set_full_screen(false);
                     self.phase = Phase::CleanupAfterFull { since: now, base_seq };
                 } else if pending.is_none() && !known && quiescent {
@@ -791,6 +824,7 @@ impl Soak {
                             self.cycle, self.scenario.label()
                         ));
                         self.dirty = true;
+                        log_hook_toggle(self.cycle, s, "roundtrip-second-enter");
                         crate::playback::toggle_full_screen(s, tx);
                         self.phase = Phase::RoundtripWait {
                             since,
@@ -818,6 +852,7 @@ impl Soak {
                     ));
                     let base_seq = seq;
                     self.dirty = true;
+                    log_hook_toggle(self.cycle, s, "roundtrip-back-exit");
                     crate::playback::toggle_full_screen(s, tx);
                     self.phase = Phase::RoundtripFinalExit { since: now, base_seq };
                 } else if pending.is_none() && !known && quiescent {

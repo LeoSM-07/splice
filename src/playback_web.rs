@@ -1098,7 +1098,7 @@ pub fn stop(s: &mut State, tx: Option<&mut Tx>) {
     if p.opened_full_screen {
         crate::fs_debug(format_args!("close player keeps pre-existing full_screen (real={})", s.full_screen()));
     } else if let Some(tx) = tx {
-        crate::fs_debug(format_args!("close player request exit (real={})", s.full_screen()));
+        crate::fs_debug(format_args!("request set_full_screen=false source=stop real={}", s.full_screen()));
         tx.set_full_screen(false);
     }
     let session = s.session.clone();
@@ -1757,11 +1757,23 @@ pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
     changed
 }
 
-pub fn toggle_full_screen(s: &mut State, tx: &mut Tx) {
+fn toggle_full_screen_impl(s: &mut State, tx: &mut Tx) {
     if s.playing.is_none() { return; }
-    crate::fs_debug(format_args!("request toggle full_screen (real={})", s.full_screen()));
     with(s, |p| p.active = Instant::now());
     tx.toggle_full_screen();
+}
+
+pub fn toggle_full_screen_from(s: &mut State, tx: &mut Tx, source: &'static str) {
+    if s.playing.is_none() { return; }
+    crate::fs_debug(format_args!("request toggle_full_screen source={source} real={}", s.full_screen()));
+    toggle_full_screen_impl(s, tx);
+}
+
+pub fn toggle_full_screen(s: &mut State, tx: &mut Tx) { toggle_full_screen_impl(s, tx); }
+
+pub fn request_set_full_screen(s: &State, tx: &mut Tx, on: bool, source: &'static str) {
+    crate::fs_debug(format_args!("request set_full_screen={on} source={source} real={}", s.full_screen()));
+    tx.set_full_screen(on);
 }
 
 // ── Labs: skip segments ──────────────────────────────────────────────────────────────
@@ -1922,7 +1934,7 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             if s.full_screen() && !opened_full_screen {
                 crate::fs_debug(format_args!("key Escape full_screen=true owned -> exit full screen"));
                 with(s, |p| p.active = Instant::now());
-                tx.set_full_screen(false);
+                request_set_full_screen(s, tx, false, "escape");
             } else {
                 crate::fs_debug(format_args!(
                     "key Escape full_screen={} opened_full_screen={opened_full_screen} -> close player",
@@ -1933,7 +1945,7 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         Key::Enter if seg::enabled(s) && crate::player_view::return_owns_player(tx) && activate_prompt(s) => {}
         Key::Text(t) => match t.to_lowercase().as_str() {
-            "f" => toggle_full_screen(s, tx),
+            "f" => toggle_full_screen_from(s, tx, "key"),
             "m" => toggle_mute(s),
             "c" => toggle_subtitles(s),
             "s" => set_speed(s, speed - 0.5),
