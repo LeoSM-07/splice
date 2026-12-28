@@ -4,6 +4,17 @@ What changed in each Splice release, newest first. This file is the source of tr
 in-app "What's new" sheet and, at release time, the GitHub release notes: add a `## X.Y.Z`
 heading (optionally with a date) and a `- ` bullet for each user-facing change.
 
+## 0.8.4 — 2026-12-28
+
+### Improvements
+
+- Playback choices remembered for each show by default
+
+### Fixes
+
+- Fixed getting stuck in full screen
+- Fixed cursor staying visible after switching desktops
+
 ## 0.8.3 — 2026-12-27
 
 ### New features
