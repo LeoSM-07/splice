@@ -322,6 +322,15 @@ pub const NAV_POPOVER_INPUT: &str = "nav-search/input";
 /// How long a fetched answer counts as fresh: revisiting within it fetches nothing.
 const FRESH: Duration = Duration::from_secs(300);
 
+/// One manual refresh of the page on screen. Its requests keep it alive; pressing Refresh again
+/// while it is in flight is ignored rather than piling up more requests.
+struct RefreshRound {
+    id: u64,
+    target: String,
+    active: u32,
+    launching: bool,
+}
+
 /// The window's backing scale, for asking the server for images at the pixels they show at.
 static SCALE: AtomicU32 = AtomicU32::new(0x4000_0000); // 2.0
 /// Records the scale the view draws at; true when it changed (images are then asked for again).
@@ -423,6 +432,12 @@ pub struct State {
     pub images: HashMap<String, Image>,
     /// When each cached resource was last fetched this session.
     fresh: HashMap<String, Instant>,
+    /// The latest request issued for each cache key, so a superseded answer is dropped.
+    req_seq: HashMap<String, u64>,
+    next_req: u64,
+    /// The manual refresh in flight, if any.
+    refresh: Option<RefreshRound>,
+    next_refresh: u64,
     /// A Home fetch is on its way (see `refresh_home`: only one at a time).
     home_refreshing: bool,
     /// Home was asked to refresh again while one was in flight: run it when that lands.
@@ -572,6 +587,10 @@ impl State {
             waker: None,
             images: HashMap::new(),
             fresh: HashMap::new(),
+            req_seq: HashMap::new(),
+            next_req: 0,
+            refresh: None,
+            next_refresh: 0,
             home_refreshing: false,
             home_again: false,
             generation: 0,
@@ -670,6 +689,21 @@ impl State {
 
     fn cached<T: serde::de::DeserializeOwned>(&self, key: &str) -> Option<T> { self.store.as_ref()?.read(key) }
 
+    /// Starts a request and records it as the latest for `key`, returning its sequence number.
+    fn begin_req(&mut self, key: &str) -> u64 {
+        self.next_req += 1;
+        let seq = self.next_req;
+        self.req_seq.insert(key.to_string(), seq);
+        seq
+    }
+
+    /// Registers a request with the manual refresh in flight, if any.
+    pub(crate) fn track_refresh(&mut self) -> Option<u64> {
+        let r = self.refresh.as_mut()?;
+        r.active += 1;
+        Some(r.id)
+    }
+
     /// Stale-while-revalidate: fetches `key` in the background (writing it to disk there) unless
     /// it was fetched in the last few minutes, then hands the answer to `apply`. Returns whether
     /// a fetch was actually started.
@@ -686,17 +720,25 @@ impl State {
         if !force && self.fresh.get(&key).is_some_and(|t| t.elapsed() < FRESH) { return false; }
         let (Some(session), Some(store)) = (self.session.clone(), self.store.clone()) else { return false };
         self.fresh.insert(key.clone(), Instant::now());
+        let seq = self.begin_req(&key);
+        let op = self.track_refresh();
         let k = key.clone();
         self.run(move || {
             let v = fetch(&session)?;
             store.write(&k, &v);
             Ok(v)
         }, move |s, r| {
-            match &r {
-                Err(e) => { s.fresh.remove(&key); if api::unreachable(e) { set_offline(s, true); } }
-                Ok(_) => set_offline(s, false),
+            // A newer request for the same key (a forced reload, or a refetch after a manual
+            // refresh) makes this answer stale: drop it rather than overwrite newer data.
+            if s.req_seq.get(&key) == Some(&seq) {
+                s.req_seq.remove(&key);
+                match &r {
+                    Err(e) => { s.fresh.remove(&key); if api::unreachable(e) { set_offline(s, true); } }
+                    Ok(_) => set_offline(s, false),
+                }
+                apply(s, r);
             }
-            apply(s, r)
+            if let Some(id) = op { finish_refresh_op(s, id); }
         });
         true
     }
@@ -977,6 +1019,8 @@ pub(crate) fn clear(s: &mut State) {
     s.episodes.clear();
     s.similar.clear();
     s.fresh.clear();
+    s.req_seq.clear();
+    s.refresh = None;
     // A fetch from the old profile will be dropped by its generation, never clearing this gate.
     s.home_refreshing = false;
     s.home_again = false;
@@ -1037,6 +1081,17 @@ pub fn open_tab(s: &mut State, tab: Tab) {
             }
         }
     }
+}
+
+/// One request belonging to the current manual refresh finished (or was dropped).
+pub(crate) fn finish_refresh_op(s: &mut State, id: u64) {
+    let clear = if let Some(r) = s.refresh.as_mut() {
+        if r.id == id {
+            r.active = r.active.saturating_sub(1);
+            !r.launching && r.active == 0
+        } else { false }
+    } else { false };
+    if clear { s.refresh = None; }
 }
 
 /// Forces Home's rows to revalidate, keeping what's shown mounted until the answer lands. Every
@@ -1117,18 +1172,72 @@ pub fn retry(s: &mut State) {
     }
 }
 
-/// Refetches what's on screen now (the menu's Refresh). Offline, that means asking the server
-/// whether it's back — the same probe the titlebar's Refresh runs.
+/// Refetches the page on screen (the palette/Developer Tools Refresh and ⌘R). Offline, that means
+/// asking the server whether it's back — the same probe the titlebar's Refresh runs. The current
+/// overlay page (item, person or hub) is refreshed in place; without one, the current tab is.
+/// Everything else fetched earlier is marked stale so the next visit revalidates normally.
 pub fn refresh(s: &mut State) {
     if s.offline {
         check_now(s);
         return;
     }
-    match s.tab {
-        Tab::Home => load_home(s, true),
-        Tab::Downloads => {}
-        _ => { load_libs(s, true); load_grid(s, true); }
+    let target = match s.overlays.last() {
+        Some(Overlay::Item(d)) => format!("item:{}", d.id),
+        Some(Overlay::Person(p)) => format!("person:{}", p.id),
+        Some(Overlay::Hub(h)) => format!("hub:{}", h.seq),
+        None => match s.tab {
+            Tab::Home => "home".into(),
+            Tab::Downloads => "downloads".into(),
+            Tab::Movies | Tab::Shows => format!("grid:{:?}:{}", s.tab, current_library(s).map(|l| l.id).unwrap_or_default()),
+        },
+    };
+    if s.refresh.as_ref().is_some_and(|r| r.target == target && r.active > 0) { return; }
+    s.fresh.clear();
+    s.req_seq.clear();
+    crate::filters::invalidate(s);
+    s.next_refresh += 1;
+    let round = s.next_refresh;
+    s.refresh = Some(RefreshRound { id: round, target, active: 0, launching: true });
+    match s.overlays.last() {
+        Some(Overlay::Item(_)) => refresh_detail(s),
+        Some(Overlay::Person(p)) => {
+            let id = p.id.clone();
+            hubs::load_person(s, &id, true);
+        }
+        Some(Overlay::Hub(h)) => {
+            let seq = h.seq;
+            hubs::refresh_hub(s, seq);
+        }
+        None => match s.tab {
+            Tab::Home => load_home(s, true),
+            Tab::Downloads => {}
+            _ => refresh_library(s),
+        },
     }
+    if let Some(r) = s.refresh.as_mut() {
+        r.launching = false;
+        if r.active == 0 { s.refresh = None; }
+    }
+}
+
+/// Manual Refresh on Movies/Shows: revalidate the library list and the current grid once, with
+/// whatever filters and sort are active. If the libraries were still loading, the grid follows
+/// once they arrive.
+fn refresh_library(s: &mut State) {
+    if s.offline { return; }
+    if !matches!(s.libs, Some(Load::Ready(_))) {
+        s.libs = Some(match s.cached::<Vec<Library>>("views") { Some(l) => Load::Ready(l), None => Load::Loading });
+    }
+    load_grid(s, true);
+    s.revalidate("views".into(), true, api::libraries, |s, r| match r {
+        Ok(libs) => {
+            let before = current_library(s).map(|l| l.id);
+            if !matches!(&s.libs, Some(Load::Ready(old)) if *old == libs) { s.libs = Some(Load::Ready(libs)); }
+            let after = current_library(s).map(|l| l.id);
+            if after.is_some() && before != after { load_grid(s, false); }
+        }
+        Err(e) => if !matches!(&s.libs, Some(Load::Ready(_))) { s.libs = Some(Load::Failed(e)); },
+    });
 }
 
 /// "Clear Cache" from the palette's Developer Tools: drops the on-disk API/JSON and image
@@ -1139,6 +1248,8 @@ pub fn clear_caches(s: &mut State) {
     s.images.clear();
     s.reset_images();
     s.fresh.clear();
+    s.req_seq.clear();
+    s.refresh = None;
     s.index.clear();
     s.infos.clear();
     s.item_dtos.clear();
@@ -1293,8 +1404,16 @@ pub fn open_from(s: &mut State, it: &Item, from: Option<CardSource>, mut tx: Opt
         let ring = tx.focus_visible();
         tx.focus_when_shown(format!("detail/{id}"), ring);
     }
+    load_info(s, &id, false);
+}
+
+/// Fetches (or force-refreshes) an item page's info. Keeps the shown page until the answer
+/// lands, and only changes it when the server's item differs.
+fn load_info(s: &mut State, id: &str, force: bool) {
+    let key = format!("info-{id}");
+    let id = id.to_string();
     let fetch = id.clone();
-    s.revalidate(key, false, move |ss| api::info(ss, &fetch), move |s, r| {
+    s.revalidate(key, force, move |ss| api::info(ss, &fetch), move |s, r| {
         if let Ok(i) = &r { s.infos.insert(id.clone(), i.clone()); want_hero(s, i); }
         let Some(d) = s.item_page_mut(&id) else { return };
         match r {
@@ -1309,6 +1428,23 @@ pub fn open_from(s: &mut State, it: &Item, from: Option<CardSource>, mut tx: Opt
             Err(e) => if d.partial { d.info = Load::Failed(e) },
         }
     });
+}
+
+/// Manual Refresh on a detail page: info, similar, the selected season's episodes and the
+/// seasons list all refetch forced, in place. Other seasons are stale (the caller cleared the
+/// freshness marks) and refetch when next picked; the current season stays picked even if the
+/// seasons answer removes another season.
+fn refresh_detail(s: &mut State) {
+    let Some(d) = s.top_item() else { return };
+    let id = d.id.clone();
+    let season = d.season.clone();
+    load_info(s, &id, true);
+    load_similar(s, true);
+    // Episodes before seasons: in the synchronous scene mode load_seasons can choose a new
+    // season when the picked one disappeared, and that final choice must win.
+    if let Some(season) = season { pick_season(s, season, true); }
+    let series = s.top_item().is_some_and(|d| matches!(&d.info, Load::Ready(i) if i.kind == "Series") || d.seasons.is_some() || d.season.is_some());
+    if series { load_seasons(s, true); }
 }
 
 fn want_hero(s: &mut State, i: &Info) {
@@ -1327,23 +1463,27 @@ fn load_seasons(s: &mut State, force: bool) {
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
     if s.offline {
         let list = downloads::seasons(s, &id);
-        set_seasons(s, &id, list);
+        set_seasons(s, &id, list, false);
         return;
     }
     let key = format!("seasons-{id}");
-    let known = s.seasons.get(&id).cloned().or_else(|| s.cached::<Vec<Season>>(&key));
-    if let Some(list) = known { set_seasons(s, &id, list); }
-    else if let Some(d) = s.item_page_mut(&id) { d.seasons = Some(Load::Loading); }
+    if !force {
+        let known = s.seasons.get(&id).cloned().or_else(|| s.cached::<Vec<Season>>(&key));
+        if let Some(list) = known { set_seasons(s, &id, list, false); }
+        else if let Some(d) = s.item_page_mut(&id) { d.seasons = Some(Load::Loading); }
+    } else if let Some(d) = s.item_page_mut(&id) && d.seasons.is_none() {
+        d.seasons = Some(Load::Loading);
+    }
     let fetch = id.clone();
     s.revalidate(key, force, move |ss| api::seasons(ss, &fetch), move |s, r| match r {
-        Ok(list) => set_seasons(s, &id, list),
+        Ok(list) => set_seasons(s, &id, list, force),
         Err(e) => if let Some(d) = s.item_page_mut(&id) && !matches!(d.seasons, Some(Load::Ready(_))) {
             d.seasons = Some(Load::Failed(e));
         },
     });
 }
 
-fn set_seasons(s: &mut State, series: &str, list: Vec<Season>) {
+fn set_seasons(s: &mut State, series: &str, list: Vec<Season>, force: bool) {
     // Offline the list is the downloads' and stands in for nothing else: it must not be what an
     // online page reads back first.
     if !s.offline { s.seasons.insert(series.to_string(), list.clone()); }
@@ -1352,12 +1492,18 @@ fn set_seasons(s: &mut State, series: &str, list: Vec<Season>) {
         if !matches!(&d.seasons, Some(Load::Ready(old)) if *old == list) { d.seasons = Some(Load::Ready(list.clone())); }
         d.want_season.take()
     };
-    let keep = s.item_page(series).and_then(|d| d.season.clone().filter(|id| list.iter().any(|x| &x.id == id)));
-    let season = keep.or_else(|| list.iter().find(|x| Some(&x.id) == want.as_ref()).map(|x| x.id.clone())).or(list.first().map(|x| x.id.clone()));
-    if let Some(season) = season { pick_season(s, season); }
+    let current = s.item_page(series).and_then(|d| d.season.clone());
+    let keep = current.clone().filter(|id| list.iter().any(|x| &x.id == id));
+    let season = keep.or_else(|| list.iter().find(|x| Some(&x.id) == want.as_ref()).map(|x| x.id.clone())).or_else(|| list.first().map(|x| x.id.clone()));
+    let Some(season) = season else { return };
+    let changed = current.as_deref() != Some(season.as_str());
+    // A forced seasons refresh keeps the picked season (whose episodes refresh_detail already
+    // forces); only a newly chosen season needs its episodes fetched here. The normal path
+    // keeps its old behavior of letting pick_season decide.
+    if !force || changed { pick_season(s, season, force); }
 }
 
-pub fn pick_season(s: &mut State, season: String) {
+pub fn pick_season(s: &mut State, season: String, force: bool) {
     let Some(d) = s.top_item_mut() else { return };
     if let (Some(old), Some(Load::Ready(list))) = (d.season.as_ref(), d.seasons.as_ref()) && *old != season {
         let at = |id: &str| list.iter().position(|x| x.id == id);
@@ -1376,15 +1522,18 @@ pub fn pick_season(s: &mut State, season: String) {
         return;
     }
     let key = format!("episodes-{season}");
-    let known = s.episodes.get(&season).cloned().or_else(|| s.cached::<Vec<Episode>>(&key));
-    match known {
-        Some(eps) => set_episodes(s, &id, &season, eps),
-        None => if let Some(d) = s.item_page_mut(&id) && !matches!(d.episodes.get(&season), Some(Load::Ready(_))) {
-            d.episodes.insert(season.clone(), Load::Loading);
-        },
+    let page_ready = s.item_page(&id).is_some_and(|d| matches!(d.episodes.get(&season), Some(Load::Ready(_))));
+    if !(force && page_ready) {
+        let known = s.episodes.get(&season).cloned().or_else(|| s.cached::<Vec<Episode>>(&key));
+        match known {
+            Some(eps) => set_episodes(s, &id, &season, eps),
+            None => if let Some(d) = s.item_page_mut(&id) && !matches!(d.episodes.get(&season), Some(Load::Ready(_))) {
+                d.episodes.insert(season.clone(), Load::Loading);
+            },
+        }
     }
     let (fetch_id, fetch_season) = (id.clone(), season.clone());
-    s.revalidate(key, false, move |ss| api::episodes(ss, &fetch_id, &fetch_season), move |s, r| match r {
+    s.revalidate(key, force, move |ss| api::episodes(ss, &fetch_id, &fetch_season), move |s, r| match r {
         Ok(eps) => set_episodes(s, &id, &season, eps),
         Err(e) => if let Some(d) = s.item_page_mut(&id) && !matches!(d.episodes.get(&season), Some(Load::Ready(_))) {
             d.episodes.insert(season, Load::Failed(e));
@@ -1409,8 +1558,11 @@ fn load_similar(s: &mut State, force: bool) {
     let key = format!("similar-{id}");
     let known = s.similar.get(&id).cloned().or_else(|| s.cached::<Vec<Item>>(&key));
     let offline = s.offline;
-    if let Some(list) = known { set_similar(s, &id, list); }
-    else if let Some(d) = s.item_page_mut(&id) { d.similar = if offline { Load::Failed("Recommendations aren't saved for offline.".into()) } else { Load::Loading }; }
+    let page_ready = s.item_page(&id).is_some_and(|d| matches!(d.similar, Load::Ready(_)));
+    if !(force && page_ready) {
+        if let Some(list) = known { set_similar(s, &id, list); }
+        else if let Some(d) = s.item_page_mut(&id) { d.similar = if offline { Load::Failed("Recommendations aren't saved for offline.".into()) } else { Load::Loading }; }
+    }
     let fetch = id.clone();
     s.revalidate(key, force, move |ss| api::similar(ss, &fetch), move |s, r| match r {
         Ok(list) => set_similar(s, &id, list),
@@ -1449,7 +1601,7 @@ pub fn retry_detail(s: &mut State) {
         load_seasons(s, true);
     } else if let Some(season) = season {
         s.fresh.remove(&format!("episodes-{season}"));
-        pick_season(s, season);
+        pick_season(s, season, true);
     }
 }
 
@@ -1491,7 +1643,7 @@ pub fn refresh_after_playback(s: &mut State) {
     });
     if let Some(season) = season {
         s.fresh.remove(&format!("episodes-{season}"));
-        pick_season(s, season);
+        pick_season(s, season, true);
     }
 }
 
@@ -2519,6 +2671,14 @@ fn on_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
     if s.watch.open && crate::watch::on_key(s, ev, tx) { return true; }
     match ev.key {
         rune::Key::Command('k') => { toggle_palette(s, tx); return true; }
+        // ⌘R refreshes the browsing page (macOS only; the browser owns Cmd/Ctrl-R on the web,
+        // and the player owns the plain R key while it covers the page).
+        rune::Key::Command('r') if cfg!(target_os = "macos") && s.screen == Screen::Main
+            && s.session.is_some() && !s.player_visible()
+            && s.whats_new.is_none() && !s.settings.notices => {
+            refresh(s);
+            return true;
+        }
         // ⌘, opens Settings from anywhere in the signed-in app.
         rune::Key::Command(',') if s.session.is_some() && !s.player_visible() && s.whats_new.is_none() => {
             settings::open(s, Some(tx));

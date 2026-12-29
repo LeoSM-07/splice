@@ -269,7 +269,14 @@ pub fn open_hub(s: &mut State, kind: HubKind, name: String, tx: Option<&mut rune
         tx.focus_when_shown(format!("hub-page/{seq}"), ring);
     }
     load_hub_meta(s, seq, false);
-    load_hub_results(s, seq, false);
+    load_hub_results(s, seq, false, false);
+}
+
+/// Manual Refresh on a hub page: its meta and the current filter/sort's results, in place
+/// without the filter-change dim.
+pub fn refresh_hub(s: &mut State, seq: u64) {
+    load_hub_meta(s, seq, true);
+    load_hub_results(s, seq, true, true);
 }
 
 fn hub_page(s: &State, seq: u64) -> Option<&HubPage> {
@@ -291,7 +298,8 @@ fn load_hub_meta(s: &mut State, seq: u64, force: bool) {
     let Some(h) = hub_page(s, seq) else { return };
     let (kind, name) = (h.kind, h.name.clone());
     let meta_key = format!("hub-meta-{}-{name}", kind.collection());
-    if let Some(cached) = s.cached::<HubMeta>(&meta_key) {
+    let page_ready = hub_page(s, seq).is_some_and(|h| matches!(h.meta, Load::Ready(_)));
+    if !(force && page_ready) && let Some(cached) = s.cached::<HubMeta>(&meta_key) {
         if let Some(h) = hub_page_mut(s, seq) {
             if !matches!(&h.meta, Load::Ready(old) if *old == cached) { h.meta = Load::Ready(cached); }
         }
@@ -311,16 +319,19 @@ fn want_hub_images(s: &mut State, res: &HubResults) {
     s.want_images(&items);
 }
 
-fn load_hub_results(s: &mut State, seq: u64, force: bool) {
+fn load_hub_results(s: &mut State, seq: u64, force: bool, quiet: bool) {
     let Some(h) = hub_page(s, seq) else { return };
     let (kind, name, sort, watched, favorites, query_key) = (
         h.kind, h.name.clone(), h.sort, h.filter.watched, h.filter.favorites, h.query_key.clone(),
     );
-    if let Some(cached) = s.cached::<HubResults>(&query_key) {
+    let page_ready = matches!(h.results, Load::Ready(_));
+    if !(force && page_ready) && let Some(cached) = s.cached::<HubResults>(&query_key) {
         want_hub_images(s, &cached);
-        if let Some(h) = hub_page_mut(s, seq) { h.results = Load::Ready(cached); }
+        if let Some(h) = hub_page_mut(s, seq) {
+            if !matches!(&h.results, Load::Ready(old) if *old == cached) { h.results = Load::Ready(cached); }
+        }
     }
-    if let Some(h) = hub_page_mut(s, seq) {
+    if !quiet && let Some(h) = hub_page_mut(s, seq) {
         if !matches!(h.results, Load::Ready(_)) { h.results = Load::Loading; }
         h.loading = true;
     }
@@ -329,7 +340,7 @@ fn load_hub_results(s: &mut State, seq: u64, force: bool) {
     s.revalidate(query_key, force, move |ss| api::hub_items(ss, kind, &fetch_name, sort, watched, favorites), move |s, r| {
         let Some(h) = hub_page_mut(s, seq) else { return };
         if h.query_key != key_for_answer { return; }
-        h.loading = false;
+        if !quiet { h.loading = false; }
         match r {
             Ok(res) => {
                 want_hub_images(s, &res);
@@ -358,7 +369,7 @@ fn reload_hub(s: &mut State, seq: u64, force: bool) {
         if !matches!(h.results, Load::Ready(_)) { h.results = Load::Loading; }
     }
     if force { s.fresh.remove(&query_key); }
-    load_hub_results(s, seq, force);
+    load_hub_results(s, seq, force, false);
 }
 
 pub fn retry_hub(s: &mut State) {
