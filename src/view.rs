@@ -2079,7 +2079,7 @@ fn seasons(s: &State, ui: &Ui, d: &Detail, info: &Info) -> El {
                             && let Some(d) = s.top_item_mut() {
                             d.season_scroll_animate = true;
                         }
-                        crate::pick_season(s, id.clone());
+                        crate::pick_season(s, id.clone(), false);
                     }
                 });
             // Align the picked chip on mount and whenever the selection changes (an external pick,

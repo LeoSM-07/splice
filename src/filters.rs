@@ -57,6 +57,14 @@ struct Cached {
     complete: bool,
 }
 
+/// A query waiting for the library index before it can run.
+struct DeferredQuery {
+    lib: Library,
+    lf: LibraryFilters,
+    /// A manual Refresh: keep the displayed grid as-is (no dim), fetch as soon as it can.
+    quiet: bool,
+}
+
 /// Session state for the filter bar and its queries.
 pub struct Filters {
     by_lib: HashMap<String, LibraryFilters>,
@@ -69,7 +77,11 @@ pub struct Filters {
     /// Library whose filter query is on its way, with its query key and whether to dim the grid.
     loading: HashMap<String, (String, bool)>,
     /// Filter sets waiting for the library index (a client-side filter needs it).
-    deferred: HashMap<String, (Library, LibraryFilters)>,
+    deferred: HashMap<String, DeferredQuery>,
+    /// Libraries whose index is being force-refreshed; a forced query waits for it.
+    index_pending: HashSet<String>,
+    /// Bumped when filters are invalidated so older in-flight query answers are dropped.
+    epoch: u64,
     open: Option<Panel>,
     search: TextEdit,
     lit: Option<usize>,
@@ -89,6 +101,8 @@ impl Filters {
             base_totals: HashMap::new(),
             loading: HashMap::new(),
             deferred: HashMap::new(),
+            index_pending: HashSet::new(),
+            epoch: 0,
             open: None,
             search: TextEdit::new(""),
             lit: None,
@@ -100,6 +114,7 @@ impl Filters {
 
     /// Profile switch / sign-out: forget every library's filters, caches and pending query.
     pub fn reset(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
         self.latest.cancel();
         self.by_lib.clear();
         self.facets.clear();
@@ -109,6 +124,7 @@ impl Filters {
         self.base_totals.clear();
         self.loading.clear();
         self.deferred.clear();
+        self.index_pending.clear();
         self.open = None;
         self.search = TextEdit::new("");
         self.lit = None;
@@ -158,10 +174,12 @@ impl Filters {
 /// might now have different membership or marks. Drop all of them and the pending filter
 /// request so the next query for any filter set comes from the server.
 pub fn invalidate(s: &mut State) {
+    s.filters.epoch = s.filters.epoch.wrapping_add(1);
     s.filters.latest.cancel();
     s.filters.cache.clear();
     s.filters.loading.clear();
     s.filters.deferred.clear();
+    s.filters.index_pending.clear();
     if let Some(store) = s.store.as_ref() {
         let mut ids: HashSet<String> = s.grids.keys().cloned().collect();
         if let Some(Load::Ready(libs)) = &s.libs {
@@ -203,24 +221,35 @@ pub fn ensure(s: &mut State, lib: &Library, force: bool) {
             s.filters.index.insert(id.clone(), Load::Loading);
         }
     }
-    let (il, iid) = (lib.clone(), id.clone());
-    s.revalidate(ikey, force, move |ss| api::library_index(ss, &il), move |s, r| match r {
-        Ok(ix) => {
-            s.filters.base_totals.insert(iid.clone(), ix.rows.len());
-            s.filters.studios.insert(iid.clone(), build_studio_list(&ix));
-            s.filters.index.insert(iid.clone(), Load::Ready(Arc::new(ix)));
-            index_ready(s, &iid);
+    let (il, iid, track) = (lib.clone(), id.clone(), id.clone());
+    if force { s.filters.index_pending.insert(track.clone()); }
+    let started = s.revalidate(ikey, force, move |ss| api::library_index(ss, &il), move |s, r| {
+        let pending = s.filters.index_pending.remove(&iid);
+        match r {
+            Ok(ix) => {
+                s.filters.base_totals.insert(iid.clone(), ix.rows.len());
+                s.filters.studios.insert(iid.clone(), build_studio_list(&ix));
+                s.filters.index.insert(iid.clone(), Load::Ready(Arc::new(ix)));
+                index_ready(s, &iid);
+            }
+            Err(e) => {
+                if !matches!(s.filters.index.get(&iid), Some(Load::Ready(_))) {
+                    s.filters.index.insert(iid.clone(), Load::Failed(e));
+                    s.filters.deferred.remove(&iid);
+                    if s.filters.loading.get(&iid).is_some_and(|(_, dim)| *dim) { s.filters.loading.remove(&iid); }
+                } else if pending && s.filters.deferred.contains_key(&iid) {
+                    // Keep the old index if the refresh failed, and still run the deferred query.
+                    index_ready(s, &iid);
+                }
+            }
         }
-        Err(e) => if !matches!(s.filters.index.get(&iid), Some(Load::Ready(_))) {
-            s.filters.index.insert(iid.clone(), Load::Failed(e));
-            s.filters.deferred.remove(&iid);
-            if s.filters.loading.get(&iid).is_some_and(|(_, dim)| *dim) { s.filters.loading.remove(&iid); }
-        },
     });
+    if !started { s.filters.index_pending.remove(&track); }
 }
 
 fn index_ready(s: &mut State, id: &str) {
-    let Some((lib, lf)) = s.filters.deferred.remove(id) else { return };
+    let Some(d) = s.filters.deferred.remove(id) else { return };
+    let DeferredQuery { lib, lf, quiet } = d;
     if s.filters.for_lib(id) != lf { return; }
     let key = query_key(id, &lf);
     if s.filters.cache.contains_key(&key) {
@@ -228,7 +257,11 @@ fn index_ready(s: &mut State, id: &str) {
         return;
     }
     if s.sync {
-        fetch_now(s, &lib, lf, key, api::page(), true);
+        fetch_now(s, &lib, lf, key, api::page(), !quiet);
+    } else if quiet {
+        let shown = match s.grids.get(&lib.id) { Some(Load::Ready(g)) if g.query == key => g.items.len(), _ => 0 };
+        let limit = shown.max(api::page());
+        fetch_now(s, &lib, lf, key, limit, false);
     } else {
         schedule_latest(s, &lib, &lf, &key);
     }
@@ -317,7 +350,7 @@ fn schedule_latest(s: &mut State, lib: &Library, lf: &LibraryFilters, key: &str)
         match s.filters.index.get(&lib.id) { Some(Load::Ready(arc)) => Some(arc.clone()), _ => None }
     };
     if !plan.client.is_empty() && index.is_none() {
-        s.filters.deferred.insert(lib.id.clone(), (lib.clone(), lf.clone()));
+        s.filters.deferred.insert(lib.id.clone(), DeferredQuery { lib: lib.clone(), lf: lf.clone(), quiet: false });
         return;
     }
     let Some(session) = s.session.clone() else { return };
@@ -337,7 +370,7 @@ fn fetch_now(s: &mut State, lib: &Library, lf: LibraryFilters, key: String, limi
                 s.grids.insert(lib.id.clone(), Load::Failed("Couldn't load this library's filters.".into()));
             }
         } else {
-            s.filters.deferred.insert(lib.id.clone(), (lib.clone(), lf));
+            s.filters.deferred.insert(lib.id.clone(), DeferredQuery { lib: lib.clone(), lf, quiet: false });
         }
         return;
     }
@@ -345,20 +378,25 @@ fn fetch_now(s: &mut State, lib: &Library, lf: LibraryFilters, key: String, limi
     let (lib_id, lib2, lf2, key2) = (lib.id.clone(), lib.clone(), lf.clone(), key.clone());
     s.filters.loading.insert(lib_id.clone(), (key.clone(), dim));
     let (work_lib, work_lf, work_key) = (lib2.clone(), lf2.clone(), key2.clone());
+    let epoch = s.filters.epoch;
+    let op = s.track_refresh();
     s.run(move || run_plan(&session, &work_lib, &work_lf, &work_key, limit, index), move |s, r| {
-        if s.filters.loading.get(&lib_id).is_some_and(|(k, _)| k == &key2) { s.filters.loading.remove(&lib_id); }
-        match r {
-            Ok(loaded) => { apply_loaded(s, &lib_id, &lf2, &key2, loaded, limit); }
-            Err(e) => {
-                s.fresh.remove(&format!("query:{key2}"));
-                if is_current_lib(s, &lib_id) && query_key(&lib_id, &s.filters.for_lib(&lib_id)) == key2 {
-                    let same_ready = matches!(s.grids.get(&lib_id), Some(Load::Ready(g)) if g.query == key2);
-                    if !same_ready {
-                        s.grids.insert(lib_id.clone(), Load::Failed(e));
+        if s.filters.epoch == epoch {
+            if s.filters.loading.get(&lib_id).is_some_and(|(k, _)| k == &key2) { s.filters.loading.remove(&lib_id); }
+            match r {
+                Ok(loaded) => { apply_loaded(s, &lib_id, &lf2, &key2, loaded, limit); }
+                Err(e) => {
+                    s.fresh.remove(&format!("query:{key2}"));
+                    if is_current_lib(s, &lib_id) && query_key(&lib_id, &s.filters.for_lib(&lib_id)) == key2 {
+                        let same_ready = matches!(s.grids.get(&lib_id), Some(Load::Ready(g)) if g.query == key2);
+                        if !same_ready {
+                            s.grids.insert(lib_id.clone(), Load::Failed(e));
+                        }
                     }
                 }
             }
         }
+        if let Some(id) = op { crate::finish_refresh_op(s, id); }
     });
 }
 
@@ -407,6 +445,11 @@ pub fn load(s: &mut State, lib: &Library, force: bool) {
         Some(Load::Ready(g)) if g.query == key => g.items.len(),
         _ => 0,
     };
+    let plan = plan_for(&lf.filter, lf.sort);
+    if force && !plan.client.is_empty() && s.filters.index_pending.contains(&lib_id) {
+        s.filters.deferred.insert(lib_id.clone(), DeferredQuery { lib: lib.clone(), lf, quiet: true });
+        return;
+    }
     let limit = shown.max(api::page());
     fetch_now(s, lib, lf, key, limit, false);
 }
@@ -430,7 +473,7 @@ pub fn changed(s: &mut State, lib: &Library, tx: &mut Tx) {
     let plan = plan_for(&lf.filter, lf.sort);
     if !plan.client.is_empty() && !s.filters.index_ready(&lib_id) {
         if !s.filters.index_failed(&lib_id) {
-            s.filters.deferred.insert(lib_id.clone(), (lib.clone(), lf));
+            s.filters.deferred.insert(lib_id.clone(), DeferredQuery { lib: lib.clone(), lf, quiet: false });
         }
         return;
     }

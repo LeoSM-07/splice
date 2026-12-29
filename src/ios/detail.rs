@@ -178,7 +178,7 @@ fn episodes(s: &State, u: &ui::Frame, d: &Detail, info: &Info) -> El {
         let row = list.iter().fold(row().gap(8.0), |r, season| {
             let id = season.id.clone();
             r.child(ui::chip(u, format!("ios/season/{}", season.id), &season.name, d.season.as_deref() == Some(season.id.as_str()))
-                .on_press(move |s: &mut State| crate::pick_season(s, id.clone())))
+                .on_press(move |s: &mut State| crate::pick_season(s, id.clone(), false)))
         });
         c = c.child(el().w_full().scroll_x().child(row.px(MARGIN).pb(12.0)));
     }
