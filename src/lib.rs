@@ -690,11 +690,17 @@ impl State {
     fn cached<T: serde::de::DeserializeOwned>(&self, key: &str) -> Option<T> { self.store.as_ref()?.read(key) }
 
     /// Starts a request and records it as the latest for `key`, returning its sequence number.
-    fn begin_req(&mut self, key: &str) -> u64 {
+    pub(crate) fn begin_req(&mut self, key: &str) -> u64 {
         self.next_req += 1;
         let seq = self.next_req;
         self.req_seq.insert(key.to_string(), seq);
         seq
+    }
+
+    /// Whether `seq` is still the latest request issued for `key`. Entries stay after a request
+    /// lands so an older, slower answer can still tell it was superseded.
+    pub(crate) fn req_is_current(&self, key: &str, seq: u64) -> bool {
+        self.req_seq.get(key) == Some(&seq)
     }
 
     /// Registers a request with the manual refresh in flight, if any.
@@ -728,10 +734,10 @@ impl State {
             store.write(&k, &v);
             Ok(v)
         }, move |s, r| {
-            // A newer request for the same key (a forced reload, or a refetch after a manual
-            // refresh) makes this answer stale: drop it rather than overwrite newer data.
-            if s.req_seq.get(&key) == Some(&seq) {
-                s.req_seq.remove(&key);
+            // Drop this answer only when a newer request for the same key was really issued;
+            // an answer still on its way when a manual refresh starts must land and settle its
+            // page.
+            if s.req_is_current(&key, seq) {
                 match &r {
                     Err(e) => { s.fresh.remove(&key); if api::unreachable(e) { set_offline(s, true); } }
                     Ok(_) => set_offline(s, false),
@@ -1193,8 +1199,7 @@ pub fn refresh(s: &mut State) {
     };
     if s.refresh.as_ref().is_some_and(|r| r.target == target && r.active > 0) { return; }
     s.fresh.clear();
-    s.req_seq.clear();
-    crate::filters::invalidate(s);
+    crate::filters::mark_stale(s);
     s.next_refresh += 1;
     let round = s.next_refresh;
     s.refresh = Some(RefreshRound { id: round, target, active: 0, launching: true });
@@ -1248,7 +1253,6 @@ pub fn clear_caches(s: &mut State) {
     s.images.clear();
     s.reset_images();
     s.fresh.clear();
-    s.req_seq.clear();
     s.refresh = None;
     s.index.clear();
     s.infos.clear();

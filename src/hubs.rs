@@ -305,12 +305,13 @@ fn load_hub_meta(s: &mut State, seq: u64, force: bool) {
         }
     }
     let fetch_name = name.clone();
-    s.revalidate(meta_key, force, move |ss| Ok::<_, String>(api::hub_meta(ss, kind, &fetch_name)), move |s, r| {
-        if let Ok(meta) = r {
-            if let Some(h) = hub_page_mut(s, seq) {
-                if !matches!(&h.meta, Load::Ready(old) if *old == meta) { h.meta = Load::Ready(meta); }
-            }
-        }
+    s.revalidate(meta_key, force, move |ss| Ok::<_, String>(api::hub_meta(ss, kind, &fetch_name)), move |s, r| match r {
+        Ok(meta) => if let Some(h) = hub_page_mut(s, seq) {
+            if !matches!(&h.meta, Load::Ready(old) if *old == meta) { h.meta = Load::Ready(meta); }
+        },
+        Err(e) => if let Some(h) = hub_page_mut(s, seq) && !matches!(h.meta, Load::Ready(_)) {
+            h.meta = Load::Failed(e);
+        },
     });
 }
 
@@ -340,7 +341,7 @@ fn load_hub_results(s: &mut State, seq: u64, force: bool, quiet: bool) {
     s.revalidate(query_key, force, move |ss| api::hub_items(ss, kind, &fetch_name, sort, watched, favorites), move |s, r| {
         let Some(h) = hub_page_mut(s, seq) else { return };
         if h.query_key != key_for_answer { return; }
-        if !quiet { h.loading = false; }
+        h.loading = false;
         match r {
             Ok(res) => {
                 want_hub_images(s, &res);

@@ -80,12 +80,15 @@ pub struct Filters {
     deferred: HashMap<String, DeferredQuery>,
     /// Libraries whose index is being force-refreshed; a forced query waits for it.
     index_pending: HashSet<String>,
-    /// Bumped when filters are invalidated so older in-flight query answers are dropped.
+    /// Bumped when filters are invalidated so older in-flight answers only update the grid
+    /// instead of becoming fresh cached results.
     epoch: u64,
     open: Option<Panel>,
     search: TextEdit,
     lit: Option<usize>,
     latest: rune::Latest<Answer>,
+    /// The epoch when the latest debounced query was scheduled.
+    latest_epoch: u64,
 }
 
 impl Default for Filters { fn default() -> Self { Self::new() } }
@@ -107,6 +110,7 @@ impl Filters {
             search: TextEdit::new(""),
             lit: None,
             latest: rune::Latest::default().debounce(Duration::from_millis(140)),
+            latest_epoch: 0,
         }
     }
 
@@ -115,6 +119,7 @@ impl Filters {
     /// Profile switch / sign-out: forget every library's filters, caches and pending query.
     pub fn reset(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
+        self.latest_epoch = self.epoch;
         self.latest.cancel();
         self.by_lib.clear();
         self.facets.clear();
@@ -180,6 +185,18 @@ pub fn invalidate(s: &mut State) {
     s.filters.loading.clear();
     s.filters.deferred.clear();
     s.filters.index_pending.clear();
+    clear_disk_grids(s);
+}
+
+/// A manual refresh marks every cached filter set stale. In-flight queries keep running and
+/// settle their grids/loading state; their answers just won't be recorded as fresh cache entries.
+pub fn mark_stale(s: &mut State) {
+    s.filters.epoch = s.filters.epoch.wrapping_add(1);
+    s.filters.cache.clear();
+    clear_disk_grids(s);
+}
+
+fn clear_disk_grids(s: &State) {
     if let Some(store) = s.store.as_ref() {
         let mut ids: HashSet<String> = s.grids.keys().cloned().collect();
         if let Some(Load::Ready(libs)) = &s.libs {
@@ -311,23 +328,25 @@ fn prepare_loaded(loaded: Loaded, existing_len: usize, limit: usize) -> Prepared
     }
 }
 
-fn apply_loaded(s: &mut State, lib_id: &str, lf: &LibraryFilters, key: &str, loaded: Loaded, limit: usize) -> bool {
+fn apply_loaded(s: &mut State, lib_id: &str, lf: &LibraryFilters, key: &str, loaded: Loaded, limit: usize, record: bool) -> bool {
     let existing_len = match s.grids.get(lib_id) {
         Some(Load::Ready(g)) if g.query == key => g.items.len(),
         _ => 0,
     };
     let prepared = prepare_loaded(loaded, existing_len, limit);
     let Prepared { cache_items, grid_items, total, complete, full } = prepared;
-    s.filters.cache.insert(key.to_string(), Cached { lf: lf.clone(), items: cache_items.clone(), total, all: full, complete });
-    s.fresh.insert(format!("query:{key}"), rune::time::Instant::now());
-    if lf.filter.is_empty() { s.filters.base_totals.insert(lib_id.to_string(), total); }
+    if record {
+        s.filters.cache.insert(key.to_string(), Cached { lf: lf.clone(), items: cache_items.clone(), total, all: full, complete });
+        s.fresh.insert(format!("query:{key}"), rune::time::Instant::now());
+        if lf.filter.is_empty() { s.filters.base_totals.insert(lib_id.to_string(), total); }
 
-    // Keep the default, unfiltered grid on disk as before (fast launch, stale-while-revalidate).
-    if key == default_key(lib_id) && s.filters.cache.get(key).is_some_and(|c| c.all.is_none()) {
-        if let Some(store) = s.store.clone() {
-            let disk_key = format!("grid-{lib_id}");
-            let snap = GridCache { items: cache_items, total };
-            crate::task::spawn("cache", move || store.write(&disk_key, &snap));
+        // Keep the default, unfiltered grid on disk as before (fast launch, stale-while-revalidate).
+        if key == default_key(lib_id) && s.filters.cache.get(key).is_some_and(|c| c.all.is_none()) {
+            if let Some(store) = s.store.clone() {
+                let disk_key = format!("grid-{lib_id}");
+                let snap = GridCache { items: cache_items, total };
+                crate::task::spawn("cache", move || store.write(&disk_key, &snap));
+            }
         }
     }
 
@@ -355,6 +374,7 @@ fn schedule_latest(s: &mut State, lib: &Library, lf: &LibraryFilters, key: &str)
     }
     let Some(session) = s.session.clone() else { return };
     s.filters.loading.insert(lib.id.clone(), (key.to_string(), true));
+    s.filters.latest_epoch = s.filters.epoch;
     let req = Req { session, lib: lib.clone(), lf: lf.clone(), key: key.to_string(), lib_id: lib.id.clone(), limit: api::page(), index };
     s.filters.latest.request(req, run_req);
 }
@@ -379,12 +399,19 @@ fn fetch_now(s: &mut State, lib: &Library, lf: LibraryFilters, key: String, limi
     s.filters.loading.insert(lib_id.clone(), (key.clone(), dim));
     let (work_lib, work_lf, work_key) = (lib2.clone(), lf2.clone(), key2.clone());
     let epoch = s.filters.epoch;
+    let req_key = format!("query:{key2}");
+    let seq = s.begin_req(&req_key);
     let op = s.track_refresh();
     s.run(move || run_plan(&session, &work_lib, &work_lf, &work_key, limit, index), move |s, r| {
-        if s.filters.epoch == epoch {
+        // Drop only an answer superseded by a newer request for the same query; an older
+        // answer still settles its loading state and updates the grid.
+        if s.req_is_current(&req_key, seq) {
             if s.filters.loading.get(&lib_id).is_some_and(|(k, _)| k == &key2) { s.filters.loading.remove(&lib_id); }
             match r {
-                Ok(loaded) => { apply_loaded(s, &lib_id, &lf2, &key2, loaded, limit); }
+                Ok(loaded) => {
+                    let record = s.filters.epoch == epoch;
+                    apply_loaded(s, &lib_id, &lf2, &key2, loaded, limit, record);
+                }
                 Err(e) => {
                     s.fresh.remove(&format!("query:{key2}"));
                     if is_current_lib(s, &lib_id) && query_key(&lib_id, &s.filters.for_lib(&lib_id)) == key2 {
@@ -493,8 +520,9 @@ pub fn poll_answer(s: &mut State, ans: Answer) -> bool {
     if s.filters.loading.get(&ans.lib_id).is_some_and(|(k, _)| k == &ans.key) {
         s.filters.loading.remove(&ans.lib_id);
     }
+    let record = s.filters.epoch == s.filters.latest_epoch;
     match ans.result {
-        Ok(loaded) => apply_loaded(s, &ans.lib_id, &ans.lf, &ans.key, loaded, ans.limit),
+        Ok(loaded) => apply_loaded(s, &ans.lib_id, &ans.lf, &ans.key, loaded, ans.limit, record),
         Err(e) => {
             s.fresh.remove(&format!("query:{}", ans.key));
             if is_current_lib(s, &ans.lib_id) && query_key(&ans.lib_id, &s.filters.for_lib(&ans.lib_id)) == ans.key {
